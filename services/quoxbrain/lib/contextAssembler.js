@@ -52,6 +52,7 @@ import { computeRelevance, rerankVetoHolds } from './relevance.js'
 import { maybeRerank } from './rerank.js'
 import { groundingForTop, modeEntities, normalizeGroundingMode, rankByEntityMention, aliasExpandQuery, questionEntities } from './entityGrounding.js'
 import { resolveRelevanceThresholds, resolveQueryEmbedTimeout, resolveEmbedExclusions, excludedVaultIds } from './brainConfig.js'
+import { readBrain } from './readPool.js'
 
 // -----------------------------------------------------------------------------
 // P4-WP2 HYBRID RETRIEVAL (docs/STREAM_QUOXBRAIN_SECONDBRAIN_LENS.md §P4,
@@ -274,13 +275,37 @@ export function capPerNote(rows, max = PER_NOTE_QUOTA, noteIdOf = (r) => r.noteI
 }
 
 /** Sparse leg with the per-note quota: fetch wide, cap per note, trim to `limit`. */
-export function searchChunksWithQuota(searchFn, org_id, user_id, args, limit, max = PER_NOTE_QUOTA) {
-  const rawLimit = Math.min(Math.max(limit * 10, 100), 500)
+const quotaRawLimit = (limit) => Math.min(Math.max(limit * 10, 100), 500)
+
+export function searchChunksWithQuota(searchFn, org_id, user_id, args, limit, max = PER_NOTE_QUOTA, { snippets = true } = {}) {
+  const rawLimit = quotaRawLimit(limit)
   // CORTEX-BENCH: snippets only for the pool that survives (see fillChunkSnippets).
   const defer = searchFn === store.searchChunks
   const raw = searchFn(org_id, user_id, { ...args, limit: rawLimit, offset: 0, maxLimit: 500, ...(defer ? { deferSnippets: true } : {}) })
   const pool = capPerNote(raw, max).slice(0, limit)
-  return defer ? store.fillChunkSnippets(args.query, pool) : pool
+  if (raw && raw.sparsePath) Object.defineProperty(pool, 'sparsePath', { value: raw.sparsePath, enumerable: false })
+  if (!defer) return pool
+  // QORTEX-VNEXT P1: callers that read full chunk text (assembleContext) skip
+  // the snippet pass; it walks the whole FTS match set (0.15-1.5 s live).
+  if (!snippets) {
+    for (const r of pool) delete r.ftsRowid
+    return pool
+  }
+  return store.fillChunkSnippets(args.query, pool)
+}
+
+// QORTEX-VNEXT P1: the /brain/context sparse leg on the read pool, without snippets (the same pool
+// searchChunksWithQuota(store.searchChunks, ..., { snippets: false }) builds inline). Live 2026-11-12: one
+// call's FTS held the main thread for 3991ms, so a concurrent call's hybrid deadline timer could not fire
+// and the collector implant (2500ms) got nothing. With a deadline, a read still queued or running when it
+// passes is abandoned (the pool replaces a hung worker) and the caller serves without sparse passages.
+async function sparseCandidatesOffThread(org_id, user_id, args, limit, timeoutMs) {
+  const search = { ...args, limit: quotaRawLimit(limit), offset: 0, maxLimit: 500, deferSnippets: true }
+  const { rows, sparsePath } = await readBrain('searchChunks', { org_id, user_id, search }, timeoutMs ? { _timeoutMs: timeoutMs } : {})
+  const pool = capPerNote(rows, PER_NOTE_QUOTA).slice(0, limit)
+  for (const r of pool) delete r.ftsRowid
+  if (sparsePath) Object.defineProperty(pool, 'sparsePath', { value: sparsePath, enumerable: false })
+  return pool
 }
 
 // Interactive query-embed bound (BRAIN2-AUDIT 2026-10-05): search and
@@ -480,7 +505,7 @@ export async function tryHybridFusion(org_id, user_id, query, sparsePool, limit,
         const batchEmbed = deps.embedTextsDetailed
           || (deps.embedTexts ? async (t) => ({ vectors: await deps.embedTexts(t), models: [] }) : embedTextsDetailed)
         const er = await Promise.race([
-          batchEmbed(texts, reqModel ? { orgId: org_id, model: reqModel } : { orgId: org_id }),
+          batchEmbed(texts, reqModel ? { orgId: org_id, model: reqModel, caller: 'search' } : { orgId: org_id, caller: 'search' }),
           new Promise((_, rej) => setTimeout(() => rej(new Error('expand embed timeout')), deps.expandEmbedTimeoutMs || 2500)),
         ])
         for (let i = 0; i < texts.length; i++) {
@@ -628,17 +653,38 @@ export function contextRerankTimeoutMs() {
  * `thresholdMs`, naming each phase, so a missed knowledge implant (collector
  * budget 2.5s) can be traced to the slow step. Returns null when not slow.
  */
+const OVERRUN = Symbol('hybrid-overrun')
+// quox#1324: under a caller deadline, room kept for the phases after hybrid (details, grounding) and after rerank.
+const RESERVE_AFTER_HYBRID_MS = 300
+const RESERVE_AFTER_RERANK_MS = 300
+const MIN_RERANK_MS = 200
+// quox#1324: the hybrid leg (query embed + dense search + fusion) gets the same allowance the caller already chose for
+// the query embed: 1500ms on the collector implant path (which gives up at 2500ms), up to MAX_QUERY_EMBED_TIMEOUT_MS
+// for agent/CLI callers that wait for a cold embed. QUOXBRAIN_HYBRID_DEADLINE_MS (or deps) overrides it.
+// assembleContext's queryEmbedTimeoutMs parameter shadows the resolver above
+const embedAllowanceMs = (override, orgDefault) => queryEmbedTimeoutMs(override, orgDefault)
+export function hybridDeadlineMs(deps = {}, embedAllowanceMs = 1500) {
+  const n = Number(deps.hybridDeadlineMs ?? (deps.env || process.env).QUOXBRAIN_HYBRID_DEADLINE_MS)
+  return Number.isFinite(n) && n > 0 ? n : embedAllowanceMs
+}
+
 export function formatSlowContext(timings, { thresholdMs = 2000, org } = {}) {
   if (!timings || !(timings.total > thresholdMs)) return null
   const phases = ['sparse', 'config', 'hybrid', 'details', 'rerank', 'grounding', 'post']
-    .filter((k) => Number.isFinite(timings[k])).map((k) => `${k}=${timings[k]}`).join(' ')
+    .filter((k) => Number.isFinite(timings[k])).map((k) => `${k}=${timings[k]}`)
+    .concat(timings.sparsePath ? [`sparsePath=${timings.sparsePath}`] : [], Number.isFinite(timings.sparseTerms) ? [`sparseTerms=${timings.sparseTerms}`] : []).join(' ')
   return `[Brain] slow context ${timings.total}ms${org ? ` org=${org}` : ''}: ${phases}`
 }
 
-export async function assembleContext(org_id, user_id, { query, tokenBudget = 800, vaultIds, kinds, minScore = 0, sources, scopes, languages, since, until, queryEmbedTimeoutMs, ordering = 'score', maxPerNote = 3, rerank: rerankOverride, groundingMode } = {}, deps = {}) {
+export async function assembleContext(org_id, user_id, { query, tokenBudget = 800, vaultIds, kinds, minScore = 0, sources, scopes, languages, since, until, queryEmbedTimeoutMs, ordering = 'score', maxPerNote = 3, rerank: rerankOverride, groundingMode, deadlineMs } = {}, deps = {}) {
   // quox#1108: per-phase milliseconds into deps.timingsSink (when given).
   const tm = deps.timingsSink && typeof deps.timingsSink === 'object' ? deps.timingsSink : null
   const t0 = Date.now()
+  // quox#1324: the caller's TOTAL budget (optional). Each phase cap below is held to what is left of it.
+  const totalMs = Number(deadlineMs)
+  const deadlineAt = Number.isFinite(totalMs) && totalMs > 0 ? t0 + Math.min(Math.max(totalMs, 200), 30000) : null
+  const leftMs = () => (deadlineAt ? deadlineAt - Date.now() : Infinity)
+  const skipped = []
   let tMark = t0
   const lap = (k) => { if (!tm) return; const now = Date.now(); tm[k] = (tm[k] || 0) + (now - tMark); tm.total = now - t0; tMark = now }
   if (tm) for (const k of ['sparse', 'config', 'hybrid', 'details', 'rerank', 'grounding']) tm[k] = 0
@@ -648,8 +694,28 @@ export async function assembleContext(org_id, user_id, { query, tokenBudget = 80
   // Generous candidate pool so threshold/dedup/packing have something real
   // to work with even for a tight budget.
   const candidateLimit = Math.max(50, Math.ceil(tokenBudget / 50))
-  const rawCandidates = searchChunksWithQuota(searchChunksFn, org_id, user_id, { query: aliasExpandQuery(query), vaultIds, kinds, sources, scopes, languages, ...(since ? { since } : {}), ...(until ? { until } : {}) }, candidateLimit)
+  const sparseArgs = { query: aliasExpandQuery(query), vaultIds, kinds, sources, scopes, languages, ...(since ? { since } : {}), ...(until ? { until } : {}) }
+  const degradedSink = {}
+  let rawCandidates
+  if (deps.searchChunks) {
+    rawCandidates = searchChunksWithQuota(searchChunksFn, org_id, user_id, sparseArgs, candidateLimit, undefined, { snippets: false })
+  } else {
+    try {
+      // The sparse leg may use what is left of the deadline less the reserve the later phases need.
+      rawCandidates = await sparseCandidatesOffThread(org_id, user_id, sparseArgs, candidateLimit, deadlineAt ? Math.max(100, leftMs() - RESERVE_AFTER_HYBRID_MS) : null)
+    } catch (err) {
+      if (!(err && (err.readTimeout || err.readBusy))) throw err
+      console.warn(`[Brain] context sparse leg ${err.readTimeout ? 'overran the deadline' : 'refused, read pool busy'} for org=${org_id}: serving without sparse passages`)
+      degradedSink.degraded = err.readTimeout ? 'sparse_timeout' : 'sparse_busy'
+      rawCandidates = []
+    }
+  }
   lap('sparse')
+  if (tm) {
+    if (rawCandidates.sparsePath) tm.sparsePath = rawCandidates.sparsePath
+    const m = store.buildOrMatchQuery(aliasExpandQuery(query))
+    tm.sparseTerms = m ? m.split(' OR ').length : 0
+  }
 
   // P4-WP2 hybrid fusion (feature-flagged, best-effort) — swaps the FTS-only
   // pool for a dense+sparse RRF-fused one when usable; on ANY failure (flag
@@ -663,13 +729,27 @@ export async function assembleContext(org_id, user_id, { query, tokenBudget = 80
   // BRAIN2-W7 C 079: which retrieval path actually served, visible on the
   // response ('fts' unless fusion produced the pool).
   let retrievalMode = 'fts'
-  const degradedSink = {}
   const orgCfg = deps.orgConfig || await resolveOrgRetrievalConfig(org_id, { ...deps, user_id })
   const hybridOn = await isHybridEnabled(org_id, deps)
   lap('config')
   if (hybridOn && typeof query === 'string' && query.trim()) {
-    const fused = await tryHybridFusion(org_id, user_id, query, rawCandidates, candidateLimit,
+    // quox#1324: the hybrid leg has a deadline. A slow dense leg (qdrant timing out, a packed-scan fallback:
+    // 11765ms on 2026-10-19) must not cost the caller the sparse passages it already has; past the deadline the
+    // sparse pool serves and the response says so (retrieval fts, degraded dense_timeout). The abandoned
+    // fusion promise is left to settle on its own; its result is ignored.
+    const hybridMs = Math.max(0, Math.min(hybridDeadlineMs(deps, embedAllowanceMs(queryEmbedTimeoutMs, orgCfg.orgQueryEmbedTimeoutMs)), leftMs() - RESERVE_AFTER_HYBRID_MS))
+    let deadlineTimer = null
+    const overrun = new Promise((resolve) => { deadlineTimer = setTimeout(() => resolve(OVERRUN), hybridMs) })
+    const fusion = tryHybridFusion(org_id, user_id, query, rawCandidates, candidateLimit,
       { ...deps, degradedSink, orgQueryEmbedTimeoutMs: orgCfg.orgQueryEmbedTimeoutMs, excludedVaultIdSet: orgCfg.excludedVaultIdSet, queryEmbedTimeoutMs, filters: { vaultIds, kinds, sources, scopes, languages, since, until } })
+    fusion.catch(() => {})
+    let fused = await Promise.race([fusion, overrun])
+    clearTimeout(deadlineTimer)
+    if (fused === OVERRUN) {
+      console.warn(`[Brain] hybrid leg overran its ${hybridMs}ms deadline for org=${org_id}: serving sparse passages (dense_timeout)`)
+      degradedSink.degraded = 'dense_timeout'
+      fused = null
+    }
     if (fused) { pool = fused; denseTop = fused.denseTop ?? null; embedSpace = fused.embedSpace ?? null; denseCoverage = fused.denseCoverage ?? null; retrievalMode = 'hybrid' }
   }
   lap('hybrid')
@@ -718,11 +798,18 @@ export async function assembleContext(org_id, user_id, { query, tokenBudget = 80
 
   // BRAIN2-W11 B: opt-in LLM rerank of the fused top-N (never when abstaining,
   // which returned above). Failure keeps the fused order.
+  // quox#1324: under a caller deadline the rerank gets at most what is left (less the grounding reserve); with no
+  // room it is skipped and the fused order serves.
+  let rerankMs = Number.isFinite(deps.rerankTimeoutMs) ? deps.rerankTimeoutMs : contextRerankTimeoutMs()
+  const rerankRoom = leftMs() - RESERVE_AFTER_RERANK_MS
+  const rerankSkipped = rerankRoom < MIN_RERANK_MS
+  if (deadlineAt && !rerankSkipped) rerankMs = Math.min(rerankMs, Math.floor(rerankRoom))
+  if (deadlineAt && rerankSkipped) skipped.push('rerank')
   const rr = await maybeRerank({
     orgId: org_id, query, ranked: candidates, insufficient: false,
-    override: typeof rerankOverride === 'boolean' ? rerankOverride : undefined,
+    override: deadlineAt && rerankSkipped ? false : (typeof rerankOverride === 'boolean' ? rerankOverride : undefined),
     idOf: (c) => c.chunkId, textOf: (c) => c.text, dated: 'auto',
-  }, Number.isFinite(deps.rerankTimeoutMs) ? deps : { ...deps, rerankTimeoutMs: contextRerankTimeoutMs() })
+  }, { ...deps, rerankTimeoutMs: rerankMs })
   lap('rerank')
   if (rr.rerankVerdict === 'none' && rerankVetoHolds(relevance, { thresholds: orgCfg.thresholds, embedModel: embedSpace })) {
     return {
@@ -829,6 +916,7 @@ export async function assembleContext(org_id, user_id, { query, tokenBudget = 80
     insufficient: false,
     relevance,
     ...rerankFlag,
+    ...(deadlineAt ? { deadline: { ms: deadlineAt - t0, skipped } } : {}),
     retrieval: retrievalMode, embedSpace, ...(denseCoverage?.status === 'partial' ? { denseCoverage } : {}), ...(degradedSink.degraded && retrievalMode === 'fts' ? { degraded: degradedSink.degraded } : {}),
     assembly: {
       candidates: pool.length, // === rawCandidates.length when hybrid is off/unused (pool is the same reference)

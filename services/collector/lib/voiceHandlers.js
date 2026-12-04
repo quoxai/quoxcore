@@ -14,30 +14,43 @@ const { buildInternalServiceHeaders } = require('./internalServiceHeaders.js');
 // Voice key cache (separate from Claude keys)
 // ============================================================================
 
-let _voiceKeysCache = null;
-let _voiceKeysCacheTime = 0;
+// VULCAN FND_01M6PRJJMN38RHK74PFJ1PWZ5Z: keys are the CALLER's org. With no org_id, auth picks the first org that holds
+// ElevenLabs/OpenAI keys, so one instance-wide cache made every org spend that org's keys. The cache is per org; ''
+// is a call with no org (an internal service caller), which keeps the instance behaviour.
+const _voiceKeysCache = new Map(); // orgKey -> { keys, at }
 const VOICE_KEYS_CACHE_TTL = 30 * 1000; // 30 seconds
 
-async function getVoiceKeys() {
+/** The org a voice request acts for: the signed-in user's, or the org a service call names in X-Org-Id. */
+function voiceOrgOf(req) {
+  if (!req) return null;
+  if (req.user) return req.user.org_id || req.user.orgId || null;
+  const hdr = req.headers && req.headers['x-org-id'];
+  return hdr ? String(hdr) : null;
+}
+
+async function getVoiceKeys(orgId = null) {
+  const orgKey = orgId ? String(orgId) : '';
   const now = Date.now();
-  if (_voiceKeysCache && (now - _voiceKeysCacheTime) < VOICE_KEYS_CACHE_TTL) {
-    return _voiceKeysCache;
+  const hit = _voiceKeysCache.get(orgKey);
+  if (hit && (now - hit.at) < VOICE_KEYS_CACHE_TTL) {
+    return hit.keys;
   }
   try {
     const authHost = process.env.AUTH_HOST || 'auth';
     const authPort = process.env.AUTH_PORT || '3101';
-    const url = `http://${authHost}:${authPort}/api/setup/internal/voice-keys`;
+    const qs = orgKey ? `?org_id=${encodeURIComponent(orgKey)}` : '';
+    const url = `http://${authHost}:${authPort}/api/setup/internal/voice-keys${qs}`;
     const resp = await fetch(url, { headers: buildInternalServiceHeaders(), signal: AbortSignal.timeout(3000) });
     if (resp.ok) {
-      _voiceKeysCache = await resp.json();
-      _voiceKeysCacheTime = now;
-      return _voiceKeysCache;
+      const keys = await resp.json();
+      _voiceKeysCache.set(orgKey, { keys, at: now });
+      return keys;
     }
     console.error('[Voice Keys] Auth service returned', resp.status);
   } catch (err) {
     console.error('[Voice Keys] Failed to fetch:', err.message);
   }
-  return _voiceKeysCache || {};
+  return (hit && hit.keys) || {};
 }
 
 // ============================================================================
@@ -73,8 +86,7 @@ function cleanTextForSpeech(text) {
 
 // Invalidate cached keys (called on auth/quota failures to force refetch)
 function invalidateVoiceKeyCache() {
-  _voiceKeysCache = null;
-  _voiceKeysCacheTime = 0;
+  _voiceKeysCache.clear();
 }
 
 function callElevenLabs(apiKey, voiceId, text, modelId, voiceSettings) {
@@ -136,8 +148,8 @@ async function handleSpeak(req, res) {
 
   const cleanText = cleanTextForSpeech(text);
 
-  // Fetch API key
-  const keys = await getVoiceKeys();
+  // Fetch API key (the caller's org)
+  const keys = await getVoiceKeys(voiceOrgOf(req));
   const apiKey = keys.elevenlabs_api_key;
   if (!apiKey) {
     return res.status(503).json({ error: 'ElevenLabs API key not configured' });
@@ -199,7 +211,7 @@ async function handleSpeakStream(req, res) {
     return res.status(400).json({ error: 'No text provided' });
   }
   const cleanText = cleanTextForSpeech(text);
-  const keys = await getVoiceKeys();
+  const keys = await getVoiceKeys(voiceOrgOf(req));
   const apiKey = keys.elevenlabs_api_key;
   if (!apiKey) {
     return res.status(503).json({ error: 'ElevenLabs API key not configured' });
@@ -287,8 +299,8 @@ async function handleTranscribe(req, res) {
     return res.status(400).json({ error: 'Audio too short', text: '' });
   }
 
-  // Fetch API key
-  const keys = await getVoiceKeys();
+  // Fetch API key (the caller's org)
+  const keys = await getVoiceKeys(voiceOrgOf(req));
   const apiKey = keys.openai_api_key;
   if (!apiKey) {
     return res.status(503).json({ error: 'OpenAI API key not configured', text: '' });
@@ -344,8 +356,8 @@ function callWhisper(apiKey, audioBuffer, mimeType) {
   });
 }
 
-async function getVoiceKeyStatus() {
-  const keys = await getVoiceKeys();
+async function getVoiceKeyStatus(orgId = null) {
+  const keys = await getVoiceKeys(orgId);
   return {
     stt: Boolean(keys.openai_api_key),
     tts: Boolean(keys.elevenlabs_api_key)
@@ -358,6 +370,7 @@ module.exports = {
   handleTranscribe,
   getVoiceKeyStatus,
   getVoiceKeys,
+  voiceOrgOf,
   invalidateVoiceKeyCache,
   VOICE_PERSONAS,
   cleanTextForSpeech,

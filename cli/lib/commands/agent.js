@@ -8,6 +8,7 @@ import { resolveOrgId } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxApiError } from '../core/errors.js';
 import { loadBundledAssistantsRoster } from '../core/agentAlias.js';
+import { AGENT_FAMILY_IDS } from '../core/agentFamilies.js';
 import { registerAgentAttachCommands } from './agentAttach.js';
 
 // quox#1169: the prompt, domains and parent a user gives their own agent. Auth reads
@@ -64,12 +65,16 @@ export function registerAgentCommands(program, ctx) {
     .option('--level <level>', 'filter by level (0-4)')
     .option('--source <source>', 'registry | org | all', 'all')
     .option('--plugin <id>', 'only agents that require this plugin')
+    .option('--family <id>', `only agents in this family (${AGENT_FAMILY_IDS.join(', ')})`)
     .option('--search <text>', 'substring match on id, name or description')
     .action(async (options) => {
       auth.requireAuth();
       const source = String(options.source || 'all').toLowerCase();
       if (!['registry', 'org', 'all'].includes(source)) {
         throw new Error(`--source must be registry, org or all (got "${options.source}")`);
+      }
+      if (options.family !== undefined && !AGENT_FAMILY_IDS.includes(options.family)) {
+        throw new Error(`unknown family "${options.family}". Valid families: ${AGENT_FAMILY_IDS.join(', ')}`);
       }
       const notes = [];
 
@@ -84,7 +89,7 @@ export function registerAgentCommands(program, ctx) {
         } catch (err) {
           notes.push(`note: server registry unavailable (${err.message}); showing the bundled roster, which may be out of date.`);
           registry = loadBundledAssistantsRoster().map(r => ({
-            agent_id: r.id, name: r.name || r.id, level: null, requires_plugin: null, tool_count: null, source: 'registry',
+            agent_id: r.id, name: r.name || r.id, level: null, requires_plugin: null, family: r.family || null, tool_count: null, source: 'registry',
           }));
         }
       }
@@ -113,7 +118,7 @@ export function registerAgentCommands(program, ctx) {
         const key = o.agent_id || o.id;
         const reg = merged.get(key);
         merged.set(key, reg
-          ? { ...reg, ...o, requires_plugin: reg.requires_plugin, description: reg.description ?? o.description, tool_count: o.tool_count ?? reg.tool_count, source: 'org+registry' }
+          ? { ...reg, ...o, requires_plugin: reg.requires_plugin, family: reg.family ?? null, description: reg.description ?? o.description, tool_count: o.tool_count ?? reg.tool_count, source: 'org+registry' }
           : o);
       }
 
@@ -121,6 +126,7 @@ export function registerAgentCommands(program, ctx) {
       if (options.level !== undefined) all = all.filter(r => String(r.level) === String(options.level));
       if (options.status) all = all.filter(r => r.status === options.status);
       if (options.plugin) all = all.filter(r => r.requires_plugin === options.plugin);
+      if (options.family) all = all.filter(r => r.family === options.family);
       if (options.search) {
         const q = options.search.toLowerCase();
         all = all.filter(r => [r.agent_id, r.name, r.description].some(v => String(v ?? '').toLowerCase().includes(q)));
@@ -130,10 +136,11 @@ export function registerAgentCommands(program, ctx) {
       for (const n of notes) console.error(n);
       const dash = (v) => (v === null || v === undefined || v === '' ? '-' : v);
       formatOutput({
-        columns: ['agent_id', 'name', 'source', 'level', 'state', 'tool_count'],
-        headers: ['Agent ID', 'Name', 'Source', 'Level', 'Status/Plugin', 'Tools'],
+        columns: ['agent_id', 'name', 'family', 'source', 'level', 'state', 'tool_count'],
+        headers: ['Agent ID', 'Name', 'Family', 'Source', 'Level', 'Status/Plugin', 'Tools'],
         rows: all.map(r => ({
           ...r,
+          family: dash(r.family),
           level: dash(r.level),
           state: r.status ? r.status : (r.requires_plugin ? `plugin:${r.requires_plugin}` : '-'),
           tool_count: dash(r.tool_count),

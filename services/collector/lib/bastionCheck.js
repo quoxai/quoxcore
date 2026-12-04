@@ -14,6 +14,9 @@
  */
 
 import { execFile } from 'child_process';
+import shellSshPolicy from './shellSshPolicy.cjs';
+
+const { buildPinnedOperatorSshArgs } = shellSshPolicy;
 
 /**
  * Default exec wrapper around child_process.execFile.
@@ -29,6 +32,10 @@ function defaultExec(cmd, args, opts = {}) {
 }
 
 /**
+ * FND_01M7NWZ6NF3Z2J7P28YGAQS92P: the probe verifies the host key against the operator org's pinned key
+ * (lib/shellSshPolicy.cjs), StrictHostKeyChecking=yes; it never trusts on first use. A host with no pinned key
+ * returns reason 'no_pinned_key' and ssh is never run.
+ *
  * Classify ssh stderr/exit into one of:
  *   ok | auth | timeout | network | unknown
  */
@@ -49,6 +56,9 @@ function classifyResult({ code, stderr }) {
  * @param {string} args.sshKeyPath  Path to the SSH private key on the collector.
  * @param {number} [args.timeoutMs=3000]
  * @param {Function} [args.execFn]  Injectable for tests.
+ * @param {Function} [args.pinnedKeyFor]  ({ hostId, ip }) -> pinned host key or null (createOperatorPinnedKeyLookup).
+ *   Not wired = no pinned key (fail closed).
+ * @param {string} [args.pinDir]  Directory for the collector-written known_hosts (tests).
  * @returns {Promise<{ ok, reason, host?, stderr? }>}
  */
 export async function checkHostAuth({
@@ -57,6 +67,8 @@ export async function checkHostAuth({
   sshKeyPath,
   timeoutMs = 3000,
   execFn = defaultExec,
+  pinnedKeyFor,
+  pinDir,
 }) {
   if (!hostId || !hostRegistry || typeof hostRegistry.getHost !== 'function') {
     return { ok: false, reason: 'unknown_host' };
@@ -71,15 +83,31 @@ export async function checkHostAuth({
   const port = raw.ssh && raw.ssh.port;
   const host = { id: raw.id || hostId, user, ip: raw.ip };
 
-  // Build ssh args
-  const args = [
-    '-o', 'BatchMode=yes',
-    '-o', 'StrictHostKeyChecking=accept-new',
-    '-o', `ConnectTimeout=${Math.max(1, Math.floor(timeoutMs / 1000))}`,
-  ];
-  if (sshKeyPath) args.push('-i', sshKeyPath);
-  if (port && port !== 22) args.push('-p', String(port));
-  args.push(`${user}@${raw.ip}`, 'true');
+  let hostKey = null;
+  if (typeof pinnedKeyFor === 'function') {
+    try {
+      hostKey = await pinnedKeyFor({ hostId: host.id, ip: raw.ip });
+    } catch (err) {
+      return { ok: false, reason: 'unknown', host, stderr: err && err.message ? err.message : 'pinned host key lookup failed' };
+    }
+  }
+  if (!hostKey) {
+    return { ok: false, reason: 'no_pinned_key', host, stderr: `${host.id} has no pinned host key on the operator org's SSH allowlist, so it was not probed.` };
+  }
+
+  let args;
+  try {
+    args = buildPinnedOperatorSshArgs({
+      target: { ip: raw.ip, port: port || 22, user, hostKey },
+      connectTimeoutSec: Math.max(1, Math.floor(timeoutMs / 1000)),
+      batchMode: true,
+      identityFile: sshKeyPath || undefined,
+      dir: pinDir,
+    });
+  } catch (err) {
+    return { ok: false, reason: 'no_pinned_key', host, stderr: err && err.message ? err.message : 'pinned host key invalid' };
+  }
+  args.push('true');
 
   let result;
   try {

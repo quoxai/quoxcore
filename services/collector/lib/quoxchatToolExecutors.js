@@ -180,7 +180,11 @@ function scrubInventedName(summary, identifiedName) {
 }
 
 async function humanHandoff({ widget, input, context }) {
+  // quox#1951 follow-up: a timeout's wording reads these (started -> outcome may need a read-back;
+  // failed -> nothing was passed on this turn).
+  if (context) context.handoffStarted = true;
   if (!context?.conversation_id) {
+    if (context) context.handoffFailed = true;
     // Codex enum 2 #30: never confirm a handoff that has no durable
     // conversation to attach to. No handoff API has run at this point.
     return { ok: false, error: 'no_conversation', message: "I couldn't hand you over to the team just now because your conversation hasn't been saved yet. Please try again in a moment." };
@@ -210,7 +214,13 @@ async function humanHandoff({ widget, input, context }) {
         timeoutMs: 10000,
       }
     );
-    if (!resp.ok) return { ok: false, error: 'persist_failed', message: `auth returned ${resp.status}` };
+    if (!resp.ok) {
+      if (context) context.handoffFailed = true;
+      return { ok: false, error: 'persist_failed', message: `auth returned ${resp.status}` };
+    }
+    // quox#1951: the turn now knows a handoff really was recorded (an honest
+    // timeout fallback may then say the team has been asked).
+    if (context) context.handoffRecorded = true;
     return buildHandoffSuccess(await resp.json().catch(() => ({})));
   } catch (err) {
     // W15 read-back: a timeout does not mean the handoff was not written.
@@ -223,7 +233,9 @@ async function humanHandoff({ widget, input, context }) {
         }) : null;
         if (back && back.ok) {
           const found = await back.json().catch(() => ({}));
-          if (found?.conversation?.conversation_id === context.conversation_id) return buildHandoffSuccess({});
+          if (found?.conversation?.conversation_id === context.conversation_id) { context.handoffRecorded = true; return buildHandoffSuccess({}); }
+          // Auth answered after the call gave up and has no handoff for this conversation.
+          context.handoffFailed = true;
         }
       }
     } catch { /* fall through to the honest failure */ }
@@ -1475,6 +1487,27 @@ const SIDE_EFFECT_EXEMPT_BUILTIN_KINDS = new Set(['send_resource']);
 // here without such a model in its executor is a security regression.
 const SELF_GUARDED_BUILTIN_KINDS = new Set(['email_transcript']);
 
+// VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4 — every builtin executor crosses the org
+// GOV-4 policy check in executeTool (so an org that denies it is obeyed), EXCEPT
+// the ones named here as read-only, each with its reason. Derived from
+// BUILTIN_EXECUTORS at call time, so a new builtin that writes or notifies is
+// checked by default rather than by remembering to list it. This feeds ONLY the
+// org policy check: dry-run, verified identity, recipient policy and the daily
+// cap keep using isSideEffectingTool unchanged. Growing this list is a reviewed
+// change (test/widgetOrgPolicyWriteBuiltins.test.js pins it).
+const ORG_POLICY_READ_ONLY_BUILTINS = Object.freeze({
+  redirect_url: 'pure relay: returns an allowlisted link for the visitor to open; no write, no notification',
+  send_resource: 'pure relay: returns an admin-allowlisted resource URL; no write, no notification',
+});
+
+function isOrgPolicyGatedTool(tool) {
+  if (isSideEffectingTool(tool)) return true;
+  if (!tool || tool.tool_type !== 'builtin') return false;
+  const kind = String(tool.builtin_kind || tool.name || '');
+  if (Object.hasOwn(ORG_POLICY_READ_ONLY_BUILTINS, kind)) return false;
+  return Object.hasOwn(BUILTIN_EXECUTORS, kind);
+}
+
 function isSideEffectingTool(tool) {
   if (!tool) return false;
   if (tool.tool_type === 'connector') {
@@ -1641,7 +1674,7 @@ async function executeTool({ widget, tool, input, context }) {
   // visitor. Additive: with no matching org policy this is a no-op (checkStorePolicies
   // returns {policy:null}); it can only ever ADD a block, never clear the widget's
   // own tool_policies gate below.
-  if (isSideEffectingTool(tool)) {
+  if (isOrgPolicyGatedTool(tool)) {
     try {
       const { checkStorePolicies, isSafeUnderPolicyOutage } = require('./approvalGate');
       const orgId = widget.org_id || widget.orgId || context?.orgId || null;
@@ -1866,6 +1899,8 @@ module.exports = {
   connectorSecretRef,
   // QCL-SECURITY P1-5
   isSideEffectingTool,
+  isOrgPolicyGatedTool,
+  ORG_POLICY_READ_ONLY_BUILTINS,
   extractRecipient,
   DEFAULT_DAILY_SIDE_EFFECT_CAP,
   // SECURITY AUDIT FIX (finding #4)

@@ -63,11 +63,8 @@ export { default as TestLabView } from './TestLabView';
 export { default as ExecutionDetailView } from './ExecutionDetailView';
 export { default as PoliciesView } from './PoliciesView';
 export { default as EvidenceView } from './EvidenceView';
-// LICENSE-LAUNCH LL-7 increment 3e: TerminalView is stripped into the signed
-// web-terminal bundle (plugins-src/web-terminal/). Re-exporting it here would
-// re-arm the free-build edge the strip deletes. Do not re-add it. TerminalPromo
-// and SnapshotViewer stay in core (/terminal/about, /terminal/share).
-export { default as TerminalPromo } from './TerminalPromo';
+// DEVSUITE-TERMINAL P9: TerminalView is core again (no longer a plugin strip).
+export { default as TerminalView } from './TerminalView';
 export { default as SnapshotViewer } from './SnapshotViewer';
 export { default as QuoxCLIView } from './QuoxCLIView';
 export { default as VoltView } from './VoltView';

@@ -181,14 +181,30 @@ async function memorySave(params, context) {
 /**
  * Search memories
  */
+const MEMORY_TOTAL_CAP = 1000;
+function withLimit(u, n) { const c = new URL(u.toString()); c.searchParams.set('limit', String(n)); return c; }
+
 async function memorySearch(params, context) {
-  const { query, type_filter = 'all', limit = 5, memory_scope } = params;
+  const { type_filter = 'all', limit = 5, memory_scope } = params;
   const { token, orgId, userId, agentId, attachLeaseId, holderUserId } = context;
 
-  const url = new URL(`${MEMORY_SERVICE_URL}/api/memory/search`);
-  url.searchParams.set('q', query);
+  // quox#1711: an empty or absent query lists the caller's most RECENT
+  // memories instead of failing ("show my memories" was a guaranteed first
+  // tool-call failure). It reads the memory service list route, whose store
+  // query applies the same org + user (+ org shared) + valid=1 filter as
+  // search, with the same auth headers and agent_id narrowing below. The
+  // result is labelled mode:'recent' so it is never passed off as search hits.
+  // QORTEX (proof chatgen-memory-list, ev_mwjbmavx_a63607): "show me my memory, how many are there" sent "*", which
+  // searched literally (0 hits). A wildcard or bare "all / everything" is the list, not a search.
+  const rawQuery = typeof params.query === 'string' ? params.query.trim() : '';
+  const query = /^[\s*%?.]*$|^(?:all|everything|anything)(?:\s+(?:my\s+)?(?:memories|of\s+them))?$/i.test(rawQuery) ? '' : rawQuery;
+  const recent = !query;
+  const typeParam = recent ? 'memory_type' : 'type';
+
+  const url = new URL(`${MEMORY_SERVICE_URL}${recent ? '/api/memory' : '/api/memory/search'}`);
+  if (!recent) url.searchParams.set('q', query);
   if (type_filter && type_filter !== 'all') {
-    url.searchParams.set('type', type_filter);
+    url.searchParams.set(typeParam, type_filter);
   }
   url.searchParams.set('limit', limit.toString());
 
@@ -219,10 +235,14 @@ async function memorySearch(params, context) {
       throw new Error(error.error || 'Failed to search memories');
     }
     const body = await response.json();
-    return Array.isArray(body?.results) ? body.results : [];
+    const rows = recent ? body?.memories : body?.results;
+    return Array.isArray(rows) ? rows : [];
   };
 
   let results;
+  // The list mode also reports the TOTAL (what `quox memory list` counts), read from the same scoped list route with
+  // the same auth; only the limit differs. A page that is not full is already the whole list.
+  let readAll = null;
   if (cortexHolder) {
     const [own, held] = await Promise.allSettled([
       fetchResults(ownUrl, memoryAuthHeaders({ token, orgId, userId })),
@@ -239,8 +259,18 @@ async function memorySearch(params, context) {
         if (m && !seen.has(m.id) && results.length < limit) { seen.add(m.id); results.push(m); }
       }
     }
+    // Recent mode promises newest first across both merged sets.
+    if (recent) results.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    readAll = async (cap) => {
+      const [o, h] = await Promise.all([
+        fetchResults(withLimit(ownUrl, cap), memoryAuthHeaders({ token, orgId, userId })),
+        fetchResults(withLimit(url, cap), memoryAuthHeaders({ orgId, userId: String(holderUserId) })),
+      ]);
+      return new Set([...o, ...h].map((m) => m.id)).size;
+    };
   } else {
     results = await fetchResults(ownUrl, memoryAuthHeaders({ token, orgId, userId }));
+    readAll = async (cap) => (await fetchResults(withLimit(ownUrl, cap), memoryAuthHeaders({ token, orgId, userId }))).length;
   }
 
   // Z2H-3c: a small model searched type "observation" for a fact saved as a "preference", got nothing, and
@@ -250,33 +280,95 @@ async function memorySearch(params, context) {
   const typed = type_filter && type_filter !== 'all';
   if (results.length === 0 && typed && !cortexHolder) {
     const untyped = new URL(ownUrl.toString());
-    untyped.searchParams.delete('type');
+    untyped.searchParams.delete(typeParam);
     results = await fetchResults(untyped, memoryAuthHeaders({ token, orgId, userId }));
     if (results.length) note = `No "${type_filter}" memories matched, so these are from all types.`;
   }
-  if (results.length === 0) {
-    note = `Nothing saved matched "${query}". Tell the user you have nothing saved about that; do not invent or guess a memory.`;
+  let total;
+  let totalNote = '';
+  if (recent && results.length > 0) {
+    if (results.length < limit) total = results.length;
+    else {
+      try {
+        const n = await readAll(MEMORY_TOTAL_CAP);
+        total = n;
+        totalNote = n >= MEMORY_TOTAL_CAP ? ` The user has at least ${n} saved memories in all (the count stops at ${MEMORY_TOTAL_CAP}).` : ` The user has ${n} saved memories in all: when asked how many, say ${n}.`;
+      } catch (err) {
+        totalNote = ` The total could not be read (${err && err.message}); say the total is unknown, never estimate it.`;
+      }
+    }
+    if (total !== undefined && !totalNote) totalNote = ` That is all of them: the user has ${total} saved memories in all.`;
+  }
+  if (recent) {
+    note = results.length === 0
+      ? 'No query was given and there are no saved memories to show. Tell the user nothing is saved yet; do not invent or guess a memory.'
+      : `No query was given, so these are the ${results.length} most recent memories (newest first), not search hits.${totalNote}${note ? ' ' + note : ''}`;
+  }
+
+  // QORTEX-VNEXT (proof ev_mwdrf8oh_2dc9c7): people, companies and other
+  // entities live in the knowledge graph, not in memories. "Do we have Priya
+  // on file?" searched memories only, found nothing and answered "not on file"
+  // while the graph held her. A query search also reads the graph (same org +
+  // user auth); a graph failure is reported, never passed off as no match.
+  // Not for attach-bound callers: their reads follow the QUOXIDENTITY P2 /
+  // CX1 F9 namespace rules above, and the graph has no agent namespace, so
+  // widening them is an identity-scoping change for VULCAN, not this fix.
+  let entities = [];
+  let entitiesError;
+  if (orgId && !recent && !attachLeaseId) {
+    try {
+      const eu = new URL(`${MEMORY_SERVICE_URL}/api/entity/search`);
+      eu.searchParams.set('q', query);
+      eu.searchParams.set('limit', '5');
+      const er = await fetch(eu.toString(), { headers: memoryAuthHeaders({ token, orgId, userId }) });
+      if (er.ok) {
+        const eb = await er.json();
+        entities = Array.isArray(eb?.results) ? eb.results : [];
+      } else {
+        entitiesError = `knowledge graph search failed (HTTP ${er.status})`;
+      }
+    } catch (err) {
+      entitiesError = `knowledge graph search failed (${err && err.message})`;
+    }
+  }
+
+  if (!recent && results.length === 0) {
+    if (entities.length) {
+      note = `No saved memories matched "${query}", but the knowledge graph has ${entities.length} matching ${entities.length === 1 ? 'entity' : 'entities'} (see entities). Answer from those; do not say the user has nothing on file.`;
+    } else if (entitiesError) {
+      note = `No saved memories matched "${query}", and the knowledge graph could not be searched (${entitiesError}). Say you could not check the knowledge graph; do not claim nothing is on file.`;
+    } else {
+      note = `Nothing saved matched "${query}". Tell the user you have nothing saved about that; do not invent or guess a memory.`;
+    }
   }
 
   const searchResult = {
     success: true,
+    ...(recent ? { mode: 'recent' } : {}),
     ...(note ? { note } : {}),
     count: results.length,
+    ...(total !== undefined ? { total } : {}),
     results: results.map(m => ({
       id: m.id,
       type: m.memory_type,
       content: m.content,
       importance: m.importance,
       tags: m.tags,
-      created_at: m.created_at
-    }))
+      created_at: m.created_at,
+      // QORTEX 2026-11-14: what this decision replaced (from the memory service), so an answer can say how it changed.
+      ...(Array.isArray(m.replaced) && m.replaced.length
+        ? { replaced: m.replaced.map((p) => ({ content: p.content, superseded_at: p.superseded_at || null, superseded_reason: p.superseded_reason || null })) }
+        : {})
+    })),
+    ...(entities.length ? { entities: entities.map(e => ({ id: e.id, name: e.name, type: e.entity_type, attributes: e.attributes || {}, last_referenced: e.last_referenced })) } : {}),
+    ...(entitiesError ? { entities_error: entitiesError } : {})
   };
 
   // QM-LTM Phase 1: dark-flagged (QM_LTM_ENABLED), best-effort recall of past
   // conversations scoped to org/user, surfaced alongside the memory results.
   // When the flag is off (default) or recall fails, past_conversations is
   // simply omitted, so the flag-off shape stays byte-identical to today.
-  if (orgId) {
+  if (orgId && !recent) {
     try {
       const { isLtmEnabled, recallConversations } = require('./conversationRecall.js');
       if (isLtmEnabled()) {
@@ -477,7 +569,9 @@ function getToolMessage(toolName, params) {
     case 'memory_save':
       return `Remembering ${params.type}: "${params.content?.slice(0, 50)}..."`;
     case 'memory_search':
-      return `Searching memories for: "${params.query}"`;
+      return (typeof params.query === 'string' && params.query.trim())
+        ? `Searching memories for: "${params.query}"`
+        : 'Listing recent memories';
     case 'memory_update':
       return `Updating memory ${params.memory_id?.slice(0, 8)}...`;
     case 'memory_forget':

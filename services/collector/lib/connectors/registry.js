@@ -140,7 +140,7 @@ const CONNECTOR_REGISTRY = {
     name: 'TikTok',
     category: 'social',
     credentialType: 'tiktok',
-    requiredFields: ['access_token', 'client_key'],
+    requiredFields: ['access_token', 'refresh_token', 'client_key', 'client_secret'],
     module: './types/tiktok.js',
     description: 'TikTok content, reads, and governed video publishing',
     docs: 'https://developers.tiktok.com/doc/overview/',

@@ -27,6 +27,9 @@
  */
 
 const { redactSensitive } = require('./contentRedactor.js');
+const { hiddenCharsRe } = require('./hiddenChars.js');
+const visibleText = (v) => String(v).replace(/[\x00-\x1f\x7f]/g, ' ')
+  .replace(hiddenCharsRe(), (c) => `\u27E8U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}\u27E9`);
 
 const SURFACE_LABELS = {
   cli: 'CLI',
@@ -189,12 +192,14 @@ function buildApprovalContext({ toolName, input = {}, pendingApproval = null, ct
     user_id: turn.userId || null,
     user_name: turn.userName || null,
     request_excerpt: turn.text ? clip(turn.text, 300) : (fallbackAsk ? clip(redactSensitive(String(fallbackAsk)), 300) : null),
+    request_full: turn.text ? clip(turn.text, 2000) : (fallbackAsk ? clip(redactSensitive(String(fallbackAsk)), 2000) : null), // the card picks the clause that asks for the action
     conversation_id: conversationId,
     surface: turn.surface || null,
   } : (ctx.userId && caller.kind !== 'human' ? {
     user_id: ctx.holderUserId || ctx.userId,
     user_name: ctx.userName || null,
     request_excerpt: fallbackAsk ? clip(redactSensitive(String(fallbackAsk)), 300) : null,
+    request_full: fallbackAsk ? clip(redactSensitive(String(fallbackAsk)), 2000) : null,
     conversation_id: conversationId,
     surface: null,
   } : null);
@@ -232,6 +237,8 @@ function buildApprovalContext({ toolName, input = {}, pendingApproval = null, ct
     command,
     args,
   };
+  // The gate's proposal may say whether the call only reads (read_only) or changes things (write).
+  if (pendingApproval && (pendingApproval.access === 'read_only' || pendingApproval.access === 'write')) method.access = pendingApproval.access;
 
   const trig = pendingApproval?.trigger || {};
   const policyId = trig.policyId || null;
@@ -321,7 +328,7 @@ function methodLabel(m) {
 
 function summaryLine(c) {
   const reason = c.reason.text
-    ? `${clip(c.reason.text, 140)}${c.reason.source === 'inferred' ? ' (inferred)' : ''}`
+    ? `${visibleText(clip(c.reason.text, 140))}${c.reason.source === 'inferred' ? ' (inferred)' : ''}`
     : 'none given';
   return `Source: ${c.source_label} · Reason: ${reason} · Method: ${methodLabel(c.method)}`;
 }
@@ -344,7 +351,9 @@ function buildContextTitle(context, baseTitle, toolName) {
   const action = actionFromTitle(baseTitle, toolName);
   const src = context.source_label;
   if (context.reason.source === 'supplied' && context.reason.text) {
-    const intent = lowerFirst(clip(context.reason.text.replace(/[.\s]+$/, ''), 70));
+    // VULCAN FND_01M7WEFJH40K72NEYDY2KZZ6PK: the supplied reason is agent text; clip first, then spell every hidden or
+    // bidi character as <U+XXXX> (C0 controls to spaces) so the title cannot be reordered or hide part of the intent.
+    const intent = visibleText(lowerFirst(clip(context.reason.text.replace(/[.\s]+$/, ''), 70)));
     return clip(`${src} wants to ${intent}: ${action}`, 180);
   }
   return clip(`${src} wants to: ${action}`, 180);
@@ -364,7 +373,7 @@ function renderContextMarkdown(c) {
     if (ob.conversation_id) who += ` (conversation ${escapeMd(String(ob.conversation_id).slice(0, 64))})`;
     lines.push(`- **On behalf of:** ${who}`);
   }
-  lines.push(`- **Reason:** ${c.reason.text ? escapeMd(c.reason.text) + (c.reason.source === 'inferred' ? ' _(inferred, not stated by the caller)_' : '') : '_none given_'}`);
+  lines.push(`- **Reason:** ${c.reason.text ? escapeMd(visibleText(c.reason.text)) + (c.reason.source === 'inferred' ? ' _(inferred, not stated by the caller)_' : '') : '_none given_'}`);
   lines.push(`- **Method:** ${escapeMd(methodLabel(c.method))}`);
   if (c.method.command) lines.push(`- **Command:** \`${String(c.method.command).replace(/`/g, "'").replace(/\r?\n/g, ' ')}\``);
   else if (c.method.args) lines.push(`- **Args:** \`${String(c.method.args).replace(/`/g, "'")}\``);

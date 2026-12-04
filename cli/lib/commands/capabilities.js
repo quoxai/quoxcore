@@ -8,18 +8,19 @@
  */
 
 import { resolveEndpoint } from '../api/endpoints.js';
-import { capabilityLines, findCapability, offerFor } from '../quoxon/capabilities.js';
+import { capabilityLines, findCapability, offerFor, needsSetupNames } from '../quoxon/capabilities.js';
 
 export function registerCapabilitiesCommands(program, ctx) {
   const { client, auth } = ctx;
   program
     .command('capabilities [name]')
     .description('What this Quox can do for your org: ready, needs setup, not available, planned')
+    .addHelpText('after', '\nAdd --json for the full list (id, name, availability, reason, setup, permissions_ok).')
     .action(async (name) => {
       auth.requireAuth();
       const ep = resolveEndpoint('v1.capabilities');
       const data = await client.get(ep.path, { service: ep.service });
-      if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); return; }
+      if (program.opts().output === 'json') { console.log(JSON.stringify({ needs_setup: needsSetupNames(data?.capabilities), ...data }, null, 2)); return; }
       const res = { ok: Array.isArray(data?.capabilities), capabilities: data?.capabilities, error: 'unexpected response' };
       if (name) {
         const c = findCapability(name, res);

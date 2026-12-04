@@ -17,7 +17,7 @@ import InboxChatSidebar from '../../components/inbox/InboxChatSidebar';
 import { getDecision } from '../../components/inbox/inboxFolders';
 import { PayloadRenderer, AttachmentList, ResponseForm, CustomActions, PayloadSections, ApprovalContextBlock, getApprovalContext, stripContextMarkdown } from '../../components/inbox';
 import MarkdownContent from '../../components/ui/MarkdownContent';
-import { fetchUpstreamEnvelopes, resumeExecution } from '../../lib/inboxPausedHelpers.js';
+import { fetchUpstreamEnvelopes, resumeExecution, resumeApproverFor } from '../../lib/inboxPausedHelpers.js';
 import './views.css';
 
 // Item kind configs (mirrors InboxView)
@@ -123,7 +123,7 @@ function formatEnvelopeOutput(env) {
     }
 }
 
-function WorkflowPausedPanel({ item, authFetch, navigate }) {
+function WorkflowPausedPanel({ item, authFetch, stepUpFetch, navigate }) {
     const executionId = item.payload?.execution_id;
     const workflowId = item.payload?.workflow_id;
     const workflowName = item.payload?.workflow_name || item.workflow_name;
@@ -186,9 +186,10 @@ function WorkflowPausedPanel({ item, authFetch, navigate }) {
         setResumeError(null);
         const result = await resumeExecution({
             authFetch,
+            stepUpFetch, // VULCAN: QuoxFlow demands a step-up PIN for a person's resume
             executionId,
             action: actionValue,
-            approver: user?.email || user?.id || 'user',
+            approver: resumeApproverFor(user), // VULCAN: the JWT subject (user id), not the email
             fields: Object.keys(resumeFields).length > 0 ? resumeFields : undefined,
             comment: resumeComment || undefined,
         });
@@ -776,6 +777,7 @@ function InboxItemDetailView() {
                         <WorkflowPausedPanel
                             item={item}
                             authFetch={authFetch}
+                            stepUpFetch={stepUpFetch}
                             navigate={navigate}
                         />
                     )}

@@ -90,6 +90,21 @@ export const choiceId = (ch) => (ch ? rowOf(ch)?.id || null : null);
 export const connectedChoices = (res, caps = null) =>
   CHOICES.filter(c => c.served !== false && availability(res, c, caps).state === 'connected');
 
+/** Health states that mean a provider refuses turns right now. */
+const REFUSING = new Set(['limited', 'no_credits']);
+/**
+ * The active model's provider is limited / out of credits: the first CHOICES row the server reports ready whose
+ * provider health does not also refuse turns. -> { id, label, why } | null (no usable alternative = no offer).
+ */
+export function limitedOffer(health, current, res, caps = null, mine = null) {
+  const bad = new Set((Array.isArray(health) ? health : []).filter(e => REFUSING.has(e?.state)).map(e => String(e.provider || '').toLowerCase()));
+  const active = String(current?.provider || mine || '').toLowerCase();
+  if (!active || !bad.has(active)) return null;
+  const alt = connectedChoices(res, caps).find(c => !bad.has(c.provider) && c.provider !== active);
+  if (!alt) return null;
+  return { id: alt.id, label: alt.name, why: alt.id === 'ollama' ? 'local Ollama, ready on this server' : 'ready on this server' };
+}
+
 const same = (a, b) => (a?.provider || null) === (b?.provider || null) && (a?.via || null) === (b?.via || null);
 
 /** -> [[text, tone?]] lines for /model. `caps` = api.capabilities() (the server's word on each provider). */
@@ -144,7 +159,7 @@ export function selectModel(res, arg, caps = null) {
   const label0 = p.choice.model ? `${c.id} ${p.choice.model}` : c.id;
   if (c.via === 'subscription') {
     if (a.state === 'unknown') return { ok: true, choice: p.choice, text: `Model: ${label0}. Could not confirm the ${c.name} is signed in; the server will say if it is not.`, tone: 'warn' };
-    if (a.state !== 'connected') return { ok: false, text: `${c.name} is not ready on this server (${a.reason || 'not signed in'}). Sign in from the dashboard Terminal.`, tone: 'warn' };
+    if (a.state !== 'connected') return { ok: false, text: `${c.name} is not ready on this server (${a.reason || 'not signed in'}). Sign it in from here: /claude login`, tone: 'warn' };
     const api = availability(res, byProvider('anthropic'), caps).state === 'connected';
     return { ok: true, choice: p.choice, text: `Model: ${c.name}${p.choice.model ? ` · ${p.choice.model}` : ''}. ${api ? 'The Claude API key is connected, so the server uses it first.' : 'Your next turns ask for it.'}`, tone: api ? 'warn' : 'ok' };
   }

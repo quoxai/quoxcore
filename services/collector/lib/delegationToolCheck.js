@@ -25,8 +25,30 @@ function toolNamesFrom(result) {
   for (const o of Array.isArray(r.tool_outcomes) ? r.tool_outcomes : []) {
     const n = o && (o.tool || o.name);
     if (n) out.push(String(n));
+    // A specialist's own hand-off: the tools its specialist ran ok (delegatedToolsField), only on a delegate_to_agent row.
+    if (n === 'delegate_to_agent' && Array.isArray(o.delegated_tools)) {
+      for (const d of o.delegated_tools) if (typeof d === 'string' && d) out.push(d);
+    }
   }
   return out;
+}
+
+/**
+ * journey-ladon-closure ev_mwp7ezq1_e5e736 (2026-11-20): quox -> ladon -> inboxq. InboxQ ran the mail tools, but the
+ * check on Ladon's answer saw only Ladon's own delegate_to_agent and called it unverified. Recorded on a
+ * delegate_to_agent outcome: the tools its specialist ran ok, from the hop's server-recorded tool_outcomes (never the
+ * specialist's text). {} for any other tool or result.
+ */
+const DELEGATED_MAX = 20;
+function delegatedToolsField(toolName, result) {
+  if (toolName !== 'delegate_to_agent' || !result || typeof result !== 'object' || !Array.isArray(result.tool_outcomes)) return {};
+  const names = [];
+  for (const o of result.tool_outcomes) {
+    const n = o && typeof o.tool === 'string' ? o.tool : null;
+    if (n && o.status === 'ok' && !names.includes(n)) names.push(n);
+    if (names.length >= DELEGATED_MAX) break;
+  }
+  return names.length ? { delegated_tools: names } : {};
 }
 
 /** The first expected tool the specialist called (tools_used or tool_outcomes), or null. */
@@ -170,4 +192,4 @@ function checkProviderClaim({ agentId, agentName, result } = {}) {
   return null;
 }
 
-module.exports = { checkProviderClaim, expectedDelegateTools, verifyDelegatedToolUse, ranAny, requireToolTask, toolNamesFrom };
+module.exports = { delegatedToolsField, checkProviderClaim, expectedDelegateTools, verifyDelegatedToolUse, ranAny, requireToolTask, toolNamesFrom };

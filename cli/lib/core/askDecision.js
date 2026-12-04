@@ -1,10 +1,12 @@
 /**
  * quox ask helpers: parse the option list and durations, and wait (bounded long-poll) for a human's answer.
- * Pure of the CLI framework so the exit codes are unit-testable. Exit codes: 0 answered, 2 expired or denied.
+ * Pure of the CLI framework so the exit codes are unit-testable. Exit codes: 0 answered, 2 expired or denied,
+ * 5 returned as unclear (READ-COLD: a person handed it back to be rewritten; never an answer).
  */
 
 export const EXIT_ANSWERED = 0;
 export const EXIT_NO_ANSWER = 2;
+export const EXIT_RETURNED = 5;
 
 /** "a: Ship now|b: Wait|c: Drop" -> [{key,label}]. A bare "a|b" gives key=label. Throws with a usable message. */
 export function parseOptions(text) {
@@ -35,6 +37,19 @@ const fmtLeft = (ms) => { const m = Math.max(0, Math.round(ms / 60000)); return 
  * @param {{poll:(waitSeconds:number)=>Promise<object>, log:(s:string)=>void, sleep?:Function, now?:()=>number, maxWaitMs?:number|null, pollSeconds?:number}} o
  * @returns {Promise<{code:number, stdout:string, decision:object|null}>} stdout = chosen option key (+ note line) only when answered.
  */
+/** A withdrawn card: only the identity that asked can withdraw it (auth inbox withdraw), so name the asking session, never a user id. */
+export function withdrawnLine(d) {
+  const who = d.session ? `the asker (${d.session})` : 'the asker';
+  return `withdrawn by ${who}${d.answer?.note ? `: ${d.answer.note}` : ''}`;
+}
+
+/** READ-COLD: a card a person handed back as unclear, with their note and what to do next. */
+export function returnedLine(d, { full = true } = {}) {
+  const who = d.answer?.by ? ` by ${d.answer.by}` : '';
+  const note = d.answer?.note ? `: ${d.answer.note}` : '';
+  return full ? `returned as unclear${who}${note}. Rewrite it so it reads cold and file it again (quox ask).` : `returned as unclear${note}`;
+}
+
 export async function waitForDecision({ poll, log, now = Date.now, maxWaitMs = null, pollSeconds = 25 }) {
   const start = now();
   let errors = 0;
@@ -51,6 +66,8 @@ export async function waitForDecision({ poll, log, now = Date.now, maxWaitMs = n
     if (!d) throw new Error('the server returned no decision');
     if (d.state === 'answered') return { code: EXIT_ANSWERED, stdout: `${d.answer?.option ?? ''}${d.answer?.note ? `\n${d.answer.note}` : ''}`, decision: d };
     if (d.state === 'denied') { log(`denied${d.answer?.note ? `: ${d.answer.note}` : ''}`); return { code: EXIT_NO_ANSWER, stdout: '', decision: d }; }
+    if (d.state === 'withdrawn') { log(withdrawnLine(d)); return { code: EXIT_NO_ANSWER, stdout: '', decision: d }; }
+    if (d.state === 'returned') { log(returnedLine(d)); return { code: EXIT_RETURNED, stdout: '', decision: d }; }
     if (d.state === 'expired' || d.state === 'cancelled') { log(`${d.state}, no answer${d.default ? ` (default was ${d.default}; not applied)` : ''}`); return { code: EXIT_NO_ANSWER, stdout: '', decision: d }; }
     const elapsed = now() - start;
     const left = d.expires_at ? Date.parse(d.expires_at) - now() : null;

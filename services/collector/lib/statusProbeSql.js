@@ -48,9 +48,18 @@ function orgPrefixWhere(f) {
   if (f.corr) { where.push('corr = $corr'); params.corr = f.corr; }
   return { where: where.join(' AND '), params, tsOnly: !f.type && !f.from && !f.to && !f.corr };
 }
+// quox#1550: corr + intent prefix (`quox aee query --corr X --intent ops.tool.executed`) timed
+// out at 30 s while corr alone took <1 s. Without sqlite_stat1 the planner prefers the
+// (org_id, intent) range of idx_envelopes_org_intent over the (org_id, corr) equality, so it
+// fetched every ops.tool.* row in the org to test corr. A corr is small by construction:
+// pin idx_envelopes_org_corr_ts (org_id, corr, ts), which also serves ORDER BY ts.
+const CORR_PIN = ' INDEXED BY idx_envelopes_org_corr_ts';
 function buildQueryOrgPrefix(f) {
   const { where, params, tsOnly } = orgPrefixWhere(f);
   params.limit = f.limit;
+  if (f.corr) {
+    return { sql: `SELECT * FROM envelopes${CORR_PIN} WHERE ${where} ORDER BY ts DESC LIMIT $limit`, params };
+  }
   if (tsOnly) {
     return {
       // Pinned: with a ts bound the planner prefers idx_envelopes_org_ts (org_id, ts>?) and
@@ -63,7 +72,7 @@ function buildQueryOrgPrefix(f) {
 }
 function buildCountOrgPrefix(f) {
   const { where, params, tsOnly } = orgPrefixWhere(f);
-  const pin = tsOnly ? ' INDEXED BY idx_envelopes_org_intent_ts' : '';
+  const pin = f.corr ? CORR_PIN : (tsOnly ? ' INDEXED BY idx_envelopes_org_intent_ts' : '');
   return { sql: `SELECT COUNT(*) as total FROM envelopes${pin} WHERE ${where}`, params };
 }
 

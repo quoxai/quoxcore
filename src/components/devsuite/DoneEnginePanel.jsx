@@ -15,6 +15,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react'
+import DoneEngineBoard from './DoneEngineBoard.jsx'
 
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000
 
@@ -187,6 +188,9 @@ export default function DoneEnginePanel() {
           </div>
         </>
       )}
+
+      {/* DEVSUITE-TERMINAL P12: the full scoreboard and can-ship gate, the mirror of `quox done board` / `quox done check` */}
+      {!loading && <DoneEngineBoard />}
     </div>
   )
 }

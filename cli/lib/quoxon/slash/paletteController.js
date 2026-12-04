@@ -5,7 +5,7 @@
  */
 import { findEntry } from '../commands.js';
 import { signedOutNotice } from '../sessionDead.js';
-import { paletteQuery, paletteItems, filterPalette, completion, paletteView, PALETTE_MAX } from './palette.js';
+import { paletteQuery, paletteItems, filterPalette, guardBulk, guardedHints, weakMatch, completion, paletteView, PALETTE_MAX } from './palette.js';
 import { argContext, levelFor, staticItems, rankArgs, applyArg } from './args.js';
 import { mentionContext, rankMentions, applyMention } from '../mentions.js';
 
@@ -21,7 +21,7 @@ export function createPalette({
   getDraft, setDraft, run, say, ctx = () => ({}), source = null, refresh = () => {}, now = Date.now,
   mentions = null // MENTIONS: { cache (mentions.js createMentionCache), local: () => receipt items }
 }) {
-  const st = { sel: 0, q: null, dismissed: null, picked: false, aq: null, mq: null };
+  const st = { hold: null, sel: 0, q: null, dismissed: null, picked: false, aq: null, mq: null };
   const cache = new Map(); // 'src:param' -> { at, ttl, items, pending }
   /** Cached items for an async source; fetches when missing or stale. Never throws or blocks. */
   const fetchItems = (src, param) => {
@@ -77,10 +77,18 @@ export function createPalette({
   const rows = () => {
     const q = paletteQuery(getDraft());
     if (q !== st.q) { st.q = q; st.sel = 0; st.picked = false; }
-    return q === null ? [] : filterPalette(paletteItems(ctx()), q);
+    if (q === null) return [];
+    const cx = ctx();
+    return guardBulk(filterPalette(paletteItems(cx), q, { uses: cx.uses }), q);
   };
+  /** The top row is only a weak match (weakMatch) and the user has not moved the selection: it is not highlighted. */
+  const weakTop = (list) => !st.picked && list.length > 0 && weakMatch(st.q, list[0]);
   const isOpen = () => {
     const d = getDraft();
+    if (st.hold !== null) { // a command was just submitted: closed until the draft is genuinely edited (owner 2026-10-27: a stale palette ran /sleep)
+      if (d === st.hold || d === '') return false;
+      st.hold = null;
+    }
     if (st.dismissed !== null && st.dismissed !== d) st.dismissed = null;
     if (paletteQuery(d) === null) return argOpen() !== null || mentionOpen() !== null;
     return st.dismissed !== d;
@@ -104,7 +112,16 @@ export function createPalette({
       case 'down': st.sel = (st.sel + 1) % n; st.picked = true; return true;
       case 'escape': st.dismissed = getDraft(); return true;
       case 'tab': case 'enter': {
-        if (name === 'enter' && !st.picked) return false; // Enter sends what was typed
+        if (name === 'enter' && !st.picked) {
+          // QUOXON-PREDICTIVE-INPUT: Enter takes the visible ghost, so what runs is the line the screen shows
+          // ("/inbox l" + ghost "ist" runs "/inbox list"). No ghost: Enter sends what was typed, as before.
+          const g = ghost();
+          if (!g) return false;
+          const line = getDraft() + g;
+          setDraft('');
+          run(line);
+          return true;
+        }
         const it = a.rows[Math.min(st.sel, n - 1)];
         setDraft(applyArg(getDraft(), a.cx, it.value));
         return true;
@@ -158,12 +175,51 @@ export function createPalette({
     }
     const list = rows();
     const v = paletteView(list, st.sel, PALETTE_MAX);
+    const q = paletteQuery(getDraft());
+    const notes = guardedHints(paletteItems(ctx()), q).map(g => `${g.name} is held back so a stray Enter cannot run it: type ${g.reach} to reach it`);
+    // A held-back command starts with the query, so its line sits with the other prefix matches (after them, before
+    // any fuzzy row): "/y" shows the /yestoall line first (owner 2026-11-11). Prefix rows are contiguous at the top.
+    const lead = v.rows.findIndex(it => !startsLike(q, it));
+    const notesAfter = lead < 0 ? v.rows.length : lead === 0 && v.rows.length && list.indexOf(v.rows[0]) > 0 ? v.rows.length : lead;
     return {
       rows: v.rows.map(it => ({ key: it.name, text: (it.aliases.length ? `(also ${it.aliases.join(', ')}) ` : '') + it.desc, dim: Boolean(it.disabled), note: it.disabled || null })),
-      sel: v.sel, more: v.more,
+      sel: weakTop(list) ? -1 : v.sel, more: v.more, notes, notesAfter,
       empty: 'No command matches. Enter sends it anyway; /help lists everything.',
       hint: '↑↓ select · Tab complete · Enter run · Esc close'
     };
   }
-  return { isOpen, onKey, view, state: st };
+  /**
+   * QUOXON-PREDICTIVE-INPUT (owner 2026-11-11: "predictive input, tab to complete, enter to confirm"): the characters
+   * Tab would add, drawn as ghost text after the cursor, or null. It is exactly what Tab does to the highlighted row
+   * (completion / applyArg), so the ghost, the highlighted row and Tab can never disagree. Shown only while the user
+   * has typed something the target extends: a weak (unhighlighted) top row, a row picked with the arrows that does not
+   * extend the draft, a closed or dismissed palette, a bare "/" and an empty argument all show nothing. Never for chat
+   * text or @mentions. A trailing space Tab would add is not drawn.
+   */
+  function ghost() {
+    if (!isOpen()) return null;
+    const d = getDraft();
+    const q = paletteQuery(d);
+    let target = null;
+    if (q === null) {
+      const a = argOpen();
+      if (!a || !a.cx.partial) return null;
+      const it = a.rows[Math.min(st.sel, a.rows.length - 1)];
+      if (!it) return null;
+      target = applyArg(d, a.cx, it.value);
+    } else {
+      if (!q) return null;
+      const typed = findEntry(d);
+      if (typed && typed.kind === 'command') return null; // an exact command runs as typed on Enter, so it ghosts nothing ("/agent" never shows "/agents")
+      const list = rows();
+      if (!list.length || weakTop(list)) return null;
+      target = completion(list[Math.min(st.sel, list.length - 1)]);
+    }
+    if (!target.startsWith(d)) return null;
+    const rest = target.slice(d.length).replace(/\s+$/, '');
+    return rest || null;
+  }
+  /** The app calls this when Enter submits a command line: the palette closes and that Enter activates nothing. */
+  const submitted = (draft = getDraft()) => { st.hold = String(draft ?? ''); st.sel = 0; st.picked = false; };
+  return { isOpen, onKey, view, ghost, submitted, state: st };
 }

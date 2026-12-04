@@ -17,6 +17,7 @@
  * flag is set), so a container restart cannot re-arm a wedge.
  */
 
+const { runAttributed } = require('../jobs/defaultRunner.js');
 const { syncAccount: syncAccountImpl, backfillAccount: backfillAccountImpl, reconcileAccountFolders: reconcileAccountFoldersImpl, reconcileAccountPresence: reconcileAccountPresenceImpl } = require('./syncWorker');
 const store = require('./store');
 
@@ -100,12 +101,12 @@ function createInboxqScheduler(deps = {}) {
             // mailbox, not just INBOX. Isolated try/catch (a discovery fault must
             // never break the sync); updates account.folders in place for this pass.
             try {
-              const disc = await reconcileAccountFolders({ store, account, resolveCredential });
+              const disc = await runAttributed('inboxq-folder-discovery', () => reconcileAccountFolders({ store, account, resolveCredential }), { org: org.orgId });
               if (disc && Array.isArray(disc.folders)) account.folders = disc.folders;
             } catch (e) {
               log(`[inboxq] scheduler: reconcileAccountFolders threw for ${account.id}: ${e?.message || e}`);
             }
-            const res = await syncAccount({ store, account, resolveCredential, fetchSince, classify, llm, budget, now: now() });
+            const res = await runAttributed('inboxq-sync', () => syncAccount({ store, account, resolveCredential, fetchSince, classify, llm, budget, now: now() }), { org: org.orgId });
             // Count a real sync only when at least one folder actually synced; an
             // all-failed or all-skipped account is not a success (#8). The triad
             // in syncAccount already records each folder's failure durably.
@@ -121,7 +122,7 @@ function createInboxqScheduler(deps = {}) {
             // its own try/catch — a backfill fault must never break the forward
             // sync tick, and it consumes no LLM budget (import != process).
             try {
-              await backfillAccount({ store, account, resolveCredential, now: now() });
+              await runAttributed('inboxq-backfill', () => backfillAccount({ store, account, resolveCredential, now: now() }), { org: org.orgId });
             } catch (e) {
               log(`[inboxq] scheduler: backfillAccount threw for ${account.id}: ${e?.message || e}`);
             }
@@ -130,7 +131,7 @@ function createInboxqScheduler(deps = {}) {
             // moves/read-state back into the store. Isolated try/catch + bounded +
             // throttled inside reconcileAccountPresence — never breaks the tick.
             try {
-              await reconcileAccountPresence({ store, account, resolveCredential, now: now() });
+              await runAttributed('inboxq-presence', () => reconcileAccountPresence({ store, account, resolveCredential, now: now() }), { org: org.orgId });
             } catch (e) {
               log(`[inboxq] scheduler: reconcileAccountPresence threw for ${account.id}: ${e?.message || e}`);
             }

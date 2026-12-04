@@ -1,16 +1,9 @@
 // Server-side AEE envelope factory for the task service
 // Lightweight envelope creation + SQLite storage (no IndexedDB)
-// Also forwards envelopes to the collector AEE store for unified activity view.
+// Also forwards envelopes to the collector AEE store (durable outbox, envelopeOutbox.js).
 import { ulid } from 'ulid'
 import { getDatabase } from '../db/index.js'
-
-const COLLECTOR_URL = process.env.COLLECTOR_URL || 'http://collector:9848'
-
-// SEC-PLUGIN-TRUST H2: /aee/sync is now gated (see collector
-// utils/httpAuth.js requireAeeAuth). This forwarder previously sent no auth
-// at all; add the internal service key so it keeps working once the
-// collector flips AEE_ENDPOINT_AUTH_ENFORCE=true.
-const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || ''
+import { enqueueEnvelope } from './envelopeOutbox.js'
 
 /**
  * AEE intent constants (server-side mirror of src/lib/aee/intents.js TASK_INTENTS)
@@ -22,6 +15,7 @@ export const TASK_INTENTS = {
   OBJECTIVE_PAUSED: 'quox.task.objective.paused',
   OBJECTIVE_COMPLETED: 'quox.task.objective.completed',
   OBJECTIVE_FAILED: 'quox.task.objective.failed',
+  OBJECTIVE_ARCHIVED: 'quox.task.objective.archived',
   TASK_STARTED: 'quox.task.task.started',
   TASK_COMPLETED: 'quox.task.task.completed',
   TASK_FAILED: 'quox.task.task.failed',
@@ -46,9 +40,10 @@ export const TASK_INTENTS = {
  * @param {string} params.corrId - AEE correlation ID
  * @param {string} [params.objectiveId] - Associated objective ID
  * @param {string} [params.taskId] - Associated task ID
+ * @param {string} [params.orgId] - Org override (default: the objective's org)
  * @returns {object} The stored envelope
  */
-export function createTaskEnvelope({ type, from, to, intent, payload, corrId, objectiveId, taskId }) {
+export function createTaskEnvelope({ type, from, to, intent, payload, corrId, objectiveId, taskId, orgId }) {
   const envelope = {
     v: '1',
     id: ulid(),
@@ -84,34 +79,17 @@ export function createTaskEnvelope({ type, from, to, intent, payload, corrId, ob
     console.error('[Envelopes] Storage error:', error.message)
   }
 
-  // Forward to collector AEE store for unified activity view (fire-and-forget)
-  forwardToCollector(envelope)
+  // Forward to the collector AEE store (and so WARD) via the durable outbox:
+  // survives collector restarts, retried with capped backoff, org-scoped.
+  let org = orgId || null
+  if (!org && objectiveId) {
+    try {
+      org = getDatabase().prepare('SELECT org_id FROM objectives WHERE id = ?').get(objectiveId)?.org_id || null
+    } catch { /* org stays null: the outbox still queues it */ }
+  }
+  enqueueEnvelope(envelope, org)
 
   return envelope
-}
-
-/**
- * Forward an envelope to the collector's AEE sync endpoint.
- * Fire-and-forget — failures are logged but don't block task execution.
- */
-function forwardToCollector(envelope) {
-  try {
-    fetch(`${COLLECTOR_URL}/aee/sync`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(INTERNAL_SERVICE_KEY ? { 'x-service-key': INTERNAL_SERVICE_KEY } : {}),
-      },
-      body: JSON.stringify({ envelopes: [envelope] }),
-    }).catch(err => {
-      // Silent — collector may not be running during tests
-      if (process.env.NODE_ENV !== 'test') {
-        console.warn('[Envelopes] Forward to collector failed:', err.message)
-      }
-    })
-  } catch {
-    // fetch not available or other error — ignore
-  }
 }
 
 /**

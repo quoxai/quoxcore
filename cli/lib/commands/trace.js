@@ -29,8 +29,89 @@ function actorLabel(actor) {
   return actor.display_name || actor.id || '';
 }
 
+/**
+ * One reader for the VOLT verified flag. GET /traces summaries carry
+ * `volt_verified`; GET /traces/:id carries `volt.verified`. The collector
+ * derives the first from the second (traceAssembler.assembleTraceSummary:
+ * `volt_verified: trace.volt?.verified ?? null`), so `volt.verified` is the
+ * source and `volt_verified` its copy. null = no VOLT run for this trace.
+ */
+export function voltVerified(t) {
+  if (!t) return null;
+  if (t.volt && typeof t.volt === 'object' && typeof t.volt.verified === 'boolean') return t.volt.verified;
+  if (typeof t.volt_verified === 'boolean') return t.volt_verified;
+  return null;
+}
+
+/** layer_summary is { text, details }: render "text (k: v, k: v)" for table cells. */
+export function layerSummaryLabel(summary) {
+  if (summary == null) return '';
+  if (typeof summary !== 'object') return String(summary);
+  const text = summary.text || '';
+  const details = summary.details && typeof summary.details === 'object' ? summary.details : {};
+  const pairs = Object.entries(details).map(([k, v]) => `${k}: ${v !== null && typeof v === 'object' ? JSON.stringify(v) : v}`);
+  if (pairs.length === 0) return text;
+  return text ? `${text} (${pairs.join(', ')})` : pairs.join(', ');
+}
+
+/**
+ * POST /traces/compare's `summary` and `layer_diffs` only cover per-layer
+ * outcome/timing, so two runs that differ in total duration or VOLT verified
+ * came back as "No differences detected.". Diff the run-level fields of the
+ * returned trace_a/trace_b too.
+ */
+export const RUN_DIFF_FIELDS = [
+  { field: 'outcome', label: 'Outcome', read: (t) => t.outcome ?? null },
+  { field: 'duration_ms', label: 'Duration (ms)', read: (t) => t.duration_ms ?? null },
+  { field: 'volt_verified', label: 'VOLT Verified', read: (t) => voltVerified(t) },
+  { field: 'has_denial', label: 'Denied', read: (t) => t.has_denial ?? null },
+  { field: 'has_hitl', label: 'HITL', read: (t) => t.has_hitl ?? null },
+  { field: 'layer_count', label: 'Layers', read: (t) => t.layer_count ?? null },
+  { field: 'decision_count', label: 'Decisions', read: (t) => t.decision_count ?? null },
+];
+
+export function compareRunFields(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return [];
+  const diffs = [];
+  for (const { field, read } of RUN_DIFF_FIELDS) {
+    const va = read(a);
+    const vb = read(b);
+    if (va !== vb) diffs.push({ field, a: va, b: vb });
+  }
+  return diffs;
+}
+
 function normalizeTraceSummary(t) {
-  return { ...t, actor: actorLabel(t.actor) };
+  return { ...t, actor: actorLabel(t.actor), volt_verified: voltVerified(t) };
+}
+
+/**
+ * Duration sorts (slowest, fastest) are passed to GET /traces as-is. A current
+ * collector filters and sorts the org's whole trace set BEFORE limit/offset and
+ * says so with `scanned` / `scan_truncated` (plus a true `total`), so the CLI
+ * prints its page directly.
+ *
+ * An older collector (no `scan_truncated` in the response) cut the newest page
+ * to `limit` first and only then sorted, so `sort=slowest&limit=N` was the
+ * slowest of the newest N. For those the CLI falls back to paging through the
+ * most recent traces (up to TRACE_DURATION_SORT_WINDOW, the route's own
+ * per-call cap), sorting that window, then applying --offset/--limit itself.
+ */
+export function serverSortsBeforeLimit(data) {
+  return !!data && typeof data === 'object' && typeof data.scan_truncated === 'boolean';
+}
+
+export const TRACE_DURATION_SORT_WINDOW = 200;
+export const TRACE_DURATION_SORT_PAGE = 30;
+const DURATION_SORTS = new Set(['slowest', 'fastest']);
+
+export function isDurationSort(sort) {
+  return DURATION_SORTS.has(sort);
+}
+
+export function sortTracesByDuration(traces, sort) {
+  const dir = sort === 'fastest' ? 1 : -1;
+  return [...traces].sort((a, b) => dir * ((Number(a.duration_ms) || 0) - (Number(b.duration_ms) || 0)));
 }
 
 async function confirmOrSkip(program, options, message) {
@@ -63,15 +144,16 @@ export function registerTraceCommands(program, ctx) {
     .option('--sort <mode>', 'newest|oldest|slowest|fastest', 'newest')
     .action(async (options) => {
       auth.requireAuth();
-      const query = { limit: options.limit, offset: options.offset, sort: options.sort };
-      if (options.after) query.after = options.after;
-      if (options.before) query.before = options.before;
-      if (options.actor) query.actor = options.actor;
-      if (options.outcome) query.outcome = options.outcome;
-      if (options.denied) query.has_denial = 'true';
-      if (options.hitl) query.has_hitl = 'true';
+      const durationSort = isDurationSort(options.sort);
+      const filters = {};
+      if (options.after) filters.after = options.after;
+      if (options.before) filters.before = options.before;
+      if (options.actor) filters.actor = options.actor;
+      if (options.outcome) filters.outcome = options.outcome;
+      if (options.denied) filters.has_denial = 'true';
+      if (options.hitl) filters.has_hitl = 'true';
 
-      const data = await withTimeoutHint(
+      const fetchPage = (query) => withTimeoutHint(
         'quox trace list',
         'Try a smaller --limit or a narrower window (--after <iso>, --before <iso>).',
         () => client.get(resolveEndpoint('traces.list').path, {
@@ -79,17 +161,51 @@ export function registerTraceCommands(program, ctx) {
           query,
         }),
       );
-      const traces = (data.traces || data || []).map(normalizeTraceSummary);
+
+      let data;
+      let traces;
+      let windowSize = null;
+      data = await fetchPage({ limit: options.limit, offset: options.offset, sort: options.sort, ...filters });
+      const serverSorted = serverSortsBeforeLimit(data);
+      if (durationSort && !serverSorted) {
+        // Older collector: sort a recency window client-side.
+        const off = Math.max(0, parseInt(options.offset, 10) || 0);
+        const lim = Math.max(0, parseInt(options.limit, 10) || 30);
+        const pageSize = Math.min(Math.max(lim, TRACE_DURATION_SORT_PAGE), TRACE_DURATION_SORT_WINDOW);
+        const collected = [];
+        let scanned = 0;
+        do {
+          const size = Math.min(pageSize, TRACE_DURATION_SORT_WINDOW - scanned);
+          data = await fetchPage({ limit: String(size), offset: String(scanned), sort: options.sort, ...filters });
+          collected.push(...(data.traces || data || []));
+          scanned += size;
+        } while (data.has_more && scanned < TRACE_DURATION_SORT_WINDOW);
+        windowSize = collected.length;
+        traces = sortTracesByDuration(collected.map(normalizeTraceSummary), options.sort).slice(off, off + lim);
+      } else {
+        traces = (data.traces || data || []).map(normalizeTraceSummary);
+      }
 
       formatOutput({
-        columns: ['run_id', 'actor', 'outcome', 'layer_count', 'decision_count', 'has_denial', 'has_hitl', 'duration_ms', 'started_at'],
-        headers: ['Run ID', 'Actor', 'Outcome', 'Layers', 'Decisions', 'Denied', 'HITL', 'Duration (ms)', 'Started'],
+        columns: ['run_id', 'actor', 'outcome', 'layer_count', 'decision_count', 'has_denial', 'has_hitl', 'volt_verified', 'duration_ms', 'started_at'],
+        headers: ['Run ID', 'Actor', 'Outcome', 'Layers', 'Decisions', 'Denied', 'HITL', 'VOLT Verified', 'Duration (ms)', 'Started'],
         rows: traces,
       }, { format: program.opts().output, emptyMessage: 'No traces found.' });
 
-      if (program.opts().output !== 'json' && program.opts().output !== 'quiet') {
+      const human = program.opts().output !== 'json' && program.opts().output !== 'quiet';
+      if (human && durationSort && !serverSorted) {
+        printInfo(`Sorted by duration across the ${windowSize} most recent trace(s)`
+          + (data.has_more
+            ? `; older traces were not considered (window cap ${TRACE_DURATION_SORT_WINDOW}; narrow it with --after/--before).`
+            : '.'));
+      } else if (human && durationSort) {
+        printInfo(`Sorted by duration across ${data.total} matching trace(s); showing ${traces.length}.`);
+      } else if (human) {
         if (typeof data.total === 'number') printInfo(`Showing ${traces.length} of ${data.total} trace(s).`);
         else if (data.has_more) printInfo(`Showing ${traces.length} trace(s); more available (--offset ${Number(options.offset || 0) + Number(options.limit || 30)}).`);
+      }
+      if (human && serverSorted && data.scan_truncated) {
+        printInfo(`Only the newest ${data.scanned} trace(s) were scanned; older traces were not considered (narrow it with --after/--before).`);
       }
     });
 
@@ -120,16 +236,16 @@ export function registerTraceCommands(program, ctx) {
         return;
       }
 
-      formatDetail({ ...t, id: t.run_id }, {
+      formatDetail({ ...t, id: t.run_id, volt_verified: voltVerified(t) }, {
         format,
         title: `Trace: ${t.run_id || identifier}`,
-        fields: ['id', 'corr', 'actor', 'query', 'outcome', 'narrative', 'duration_ms', 'layer_count', 'decision_count', 'has_denial', 'has_hitl', 'compliance_tags', 'most_interesting_layer', 'started_at', 'ended_at', 'volt'],
+        fields: ['id', 'corr', 'actor', 'query', 'outcome', 'narrative', 'duration_ms', 'layer_count', 'decision_count', 'has_denial', 'has_hitl', 'compliance_tags', 'most_interesting_layer', 'started_at', 'ended_at', 'volt_verified', 'volt'],
         labels: {
           id: 'Run ID', corr: 'Conversation', actor: 'Actor', query: 'Query', outcome: 'Outcome',
           narrative: 'Narrative', duration_ms: 'Duration (ms)', layer_count: 'Layers',
           decision_count: 'Decisions', has_denial: 'Denied', has_hitl: 'HITL',
           compliance_tags: 'Compliance Tags', most_interesting_layer: 'Most Interesting Layer',
-          started_at: 'Started', ended_at: 'Ended', volt: 'VOLT',
+          started_at: 'Started', ended_at: 'Ended', volt_verified: 'VOLT Verified', volt: 'VOLT',
         },
       });
 
@@ -138,7 +254,7 @@ export function registerTraceCommands(program, ctx) {
         formatOutput({
           columns: ['layer_id', 'layer_label', 'status', 'outcome', 'duration_ms', 'layer_summary'],
           headers: ['Layer', 'Name', 'Status', 'Outcome', 'Duration (ms)', 'Summary'],
-          rows: t.layers,
+          rows: t.layers.map((l) => ({ ...l, layer_summary: layerSummaryLabel(l.layer_summary) })),
         }, { format, emptyMessage: 'No layers.' });
       }
     });
@@ -192,11 +308,25 @@ export function registerTraceCommands(program, ctx) {
       });
 
       const format = program.opts().output;
+      const runDiffs = compareRunFields(data.trace_a, data.trace_b);
       if (format === 'json') {
-        console.log(JSON.stringify(data, null, 2));
+        console.log(JSON.stringify({ ...data, run_diffs: runDiffs }, null, 2));
         return;
       }
-      printInfo(data.summary || '');
+      const layersDiffer = (data.layer_diffs || []).some((d) => d.diff_type && d.diff_type !== 'identical');
+      if (runDiffs.length > 0) {
+        const fields = runDiffs.map((d) => d.field).join(', ');
+        printInfo(`${runDiffs.length} run field(s) differ: ${fields}.${layersDiffer ? ` Layers: ${data.summary || ''}` : ' Layers: no differences.'}`);
+        const labelOf = Object.fromEntries(RUN_DIFF_FIELDS.map((f) => [f.field, f.label]));
+        formatOutput({
+          columns: ['label', 'a', 'b'],
+          headers: ['Field', 'A', 'B'],
+          rows: runDiffs.map((d) => ({ label: labelOf[d.field] || d.field, a: d.a, b: d.b })),
+        }, { format });
+        console.log('');
+      } else {
+        printInfo(data.summary || '');
+      }
       formatOutput({
         // fleet #392: compare returns diff_type, not status.
         columns: ['layer_id', 'diff_type'],
@@ -364,7 +494,23 @@ export function registerTraceCommands(program, ctx) {
       const data = await client.get(resolveEndpoint('traces.comparisons.get', { id }).path, {
         service: resolveEndpoint('traces.comparisons.get', { id }).service,
       });
-      formatDetail(data.comparison || data, { format: program.opts().output, title: `Trace Comparison: ${id}` });
+      const row = data.comparison || data;
+      const format = program.opts().output;
+      // The row holds only the conversation ids, never their durations or actors: name where those live.
+      const corrIds = Array.isArray(row?.corr_ids)
+        ? row.corr_ids
+        : String(row?.corr_ids || '').split(',').map((s) => s.trim()).filter(Boolean);
+      // Chat's quox_cli forces --json, so the pointer rides in the JSON too (as data, every API field kept).
+      const shown = format === 'json' && corrIds.length && row && typeof row === 'object'
+        ? { ...row, next: corrIds.map((c) => `quox trace get ${c}`), next_note: 'duration and who ran it live in each conversation\'s trace, not in the comparison' }
+        : row;
+      formatDetail(shown, { format, title: `Trace Comparison: ${id}` });
+      if (format === 'json' || format === 'quiet') return;
+      if (corrIds.length) {
+        console.log('');
+        console.log('  Each conversation\'s duration and who ran it live in its trace:');
+        for (const c of corrIds) console.log(`  Next: \`quox trace get ${c}\``);
+      }
     });
 
   comparison

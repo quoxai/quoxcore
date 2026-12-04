@@ -12,10 +12,21 @@
   "accentColor": "#22c55e",
   "description": "Connect QuoxCORE to self-hosted LLM inference servers running on your own GPU machines. Supports Ollama, vLLM, llama.cpp, and NVIDIA NIM via OpenAI-compatible APIs. Zero API costs, full data privacy, and complete audit trails for every inference request.",
   "permissions": [
+    "sidebar",
     "storage",
     "network"
   ],
-  "routes": {},
+  "sidebar": [
+    {
+      "path": "/qllama",
+      "label": "QLLAMA",
+      "icon": "server",
+      "badge": "NEW"
+    }
+  ],
+  "routes": {
+    "/qllama": "QllamaView"
+  },
   "capabilityPanels": [
     "settings.local-inference"
   ],

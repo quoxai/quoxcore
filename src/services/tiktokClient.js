@@ -8,8 +8,8 @@
  *  1. An unaudited TikTok app is restricted to private (SELF_ONLY) content
  *     until TikTok approves the app audit. That is a TikTok-side gate, not
  *     a bug here.
- *  2. TikTok access tokens live exactly 24 HOURS and there is no auto-refresh
- *     built yet (separate stream, YT-O-2) — getTokenExpiry reports hours
+ *  2. TikTok access tokens live exactly 24 HOURS and the connector refreshes
+ *     them automatically and writes them back to the vault — getTokenExpiry reports hours
  *     left, not days, and a 401 is classified as token_rejected with the
  *     24h lifetime named as the likely cause.
  *
@@ -140,8 +140,8 @@ export async function uploadDraft(authFetch, { title, videoPath }) {
  * Classify a tool-call failure into an honest credential-health verdict.
  * Bridge-level messages mean the org has no usable vaulted token; a 401
  * means TikTok rejected the access token, which for TikTok specifically is
- * MOST LIKELY the 24h token lifetime expiring (no auto-refresh yet), so the
- * message names that as the likely cause rather than a generic "invalid".
+ * MOST LIKELY a dead refresh token (the connector already tried to refresh), so
+ * the message names re-authorisation rather than a generic "invalid".
  */
 function classifyFailure(message) {
   const msg = String(message || '')
@@ -152,7 +152,7 @@ function classifyFailure(message) {
     return {
       connected: false,
       reason: 'token_rejected',
-      error: `${msg} TikTok access tokens live 24 hours with no auto-refresh built yet, so this is most likely a normal expiry, not a broken credential. Rotate the access_token in the vault.`,
+      error: `${msg} TikTok access tokens live 24 hours and are refreshed automatically, so this usually means the refresh token is dead. Re-authorise the TikTok app and paste a fresh credential in the vault.`,
     }
   }
   return { connected: false, reason: 'check_failed', error: msg }

@@ -16,6 +16,9 @@
  * the headless supervisor's 'resident' kind, which never names a tmux
  * session — see cli/lib/commands/devSupervisor.js's checkoutSlot()).
  *
+ * AS-0 (VULCAN review round 2): this function still REPORTS a transport error
+ * as {ok:true, unverified:true}, but the checkout route now refuses it 503
+ * through checkoutGateRefusal() below (fail closed). Original note:
  * Fails OPEN on a transport/agent error reaching the sessions plane: a
  * Bastion hiccup or a slow agent must never block every interactive
  * checkout on a host, only the case where the plane is reachable and
@@ -77,4 +80,30 @@ async function checkResidentSessionGate({ getServer, listSessions } = {}, { orgI
   return { ok: true };
 }
 
-module.exports = { checkResidentSessionGate, DEV_SESSIONS_CAPABILITY };
+/**
+ * AS-0 (VULCAN review round 2): the checkout ROUTE fails CLOSED. A gate that
+ * could not verify (transport error -> {ok:true, unverified:true}) or that
+ * threw is a 503 refusal, never a pass: a resident must not get a hold on a
+ * session nobody could check. Returns null (proceed) or {status, body}.
+ */
+function checkoutGateRefusal(gate, thrown) {
+  if (thrown) {
+    return { status: 503, body: { error: 'session_unverified', message: `could not verify the named session right now (${String(thrown && thrown.message || thrown).slice(0, 160)}); retry` } };
+  }
+  if (!gate) return { status: 503, body: { error: 'session_unverified', message: 'session gate gave no answer; retry' } };
+  if (gate.ok && gate.unverified) {
+    return { status: 503, body: { error: 'session_unverified', message: `could not reach the host's sessions plane to verify the session (${String(gate.reason || '').slice(0, 160)}); retry` } };
+  }
+  if (!gate.ok) return { status: 409, body: { error: 'session not found', message: gate.message, detail: { code: gate.code } } };
+  return null;
+}
+
+/** True when hostId is a registered dev server with dev.sessions enabled (the gate's own condition). */
+function isDevSessionsHost(getServer, hostId) {
+  if (!hostId || typeof getServer !== 'function') return false;
+  const server = getServer(hostId);
+  const enabled = server && Array.isArray(server.enabled_capabilities) ? server.enabled_capabilities : [];
+  return enabled.includes(DEV_SESSIONS_CAPABILITY);
+}
+
+module.exports = { checkResidentSessionGate, checkoutGateRefusal, isDevSessionsHost, DEV_SESSIONS_CAPABILITY };

@@ -38,6 +38,7 @@ import SettingsCard, { SettingsGroup } from './SettingsCard'
 import { Toggle, Input, Select } from '../ui/Input'
 import Badge from '../ui/Badge'
 import { fetchPlatformFlags, setPlatformFlag, setPlatformSetting } from '../../services/platformFlagsClient'
+import { useStepUp } from '../../hooks/useStepUp.jsx'
 
 /**
  * Some settings panels (ExecutionPolicySettings) receive `authFetch` as a
@@ -200,6 +201,15 @@ function TypedFlagRow({ flag, onSave, saving, canWrite }) {
  */
 export default function PlatformFlagsPanel({ keys, group, title, subtitle, onNotification, canWrite = true, authFetch: authFetchProp }) {
   const authFetch = useResolvedAuthFetch(authFetchProp)
+  // VULCAN (ENG_01M72R5765F2YC6W13D9CS6PW4): the collector answers 403 step_up_required when a change
+  // weakens approvals (lib/governanceStepUp.js WEAKENING_FLAGS). Writes go through the step-up client,
+  // which opens the PIN card, mints an OVERRIDE-scoped token and retries once. Changes the server does
+  // not gate never prompt, so 'override' is the right scope for every flag write.
+  const { stepUpFetch, stepUpModal } = useStepUp(authFetch)
+  const writeFetch = useCallback(
+    (url, init) => stepUpFetch(url, init, { scope: 'override', subject: { line1: 'Change an approval setting' } }),
+    [stepUpFetch],
+  )
   const [flags, setFlags] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -222,7 +232,7 @@ export default function PlatformFlagsPanel({ keys, group, title, subtitle, onNot
     const prev = flags
     setFlags((cur) => cur.map((f) => (f.key === key ? { ...f, on, source: 'setting' } : f)))
     try {
-      const result = await setPlatformFlag(authFetch, key, on)
+      const result = await setPlatformFlag(writeFetch, key, on)
       setFlags((cur) => cur.map((f) => (f.key === key ? { ...f, ...result.effective } : f)))
       onNotification?.(`${key} ${on ? 'enabled' : 'disabled'} for this org.`, 'success')
     } catch (err) {
@@ -241,7 +251,7 @@ export default function PlatformFlagsPanel({ keys, group, title, subtitle, onNot
     const prev = flags
     setFlags((cur) => cur.map((f) => (f.key === key ? { ...f, value, source: 'setting' } : f)))
     try {
-      const result = await setPlatformSetting(authFetch, key, value)
+      const result = await setPlatformSetting(writeFetch, key, value)
       setFlags((cur) => cur.map((f) => (f.key === key ? { ...f, ...result.effective } : f)))
       onNotification?.(`${key} set to "${value}" for this org.`, 'success')
     } catch (err) {
@@ -270,6 +280,7 @@ export default function PlatformFlagsPanel({ keys, group, title, subtitle, onNot
 
   return (
     <SettingsCard title={title} subtitle={subtitle} glass>
+      {stepUpModal}
       {error && (
         <p style={{ color: '#ef4444', fontSize: 12, margin: '0 0 12px' }}>
           Could not load current values: {error}

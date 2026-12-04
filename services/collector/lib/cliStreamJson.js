@@ -148,6 +148,10 @@ function redactCommand(cmd) {
 /** Bash(`quox tool exec <name> --args '<json>'`) -> { tool, args }. Never returns the raw command. *//** Bash(`quox tool exec <name> --args '<json>'`) -> { tool, args }. Never returns the raw command. */
 function describeCliToolUse(name, input) {
   const n = String(name || 'tool');
+  // #1380: a forward-only shim call is the same governed tool as the Bash route.
+  if (n.startsWith('mcp__quox-shim__') && require('./cliToolsShimServer.js').SHIM_ALLOWLIST.includes(n.slice('mcp__quox-shim__'.length))) {
+    return { tool: n.slice('mcp__quox-shim__'.length), args: input && typeof input === 'object' && !Array.isArray(input) ? input : {} };
+  }
   if (n !== 'Bash') return { tool: n, args: {} };
   const cmd = input && typeof input.command === 'string' ? input.command : '';
   const m = EXEC_RE.exec(cmd);
@@ -179,7 +183,7 @@ function parseResultPayload(text) {
 }
 
 /** -> { status, result, approval } ; an errored tool result is never 'ok'. */
-function classifyCliToolResult({ is_error, text }) {
+function classifyCliToolResult({ is_error, text, tool = null }) {
   const parsed = parseResultPayload(text);
   if (is_error) {
     const result = { success: false, error: String(text || 'tool failed').slice(0, 2000) };
@@ -187,7 +191,12 @@ function classifyCliToolResult({ is_error, text }) {
     return { status: st === 'ok' ? 'failed' : st, result, approval: null };
   }
   const approval = parsed && !Array.isArray(parsed) ? approvalFromResult(parsed) : null;
-  if (parsed && !Array.isArray(parsed)) return { status: classifyToolStatus(parsed), result: parsed, approval };
+  if (parsed && !Array.isArray(parsed)) {
+    // quox_cli hands back the CLI's own JSON: a `status` field in it is data (a replay's status 'error'), not the
+    // tool failing. Only success:false or an error key marks it failed.
+    const cliData = (tool === 'quox_cli' || tool === 'quox_cli_write') && !('success' in parsed) && !('error' in parsed) && !approval;
+    return { status: cliData ? 'ok' : classifyToolStatus(parsed), result: parsed, approval };
+  }
   return { status: 'ok', result: { message: String(text || '') }, approval: null };
 }
 
@@ -312,9 +321,9 @@ function bashDeniedRecord({ turnId, toolUseId, command }) {
 /**
  * @param {{emit:(type:string, fields:object)=>void, dashboardOrigin?:string, trace?:Function, corr?:string, now?:()=>number}} p
  */
-function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now = () => Date.now(), onBashDenied, passthrough = null } = {}) {
+function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now = () => Date.now(), onBashDenied, passthrough = null, envelopeFor = null } = {}) {
   const safeEmit = (type, fields) => { try { emit(type, fields); } catch { /* the socket may be gone; keep parsing */ } };
-  const rawToolBridge = createToolEventBridge({ emit: safeEmit, dashboardOrigin, trace, corr });
+  const rawToolBridge = createToolEventBridge({ emit: safeEmit, dashboardOrigin, trace, corr, onQuoxEvent: (qe) => safeEmit('quox_event', qe) });
   // QUOXON lane S: this turn's tool calls, stored with the exchange so the next turn on ANY
   // provider sees them (lib/turnActivityLog.js, the same summary the API loops store).
   const activityLog = require('./turnActivityLog.js').createActivityLog();
@@ -332,6 +341,8 @@ function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now
     return rawToolBridge(ev);
   };
   const open = new Map(); // call_id -> { tool, args, startedAt }
+  // EVIDENCE: the receipt envelope the tool route filed for this call (lib/turnEnvelopeLedger.js); null when none is known.
+  const claimEnvelope = (tool) => { try { return (typeof envelopeFor === 'function' && envelopeFor(tool)) || null; } catch { return null; } };
   let deltas = 0;
   let streamedChars = 0;
   let sawText = false;
@@ -346,10 +357,13 @@ function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now
   // the model's own text then goes through the gate (one framing line, the rest cut).
   const gate = passthrough && typeof passthrough.filter === 'function' ? passthrough : null;
   let scrubber;
-  if (gate) gate.attach((content) => { try { scrubber.flush(); } catch { /* best-effort */ } emitDelta(content); });
-  scrubber = createEmDashDeltaScrubber((content) => emitDelta(gate ? gate.filter(content) : content));
-
   const evidence = [];
+  // QUOXON stream-contract: model text passes the claim gate (lib/responseContract/streamClaimGate.js) before it is
+  // emitted; the tool results seen so far (held approvals included) decide whether a sentence is held back.
+  const claimGate = require('./responseContract/streamClaimGate.js').createStreamClaimGate({ emit: emitDelta, toolResults: () => evidence });
+  if (gate) gate.attach((content) => { try { scrubber.flush(); claimGate.flush(); } catch { /* best-effort */ } emitDelta(content); });
+  scrubber = createEmDashDeltaScrubber((content) => claimGate.push(gate ? gate.filter(content) : content));
+
   function onParsed(e) {
     if (!e) return;
     try {
@@ -363,8 +377,9 @@ function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now
         if (sawText) needBreak = true;
         // Text before a tool call belongs before its line in the transcript.
         scrubber.flush();
-        if (gate) gate.onToolStarted();
+        claimGate.flush();
         const { tool, args, cli_command } = describeCliToolUse(e.name, e.input);
+        if (gate) gate.onToolStarted(tool);
         // quox#1090: the raw Bash command stays in memory only, to hash and preview it if the guard denies it.
         const rawCommand = e.name === 'Bash' && e.input && typeof e.input.command === 'string' ? e.input.command : null;
         open.set(e.id, { tool, args, cli_command, rawCommand, startedAt: now() });
@@ -372,7 +387,7 @@ function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now
       } else if (e.kind === 'tool_result') {
         const call = open.get(e.tool_use_id) || { tool: 'tool', args: {}, startedAt: now() };
         open.delete(e.tool_use_id);
-        const r = classifyCliToolResult({ is_error: e.is_error, text: e.text });
+        const r = classifyCliToolResult({ is_error: e.is_error, text: e.text, tool: call.tool });
         if (call.rawCommand != null && typeof onBashDenied === 'function' && String(e.text || '').includes(require('./cliToolsBashGuard.js').DENY_REASON)) {
           try { onBashDenied(bashDeniedRecord({ turnId: corr, toolUseId: e.tool_use_id, command: call.rawCommand })); } catch { /* evidence only */ }
         }
@@ -383,7 +398,7 @@ function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now
           const res = r.result || {};
           toolBridge({ type: 'approval.requested', call_id: e.tool_use_id, tool: call.tool, input: call.args, risk: (res._approval && res._approval.risk) || res.risk || res.capabilityRisk || null, ...r.approval });
         } else {
-          toolBridge({ type: 'tool.finished', call_id: e.tool_use_id, tool: call.tool, status: r.status, result: r.result, duration_ms: now() - call.startedAt, envelope_id: null, ...(call.cli_command ? { cli_command: call.cli_command } : {}) });
+          toolBridge({ type: 'tool.finished', call_id: e.tool_use_id, tool: call.tool, input: call.args, status: r.status, result: r.result, duration_ms: now() - call.startedAt, envelope_id: claimEnvelope(call.tool), ...(call.cli_command ? { cli_command: call.cli_command } : {}) });
         }
       }
     } catch { /* event translation is best-effort; the answer still arrives */ }
@@ -399,7 +414,8 @@ function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now
 
   function flush() {
     try { scrubber.flush(); } catch { /* best-effort */ }
-    if (gate) { try { emitDelta(gate.flush()); } catch { /* best-effort */ } }
+    if (gate) { try { claimGate.push(gate.flush()); } catch { /* best-effort */ } }
+    try { claimGate.flush(); } catch { /* best-effort */ }
   }
 
   return { onParsed, flush, closeOpen, activitySummary: () => activityLog.summary(), deltaCount: () => deltas, streamedChars: () => streamedChars, evidenceItems: () => evidence.slice(), evidenceText: () => evidence.map((x) => x.text).join('\n') };

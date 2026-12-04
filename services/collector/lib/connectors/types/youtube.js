@@ -12,35 +12,189 @@ const path = require('path')
 
 const YOUTUBE_API = 'https://www.googleapis.com/youtube/v3'
 const YOUTUBE_UPLOAD_API = 'https://www.googleapis.com/upload/youtube/v3'
+const DEFAULT_ANALYTICS_METRICS = 'views,estimatedMinutesWatched,averageViewDuration,likes,subscribersGained'
 const READ_TIMEOUT = 30000
 const UPLOAD_TIMEOUT = 300000
 
 const ALLOWED_VIDEO_EXTENSIONS = ['.mp4', '.mov', '.webm', '.avi', '.mkv']
 const ALLOWED_THUMBNAIL_EXTENSIONS = ['.jpg', '.jpeg', '.png']
-const MAX_VIDEO_SIZE = 128 * 1024 * 1024 * 1024 // 128 GB
+const ALLOWED_CAPTION_EXTENSIONS = ['.srt', '.vtt']
+const MAX_VIDEO_SIZE = 256 * 1024 * 1024 // 256 MB
 const MAX_THUMBNAIL_SIZE = 2 * 1024 * 1024 // 2 MB
+const MAX_CAPTION_SIZE = 1024 * 1024 // 1 MB
+
+// YT-O-4: the org media root every file-taking tool must resolve inside. Same
+// symlink-safe containment pattern as tiktok.js resolveOrgVideoPath (original:
+// xPostingStore.resolveOrgMediaPath): realpath the org root and the candidate,
+// refuse anything whose relative path escapes. Test-injectable so tests never
+// need root-owned /var/lib access.
+const DEFAULT_MEDIA_ROOT = '/var/lib/quox/youtube-media'
+let MEDIA_ROOT = DEFAULT_MEDIA_ROOT
+
+/** Test-only: point media path resolution at a temp directory. */
+function __setMediaRootForTesting(root) { MEDIA_ROOT = root }
+/** Test-only: restore the production media root. */
+function __resetMediaRootForTesting() { MEDIA_ROOT = DEFAULT_MEDIA_ROOT }
+// Test-only: org used when a direct execute() call carries no ctx. Always null
+// in production (only the test seam sets it); the bridge always passes ctx.orgId.
+let TEST_DEFAULT_ORG = null
+function __setDefaultOrgForTesting(orgId) { TEST_DEFAULT_ORG = orgId || null }
 
 /**
- * Validate file path is absolute and doesn't contain traversal sequences.
- * Prevents path traversal attacks on user-supplied file paths.
+ * Resolve a caller-supplied path to a real, containment-checked absolute path
+ * under MEDIA_ROOT/<org_id>/. Relative paths are taken relative to the org
+ * root; absolute paths are accepted ONLY if they land inside it. Refuses
+ * traversal, symlink escapes, wrong extensions, empty files and files over
+ * maxBytes. Never throws: callers turn { ok: false, error } into an Error.
  */
-function validateFilePath(filePath) {
-  const resolved = path.resolve(filePath)
-  if (resolved !== filePath && !path.isAbsolute(filePath)) {
-    throw new Error('File path must be absolute.')
+function resolveOrgMediaPath(orgId, inputPath, { label = 'file', extensions, maxBytes, extLabel = 'file' } = {}) {
+  if (!orgId) return { ok: false, error: `orgId is required to resolve a ${label} path` }
+  if (!inputPath || typeof inputPath !== 'string' || inputPath.includes('\0')) {
+    return { ok: false, error: `${label} path is required` }
   }
-  if (filePath.includes('..') || filePath.includes('\0')) {
-    throw new Error('File path contains invalid characters.')
+
+  const orgRoot = path.join(MEDIA_ROOT, String(orgId))
+  const candidate = path.isAbsolute(inputPath) ? inputPath : path.join(orgRoot, inputPath)
+
+  let realOrgRoot
+  try {
+    realOrgRoot = fs.realpathSync(orgRoot)
+  } catch {
+    return { ok: false, error: 'media directory for this org does not exist' }
   }
-  return resolved
+
+  let realCandidate
+  try {
+    realCandidate = fs.realpathSync(candidate)
+  } catch {
+    return { ok: false, error: `File not found: ${path.basename(inputPath)}` }
+  }
+
+  const rel = path.relative(realOrgRoot, realCandidate)
+  const escapes = rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)
+  if (escapes) {
+    return { ok: false, error: `${label} path escapes the org media root: ${path.basename(inputPath)}` }
+  }
+
+  let stat
+  try { stat = fs.statSync(realCandidate) } catch (err) {
+    return { ok: false, error: `could not read ${label}: ${err.message}` }
+  }
+  if (!stat.isFile()) return { ok: false, error: `${label} path is not a regular file` }
+
+  const ext = path.extname(realCandidate).toLowerCase()
+  if (extensions && !extensions.includes(ext)) {
+    return { ok: false, error: `Unsupported ${extLabel} format "${ext}". Allowed: ${extensions.join(', ')}` }
+  }
+  if (stat.size === 0) return { ok: false, error: `${label} file is empty` }
+  if (maxBytes && stat.size > maxBytes) {
+    return { ok: false, error: `${label} size ${stat.size} bytes exceeds the ${Math.round(maxBytes / (1024 * 1024))}MB limit` }
+  }
+
+  return { ok: true, absolutePath: realCandidate, relativePath: rel, size: stat.size, ext, filename: path.basename(realCandidate) }
 }
 
-async function refreshTokenIfNeeded(creds) {
-  if (!creds.expires_at) return creds
-  const fiveMinutes = 5 * 60 * 1000
-  if (Date.now() < creds.expires_at - fiveMinutes) return creds
+/** Resolve or throw, prefixing the tool name (the tool-boundary form). */
+function resolveOrThrow(toolName, ctx, inputPath, opts) {
+  const r = resolveOrgMediaPath(ctx?.orgId || TEST_DEFAULT_ORG, inputPath, opts)
+  if (!r.ok) throw new Error(r.error.startsWith('File not found') || r.error.startsWith('Unsupported') ? r.error : `${toolName}: ${r.error}`)
+  return r
+}
 
-  const resp = await fetch('https://oauth2.googleapis.com/token', {
+/**
+ * Display-only name for an approval card: the media-root-relative name.
+ * approvalCard runs with input only (no orgId), so it cannot containment-check;
+ * that is enforced in execute(). A relative path is shown normalised, an
+ * absolute path under the media root is shown relative to its org dir, and
+ * anything else collapses to its basename so a card never leaks a raw path.
+ */
+function cardFileName(p) {
+  if (!p || typeof p !== 'string') return 'unknown file'
+  const base = path.basename(p)
+  if (path.isAbsolute(p)) {
+    const rel = path.relative(MEDIA_ROOT, p)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return base
+    const parts = rel.split(path.sep)
+    return parts.length > 1 ? parts.slice(1).join('/') : base
+  }
+  const norm = path.normalize(p)
+  if (norm.startsWith('..') || path.isAbsolute(norm)) return base
+  return norm.split(path.sep).join('/')
+}
+
+const clip = (v, n) => String(v ?? '').slice(0, n)
+
+// ---------------------------------------------------------------------------
+// YT-O-2: credential lifecycle.
+//
+// Google access tokens live ~1h. A pasted token carries no expiry, so the
+// old "return untouched when expires_at is absent" rule meant a refresh was
+// never attempted and the credential died within the hour with a valid
+// refresh_token sitting unused beside it. Now:
+//   - expires_at absent OR within 120s of now -> refresh (absence = a
+//     never-refreshed pasted token; refreshing learns the real expiry).
+//   - success updates the creds object IN PLACE (the bridge pool holds this
+//     same object, so the pooled instance never serves the stale token) and
+//     writes access_token + expires_at back to the vault through the
+//     internal credential-fields endpoint. A failed write-back logs and
+//     continues: it must never fail the user's call.
+//   - a 401 from any YouTube call refreshes once and retries once.
+// ---------------------------------------------------------------------------
+
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+const REFRESH_SKEW_MS = 120 * 1000
+
+let _now = () => Date.now()
+/** Test seam: inject the clock. Pass nothing to restore the real clock. */
+function __setNowForTesting(fn) { _now = typeof fn === 'function' ? fn : () => Date.now() }
+
+const _refreshInFlight = new Map()
+
+/**
+ * The bridge tags the credentials object with a NON-ENUMERABLE
+ * __credentialRef = { id, orgId } (bridge.js activateConnector), so the
+ * connector can address the vault row for write-back without the ids ever
+ * appearing in spreads, JSON or logs.
+ */
+function credentialRef(creds) {
+  const ref = creds && creds.__credentialRef
+  return ref && ref.id && ref.orgId ? ref : null
+}
+
+function authApiBase() {
+  return `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}/api`
+}
+
+async function writeBackCredentialFields(creds, fields) {
+  const ref = credentialRef(creds)
+  if (!ref) {
+    console.warn('[YouTube] token refreshed but no credential reference available; not persisted to vault')
+    return { written: false, reason: 'no_credential_ref' }
+  }
+  try {
+    const { buildInternalServiceHeaders } = require('../../internalServiceHeaders')
+    const url = `${authApiBase()}/setup/internal/credential-fields/${encodeURIComponent(ref.id)}?org_id=${encodeURIComponent(ref.orgId)}`
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ fields }),
+      signal: AbortSignal.timeout(15000),
+    })
+    if (resp.ok) return { written: true }
+    console.warn(`[YouTube] vault write-back of refreshed token failed (HTTP ${resp.status}); continuing with in-memory token`)
+    return { written: false, reason: `write_back_failed_${resp.status}` }
+  } catch (err) {
+    console.warn(`[YouTube] vault write-back of refreshed token failed (${err.message}); continuing with in-memory token`)
+    return { written: false, reason: 'write_back_request_failed' }
+  }
+}
+
+function canRefresh(creds) {
+  return Boolean(creds && creds.refresh_token && creds.client_id && creds.client_secret)
+}
+
+async function doRefresh(creds) {
+  const resp = await fetch(GOOGLE_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -54,13 +208,66 @@ async function refreshTokenIfNeeded(creds) {
 
   if (!resp.ok) {
     const body = await resp.text().catch(() => '')
+    let parsed = null
+    try { parsed = JSON.parse(body) } catch {}
+    if (parsed?.error === 'invalid_grant') {
+      throw new Error(
+        'YouTube refresh token was revoked or has expired (invalid_grant). Re-authorise the YouTube credential in Vault. '
+        + 'Note: Google OAuth apps in TESTING mode issue refresh tokens that expire after 7 days; publish the app to avoid this.'
+      )
+    }
     throw new Error(`YouTube token refresh failed (${resp.status}): ${body.slice(0, 300)}`)
   }
 
   const data = await resp.json()
+  if (!data.access_token) throw new Error('YouTube token refresh returned no access_token.')
   creds.access_token = data.access_token
-  creds.expires_at = Date.now() + (data.expires_in || 3600) * 1000
+  creds.expires_at = _now() + (data.expires_in || 3600) * 1000
+  const fields = { access_token: creds.access_token, expires_at: creds.expires_at }
+  if (data.refresh_token && data.refresh_token !== creds.refresh_token) {
+    creds.refresh_token = data.refresh_token
+    fields.refresh_token = data.refresh_token
+  }
+  await writeBackCredentialFields(creds, fields)
   return creds
+}
+
+async function refreshTokenIfNeeded(creds, { force = false } = {}) {
+  const fresh = creds.expires_at && _now() < Number(creds.expires_at) - REFRESH_SKEW_MS
+  if (!force && fresh) return creds
+  if (!canRefresh(creds)) {
+    // Nothing to refresh with: proceed with the token as given, the 401 path
+    // will say honestly that re-authorisation is needed.
+    return creds
+  }
+  // Single-flight per refresh token: concurrent calls share one refresh.
+  const key = creds.refresh_token
+  let p = _refreshInFlight.get(key)
+  if (!p) {
+    p = doRefresh(creds).finally(() => _refreshInFlight.delete(key))
+    _refreshInFlight.set(key, p)
+  }
+  await p
+  return creds
+}
+
+/**
+ * fetch with the Bearer token; on a 401, refresh once and retry once. A
+ * second 401 (or a 401 with nothing to refresh with) surfaces through
+ * handleYouTubeError naming re-authorisation. init.signal is shared across
+ * the retry, so the caller's timeout bounds both attempts.
+ */
+async function authedFetch(creds, url, init = {}) {
+  const send = () => fetch(url, {
+    ...init,
+    headers: { ...(init.headers || {}), Authorization: `Bearer ${creds.access_token}` },
+  })
+  let resp = await send()
+  if (resp.status === 401 && canRefresh(creds)) {
+    await refreshTokenIfNeeded(creds, { force: true })
+    resp = await send()
+  }
+  return resp
 }
 
 function handleYouTubeError(status, body) {
@@ -69,7 +276,7 @@ function handleYouTubeError(status, body) {
   const reason = parsed?.error?.errors?.[0]?.reason || ''
 
   if (status === 401) {
-    throw new Error('YouTube OAuth token expired or revoked. Please re-authorise in Vault.')
+    throw new Error('YouTube OAuth token expired or revoked (a refresh was attempted where possible). Please re-authorise the YouTube credential in Vault.')
   }
   if (status === 403 && reason === 'quotaExceeded') {
     throw new Error('YouTube API quota exceeded. Quota resets at midnight Pacific Time.')
@@ -92,7 +299,6 @@ async function youtubeFetch(urlPath, credentials, options = {}) {
   const url = urlPath.startsWith('http') ? urlPath : `${YOUTUBE_API}${urlPath}`
 
   const headers = {
-    'Authorization': `Bearer ${creds.access_token}`,
     'Accept': 'application/json',
     ...(options.headers || {}),
   }
@@ -100,7 +306,7 @@ async function youtubeFetch(urlPath, credentials, options = {}) {
     headers['Content-Type'] = 'application/json'
   }
 
-  const resp = await fetch(url, {
+  const resp = await authedFetch(creds, url, {
     ...options,
     headers,
     signal: AbortSignal.timeout(timeout),
@@ -269,11 +475,20 @@ function getTools(credentials) {
 
     {
       name: 'upload_video',
-      description: 'Upload a video to YouTube using resumable upload. Always confirm with the user before calling this tool.',
+      description: 'Upload a video to YouTube using resumable upload from a file under the org media root. Files a human approval request; the upload happens only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube video upload awaiting approval',
+        bodyMd: `**Upload to YouTube** (${input.privacy_status || 'private'})\n\n**Title:** ${clip(input.title || 'untitled', 100)}\n\n**Description:** ${clip(input.description, 300) || '(none)'}\n\n**File:** ${cardFileName(input.file_path)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'upload_video', title: input.title || null, description: clip(input.description, 300), privacy_status: input.privacy_status || 'private', file: cardFileName(input.file_path) },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
-          file_path: { type: 'string', description: 'Absolute path to the video file' },
+          file_path: { type: 'string', description: 'Path to the video file, relative to the org media root (.mp4, .mov, .webm, .avi, .mkv; max 256MB)' },
           title: { type: 'string', description: 'Video title (max 100 characters)' },
           description: { type: 'string', description: 'Video description (optional)' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Tags (optional)' },
@@ -282,7 +497,7 @@ function getTools(credentials) {
         },
         required: ['file_path', 'title'],
       },
-      execute: async (input, creds) => {
+      execute: async (input, creds, ctx) => {
         const {
           file_path: filePath,
           title,
@@ -292,23 +507,11 @@ function getTools(credentials) {
           privacy_status = 'private',
         } = input
 
-        // Validate path safety + file exists
-        const safePath = validateFilePath(filePath)
-        if (!fs.existsSync(safePath)) {
-          throw new Error(`File not found: ${safePath}`)
-        }
-
-        // Validate extension
-        const ext = path.extname(safePath).toLowerCase()
-        if (!ALLOWED_VIDEO_EXTENSIONS.includes(ext)) {
-          throw new Error(`Unsupported video format "${ext}". Allowed: ${ALLOWED_VIDEO_EXTENSIONS.join(', ')}`)
-        }
-
-        // Validate size
-        const stat = fs.statSync(safePath)
-        if (stat.size > MAX_VIDEO_SIZE) {
-          throw new Error(`File size ${(stat.size / (1024 * 1024 * 1024)).toFixed(1)} GB exceeds 128 GB limit.`)
-        }
+        const resolved = resolveOrThrow('upload_video', ctx, filePath, {
+          label: 'video', extLabel: 'video', extensions: ALLOWED_VIDEO_EXTENSIONS, maxBytes: MAX_VIDEO_SIZE,
+        })
+        const safePath = resolved.absolutePath
+        const stat = { size: resolved.size }
 
         const updatedCreds = await refreshTokenIfNeeded(creds)
 
@@ -325,12 +528,12 @@ function getTools(credentials) {
           },
         }
 
-        const initResp = await fetch(
+        const initResp = await authedFetch(
+          updatedCreds,
           `${YOUTUBE_UPLOAD_API}/videos?uploadType=resumable&part=snippet,status`,
           {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${updatedCreds.access_token}`,
               'Content-Type': 'application/json; charset=UTF-8',
               'X-Upload-Content-Length': String(stat.size),
               'X-Upload-Content-Type': 'video/*',
@@ -382,7 +585,16 @@ function getTools(credentials) {
 
     {
       name: 'update_video',
-      description: 'Update a YouTube video title, description, tags, category, or privacy status. Always confirm with the user before calling this tool.',
+      description: 'Update a YouTube video title, description, tags, category, or privacy status. Files a human approval request; the update happens only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube video update awaiting approval',
+        bodyMd: `**Update YouTube video** ${clip(input.video_id, 40)}\n\n**Title:** ${input.title !== undefined ? clip(input.title, 100) : '(unchanged)'}\n\n**Description:** ${input.description !== undefined ? clip(input.description, 300) : '(unchanged)'}\n\n**Privacy:** ${input.privacy_status || '(unchanged)'}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'update_video', video_id: input.video_id || null, title: input.title ?? null, description: input.description !== undefined ? clip(input.description, 300) : null, privacy_status: input.privacy_status || null },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
@@ -451,48 +663,46 @@ function getTools(credentials) {
 
     {
       name: 'set_thumbnail',
-      description: 'Set a custom thumbnail for a YouTube video. Always confirm with the user before calling this tool.',
+      description: 'Set a custom thumbnail for a YouTube video from an image file under the org media root. Files a human approval request; it is applied only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube thumbnail awaiting approval',
+        bodyMd: `**Set YouTube thumbnail** for video ${clip(input.video_id, 40)}\n\n**File:** ${cardFileName(input.image_path)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'set_thumbnail', video_id: input.video_id || null, file: cardFileName(input.image_path) },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
           video_id: { type: 'string', description: 'YouTube video ID' },
-          image_path: { type: 'string', description: 'Absolute path to the thumbnail image (.jpg, .jpeg, .png)' },
+          image_path: { type: 'string', description: 'Path to the thumbnail image, relative to the org media root (.jpg, .jpeg, .png; max 2MB). The parameter is image_path, not file_path.' },
         },
         required: ['video_id', 'image_path'],
       },
-      execute: async (input, creds) => {
+      execute: async (input, creds, ctx) => {
         const { video_id, image_path } = input
         if (!video_id) throw new Error('video_id is required.')
-        if (!image_path) throw new Error('image_path is required.')
+        if (!image_path) throw new Error('image_path is required (the thumbnail tool takes image_path, a path relative to the org media root).')
 
-        // Validate path safety + file exists
-        const safePath = validateFilePath(image_path)
-        if (!fs.existsSync(safePath)) {
-          throw new Error(`File not found: ${safePath}`)
-        }
-
-        // Validate extension
-        const ext = path.extname(safePath).toLowerCase()
-        if (!ALLOWED_THUMBNAIL_EXTENSIONS.includes(ext)) {
-          throw new Error(`Unsupported image format "${ext}". Allowed: ${ALLOWED_THUMBNAIL_EXTENSIONS.join(', ')}`)
-        }
-
-        // Validate size
-        const stat = fs.statSync(safePath)
-        if (stat.size > MAX_THUMBNAIL_SIZE) {
-          throw new Error(`Image size ${(stat.size / (1024 * 1024)).toFixed(1)} MB exceeds 2 MB limit.`)
-        }
+        const resolved = resolveOrThrow('set_thumbnail', ctx, image_path, {
+          label: 'image', extLabel: 'image', extensions: ALLOWED_THUMBNAIL_EXTENSIONS, maxBytes: MAX_THUMBNAIL_SIZE,
+        })
+        const safePath = resolved.absolutePath
+        const ext = resolved.ext
+        const stat = { size: resolved.size }
 
         const updatedCreds = await refreshTokenIfNeeded(creds)
         const contentType = ext === '.png' ? 'image/png' : 'image/jpeg'
         const imageBuffer = fs.readFileSync(safePath)
 
-        const resp = await fetch(
+        const resp = await authedFetch(
+          updatedCreds,
           `${YOUTUBE_UPLOAD_API}/thumbnails/set?videoId=${encodeURIComponent(video_id)}`,
           {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${updatedCreds.access_token}`,
               'Content-Type': contentType,
               'Content-Length': String(stat.size),
             },
@@ -555,7 +765,16 @@ function getTools(credentials) {
 
     {
       name: 'add_to_playlist',
-      description: 'Add a video to a YouTube playlist. Always confirm with the user before calling this tool.',
+      description: 'Add a video to a YouTube playlist. Files a human approval request; it is added only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube playlist add awaiting approval',
+        bodyMd: `**Add to YouTube playlist**\n\n**Video:** ${clip(input.video_id, 40)}\n\n**Playlist:** ${clip(input.playlist_id, 60)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'add_to_playlist', video_id: input.video_id || null, playlist_id: input.playlist_id || null },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
@@ -608,7 +827,7 @@ function getTools(credentials) {
           video_id: { type: 'string', description: 'Video ID to filter analytics (optional — channel-level if omitted)' },
           start_date: { type: 'string', description: 'Start date in YYYY-MM-DD format (default: 28 days ago)' },
           end_date: { type: 'string', description: 'End date in YYYY-MM-DD format (default: today)' },
-          metrics: { type: 'string', description: 'Comma-separated metrics (default: views,estimatedMinutesWatched,averageViewDuration,likes,subscribersGained)' },
+          metrics: { type: 'string', description: 'Comma-separated metrics (default: views,estimatedMinutesWatched,averageViewDuration,likes,subscribersGained). Results are keyed by metric name.' },
         },
         required: [],
       },
@@ -619,7 +838,13 @@ function getTools(credentials) {
         const twentyEightDaysAgo = new Date(now.getTime() - 28 * 24 * 60 * 60 * 1000)
         const endDate = input.end_date || now.toISOString().split('T')[0]
         const startDate = input.start_date || twentyEightDaysAgo.toISOString().split('T')[0]
-        const metrics = input.metrics || 'views,estimatedMinutesWatched,averageViewDuration,likes,subscribersGained'
+        const requested = String(input.metrics || DEFAULT_ANALYTICS_METRICS)
+          .split(',').map(m => m.trim()).filter(Boolean)
+        for (const m of requested) {
+          if (!/^[A-Za-z]+$/.test(m)) throw new Error(`Invalid metric name "${m.slice(0, 40)}". Metrics are comma-separated YouTube Analytics names such as views,likes.`)
+        }
+        if (requested.length === 0) throw new Error('metrics must name at least one metric.')
+        const metrics = requested.join(',')
 
         const params = new URLSearchParams({
           ids: 'channel==MINE',
@@ -633,9 +858,8 @@ function getTools(credentials) {
         }
 
         const url = `https://youtubeanalytics.googleapis.com/v2/reports?${params}`
-        const resp = await fetch(url, {
+        const resp = await authedFetch(updatedCreds, url, {
           headers: {
-            'Authorization': `Bearer ${updatedCreds.access_token}`,
             'Accept': 'application/json',
           },
           signal: AbortSignal.timeout(READ_TIMEOUT),
@@ -649,40 +873,43 @@ function getTools(credentials) {
         const data = await resp.json()
         const rows = data.rows || []
 
-        // Aggregate totals
-        let totalViews = 0
-        let totalWatchTime = 0
-        let totalAvgDuration = 0
-        let totalLikes = 0
-        let totalSubsGained = 0
+        // Map columns by header NAME, never by fixed index: the API may reorder
+        // or omit columns. Fallback (no headers at all): the documented request
+        // order, day first then the requested metrics.
+        const headerNames = Array.isArray(data.columnHeaders) && data.columnHeaders.length > 0
+          ? data.columnHeaders.map(h => h && h.name)
+          : ['day', ...requested]
+        const colIndex = {}
+        headerNames.forEach((name, i) => { if (name && !(name in colIndex)) colIndex[name] = i })
+        const metricCols = requested.filter(m => m in colIndex)
+        const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
+        const sums = Object.fromEntries(metricCols.map(m => [m, 0]))
         const daily = rows.map(row => {
-          totalViews += row[1] || 0
-          totalWatchTime += row[2] || 0
-          totalAvgDuration += row[3] || 0
-          totalLikes += row[4] || 0
-          totalSubsGained += row[5] || 0
-          return {
-            date: row[0],
-            views: row[1] || 0,
-            watch_time: row[2] || 0,
+          const entry = { date: 'day' in colIndex ? row[colIndex.day] : null }
+          for (const m of metricCols) {
+            const v = num(row[colIndex[m]])
+            sums[m] += v
+            entry[m] = v
           }
+          return entry
         })
 
         const dayCount = rows.length || 1
+        // Rate/average metrics are meaned over the days; counts are summed.
+        const isMeaned = (m) => /^average|Percentage$|Rate$|^cardClickRate$/.test(m)
+        const round2 = (v) => Math.round(v * 100) / 100
+        const totals = {}
+        for (const m of metricCols) totals[m] = isMeaned(m) ? round2(sums[m] / dayCount) : round2(sums[m])
 
         return {
           success: true,
           start_date: startDate,
           end_date: endDate,
           video_id: input.video_id || null,
-          metrics: {
-            views: totalViews,
-            watch_time_minutes: Math.round(totalWatchTime * 100) / 100,
-            avg_duration_seconds: Math.round((totalAvgDuration / dayCount) * 100) / 100,
-            likes: totalLikes,
-            subscribers_gained: totalSubsGained,
-          },
+          requested_metrics: requested,
+          missing_metrics: requested.filter(m => !(m in colIndex)),
+          metrics: totals,
           daily,
         }
       },
@@ -748,7 +975,16 @@ function getTools(credentials) {
 
     {
       name: 'reply_comment',
-      description: 'Reply to a comment on a YouTube video. Always confirm with the user before calling this tool.',
+      description: 'Reply to a comment on a YouTube video. Files a human approval request; the reply is posted only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube comment reply awaiting approval',
+        bodyMd: `**Reply to YouTube comment** ${clip(input.parent_id, 60)}\n\n**Reply:** ${clip(input.text, 500)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'reply_comment', comment_id: input.parent_id || null, text: clip(input.text, 500) },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
@@ -785,7 +1021,16 @@ function getTools(credentials) {
 
     {
       name: 'moderate_comment',
-      description: 'Set moderation status on a YouTube comment. Always confirm with the user before calling this tool.',
+      description: 'Set moderation status on a YouTube comment. Files a human approval request; the action happens only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube comment moderation awaiting approval',
+        bodyMd: `**Moderate YouTube comment** ${clip(input.comment_id, 60)}\n\n**Action:** ${clip(input.status, 30)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'moderate_comment', comment_id: input.comment_id || null, action: input.status || null },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
@@ -820,35 +1065,37 @@ function getTools(credentials) {
 
     {
       name: 'upload_captions',
-      description: 'Upload captions/subtitles for a YouTube video (.srt or .vtt). Always confirm with the user before calling this tool.',
+      description: 'Upload captions/subtitles for a YouTube video (.srt or .vtt) from a file under the org media root. Files a human approval request; the upload happens only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube captions awaiting approval',
+        bodyMd: `**Upload YouTube captions** (${clip(input.language, 20)}) for video ${clip(input.video_id, 40)}\n\n**File:** ${cardFileName(input.file_path)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'upload_captions', video_id: input.video_id || null, language: input.language || null, file: cardFileName(input.file_path) },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
           video_id: { type: 'string', description: 'YouTube video ID' },
           language: { type: 'string', description: 'Caption language code (e.g. "en", "fr", "de")' },
           name: { type: 'string', description: 'Caption track name (optional, defaults to language code)' },
-          file_path: { type: 'string', description: 'Absolute path to caption file (.srt or .vtt)' },
+          file_path: { type: 'string', description: 'Path to the caption file, relative to the org media root (.srt or .vtt; max 1MB)' },
         },
         required: ['video_id', 'language', 'file_path'],
       },
-      execute: async (input, creds) => {
+      execute: async (input, creds, ctx) => {
         const { video_id, language, file_path: filePath } = input
         if (!video_id) throw new Error('video_id is required.')
         if (!language) throw new Error('language is required.')
         if (!filePath) throw new Error('file_path is required.')
 
-        // Validate path safety + file exists
-        const safePath = validateFilePath(filePath)
-        if (!fs.existsSync(safePath)) {
-          throw new Error(`File not found: ${safePath}`)
-        }
-
-        // Validate extension
-        const ext = path.extname(safePath).toLowerCase()
-        const allowedCaptionExts = ['.srt', '.vtt']
-        if (!allowedCaptionExts.includes(ext)) {
-          throw new Error(`Unsupported caption format "${ext}". Allowed: ${allowedCaptionExts.join(', ')}`)
-        }
+        const resolved = resolveOrThrow('upload_captions', ctx, filePath, {
+          label: 'caption', extLabel: 'caption', extensions: ALLOWED_CAPTION_EXTENSIONS, maxBytes: MAX_CAPTION_SIZE,
+        })
+        const safePath = resolved.absolutePath
+        const ext = resolved.ext
 
         const updatedCreds = await refreshTokenIfNeeded(creds)
         const captionName = input.name || language
@@ -863,15 +1110,15 @@ function getTools(credentials) {
         }
 
         // Step 1: Initiate resumable upload
-        const stat = fs.statSync(safePath)
+        const stat = { size: resolved.size }
         const contentType = ext === '.vtt' ? 'text/vtt' : 'application/x-subrip'
 
-        const initResp = await fetch(
+        const initResp = await authedFetch(
+          updatedCreds,
           `${YOUTUBE_UPLOAD_API}/captions?uploadType=resumable&part=snippet`,
           {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${updatedCreds.access_token}`,
               'Content-Type': 'application/json; charset=UTF-8',
               'X-Upload-Content-Length': String(stat.size),
               'X-Upload-Content-Type': contentType,
@@ -921,7 +1168,16 @@ function getTools(credentials) {
 
     {
       name: 'schedule_video',
-      description: 'Schedule a YouTube video for future publication. Always confirm with the user before calling this tool.',
+      description: 'Schedule a YouTube video for future publication. Files a human approval request; it is scheduled only after an approver says yes.',
+      requiresApproval: true,
+      approvalCard: (input) => ({
+        title: 'YouTube schedule awaiting approval',
+        bodyMd: `**Schedule YouTube video** ${clip(input.video_id, 40)}\n\n**Publish at:** ${clip(input.publish_at, 40)}`,
+        payloadExtra: {
+          source: 'youtube-plugin',
+          card: { kind: 'schedule_video', video_id: input.video_id || null, publish_at: input.publish_at || null },
+        },
+      }),
       input_schema: {
         type: 'object',
         properties: {
@@ -968,4 +1224,14 @@ function getTools(credentials) {
   ]
 }
 
-module.exports = { getTools }
+module.exports = {
+  getTools,
+  __setNowForTesting,
+  resolveOrgMediaPath,
+  __setMediaRootForTesting,
+  __resetMediaRootForTesting,
+  __setDefaultOrgForTesting,
+  MAX_VIDEO_SIZE,
+  MAX_THUMBNAIL_SIZE,
+  MAX_CAPTION_SIZE,
+}

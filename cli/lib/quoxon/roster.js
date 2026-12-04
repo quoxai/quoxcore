@@ -5,10 +5,11 @@
  * nothing (never a placeholder row).
  */
 import { clip } from './theme.js';
+import { humanReason, wrapText } from './loopCard.js';
 
 export const GLYPH = { running: '◐', waiting: '⏸', done: '✔', failed: '✖' };
 /** A row that ended without finishing says HOW: failed is the only error; the rest are neutral (no error colour). */
-export const OUTCOME_GLYPH = { failed: '✖', cancelled: '○', expired: '○', rejected: '⊘' };
+export const OUTCOME_GLYPH = { failed: '✖', halted: '⚠', cancelled: '○', expired: '○', rejected: '⊘' };
 export const FRESH_MS = 10 * 60 * 1000;      // finished rows linger this long
 export const USER_DONE_MS = 20 * 1000;       // a user-started completion vanishes quickly: rows come and go
 export const PENDING_FRESH_MS = 24 * 3600 * 1000; // an older "pending" is stale, not waiting
@@ -42,13 +43,17 @@ const FAILED = new Set(['failed', 'error', 'halted', 'cancelled', 'canceled', 't
 /** The word for how an ended row ended (state stays 'failed' for the ended-badly group; this says which). */
 export function outcomeOf(status) {
   const st = String(status || '').toLowerCase();
+  if (st === 'halted') return 'halted';
   if (st === 'cancelled' || st === 'canceled') return 'cancelled';
   if (st === 'expired') return 'expired';
   if (st === 'rejected') return 'rejected';
   return 'failed';
 }
 /** Word, glyph and whether it is an error, for a row. Non-failed states return their own state. */
-export function endWord(r) { return r.state === 'failed' ? outcomeOf(r.status) : r.state; }
+export function endWord(r) { return r.state === 'failed' ? (r.outcome || outcomeOf(r.status)) : r.state; }
+/** A human-halted loop keeps objective status 'failed'; the server says loop_state 'halted' (older servers: the halt text). */
+const HALT_TEXT = /^Loop (?:halted on demand|stopped by human review)/i;
+const isHaltedLoop = (o) => o.execution_mode === 'loop' && (o.loop_state === 'halted' || String(o.status || '').toLowerCase() === 'halted' || (String(o.status || '').toLowerCase() === 'failed' && HALT_TEXT.test(String(o.error_message || ''))));
 export const glyphOf = (r) => (r.state === 'failed' ? OUTCOME_GLYPH[endWord(r)] : GLYPH[r.state]);
 
 /** How long a finished row lingers before it leaves the roster (null while running/waiting). */
@@ -74,7 +79,18 @@ function stateOf(status, { startedAt, createdAt, finishedAt, now, doneMs = FRESH
 
 const latest = (...ts) => { const v = ts.filter((t) => t != null); return v.length ? Math.max(...v) : null; };
 
+/** metadata.kind, whether the API sent metadata as an object or a JSON string. */
+function objectiveKind(o) {
+  let m = o && o.metadata;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+  return m && typeof m === 'object' ? m.kind : undefined;
+}
+
 export function fromObjective(o, now = Date.now()) {
+  // QINTEL 4a: an investigation is an objective that is never started by design (it is a record, worked through
+  // `quox investigate`). Shown here it read as a start stuck for hours and paged the owner (2026-11-12). It is parked
+  // work, not work in motion: `quox investigate list` is where it lives.
+  if (objectiveKind(o) === 'investigation') return null;
   const startedAt = parseTime(o.started_at);
   const createdAt = parseTime(o.created_at);
   const finishedAt = parseTime(o.completed_at);
@@ -83,18 +99,22 @@ export function fromObjective(o, now = Date.now()) {
   if (!state) return null;
   const loop = o.execution_mode === 'loop';
   let activity = '';
-  if (state === 'failed' && o.error_message) activity = String(o.error_message);
+  const haltedLoop = state === 'failed' && isHaltedLoop(o);
+  // a halted loop reads its clean sentence (the server's loop_reason, with the person's name), never the raw record text
+  const shownError = !haltedLoop ? o.error_message : (o.loop_reason || ((n) => (n ? `Stopped by ${n[1].trim()}` : 'Halted on demand'))(/^Loop halted on demand by \S+ \(([^)]{1,80})\)/i.exec(String(o.error_message || ''))));
+  if (state === 'failed' && shownError) activity = humanReason(shownError); // the sentence whole, minus the raw spawner prefix; the view decides how to show it
+  else if (loop && state === 'done') activity = o.iteration_count > 0 ? `${o.iteration_count} turn${o.iteration_count === 1 ? '' : 's'}` : ''; // the row prints "done <age>" itself; a stale "iter 0/5" beside it was the lie
   else if (loop && o.max_iterations) activity = `iter ${o.iteration_count || 0}/${o.max_iterations}`;
   else if (o.task_count) activity = `${o.tasks_completed || 0}/${o.task_count} tasks`;
   else if (state === 'waiting') activity = 'waiting to start';
   const from = startedAt ?? createdAt;
   return {
     key: `objective:${o.id}`, id: o.id, source: 'objectives', background: false, kind: loop ? 'loop' : 'objective', state,
-    name: o.title || o.id, activity, status: o.status,
+    name: o.title || o.id, activity, status: o.status, ...(haltedLoop ? { outcome: 'halted' } : {}),
     startedAt: from, finishedAt, ageMs: from != null ? (state === 'done' || state === 'failed' ? (finishedAt ?? now) - from : now - from) : null,
     expiryMs: expiryFor(state, USER_DONE_MS),
     progressAt: latest(parseTime(o.updated_at), parseTime(o.last_progress_at), parseTime(o.last_heartbeat_at)),
-    detail: { description: o.description, error: o.error_message, tokens: o.tokens_used, toolCalls: o.tool_calls_used }
+    detail: { description: o.description, error: shownError ? humanReason(shownError) : shownError, tokens: o.tokens_used, toolCalls: o.tool_calls_used }
   };
 }
 
@@ -235,7 +255,7 @@ export function countsLine(rows) {
   const n = (s) => rows.filter(r => r.state === s).length;
   const o = (w) => rows.filter(r => r.state === 'failed' && endWord(r) === w).length;
   return [['running', 'running', n('running'), GLYPH.running], ['waiting', 'waiting', n('waiting'), GLYPH.waiting],
-    ['failed', 'failed', o('failed'), OUTCOME_GLYPH.failed], ['cancelled', 'cancelled', o('cancelled'), OUTCOME_GLYPH.cancelled],
+    ['failed', 'failed', o('failed'), OUTCOME_GLYPH.failed], ['halted', 'halted', o('halted'), OUTCOME_GLYPH.halted], ['cancelled', 'cancelled', o('cancelled'), OUTCOME_GLYPH.cancelled],
     ['expired', 'expired', o('expired'), OUTCOME_GLYPH.expired], ['rejected', 'rejected', o('rejected'), OUTCOME_GLYPH.rejected], ['done', 'finished', n('done'), GLYPH.done]]
     .filter(([, , k]) => k).map(([, w, k, g]) => `${g} ${k} ${w}`).join(' · ');
 }
@@ -249,46 +269,56 @@ export function countsLine(rows) {
  * one row each plus a summary line (owner, live 05:29): the bottom area must never grow with the inbox. A single approval
  * keeps its own row. Focus (the user is walking the roster) shows the real rows so selection stays truthful.
  */
-export function collapseApprovals(rows, now = Date.now()) {
+export function collapseApprovals(rows, now = Date.now(), staleAt = null) {
   const aps = rows.filter(r => r.kind === 'approval' && r.state === 'waiting');
-  if (aps.length < 2) return rows;
+  if (aps.length < (staleAt ? 1 : 2)) return rows;
   const started = aps.map(r => r.startedAt).filter(x => x != null);
   const newest = aps.reduce((a, b) => ((b.startedAt ?? -Infinity) > (a.startedAt ?? -Infinity) ? b : a));
   const one = { key: 'approval:*', id: '*', source: 'approvals', kind: 'approval', state: 'waiting', background: false, collapsed: true, count: aps.length,
     name: `${aps.length} approvals waiting`, activity: '/approvals', status: 'pending', startedAt: started.length ? Math.min(...started) : null, finishedAt: null,
-    oldestMs: started.length ? now - Math.min(...started) : null, newestTitle: String(newest.detail?.description || newest.name || ''), detail: {} };
+    oldestMs: started.length ? now - Math.min(...started) : null, staleAt: staleAt || null, newestTitle: String(newest.detail?.description || newest.name || ''), detail: {} };
   let placed = false;
   return rows.flatMap(r => (aps.includes(r) ? (placed ? [] : (placed = true, [one])) : [r]));
 }
 
-export function rosterView({ rows, cols, termRows = 40, max = MAX_ROWS, on = true, sel = 0, focus = false, now = Date.now(), motion = false }) {
+const KIND_ICON = { loop: '∞', objective: '◎' }; // QuoxGlyph registry keys qloop / objective
+export const kindLabel = k => (KIND_ICON[k] ? `${KIND_ICON[k]} ${k}` : k);
+
+export function rosterView({ rows, cols, termRows = 40, max = MAX_ROWS, on = true, sel = 0, focus = false, now = Date.now(), motion = false, staleAt = null }) {
   if (!on || !rows.length) return { mode: 'hidden', lines: [], more: 0 };
-  if (!focus) rows = collapseApprovals(rows, now);
+  if (!focus || staleAt) rows = collapseApprovals(rows, now, staleAt); // signed out: the cached count is last-known, always one stale row
   if (cols < MIN_FULL_COLS || termRows < MIN_FULL_ROWS) {
     return { mode: 'summary', lines: [], more: 0, summary: clip(' ' + countsLine(rows) + ' · /roster', cols - 1) };
   }
   const shown = rows.slice(0, max);
   const ageW = Math.max(5, ...shown.map(r => [...ageText(r, now)].length));
-  let pos = 0;
-  const kindW = Math.min(9, Math.max(...shown.map(r => r.kind.length)));
+  let pos = 0, reasonShown = false;
+  const kindW = Math.min(11, Math.max(...shown.map(r => [...kindLabel(r.kind)].length)));
   const lines = shown.map((r, i) => {
     const el = ageText(r, now).padStart(ageW);
     const tone = toneName(r, pos, now); if (r.kind !== 'approval') pos++;
     const actW = Math.min(18, Math.max(0, ...shown.map(x => [...(x.activity || '')].length)));
-    const act = clip(r.activity || '', actW).padEnd(actW);
+    const longReason = r.state === 'failed' && [...(r.activity || '')].length > actW; // a reason is never cut: the column says "stopped", the sentence follows wrapped
+    const act = (longReason ? clip('stopped', actW) : clip(r.activity || '', actW)).padEnd(actW);
     const fixed = 1 + 1 + 1 + kindW + 1 + 1 + actW + 1 + ageW + 2; // pulse column (space + glyph); marker glyph kind name act elapsed
     const nameW = Math.max(8, cols - 2 - fixed - 1);
     const name = clip(r.name, nameW).padEnd(nameW);
     const marker = focus && i === sel ? '›' : ' ';
+    if (r.collapsed && r.staleAt) { // signed out: last-known count with its time, never worded as live (owner live 2026-10-27)
+      const d = new Date(r.staleAt), at = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const text = clip(`${r.count} waiting as of ${at} · sign in to see more: /login`, cols - 4);
+      return { key: r.key, kind: 'approval', state: r.state, tone: 'dim', selected: false, marker: ' ', glyph: GLYPH[r.state], rest: ' ' + text, pulse: '', pulseRole: 'dim', pulseKind: 'none', text: ` ${GLYPH[r.state]} ${text}` };
+    }
     if (r.collapsed) { // one summary row: count, oldest age, newest title, where to go; clipped to the line
       const head = `${r.count} approvals waiting · oldest ${elapsed(r.oldestMs)} · newest: `, tail = ' · /approvals';
       const room = cols - 5 - [...head].length - [...tail].length;
       const text = room >= 12 ? `${head}${clip(r.newestTitle, room)}${tail}` : clip(`${r.count} approvals waiting · oldest ${elapsed(r.oldestMs)}${tail}`, cols - 4); // too narrow for a title
       return { key: r.key, kind: 'approval', state: r.state, tone: toneName(r, pos, now), selected: false, marker: ' ', glyph: GLYPH[r.state], rest: ' ' + text, pulse: '', pulseRole: 'dim', pulseKind: 'none', text: ` ${GLYPH[r.state]} ${text}` };
     }
-    const rest = `${r.kind.padEnd(kindW)} ${name} ${act} ${el}`;
+    const rest = `${kindLabel(r.kind).padEnd(kindW)} ${name} ${act} ${el}`;
     const p = pulseOf(r, now, { motion });
-    return { key: r.key, kind: r.kind, state: r.state, tone, selected: focus && i === sel, marker, glyph: glyphOf(r), glyphRole: r.state === 'failed' && endWord(r) !== 'failed' ? 'dim' : null, rest: ' ' + rest, pulse: ' ' + p.glyph, pulseRole: p.role, pulseKind: p.kind, text: `${marker}${glyphOf(r)} ${rest} ${p.glyph}` };
+    const extra = longReason && !reasonShown ? (reasonShown = true, wrapText(r.activity, Math.max(20, cols - 8))) : null; // spelled out for the newest stopped row only: the bar must not grow with every old failure
+    return { key: r.key, kind: r.kind, state: r.state, tone, extra, selected: focus && i === sel, marker, glyph: glyphOf(r), glyphRole: r.state === 'failed' && endWord(r) === 'halted' ? 'warn' : r.state === 'failed' && endWord(r) !== 'failed' ? 'dim' : null, rest: ' ' + rest, pulse: ' ' + p.glyph, pulseRole: p.role, pulseKind: p.kind, text: `${marker}${glyphOf(r)} ${rest} ${p.glyph}` };
   });
   return { mode: 'full', lines, more: Math.max(0, rows.length - shown.length) };
 }
@@ -302,6 +332,6 @@ export function peekLines(row, now = Date.now()) {
   if (d.description) out.push(`goal ${d.description}`);
   if (d.workflowId) out.push(`workflow ${d.workflowId}`);
   if (d.trigger) out.push(`trigger ${d.trigger}`);
-  if (d.error && row.state === 'failed') out.push(`error ${typeof d.error === 'string' ? d.error : JSON.stringify(d.error)}`);
+  if (d.error && row.state === 'failed') out.push(`error ${typeof d.error === 'string' ? humanReason(d.error) : JSON.stringify(d.error)}`);
   return out;
 }

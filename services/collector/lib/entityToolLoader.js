@@ -510,6 +510,17 @@ function loadEntityTools(basePath, toolDefs, agentTools, deps = {}) {
       const inputSchema = convertParameters(tool.parameters);
       const baseExecutor = createExecutor(endpoints, tool.id, deps);
 
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: an internal executor that mints a Bastion grant on the
+      // approved resume (bastion_ssh) states the grant_scope its approval card must carry, as a pure
+      // function of the card's stored input. Registered per tool name so createApprovalRequest finds it.
+      if (endpoints && endpoints.base === 'internal' && endpoints.api) {
+        const execMod = INTERNAL_EXECUTORS[endpoints.api];
+        if (execMod && typeof execMod.grantScopeFor === 'function') {
+          const entityToolId = tool.id;
+          require('./grantScope.js').registerGrantScopeProvider(toolName, (input) => execMod.grantScopeFor(entityToolId, input));
+        }
+      }
+
       // AGENT-OVERHAUL-2 FIX 2 — requiresApproval/defconLevel were carried
       // on the entity JSON but never copied into the registered tool def,
       // and the approval gate was only ever wired to native tools. A tool

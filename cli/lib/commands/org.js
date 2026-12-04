@@ -7,6 +7,7 @@ import { formatOutput, formatDetail, printSuccess, printWarning } from '../core/
 import { otherProfileUsers, listProcs } from '../core/profileUsers.js';
 import { resolveOrgId } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { numberedOrgLines, pickOrgByInput, sharedSwitchHint } from '../quoxon/orgSwitch.js';
 
 export function registerOrgCommands(program, ctx) {
   const { client, auth, config } = ctx;
@@ -90,9 +91,26 @@ export function registerOrgCommands(program, ctx) {
   org
     .command('switch')
     .description('Switch active organization context')
-    .argument('<orgId>', 'organization ID or slug')
-    .action(async (orgId) => {
+    .argument('[orgId]', 'organization ID, slug, or the number from the list (omit to pick from a numbered list)')
+    .action(async (orgIdArg) => {
       auth.requireAuth();
+      let orgId = orgIdArg;
+      if (!orgId || /^\d+$/.test(orgId)) {
+        const l = await client.get(resolveEndpoint('orgs.list').path, { service: resolveEndpoint('orgs.list').service });
+        const orgs = Array.isArray(l) ? l : (l?.organizations || l?.orgs || l?.data || []);
+        if (!orgs.length) throw new QuoxError('No organisations returned for this login.', 1);
+        if (!orgId) {
+          const curId = (() => { try { return auth.getOrgId(); } catch { return null; } })();
+          for (const line of numberedOrgLines(orgs, curId)) console.log(line);
+          if (!process.stdin.isTTY) throw new QuoxError('Pass a number, slug or ID: quox org switch <number>.', 1);
+          const rl = (await import('node:readline/promises')).createInterface({ input: process.stdin, output: process.stdout });
+          try { orgId = await rl.question('Switch to which? (number, slug, or Enter to cancel) '); } finally { rl.close(); }
+          if (!orgId.trim()) { console.log('Not switched.'); return; }
+        }
+        const pick = pickOrgByInput(orgId, orgs);
+        if (pick.org) orgId = pick.org.id;
+        else if (/^\d+$/.test(orgId)) throw new QuoxError(`No org numbered ${orgId}. Run \`quox org switch\` to see the list.`, 1);
+      }
       // The server matches memberships by org ID only. Accept a slug (or exact name) by
       // resolving it against the caller's org list first; a 26-char ULID passes through.
       let targetId = orgId;
@@ -126,8 +144,7 @@ export function registerOrgCommands(program, ctx) {
         const name = config.getActiveProfileName?.();
         const others = name ? otherProfileUsers({ profile: name, defaultProfile: config._data?.activeProfile, procs: listProcs(), selfPids: [process.pid, process.ppid] }) : [];
         if (others.length) {
-          printWarning(`${others.length} other quox session${others.length === 1 ? '' : 's'} use profile "${name}" (pid ${others.map(p => p.pid).join(', ')}). `
-            + 'They follow this org on their next token refresh or restart. To move one window only, use /org switch inside it.');
+          printWarning(sharedSwitchHint({ name, pids: others.map(p => p.pid) }));
         }
       } catch { /* best effort: never fail the switch over the warning */ }
     });

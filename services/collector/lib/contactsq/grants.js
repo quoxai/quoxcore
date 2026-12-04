@@ -14,7 +14,7 @@ const store = require('./store.js');
 
 const PROJECTIONS = ['dial', 'send', 'context'];
 const CHANNELS_BY_PROJECTION = { dial: ['voice'], send: ['sms', 'email'], context: ['any'] };
-const PURPOSES = ['service', 'transactional', 'marketing', 'research'];
+const PURPOSES = ['service', 'transactional', 'marketing', 'research', 'personal'];
 
 const reservations = new WeakMap();
 // P8B: batch inputs the tool already narrowed (an item was refused by policy). Such a batch
@@ -72,6 +72,8 @@ function covers(orgId, agentId, shape, now = Date.now()) {
 
 /** Gate-side entry: derive the shape from the tool call. */
 function coversToolCall(toolName, orgId, agentId, input) {
+  // A scheduled send is approved by a human NOW for a named time; a standing grant never stands in for that look.
+  if (toolName === 'contacts_send' && input && input.send_at) return null;
   if (BATCH_TOOLS[toolName]) return coversBatch(toolName, orgId, agentId, input);
   const shape = leaseShapeOfTool(toolName, input);
   const g = covers(orgId, agentId, shape);

@@ -256,19 +256,10 @@ export const FIRST_PARTY_PLUGINS = [
         dir: 'bastion-fleet',
         entitlementGated: true,
     },
-    // LICENSE-LAUNCH LL-7 increment 3e — a PAID Group-B strip. TerminalView (the
-    // /terminal workspace) was stripped out of the free build (built from
-    // quox-dashboard/plugins-src/web-terminal/ via scripts/build-first-party-plugin.mjs).
-    // It is in LICENSE_GOVERNED_PLUGINS, so provisioning follows the entitlement
-    // exactly as docker-fleet does: the org gets an install row only while it holds
-    // the licence, and the row is REMOVED at the next reconciliation once it lapses
-    // (utils/firstPartyProvision.js). /terminal/about + /terminal/share are a
-    // separate FREE core surface and are not touched here.
-    {
-        pluginId: 'web-terminal',
-        dir: 'web-terminal',
-        entitlementGated: true,
-    },
+    // web-terminal (LL-7 increment 3e) was here until DEVSUITE-TERMINAL P9b: the
+    // web terminal is a CORE dashboard route again, so it is no longer a
+    // first-party plugin. See RETIRED_FIRST_PARTY_PLUGIN_IDS below for how the
+    // rows already provisioned into orgs are removed.
     // LICENSE-LAUNCH LL-7 increment 3f — a PAID Group-B strip. CommsView was
     // stripped out of the free build (built from quox-dashboard/plugins-src/core-comms/
     // via scripts/build-first-party-plugin.mjs). It is in LICENSE_GOVERNED_PLUGINS, so
@@ -584,6 +575,22 @@ export const FIRST_PARTY_PLUGINS = [
         dir: 'quox-voice',
     },
 ];
+
+/**
+ * Ids that USED to be first-party plugins and are not any more. Dropping an
+ * entry from FIRST_PARTY_PLUGINS alone would strand every row already
+ * provisioned: the reconciler only walks bundles still in the registry, so the
+ * old signed bundle would keep loading in those orgs forever. The boot and
+ * per-org sweeps delete rows of these ids that WE installed (installed_by =
+ * FIRST_PARTY_ACTOR); a row a human admin uploaded is left alone.
+ *
+ *   web-terminal: DEVSUITE-TERMINAL P9b, the web terminal is core (/terminal
+ *     is a core route since P9a), so the bundle's own route and stale
+ *     TerminalView must not come back through an old install row.
+ */
+export const RETIRED_FIRST_PARTY_PLUGIN_IDS = Object.freeze([
+    'web-terminal',
+]);
 
 // Sentinel actor recorded as installed_by / assigned_by for auto-provisioned
 // rows, so they're distinguishable from human admin uploads in audits.

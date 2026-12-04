@@ -7,6 +7,7 @@
 
 import { getDatabase } from './db.js'
 import { retractBeliefsForNote } from './quoxDream.js'
+import { trackActivity } from './eventLoopWatchdog.js'
 
 export const MAX_ATTEMPTS = Math.max(1, parseInt(process.env.QUOXBRAIN_RETRACT_MAX_ATTEMPTS || '8', 10) || 8)
 export const BASE_BACKOFF_MS = 30_000
@@ -23,9 +24,14 @@ export function isPermanentError(msg) {
   return /\bHTTP 4(?!08|29)\d\d\b/.test(String(msg || ''))
 }
 
+// ENQRYPT-NOTES RT-09: a seal purge queues its row with this value instead of a timestamp. A deleted note keeps its
+// cutoff (a note recreated at the same id keeps its new beliefs); a sealed note's plaintext yields no new beliefs,
+// so every belief from it goes, whenever it was written.
+export const NO_CUTOFF = 'none'
+
 async function drainRow(db, row, { retract = retractBeliefsForNote, deps, now = Date.now(), maxAttempts = MAX_ATTEMPTS } = {}) {
   let ret
-  try { ret = await retract(row.org_id, row.owner_user_id, row.note_id, { ...(deps || {}), before: row.deleted_at }) } catch (err) { ret = { retracted: 0, error: err.message } }
+  try { ret = await retract(row.org_id, row.owner_user_id, row.note_id, { ...(deps || {}), before: row.deleted_at === NO_CUTOFF ? undefined : row.deleted_at }) } catch (err) { ret = { retracted: 0, error: err.message } }
   if (!ret.error) {
     db.prepare('DELETE FROM belief_retraction_outbox WHERE note_id = ?').run(row.note_id)
     return { ok: true, retracted: ret.retracted }
@@ -85,7 +91,8 @@ export function startRetractionScheduler(deps = {}) {
   const run = async () => {
     if (stopped) return
     let result
-    try { result = await tick(deps.tickOpts || {}) } catch (err) { result = { drained: 0, failed: 0, retired: 0, due: 0, pending: 0, error: err.message } }
+    const endActivity = trackActivity('retraction')
+    try { result = await tick(deps.tickOpts || {}) } catch (err) { result = { drained: 0, failed: 0, retired: 0, due: 0, pending: 0, error: err.message } } finally { endActivity() }
     streak = (result.error || result.failed > 0) ? streak + 1 : 0
     if (result.due > 0 || result.error) {
       console.log(`[RetractionOutbox] tick drained=${result.drained} failed=${result.failed} retired=${result.retired} pending=${result.pending}${result.error ? ` error=${result.error}` : ''} streak=${streak}`)

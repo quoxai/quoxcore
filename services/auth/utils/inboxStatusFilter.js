@@ -6,7 +6,7 @@
  * visible as history). `decision` narrows resolved items by the recorded
  * response action (approved / rejected).
  */
-export const ALL_STATUSES = ['open', 'in_progress', 'waiting', 'resolved', 'cancelled', 'expired'];
+export const ALL_STATUSES = ['open', 'in_progress', 'waiting', 'resolved', 'cancelled', 'expired', 'withdrawn', 'returned']; // READ-COLD: returned = handed back as unclear
 const ACTIVE = ['open', 'in_progress', 'waiting'];
 const DECISIONS = {
     approved: ['approve', 'approved'],

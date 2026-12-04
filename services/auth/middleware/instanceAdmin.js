@@ -4,6 +4,7 @@
  */
 
 import { getDb } from '../db/index.js';
+import { generateId } from '../utils/crypto.js';
 
 // Role hierarchy
 const ROLE_LEVELS = {
@@ -99,7 +100,6 @@ export function hasInstanceAdmin() {
  */
 export function grantInstanceAdmin(userId, role, grantedBy) {
     const db = getDb();
-    const { generateId } = require('../utils/crypto.js');
 
     // Check if already an admin
     const existing = db.prepare(`

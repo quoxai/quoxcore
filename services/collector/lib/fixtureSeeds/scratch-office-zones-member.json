@@ -1,0 +1,82 @@
+{
+  "seed": "scratch-office-zones-member",
+  "version": 1,
+  "status": "ready",
+  "description": "A scratch-org inbox OWNED BY THE BUILDER (objeng-scratch) for the member-proposal proofs (mail-propose-move, mail-propose-rezone), which run as the builder, not elevated. Same four-zone mix as scratch-office-zones (focus 2 / auto 1 / fyi 1 / screened 1) but DELIBERATELY DISTINCT subjects and senders, so the builder's content never overlaps proof-admin's scratch-office-zones mailbox: that keeps the isolation journey (journey-mailbox-is-mine-other) able to assert the builder sees none of proof-admin's unique content. Fictional .invalid/.example senders. {{run}} is replaced with the proof run id at connect time.",
+  "timezone": "Europe/London",
+  "account": {
+    "displayName": "Larkfield studio {{run}}",
+    "address": "member-zones-{{run}}@scratch-fixture.invalid"
+  },
+  "contacts": [
+    { "id": "contact-priya", "name": "Priya Anand", "email": "priya.anand@example.org", "company": "Brindle Lane Works" }
+  ],
+  "mail": {
+    "folders": [
+      { "path": "INBOX", "specialUse": "\\Inbox", "uidvalidity": "1731040001", "messages": [
+        {
+          "uid": 501,
+          "messageId": "<fixture-zonesmember-501@scratch-fixture.invalid>",
+          "from": { "name": "Priya Anand", "addr": "priya.anand@example.org" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Please sign off the Brindle Lane layout today",
+          "minutesAgo": 65,
+          "seen": false,
+          "body": "Hi,\n\nThe printers need our sign-off on the Brindle Lane layout by end of day to hit the Friday slot. Could you take a look and confirm you are happy with it? Shout if you want to talk it through.\n\nThanks,\nPriya"
+        },
+        {
+          "uid": 502,
+          "messageId": "<fixture-zonesmember-502@scratch-fixture.invalid>",
+          "from": { "name": "Dev Okonkwo", "addr": "dev.okonkwo@example.net" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Notes from Monday's studio standup",
+          "minutesAgo": 290,
+          "seen": true,
+          "body": "Hello,\n\nWriting up Monday's standup so we have a record. Nothing needed from you, just keeping the studio in the loop on where the Castle Mews work landed.\n\nDev"
+        },
+        {
+          "uid": 503,
+          "messageId": "<fixture-zonesmember-503@scratch-fixture.invalid>",
+          "from": { "name": "Larkfield Print Orders", "addr": "no-reply@larkfieldprint.example.com" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Your order LK-2043 is confirmed",
+          "minutesAgo": 170,
+          "seen": true,
+          "body": "Thanks for your order LK-2043. Your proofs will be ready to collect from the Larkfield counter on Friday after 10am. This is an automated confirmation, please do not reply."
+        },
+        {
+          "uid": 504,
+          "messageId": "<fixture-zonesmember-504@scratch-fixture.invalid>",
+          "from": { "name": "Castle Mews Bulletin", "addr": "news@castlemews.example.com" },
+          "subject": "Castle Mews Bulletin weekly notes",
+          "minutesAgo": 610,
+          "seen": true,
+          "body": "This week around Castle Mews: the courtyard repaving starts Monday, the stationery co-op has new stock, and the autumn open studio is set for the 21st. You are receiving this weekly bulletin as a Castle Mews subscriber."
+        },
+        {
+          "uid": 505,
+          "messageId": "<fixture-zonesmember-505@scratch-fixture.invalid>",
+          "from": { "name": "Brindle Lane Facilities", "addr": "facilities@brindlelane.example.org" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Brindle Lane parking permit for the shoot",
+          "minutesAgo": 1440,
+          "seen": true,
+          "body": "Your parking permit for the Brindle Lane shoot is attached as a reference number: BL-7781. Show it at the gate on the day. No reply needed."
+        }
+      ] },
+      { "path": "Archive", "specialUse": "\\Archive", "uidvalidity": "1731040002", "messages": [] },
+      { "path": "Junk", "specialUse": "\\Junk", "uidvalidity": "1731040003", "messages": [
+        {
+          "uid": 601,
+          "messageId": "<fixture-zonesmember-601@scratch-fixture.invalid>",
+          "from": { "name": "Reward Vault", "addr": "winner@reward-vault.example" },
+          "auth": { "spf": "fail", "dkim": "none", "dmarc": "fail" },
+          "subject": "Claim your reward now, limited offer",
+          "minutesAgo": 480,
+          "seen": false,
+          "body": "Congratulations, a reward is waiting. Claim your reward now by confirming your details. Limited time only."
+        }
+      ] }
+    ]
+  }
+}

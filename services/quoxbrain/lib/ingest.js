@@ -77,6 +77,8 @@ function sha1(content) {
 // release the event loop between batches so /health and other requests get
 // serviced in the gaps.
 const DEFAULT_BATCH_SIZE = 25
+// quox#1324: the most synchronous work one ingest batch may do before it commits and yields the loop.
+const DEFAULT_SLICE_MS = 100
 
 // A real macrotask yield: setImmediate fires after I/O callbacks, so any pending
 // request (the /health probe) runs before the next batch.
@@ -314,11 +316,52 @@ function suppliedTagsLinksChanged(db, noteId, doc) {
 }
 
 // Only fields the caller actually supplied are compared (absent = "no opinion").
+// ---------------------------------------------------------------------------
+// QORTEX-VNEXT P3: who said what. A push doc may carry `segments`
+// [{ role, saidAt, text }]: the parts of its body each speaker wrote, in order, the body ending with those texts
+// joined by a blank line (the AI-history importer's "role: text" transcript). Each segment is chunked on its own,
+// so no chunk spans two speakers, and every chunk carries author_role + said_at. Segments that do not match the
+// body exactly are not trusted (all chunks 'unknown'); a role outside AUTHOR_ROLES is 'unknown'. Nothing guessed.
+// ---------------------------------------------------------------------------
+const validTime = (t) => (typeof t === 'string' && t && Number.isFinite(Date.parse(t)) ? t : null)
+
+export function chunkWithSpeakers({ noteId, title, content, segments }) {
+  const plain = () => chunkNote({ noteId, title, body: content })
+  if (!Array.isArray(segments) || segments.length === 0) return plain()
+  const texts = segments.map((g) => redactSecrets(typeof g?.text === 'string' ? g.text : ''))
+  if (texts.some((t) => !t.trim())) return plain()
+  const joined = texts.join('\n\n')
+  if (!content.endsWith(joined)) return plain()
+  const out = []
+  let off = content.length - joined.length
+  let ordinal = 0
+  segments.forEach((g, i) => {
+    const role = store.AUTHOR_ROLES.includes(g.role) ? g.role : 'unknown'
+    const saidAt = validTime(g.saidAt)
+    for (const c of chunkNote({ noteId, title, body: texts[i] })) {
+      out.push({ ...c, ordinal: ordinal++, charStart: c.charStart + off, charEnd: c.charEnd + off, authorRole: role, saidAt })
+    }
+    off += texts[i].length + 2
+  })
+  return out.length ? out : plain()
+}
+
+// The same content pushed again with speaker segments re-chunks a note whose chunks have no speaker yet
+// (the re-import path for exports ingested before P3).
+function speakersToFill(db, noteId, doc) {
+  if (!Array.isArray(doc?.segments) || doc.segments.length === 0) return false
+  return !!db.prepare("SELECT 1 FROM note_chunks WHERE note_id = ? AND author_role = 'unknown' LIMIT 1").get(noteId)
+}
+
+// QORTEX-VNEXT P3: the http(s)-only source URL guard lives in vaultStore (upsertNote applies it to every caller).
+export const cleanSourceUrl = store.cleanSourceUrl
+
 function metadataChanged(existing, doc) {
   const differs = (supplied, current) => supplied !== undefined && supplied !== null && supplied !== (current ?? null)
   return differs(doc.title, existing.title) || differs(doc.language, existing.language) || differs(doc.kind, existing.kind) ||
     differs(doc.sourceType, existing.source_type) || differs(doc.occurredAt, existing.occurred_at) ||
     differs(doc.originStore, existing.origin_store) || differs(doc.originId, existing.origin_id) ||
+    differs(cleanSourceUrl(doc.sourceUrl), existing.source_url) ||
     // R04: an explicit null originId CLEARS provenance (undefined stays "no opinion").
     (doc.originId === null && (existing.origin_id ?? null) !== null)
 }
@@ -348,7 +391,7 @@ function metadataChanged(existing, doc) {
  * @param {{deleteAbsent?: boolean}} [opts]
  * @returns {{added:number, updated:number, skipped:number, chunks:number}}
  */
-export async function ingestDocuments(vault, documents, { deleteAbsent = false, deletions = null, batchSize = DEFAULT_BATCH_SIZE, onBatchYield = null } = {}) {
+export async function ingestDocuments(vault, documents, { deleteAbsent = false, deletions = null, batchSize = DEFAULT_BATCH_SIZE, onBatchYield = null, sliceMs = DEFAULT_SLICE_MS, now = Date.now, trustSpeakers = false } = {}) {
   if (!Array.isArray(documents)) {
     throw new Error('documents must be an array')
   }
@@ -359,7 +402,7 @@ export async function ingestDocuments(vault, documents, { deleteAbsent = false, 
   const db = getDatabase()
 
   try {
-    const existingRows = db.prepare('SELECT id, rel_path, content_hash, title, language, kind, source_type, occurred_at, origin_store, origin_id FROM notes WHERE vault_id = ?').all(vault.id)
+    const existingRows = db.prepare('SELECT id, rel_path, content_hash, title, language, kind, source_type, occurred_at, origin_store, origin_id, source_url FROM notes WHERE vault_id = ?').all(vault.id)
     const existingByRelPath = new Map(existingRows.map((r) => [r.rel_path, r]))
     const seenRelPaths = new Set()
     const changedNoteIds = new Set() // 068
@@ -376,11 +419,17 @@ export async function ingestDocuments(vault, documents, { deleteAbsent = false, 
     // pass — only the scheduling changed.
     const rejected = []
     const docIndex = new Map(documents.map((d, i) => [d, i]))
-    const batches = batchArray(documents, batchSize)
-    for (let b = 0; b < batches.length; b += 1) {
-      const batch = batches[b]
+    // quox#1324: a batch also ends once its work passes sliceMs. 25 large session transcripts in one transaction
+    // held the loop ~16.7s (2026-10-19) and starved every /brain/context request; now heavy documents commit and
+    // yield every slice. Light documents still batch by count.
+    const slice = Number.isFinite(sliceMs) && sliceMs > 0 ? sliceMs : DEFAULT_SLICE_MS
+    let cursor = 0
+    for (let b = 0; cursor < documents.length; b += 1) {
+      const started = now()
       const tx = db.transaction(() => {
-        for (const doc of batch) {
+        for (let n = 0; cursor < documents.length && n < batchSize; n += 1) {
+          if (n > 0 && now() - started >= slice) break
+          const doc = documents[cursor++]
           const relPath = doc?.relPath
           // BRAIN2-W7 067: a malformed document is a per-document rejection in the
           // result, never a silent skip behind a successful batch response.
@@ -398,7 +447,7 @@ export async function ingestDocuments(vault, documents, { deleteAbsent = false, 
           // BRAIN2-W7 064: identical content only short-circuits when the
           // reader-supplied metadata is also unchanged; a corrected title,
           // language, kind, date or origin goes through the normal update path.
-          if (existing && existing.content_hash === contentHash && !metadataChanged(existing, doc) && !suppliedTagsLinksChanged(db, existing.id, doc)) {
+          if (existing && existing.content_hash === contentHash && !metadataChanged(existing, doc) && !suppliedTagsLinksChanged(db, existing.id, doc) && !(trustSpeakers && speakersToFill(db, existing.id, doc))) {
             skipped += 1
             continue // idempotent re-push — identical content already indexed
           }
@@ -433,12 +482,14 @@ export async function ingestDocuments(vault, documents, { deleteAbsent = false, 
             content_hash: contentHash,
             source_type: doc.sourceType || vault.source_type,
             kind: doc.kind || 'note',
-            occurred_at: doc.occurredAt || new Date().toISOString(),
+            // QORTEX-VNEXT P3: no source time stays unknown (NULL), never "now"; an update keeps the known one.
+            occurred_at: doc.occurredAt || null,
             scope: vault.scope,
             owner_user_id: vault.owner_user_id,
             language,
             origin_store: doc.originStore || null,
-            origin_id: doc.originId || null
+            origin_id: doc.originId || null,
+            sourceUrl: cleanSourceUrl(doc.sourceUrl)
           })
 
           changedNoteIds.add(noteId)
@@ -447,7 +498,9 @@ export async function ingestDocuments(vault, documents, { deleteAbsent = false, 
           store.replaceNoteLinks(noteId, vault.id, vault.org_id, mergeLinks(parsed.links, doc.links))
           store.replaceNoteTags(noteId, vault.id, vault.org_id, mergeTags(parsed.tags, doc.tags))
 
-          const noteChunks = chunkNote({ noteId, title, body: content })
+          // VULCAN review: speakers and their times are trusted only from the service-key importer (trustSpeakers);
+          // from any other writer they would let it forge "first said by a person", so they are ignored.
+          const noteChunks = chunkWithSpeakers({ noteId, title, content, segments: trustSpeakers ? doc.segments : null })
           store.replaceNoteChunks(noteId, vault.id, vault.org_id, noteChunks, title, { scope: vault.scope, owner_user_id: vault.owner_user_id, language })
           chunks += noteChunks.length
 

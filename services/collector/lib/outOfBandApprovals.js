@@ -72,7 +72,7 @@ async function buildOutOfBandApprovalNote({ orgId, conversationId, sinceMs, fetc
 /** fetchItems over the auth service's internal inbox list (service key). Non-2xx throws. */
 function internalInboxFetcher({ authBase, serviceKey, fetchFn = fetch, timeoutMs = 2000 } = {}) {
   return async ({ orgId, kind, status }) => {
-    const q = new URLSearchParams({ kind, status, limit: '50' });
+    const q = new URLSearchParams({ kind, status, limit: '50', scope: 'service' }); // system read, filtered to this conversation by the caller
     const res = await fetchFn(`${authBase}/api/internal/orgs/${encodeURIComponent(orgId)}/inbox/items?${q}`, {
       headers: { ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}) },
       signal: AbortSignal.timeout(timeoutMs),

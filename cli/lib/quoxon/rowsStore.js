@@ -10,7 +10,8 @@
  * Small on purpose (no React, no chat): `quox rows` loads only this and rows.js.
  */
 import { resolveEndpoint } from '../api/endpoints.js';
-import { normRows, plainFetch, loadLocalCmdRows, saveLocalCmdRows, URL_TIMEOUT_MS } from './rows.js';
+import { normRows, plainFetch, loadLocalCmdRows, saveLocalCmdRows, profileLocalRowsFile, URL_TIMEOUT_MS } from './rows.js';
+import { existsSync } from 'node:fs';
 
 const withTimeout = (p) => Promise.race([
   p,
@@ -44,9 +45,44 @@ export function createRowsStore({ client, config, orgId = () => null }) {
       } catch (e) { return { ok: Boolean(prof), synced: false, error: e?.message || 'failed' }; }
     },
     localRowPrefs() { try { return normRows(config.getActiveProfile?.()?.row_prefs); } catch { return []; } },
-    /** cmd rows: a local file under the CLI config dir, never synced. */
-    localCmdRows() { return loadLocalCmdRows(); },
-    setLocalCmdRows(rows) { return saveLocalCmdRows(rows); },
+    /**
+     * cmd rows: a local file under the CLI config dir, never synced, one file per profile. The old shared file (no
+     * profile in its name) belongs to no profile automatically: activeProfile is session-mutable, so granting it by
+     * that name hid the owner's rows (QUOXON 2026-11-14). A profile without its own file is told about the shared rows
+     * (legacySharedCmdRows) and adopts them explicitly (adoptLegacyCmdRows, `quox rows adopt`). With no profile name
+     * known (an older config object) the shared file is used as before.
+     */
+    localCmdRows() {
+      const name = config.getActiveProfileName?.();
+      if (name === undefined) return loadLocalCmdRows();
+      const own = profileLocalRowsFile(name);
+      return own && existsSync(own) ? loadLocalCmdRows(own) : [];
+    },
+    /** The old shared file's rows, only when this profile has no file of its own (else []). Never throws. */
+    legacySharedCmdRows() {
+      const name = config.getActiveProfileName?.();
+      if (name === undefined) return [];
+      const own = profileLocalRowsFile(name);
+      if (!own || existsSync(own)) return [];
+      return loadLocalCmdRows();
+    },
+    /** Copy the old shared rows into this profile's own file; the shared file is left as it is. -> { adopted } | { error } */
+    adoptLegacyCmdRows() {
+      const name = config.getActiveProfileName?.();
+      const own = name === undefined ? null : profileLocalRowsFile(name);
+      if (!own) return { error: 'no profile to adopt the rows into' };
+      const mine = existsSync(own) ? loadLocalCmdRows(own) : [];
+      const have = new Set(mine.map((r) => r.id));
+      const take = loadLocalCmdRows().filter((r) => !have.has(r.id));
+      if (!take.length) return { adopted: 0 };
+      return saveLocalCmdRows([...mine, ...take], own) ? { adopted: take.length } : { error: 'could not write this profile\'s rows file' };
+    },
+    setLocalCmdRows(rows) {
+      const name = config.getActiveProfileName?.();
+      if (name === undefined) return saveLocalCmdRows(rows);
+      const own = profileLocalRowsFile(name);
+      return own ? saveLocalCmdRows(rows, own) : false;
+    },
     /**
      * A row's URL -> text. This profile's own Quox base uses the normal authed client; any other origin gets a
      * plain request with NO credentials. 15 s timeout either way.

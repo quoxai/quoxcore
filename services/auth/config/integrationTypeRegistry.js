@@ -202,6 +202,9 @@ export const INTEGRATION_TYPES = {
         testEndpoint: null,
         validateCredentials: (creds) => {
             if (!creds.username) return { valid: false, error: 'Email address is required' };
+            // VAULT-OAUTH P6: a mailbox connected by Google consent holds a refresh token, not a password
+            // (InboxQ signs in with XOAUTH2 through the auth broker).
+            if (creds.oauth_provider === 'google' && creds.oauth_refresh_token) return { valid: true };
             if (!creds.password) return { valid: false, error: 'App password is required: create one at myaccount.google.com/apppasswords with 2-Step Verification on' };
             return { valid: true };
         },
@@ -298,6 +301,31 @@ export const INTEGRATION_TYPES = {
             return { valid: true };
         },
         docs: 'https://support.microsoft.com/en-us/account-billing/create-app-passwords-d385a87e-9c48-4204-b8ba-d4f57c5b6c0e'
+    },
+    fastmail: {
+        id: 'fastmail',
+        name: 'Fastmail',
+        description: 'Connect a Fastmail mailbox over IMAP using an app password (Settings > Privacy & Security > Integrations > App passwords, with IMAP and SMTP access). Host and ports are pre-filled.',
+        color: '#0067B9',
+        category: 'email',
+        credentialKind: 'email_account',
+        fields: [
+            { key: 'username', label: 'Email Address', type: 'text', required: true, placeholder: 'you@fastmail.com' },
+            { key: 'password', label: 'App Password', type: 'password', required: true, placeholder: 'app password from Fastmail settings' },
+            { key: 'imap_host', label: 'IMAP Host', type: 'text', required: false, default: 'imap.fastmail.com', placeholder: 'imap.fastmail.com' },
+            { key: 'imap_port', label: 'IMAP Port', type: 'number', required: false, default: '993', placeholder: '993' },
+            { key: 'smtp_host', label: 'SMTP Host', type: 'text', required: false, default: 'smtp.fastmail.com', placeholder: 'smtp.fastmail.com' },
+            { key: 'smtp_port', label: 'SMTP Port', type: 'number', required: false, default: '465', placeholder: '465' },
+            { key: 'smtp_secure', label: 'Use TLS (SMTPS)', type: 'boolean', required: false, default: true },
+            { key: 'from', label: 'From Address', type: 'text', required: false, placeholder: 'Defaults to your email address' }
+        ],
+        testEndpoint: null,
+        validateCredentials: (creds) => {
+            if (!creds.username) return { valid: false, error: 'Email address is required' };
+            if (!creds.password) return { valid: false, error: 'App password is required: create one in Fastmail under Settings, Privacy & Security, App passwords' };
+            return { valid: true };
+        },
+        docs: 'https://www.fastmail.help/hc/en-us/articles/360058752854-App-passwords'
     },
     webhook: {
         id: 'webhook',
@@ -654,6 +682,26 @@ export const INTEGRATION_TYPES = {
             return { valid: true };
         },
         docs: 'https://docs.exa.ai'
+    },
+    brave: {
+        id: 'brave',
+        name: 'Brave Search',
+        description: 'Web search API: the default backend for Quox web search',
+        color: '#FB542B',
+        fields: [
+            { key: 'api_key', label: 'API Key', type: 'password', required: true, placeholder: 'Your Brave Search API key' }
+        ],
+        // Format-check only, deliberately (like exa/tavily): Brave's only authed read is a web search, which spends
+        // a query from the key's quota, so a live test would cost the user on every save. web_search's own call
+        // (X-Subscription-Token) carries the real auth proof.
+        testEndpoint: null,
+        validateCredentials: (creds) => {
+            if (typeof creds.api_key !== 'string' || creds.api_key.trim().length < 20) {
+                return { valid: false, error: 'That does not look like a Brave Search API key' };
+            }
+            return { valid: true };
+        },
+        docs: 'https://api-dashboard.search.brave.com/app/documentation/web-search/get-started'
     },
     tavily: {
         id: 'tavily',
@@ -1835,17 +1883,16 @@ export const INTEGRATION_TYPES = {
         color: '#000000',
         // TT-1: TikTok access tokens live exactly 24 hours (86400s,
         // live-verified against developers.tiktok.com); refresh tokens live
-        // 365 days and ROTATE on every use of the refresh endpoint. There is
-        // no auto-refresh built in this phase (the shared vault write-back
-        // machinery that would rotate a stored credential in place is a
-        // separate stream, YT-O-2), so the honest contract today is a daily
-        // re-paste or manual rotate of access_token. tokenLifetimeDays:1
-        // stamps expires_at honestly at that 24h horizon rather than
-        // pretending the token outlives it. refresh_token/client_key/
-        // client_secret are collected NOW (all required) so the credential
-        // already holds what the refresh call needs the day auto-refresh
-        // lands — a credential missing refresh_token is dead in 24h with no
-        // recovery path, so it is not optional.
+        // 365 days and ROTATE on every use of the refresh endpoint. The
+        // collector connector (types/tiktok.js) refreshes the access token
+        // itself and writes access_token, expires_at and any rotated
+        // refresh_token back to this vault row through the internal
+        // credential-fields endpoint. tokenLifetimeDays:1 stamps expires_at
+        // at save time on the 24h horizon (a pasted token's real age is
+        // unknown); the connector refreshes inside the expiry window and
+        // replaces the stamp with TikTok's real expires_in. All four fields
+        // are required: refresh needs refresh_token + client_key +
+        // client_secret, and a credential missing any of them is dead in 24h.
         tokenLifetimeDays: 1,
         fields: [
             { key: 'access_token', label: 'Access Token', type: 'password', required: true, placeholder: 'TikTok OAuth access token (lives 24 hours)' },
@@ -1878,16 +1925,26 @@ export const INTEGRATION_TYPES = {
         name: 'YouTube',
         description: 'YouTube Data API',
         color: '#FF0000',
+        // YT-O-2: the five fields the connector (collector types/youtube.js)
+        // needs. access_token + refresh_token + client_id + client_secret are
+        // the connector's requiredFields (it refreshes via Google's token
+        // endpoint); api_key is optional, for keyed public reads only.
+        // NO tokenLifetimeDays on purpose: Google access tokens live ~1h and
+        // are refreshed by the connector, which persists the new token and
+        // its expiry (expires_at) back to the vault through the internal
+        // credential-fields endpoint. A fixed save-time stamp would be wrong
+        // within the hour and would trip the expiry warning on a healthy
+        // credential.
         fields: [
-            { key: 'api_key', label: 'API Key', type: 'password', required: true, placeholder: 'Your API key' },
-            { key: 'access_token', label: 'OAuth Access Token', type: 'password', required: false, placeholder: 'Optional OAuth token' }
+            { key: 'access_token', label: 'OAuth Access Token', type: 'password', required: true, placeholder: 'Google OAuth access token' },
+            { key: 'refresh_token', label: 'OAuth Refresh Token', type: 'password', required: true, placeholder: 'Google OAuth refresh token' },
+            { key: 'client_id', label: 'OAuth Client ID', type: 'text', required: true, placeholder: 'Google OAuth client ID' },
+            { key: 'client_secret', label: 'OAuth Client Secret', type: 'password', required: true, placeholder: 'Google OAuth client secret' },
+            { key: 'api_key', label: 'API Key', type: 'password', required: false, placeholder: 'Optional API key for keyed public reads' }
         ],
-        testEndpoint: 'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true',
+        testEndpoint: 'https://www.googleapis.com/youtube/v3/channels?part=id&mine=true',
         testMethod: 'GET',
-        testHeaders: (creds) => creds.access_token
-            ? { 'Authorization': `Bearer ${creds.access_token}` }
-            : {},
-        testParams: (creds) => creds.access_token ? {} : { key: creds.api_key },
+        testHeaders: (creds) => ({ 'Authorization': `Bearer ${creds.access_token}` }),
         docs: 'https://developers.google.com/youtube/v3'
     },
     pinterest: {
@@ -4734,12 +4791,19 @@ export const INTEGRATION_TYPES = {
             { key: 'username', label: 'Username or Email', type: 'text', required: true, placeholder: 'user@example.com' },
             { key: 'password', label: 'Password', type: 'password', required: true },
             { key: 'login_url', label: 'Login Page URL (optional)', type: 'url', required: false, placeholder: 'https://console.hetzner.cloud/login' },
-            { key: 'notes', label: 'Notes', type: 'text', required: false, placeholder: 'e.g. Has 2FA, use authenticator app' }
+            { key: 'notes', label: 'Notes', type: 'text', required: false, placeholder: 'e.g. Has 2FA, use authenticator app' },
+            // quox#1786: the dashboard org qlarity switches into after the form
+            // login (the form itself posts none, so a multi-org user lands in
+            // their FIRST org). Dashboard org ids are ULIDs.
+            { key: 'org_id', label: 'Dashboard Org ID (optional)', type: 'text', required: false, placeholder: '01J...', pattern: '^[0-9A-HJKMNP-TV-Z]{26}$', patternMessage: 'Dashboard Org ID must be a 26-character org id (ULID)' }
         ],
         validateCredentials: (creds) => {
             if (!creds.domain) return { valid: false, error: 'Domain is required' };
             if (!creds.username) return { valid: false, error: 'Username is required' };
             if (!creds.password) return { valid: false, error: 'Password is required' };
+            if (creds.org_id && !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(creds.org_id)) {
+                return { valid: false, error: 'Dashboard Org ID must be a 26-character org id (ULID)' };
+            }
             return { valid: true };
         },
         docs: null
@@ -5297,6 +5361,9 @@ export const INTEGRATION_TYPES = {
         ],
         testEndpoint: null,
         validateCredentials: (creds) => {
+            // VAULT-OAUTH P6: a calendar connected by Google consent ("connect my Google Calendar") holds
+            // oauth_provider + oauth_refresh_token; Calendar-Q gets access tokens from the auth broker.
+            if (creds.oauth_provider === 'google' && creds.oauth_refresh_token) return { valid: true };
             try {
                 const parsed = JSON.parse(creds.service_account_json);
                 if (!parsed.client_email || !parsed.private_key) {
@@ -5330,6 +5397,35 @@ export const INTEGRATION_TYPES = {
         testMethod: 'GET',
         testHeaders: (creds) => ({ 'Authorization': `PVEAPIToken=${creds.token_id}=${creds.token_secret}` }),
         docs: 'https://pve.proxmox.com/pve-docs/api-viewer/'
+    },
+    // HYPERION-NEXT P13 S1 (quoxbastion#50): an org's OWN QuoxBastion, bound with `quox fleet bastion set --credential <id>`.
+    // Modelled on proxmox. Format-only BY DESIGN: a generic vault test would fetch with no pin; the governed check is
+    // `quox fleet bastion test` (P13 S2), which pins the certificate. Not lanAllowed: a private address needs the
+    // instance egress exception, like an org Proxmox. The token is never shown, logged or echoed in an error.
+    bastion: {
+        id: 'bastion',
+        name: 'QuoxBastion',
+        description: 'Your own QuoxBastion SSH gateway, for this org\'s fleet',
+        color: '#4B7BEC',
+        category: 'infra',
+        fields: [
+            { key: 'base_url', label: 'Bastion URL', type: 'url', required: true, placeholder: 'https://bastion.example.com:8443' },
+            { key: 'api_token', label: 'API Token', type: 'password', required: true, placeholder: 'A read-scoped Bastion API token if your Bastion supports one' },
+            { key: 'tls_fingerprint', label: 'TLS Fingerprint (SHA-256, optional)', type: 'text', required: false, placeholder: 'AA:BB:CC:... (pins a self-signed or private CA certificate)' }
+        ],
+        testEndpoint: null,
+        validateCredentials: (creds) => {
+            let u;
+            try { u = new URL(String((creds && creds.base_url) || '').trim()); } catch { return { valid: false, error: 'Bastion URL is not a valid URL (use https://host:port)' }; }
+            if (u.protocol !== 'https:') return { valid: false, error: 'Bastion URL must start with https://' };
+            if (u.username || u.password) return { valid: false, error: 'Do not put a username or password in the Bastion URL' };
+            const tok = typeof (creds && creds.api_token) === 'string' ? creds.api_token.trim() : '';
+            if (!tok || tok.length > 512 || /\s/.test(tok)) return { valid: false, error: 'Enter the Bastion API token (no spaces)' };
+            const fp = creds && creds.tls_fingerprint ? String(creds.tls_fingerprint).trim() : '';
+            if (fp && !/^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31}$/.test(fp)) return { valid: false, error: 'TLS fingerprint must be SHA-256 in colon hex (32 pairs, AA:BB:...)' };
+            return { valid: true };
+        },
+        docs: 'https://github.com/quoxai/quoxbastion'
     },
     fly_io: {
         id: 'fly_io',
@@ -7871,7 +7967,14 @@ export const INTEGRATION_TYPES = {
         fields: [
             { key: 'base_url', label: 'Wazuh API URL', type: 'url', required: true, placeholder: 'https://wazuh-host:55000' },
             { key: 'username', label: 'API Username', type: 'text', required: true, placeholder: 'wazuh-wui' },
-            { key: 'password', label: 'API Password', type: 'password', required: true, placeholder: 'Your Wazuh API password' }
+            { key: 'password', label: 'API Password', type: 'password', required: true, placeholder: 'Your Wazuh API password' },
+            // WAZ-1: optional Indexer (alerts + vulnerabilities) access, so a buyer needs nothing hand-installed on the Wazuh host.
+            { key: 'indexer_transport', label: 'Indexer transport', type: 'select', required: false, options: ['auto', 'direct', 'host'], placeholder: 'auto' },
+            { key: 'indexer_url', label: 'Indexer URL', type: 'url', required: false, placeholder: 'https://wazuh-host:9200' },
+            { key: 'indexer_username', label: 'Indexer Username', type: 'text', required: false, placeholder: 'admin' },
+            { key: 'indexer_password', label: 'Indexer Password', type: 'password', required: false, placeholder: 'Your Wazuh Indexer password' },
+            { key: 'indexer_ca', label: 'Indexer CA certificate (PEM)', type: 'text', required: false, placeholder: '-----BEGIN CERTIFICATE-----' },
+            { key: 'indexer_insecure', label: 'Skip indexer TLS verification (true/false)', type: 'text', required: false, placeholder: 'false' }
         ],
         testEndpoint: (creds) => `${creds.base_url.replace(/\/$/, '')}/security/user/authenticate`,
         testMethod: 'POST',
@@ -7910,7 +8013,14 @@ export const INTEGRATION_TYPES = {
         category: 'devops',
         fields: [
             { key: 'base_url', label: 'Uptime Kuma URL', type: 'url', required: true, placeholder: 'https://status.example.com' },
-            { key: 'api_key', label: 'API Key', type: 'password', required: false, placeholder: 'Optional API key for authenticated endpoints' }
+            { key: 'api_key', label: 'API Key', type: 'password', required: false, placeholder: 'Optional API key for authenticated endpoints' },
+            // NQ-KUMA P2: Uptime Kuma 1.x has no REST write API, its monitor admin is socket.io
+            // login (username + password, plus a TOTP code when 2FA is on). All three are optional
+            // so existing read-only connections keep working; the VIGIL monitor-management tools
+            // need username + password.
+            { key: 'username', label: 'Admin Username', type: 'text', required: false, placeholder: 'Uptime Kuma admin user (monitor management)' },
+            { key: 'password', label: 'Admin Password', type: 'password', required: false, placeholder: 'Uptime Kuma admin password (monitor management)' },
+            { key: 'totp_secret', label: '2FA Secret (base32)', type: 'password', required: false, placeholder: 'Only if 2FA is enabled on the Kuma admin account' }
         ],
         testEndpoint: (creds) => `${creds.base_url.replace(/\/$/, '')}/api/status-page/heartbeat/default`,
         testMethod: 'GET',

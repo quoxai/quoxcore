@@ -341,7 +341,12 @@ async function callControlApi(baseUrl, token, path, timeoutMs = 3000) {
   return res.json();
 }
 
-router.get('/status', async (req, res) => {
+// VULCAN FND_01M6XNY85C58558TYQ9YMW19JF / FND_01M6XNYA5M3AMX7VNJCZERPZ40 (2026-11-08): the daemon is one
+// instance-level Discord Pro whose bindings are the operator's servers and channels. Every daemon door
+// (status, diagnose, binding writes) is the operator's: another org is refused before the daemon is called.
+const operatorOnly = require('../lib/operatorOnlyTools.js').instanceOperatorRouteGate('The Discord Pro daemon');
+
+router.get('/status', operatorOnly, async (req, res) => {
   const ctrl = resolveControl();
   if (!ctrl) {
     return res.json({
@@ -381,7 +386,7 @@ router.get('/status', async (req, res) => {
 // logic itself lives entirely in the daemon (src/doctor.js's runDoctor /
 // formatDoctorReport), reached only through the daemon's own GET /doctor;
 // this route never re-implements it.
-router.get('/diagnose', async (req, res) => {
+router.get('/diagnose', operatorOnly, async (req, res) => {
   const ctrl = resolveControl();
   if (!ctrl) {
     return res.json({
@@ -467,7 +472,7 @@ async function proxyToControlApi(res, method, path, body, { onResult } = {}) {
   }
 }
 
-router.put('/bindings/:channelId', requireBindingAdmin, async (req, res) => {
+router.put('/bindings/:channelId', operatorOnly, requireBindingAdmin, async (req, res) => {
   if (!SNOWFLAKE_RE.test(req.params.channelId || '')) {
     return res.status(400).json({ error: 'channelId must be a Discord snowflake (digits only)' });
   }
@@ -491,7 +496,7 @@ router.put('/bindings/:channelId', requireBindingAdmin, async (req, res) => {
   });
 });
 
-router.delete('/bindings/:channelId', requireBindingAdmin, async (req, res) => {
+router.delete('/bindings/:channelId', operatorOnly, requireBindingAdmin, async (req, res) => {
   if (!SNOWFLAKE_RE.test(req.params.channelId || '')) {
     return res.status(400).json({ error: 'channelId must be a Discord snowflake (digits only)' });
   }

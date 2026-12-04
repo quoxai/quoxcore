@@ -51,7 +51,10 @@ function registerTurnControlRoutes(app, { registry, auth, policyCheck, onSteerAc
     if (!entry.supportsSteer) {
       return res.status(409).json({ queued: false, error: 'steer_unsupported', code: 'steer_unsupported', reason: 'steer_unsupported_for_provider' });
     }
-    const clean = text.trim();
+    // VAULT-OAUTH P4 (VULCAN V5): steer text is chat input too. A key-shaped secret is [hidden] before the policy
+    // check, the queue (model input, transcript) and the steer envelope see it, and the reply says to rotate it.
+    const secretScrub = require('./chatSecretScrub.js').scrubSecrets(text.trim());
+    const clean = secretScrub.text;
     // Steer text is model input: it goes through the same AOCL L3 pre-LLM policy gate
     // as the original prompt. Fail closed; nothing is queued on deny or error.
     if (typeof policyCheck === 'function') {
@@ -68,7 +71,9 @@ function registerTurnControlRoutes(app, { registry, auth, policyCheck, onSteerAc
     if (typeof onSteerAccepted === 'function') {
       try { onSteerAccepted(entry, clean); } catch { /* evidence is best-effort here; the queue already holds it */ }
     }
-    return res.status(202).json({ queued: true });
+    return res.status(202).json(secretScrub.hidden
+      ? { queued: true, secret_hidden: true, message: require('./chatSecretScrub.js').SECRET_HIDDEN_NOTICE }
+      : { queued: true });
   });
 }
 

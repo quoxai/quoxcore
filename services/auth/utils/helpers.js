@@ -12,7 +12,11 @@ import { prepare } from '../db/index.js';
  */
 export function ulid() {
     const chars = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-    const time = Date.now().toString(32).toUpperCase().padStart(10, '0');
+    // Crockford base-32 for the time part too (QUOXON 2026-11-23): toString(32) uses 0-9a-v, so ids carried I, L, O, U
+    // and strict ULID readers missed them. Same digit values, so new ids still sort after ids minted the old way.
+    let ms = Date.now();
+    let time = '';
+    for (let i = 0; i < 10; i++) { time = chars[ms % 32] + time; ms = Math.floor(ms / 32); }
     // Use cryptographically secure random bytes
     const randomBytes = crypto.randomBytes(16);
     let rand = '';

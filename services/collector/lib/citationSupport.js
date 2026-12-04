@@ -48,7 +48,8 @@ function sentencesCiting(answer, handle) {
   });
 }
 
-const NEG_RE = /\b(?:not|no|never|cannot|without|neither|nor|none)\b|\b\w+n['\u2019]t\b/gi;
+// "rather than X" / "instead of X" negate X like "not X" (QUOXON 2026-11-06: "PostgreSQL 16 rather than MongoDB" vs "not MongoDB")
+const NEG_RE = /\b(?:not|no|never|cannot|without|neither|nor|none|rather\s+than|instead\s+of)\b|\b\w+n['\u2019]t\b/gi;
 
 /** Negation polarity of a clause: true when it carries an odd number of negators. */
 function isNegated(text) {
@@ -73,9 +74,55 @@ function negatedAbout(text, words) {
   return rel.length ? rel.some((c) => isNegated(c)) : isNegated(clean);
 }
 
+// An id or hash token (2fe0e444, a ULID, hex): digits and letters interleaved,
+// so a letter sits between digits or a digit between letters. Its digits are
+// not numbers. A number with a unit ("30GB", "100ms") is not interleaved.
+function isIdToken(tok) {
+  return /\d[A-Za-z]+\d|[A-Za-z]\d+[A-Za-z]/.test(tok);
+}
+
 function numbersOf(text) {
-  const t = String(text || '').replace(/\[[^[\]]{1,200}\]/g, ' ');
+  const t = String(text || '')
+    .replace(/\[[^[\]]{1,200}\]/g, ' ')
+    .replace(/[A-Za-z0-9]+/g, (tok) => (isIdToken(tok) ? ' ' : tok));
   return new Set((t.match(/\d+(?:[.,]\d+)*/g) || []).map((n) => n.replace(/,/g, '')));
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MONTH_RE = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+/** Dates written in words ("6 November 2026", "November 6, 2026"): their ISO form and the numbers they put in the text. */
+function wordDates(text) {
+  const t = String(text || '');
+  const out = [];
+  const add = (d, m, y) => {
+    const mi = MONTHS.indexOf(String(m).slice(0, 3).toLowerCase());
+    const dd = Number(d);
+    if (mi < 0 || dd < 1 || dd > 31) return;
+    out.push({ iso: `${y}-${String(mi + 1).padStart(2, '0')}-${String(dd).padStart(2, '0')}`, nums: [String(d), String(y)] });
+  };
+  for (const m of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${MONTH_RE}\\.?,?\\s+(\\d{4})\\b`, 'gi'))) add(m[1], m[2], m[3]);
+  for (const m of t.matchAll(new RegExp(`\\b${MONTH_RE}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(\\d{4})\\b`, 'gi'))) add(m[2], m[1], m[3]);
+  return out;
+}
+
+const ISO_DATE_RE = /(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/; // "2026-11-06T09:05Z" too
+// "dated 6 Nov 2026", "recorded on November 6, 2026": a date the claim pins on
+// the citation itself, not on its content.
+const CITE_DATE_LEAD_RE = /\b(?:dated|recorded|captured|created|saved|written|updated|logged|from)(?:\s+(?:on|at))?\s+$/i;
+/** Numbers of the citation dates in `text`: word dates led by "dated", "recorded on" and the like. */
+function citationDateNums(text) {
+  const t = String(text || '');
+  const out = [];
+  for (const re of [
+    new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${MONTH_RE}\\.?,?\\s+(\\d{4})\\b`, 'gi'),
+    new RegExp(`\\b${MONTH_RE}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(\\d{4})\\b`, 'gi'),
+  ]) {
+    for (const m of t.matchAll(re)) {
+      if (!CITE_DATE_LEAD_RE.test(t.slice(Math.max(0, m.index - 40), m.index))) continue;
+      out.push(...m.slice(1).filter((x) => /^\d+$/.test(x)));
+    }
+  }
+  return out;
 }
 
 /** Capitalised tokens (candidate names); the sentence-initial word is skipped unless it is not a stopword. */
@@ -94,8 +141,12 @@ function namesOf(text) {
 // different order is a reversal, unless either sentence is passive ("is
 // managed by"), which legitimately flips the order. Heuristic, not semantics.
 const PASSIVE = /\b(is|are|was|were|been|being|be)\s+\w+(ed|en)\s+by\b/i;
+// A bold label ("**Database for X:**") and a quoted title ("the note \"Decision: X ...\"") are labels, not the claim's
+// subject and object, so they never take part in the order check (QUOXON 2026-11-10: a correct whole-note [B7]
+// citation read Database, Kestrel, Decision against the title's Decision, Kestrel and was marked contradicted).
+const LABELS = /\*\*[^*\n]{1,120}\*\*:?|"[^"\n]{1,200}"|\u201c[^\u201d\n]{1,200}\u201d/g;
 function nameOrder(text) {
-  const t = String(text || '').replace(/\[[^[\]]{1,200}\]/g, ' ');
+  const t = String(text || '').replace(/\[[^[\]]{1,200}\]/g, ' ').replace(LABELS, ' ');
   const out = [];
   for (const m of t.matchAll(/\b[A-Z][a-z]{2,}\b/g)) {
     const n = stem(m[0].toLowerCase());
@@ -157,7 +208,11 @@ function seqOf(text) {
 function wordRolesSwapped(claim, sentence) {
   if (PASSIVE.test(claim) || PASSIVE.test(sentence)) return false;
   const a = seqOf(claim), b = seqOf(sentence);
-  const shared = a.filter((w) => b.includes(w));
+  // A word that occurs more than once in either text has no single position (seqOf keeps the first), so it cannot
+  // show a swap: "every" in "Every order ..., and the ops team ... every night" was read as moved (QUOXON 2026-11-06).
+  const once = (text) => { const n = new Map(); for (const t of String(text || '').replace(/\[[^[\]]{1,200}\]/g, ' ').toLowerCase().match(/[a-z0-9]+/g) || []) { const w = stem(t); n.set(w, (n.get(w) || 0) + 1); } return (w) => n.get(w) === 1; };
+  const onceA = once(claim), onceB = once(sentence);
+  const shared = a.filter((w) => b.includes(w) && onceA(w) && onceB(w));
   if (shared.length < 3) return false;
   for (const v of shared) {
     const ai = a.indexOf(v), bi = b.indexOf(v);
@@ -270,6 +325,13 @@ function lexicalSupport(claim, passage) {
   }
   if (best) {
     const claimNums = numbersOf(claim);
+    // a date in words ("6 November 2026") is the passage's ISO date (2026-11-06), not two stray numbers (QUOXON 2026-11-06)
+    for (const d of wordDates(claim)) if (String(passage || '').includes(d.iso)) for (const n of d.nums) claimNums.delete(n);
+    // The citation's own date ("dated 6 Nov 2026") is metadata, not a content claim. When the passage holds no
+    // date at all there is nothing to judge it against, so it is no clash; a passage that holds a different date
+    // still clashes above (QUOXON 2026-11-10, SEER rerun QXC_193beb15).
+    const passageDated = ISO_DATE_RE.test(String(passage || '')) || wordDates(passage).length > 0;
+    if (!passageDated) for (const n of citationDateNums(claim)) claimNums.delete(n);
     const sentNums = numbersOf(best.sent);
     const numClash = (claimNums.size > 0 || sentNums.size > 0) && [...claimNums].some((n) => !sentNums.has(n));
     const shared = new Set([...contentWords(claim)].filter((w) => contentWords(best.sent).has(w)))
@@ -329,6 +391,8 @@ function bestWindow(claim, passage, maxChars) {
   return out;
 }
 
+const LIST_ITEM_RE = /^(?:[-*\u2022]|\d+[.)])\s+/;
+
 /**
  * Support for one handle-cited ref. Returns null when it cannot be checked
  * (no handle, or the retrieval kept no passage text).
@@ -346,10 +410,22 @@ function checkRefSupport(ref, finalText) {
   if (!sents.length) return { supported: false };
   // A bare "[B1]" sentence carries no claim: fall back to the claim before it.
   const all = splitSentences(finalText);
-  const claims = sents.map((sent) => {
-    if (contentWords(sent).size >= 2) return sent;
+  const lines = String(finalText || '').split('\n');
+  // A list intro ("The reasons given [B1]:") carries its claims in the bullet
+  // or numbered lines under it: each of those is checked on its own merits.
+  const claims = sents.flatMap((sent) => {
     const i = all.indexOf(sent);
-    return i > 0 ? `${all[i - 1]} ${sent}` : sent;
+    if (/:\s*$/.test(sent)) {
+      // Walk raw lines, not sentences: "1. Foo" would split at "1." otherwise.
+      const at = lines.findIndex((l) => l.trim().endsWith(sent));
+      const items = [];
+      for (let j = at + 1; at >= 0 && j < lines.length && LIST_ITEM_RE.test(lines[j].trim()); j++) {
+        items.push(...splitSentences(lines[j].trim().replace(LIST_ITEM_RE, '')));
+      }
+      if (items.length) return items;
+    }
+    if (contentWords(sent).size >= 2) return [sent];
+    return [i > 0 ? `${all[i - 1]} ${sent}` : sent];
   });
   const results = claims.map((c) => lexicalSupport(c, passage));
   // Every sentence citing this handle must be supported; one fabricated

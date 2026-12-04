@@ -29,8 +29,53 @@ const MODEL_INFO = [
 const VALID_ASPECT_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9', '1:4', '1:8', '4:1', '8:1'];
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const { buildInternalServiceHeaders } = require('./internalServiceHeaders.js');
+const { buildScopedServiceHeaders } = require('./internalServiceHeaders.js');
 const { credentialUnavailableResult } = require('./providerKeys.js');
+
+// TRUST-PROOF FND_01M5YZJ0AJ8CFP59HP9AQXMFBR (2026-10-27): image_url is fetched from inside the collector, so it goes
+// through the collector egress guard on every hop (a LAN, loopback or metadata address is refused before any socket),
+// http(s) only, redirects followed by hand (each new host checked), image/* bodies only, size capped at Gemini's
+// inline limit. Residual, same as before this fix for the host itself: the fetch re-resolves the name after the check
+// (no DNS pin), unlike web_read's pinnedFetch.
+const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+const IMAGE_MAX_HOPS = 3;
+let egressDeps = {};
+function configureGeminiEgress(deps = {}) { egressDeps = deps || {}; }
+function egressGuard(host) {
+  return (egressDeps.assertSafeEgressHost || require('./securityDomainVerification.js').assertSafeEgressHost)(host);
+}
+
+/** Fetch image_url under the egress guard. Returns { imagePart } or { error }. */
+async function fetchImagePart(imageUrl) {
+  let current;
+  try { current = new URL(String(imageUrl || '').trim()); } catch { return { error: 'Failed to fetch image: invalid image_url' }; }
+  let resp;
+  try {
+    for (let hop = 0; hop <= IMAGE_MAX_HOPS; hop++) {
+      if (current.protocol !== 'http:' && current.protocol !== 'https:') return { error: 'Failed to fetch image: only http and https image URLs can be read' };
+      await egressGuard(current.hostname.replace(/^\[|\]$/g, ''));
+      resp = await fetch(current.toString(), { redirect: 'manual', signal: AbortSignal.timeout(15000) });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers && resp.headers.get && resp.headers.get('location');
+        if (!loc) return { error: `Failed to fetch image from URL: ${resp.status} with no redirect location` };
+        if (hop === IMAGE_MAX_HOPS) return { error: 'Failed to fetch image: too many redirects' };
+        current = new URL(loc, current);
+        continue;
+      }
+      break;
+    }
+  } catch (err) {
+    return { error: `Failed to fetch image: ${err.message}` };
+  }
+  if (!resp.ok) return { error: `Failed to fetch image from URL: ${resp.status}` };
+  const contentType = String((resp.headers.get('content-type') || 'image/png')).split(';')[0].trim().toLowerCase();
+  if (!contentType.startsWith('image/')) return { error: `Failed to fetch image: the URL returned ${contentType}, not an image` };
+  const declared = Number(resp.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > IMAGE_MAX_BYTES) return { error: 'Failed to fetch image: image too large (over 20 MB)' };
+  const buf = await resp.arrayBuffer();
+  if (buf.byteLength > IMAGE_MAX_BYTES) return { error: 'Failed to fetch image: image too large (over 20 MB)' };
+  return { imagePart: { inlineData: { mimeType: contentType, data: Buffer.from(buf).toString('base64') } } };
+}
 
 /**
  * Resolve model alias to full model ID.
@@ -65,8 +110,8 @@ async function resolveApiKey(ctx) {
     try {
       const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve`, {
         method: 'POST',
-        headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ org_id: ctx.orgId, providers: ['gemini'] }),
+        headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ org_id: ctx.orgId, providers: ['gemini'], instance_fallback: 'operator_only' }), // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE
         signal: AbortSignal.timeout(5000)
       });
       if (resp.ok) {
@@ -76,6 +121,8 @@ async function resolveApiKey(ctx) {
         // to gemini_api_key downstream — only this raw-vault path uses .key.
         const key = data?.providers?.gemini?.key;
         if (key) return { key, vaultCheckedNoDefault: false };
+        // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE: the env key is the operator org's; auth says whether this org may use it.
+        if (data?.instance_fallback_allowed === false) return { key: '', vaultCheckedNoDefault: true };
         // Vault reachable, answered normally, but no default gemini key.
         return { key: process.env.GEMINI_API_KEY || '', vaultCheckedNoDefault: !process.env.GEMINI_API_KEY };
       }
@@ -87,6 +134,9 @@ async function resolveApiKey(ctx) {
     }
   }
 
+  // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE: an org-scoped call whose credential service did not answer does not use the
+  // operator's env key (fail closed); only a call with no org (internal) keeps the env fallback.
+  if (ctx?.orgId && vaultUnavailable) return { key: '', vaultCheckedNoDefault: false, vaultUnavailable: true };
   // Fallback to environment variable
   const envKey = process.env.GEMINI_API_KEY || '';
   return { key: envKey, vaultCheckedNoDefault: false, vaultUnavailable: !envKey && vaultUnavailable };
@@ -129,9 +179,9 @@ function buildApiUrl(model, apiKey) {
  * Execute a generate (text-to-image) request.
  */
 async function executeGenerate(input) {
-  const apiKey = input._resolvedApiKey || getApiKey();
+  const apiKey = input._resolvedApiKey || (input._orgScopedKey ? '' : getApiKey()); // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE: an org-scoped call never falls back to the operator's env key
   if (!apiKey) {
-    return { success: false, error: buildMissingKeyError(input._vaultCheckedNoDefault) };
+    return { success: false, not_connected: true, error: buildMissingKeyError(input._vaultCheckedNoDefault) };
   }
 
   const { prompt, model, aspect_ratio, person_generation, temperature, number_of_images } = input;
@@ -201,10 +251,10 @@ async function executeGenerate(input) {
           errorMsg = errorJson.error?.message || errorMsg;
         } catch { errorMsg = `${errorMsg}: ${errorText.substring(0, 200)}`; }
 
-        if (resp.status === 401) return { success: false, error: `Authentication failed: ${errorMsg}. Check your GEMINI_API_KEY.` };
-        if (resp.status === 429) return { success: false, error: `Rate limit exceeded: ${errorMsg}. Try again later.` };
-        if (resp.status === 400) return { success: false, error: `Bad request: ${errorMsg}` };
-        return { success: false, error: errorMsg };
+        if (resp.status === 401) return { success: false, status: 401, error: `Authentication failed: ${errorMsg}. Check your GEMINI_API_KEY.` };
+        if (resp.status === 429) return { success: false, status: 429, error: `Rate limit exceeded: ${errorMsg}. Try again later.` };
+        if (resp.status === 400) return { success: false, status: 400, error: `Bad request: ${errorMsg}` };
+        return { success: false, status: resp.status, error: errorMsg };
       }
 
       const data = await resp.json();
@@ -240,7 +290,7 @@ async function executeGenerate(input) {
  * Execute an edit (image + text → new image) request.
  */
 async function executeEdit(input) {
-  const apiKey = input._resolvedApiKey || getApiKey();
+  const apiKey = input._resolvedApiKey || (input._orgScopedKey ? '' : getApiKey()); // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE: an org-scoped call never falls back to the operator's env key
   if (!apiKey) {
     return { success: false, error: buildMissingKeyError(input._vaultCheckedNoDefault) };
   }
@@ -273,23 +323,9 @@ async function executeEdit(input) {
       }
     };
   } else {
-    // Fetch the image from URL and convert to base64
-    try {
-      const imgResp = await fetch(image_url, { signal: AbortSignal.timeout(15000) });
-      if (!imgResp.ok) {
-        return { success: false, error: `Failed to fetch image from URL: ${imgResp.status}` };
-      }
-      const imgBuffer = await imgResp.arrayBuffer();
-      const contentType = imgResp.headers.get('content-type') || 'image/png';
-      imagePart = {
-        inlineData: {
-          mimeType: contentType,
-          data: Buffer.from(imgBuffer).toString('base64')
-        }
-      };
-    } catch (err) {
-      return { success: false, error: `Failed to fetch image: ${err.message}` };
-    }
+    const fetched = await fetchImagePart(image_url);
+    if (fetched.error) return { success: false, error: fetched.error };
+    imagePart = fetched.imagePart;
   }
 
   const modelId = resolveModel(model);
@@ -372,7 +408,7 @@ async function executeDescribe(input) {
 }
 
 async function describeImage(input) {
-  const apiKey = input._resolvedApiKey || getApiKey();
+  const apiKey = input._resolvedApiKey || (input._orgScopedKey ? '' : getApiKey()); // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE: an org-scoped call never falls back to the operator's env key
   if (!apiKey) {
     return { success: false, error: buildMissingKeyError(input._vaultCheckedNoDefault) };
   }
@@ -393,22 +429,9 @@ async function describeImage(input) {
       }
     };
   } else {
-    try {
-      const imgResp = await fetch(image_url, { signal: AbortSignal.timeout(15000) });
-      if (!imgResp.ok) {
-        return { success: false, error: `Failed to fetch image from URL: ${imgResp.status}` };
-      }
-      const imgBuffer = await imgResp.arrayBuffer();
-      const contentType = imgResp.headers.get('content-type') || 'image/png';
-      imagePart = {
-        inlineData: {
-          mimeType: contentType,
-          data: Buffer.from(imgBuffer).toString('base64')
-        }
-      };
-    } catch (err) {
-      return { success: false, error: `Failed to fetch image: ${err.message}` };
-    }
+    const fetched = await fetchImagePart(image_url);
+    if (fetched.error) return { success: false, error: fetched.error };
+    imagePart = fetched.imagePart;
   }
 
   const describePrompt = prompt || 'Describe this image in detail.';
@@ -507,6 +530,9 @@ async function execute(toolId, input, ctx) {
   // Resolve API key from vault before executing image tools
   if (toolId !== 'gemini_image.models') {
     const { key, vaultCheckedNoDefault, vaultUnavailable } = await resolveApiKey(ctx);
+    // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE (second review): resolveApiKey already decided the org's key; the handlers
+    // must not reach for the env key on their own when the call is org-scoped.
+    if (ctx && ctx.orgId) input = { ...input, _orgScopedKey: true };
     if (!key && vaultUnavailable) {
       return credentialUnavailableResult('Gemini');
     }
@@ -525,7 +551,8 @@ async function execute(toolId, input, ctx) {
 
   switch (toolId) {
     case 'gemini_image.generate':
-      return executeGenerate(input);
+      // 2026-10-25: Gemini credits ran out with no fallback. Try the org's other connected image providers.
+      return require('./imageProviderFallback.js').generateWithFallback(input, ctx, { geminiGenerate: executeGenerate });
     case 'gemini_image.edit':
       return executeEdit(input);
     case 'gemini_image.describe':
@@ -538,7 +565,9 @@ async function execute(toolId, input, ctx) {
 }
 
 module.exports = {
+  resolveApiKey,
   execute,
+  configureGeminiEgress,
   executeGenerate,
   executeEdit,
   executeDescribe,

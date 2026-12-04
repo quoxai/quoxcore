@@ -29,6 +29,7 @@
  *   is wired".
  */
 
+import { collectorFetch, resolveCollectorRetry, type CollectorRetryOptions } from '../executors/lib/collector-client.js';
 import type { QuoxSkillsStore } from '../store/quox-skills-store.js';
 import type {
   ToolsmithAdapter,
@@ -44,6 +45,8 @@ export interface CollectorToolsmithAdapterConfig {
   serviceKey: string;
   /** Used to look up the skill's authored tool source (scripts map) by ID. */
   skillsStore: QuoxSkillsStore;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 interface ToolsmithValidateResponse {
@@ -75,9 +78,10 @@ export function createCollectorToolsmithAdapter(
   config: CollectorToolsmithAdapterConfig,
 ): ToolsmithAdapter {
   const { collectorUrl, serviceKey, skillsStore } = config;
+  const retry = resolveCollectorRetry(config.retry);
 
   async function postJson<T>(path: string, body: unknown, extraHeaders?: Record<string, string>): Promise<T> {
-    const response = await fetch(`${collectorUrl}${path}`, {
+    const response = await collectorFetch(`${collectorUrl}${path}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -85,7 +89,7 @@ export function createCollectorToolsmithAdapter(
         ...(extraHeaders ?? {}),
       },
       body: JSON.stringify(body),
-    });
+    }, { retry });
 
     if (!response.ok) {
       const text = await response.text().catch(() => '<unreadable>');

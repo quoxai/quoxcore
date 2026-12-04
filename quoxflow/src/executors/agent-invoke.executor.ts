@@ -34,6 +34,14 @@ import {
   buildLlmUsagePayload,
 } from './lib/llm-envelope.js';
 import { combineAbortSignals } from './lib/abort-utils.js';
+import {
+  collectorFetch,
+  collectorUnreachableFailure,
+  collectorRetryStats,
+  networkErrorDetail,
+  resolveCollectorRetry,
+  type CollectorRetryOptions,
+} from './lib/collector-client.js';
 
 export interface AgentInvokeConfig {
   agent_id: string;
@@ -53,6 +61,8 @@ export interface AgentInvokeExecutorOptions {
   serviceKey?: string;
   evidenceStore?: EvidenceStore;
   inlineMaxBytes?: number;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 export class AgentInvokeExecutor implements NodeExecutor {
@@ -62,12 +72,17 @@ export class AgentInvokeExecutor implements NodeExecutor {
   private serviceKey: string;
   private evidenceStore?: EvidenceStore;
   private inlineMaxBytes: number;
+  private retryOpts: CollectorRetryOptions;
+
+  /** Distinct accounting for transient-collector retries (loop triad). */
+  static collectorRetryStats = collectorRetryStats;
 
   constructor(options?: AgentInvokeExecutorOptions) {
     this.collectorUrl = options?.collectorUrl || process.env.COLLECTOR_URL || 'http://collector:9848';
     this.serviceKey = options?.serviceKey || process.env.INTERNAL_SERVICE_KEY || '';
     this.evidenceStore = options?.evidenceStore;
     this.inlineMaxBytes = options?.inlineMaxBytes ?? 16 * 1024;
+    this.retryOpts = resolveCollectorRetry(options?.retry);
   }
 
   setEvidenceStore(store: EvidenceStore): void {
@@ -196,15 +211,21 @@ export class AgentInvokeExecutor implements NodeExecutor {
         body.output_schema = rawConfig.output_schema;
       }
 
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Service-Key': this.serviceKey,
-        },
-        body: JSON.stringify(body),
-        signal: combineAbortSignals(AbortSignal.timeout(timeoutMs), context.cancellationSignal),
-      });
+      // RUNS: connect-phase failures and 502/503/504 (collector redeploy) are retried
+      // with bounded backoff; anything else surfaces immediately.
+      const response = await collectorFetch(
+        url,
+        () => ({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Key': this.serviceKey,
+          },
+          body: JSON.stringify(body),
+          signal: combineAbortSignals(AbortSignal.timeout(timeoutMs), context.cancellationSignal),
+        }),
+        { retry: this.retryOpts, signal: context.cancellationSignal },
+      );
 
       const durationMs = Date.now() - startTime;
 
@@ -306,6 +327,8 @@ export class AgentInvokeExecutor implements NodeExecutor {
           agent_id: agentId,
           completion: completionCapture,
           tool_calls: (result.toolsUsed ?? result.tools_used ?? []) as unknown[],
+          // Collector's per-call status (ok | failed | denied | effect_unknown) so consumers classify on data, not text.
+          ...(Array.isArray(result.tool_outcomes) && result.tool_outcomes.length ? { tool_outcomes: result.tool_outcomes } : {}),
           finish_reason: result.finish_reason ?? (result.success !== false ? 'stop' : 'error'),
           // Token schema via buildLlmUsagePayload helper (SD-4)
           ...usagePayload,
@@ -342,6 +365,7 @@ export class AgentInvokeExecutor implements NodeExecutor {
           agent_id: agentId,
           tokens_used: result.tokensUsed ?? result.tokens_used ?? 0,
           tools_used: result.toolsUsed ?? result.tools_used ?? [],
+          ...(Array.isArray(result.tool_outcomes) && result.tool_outcomes.length ? { tool_outcomes: result.tool_outcomes } : {}),
           duration_ms: durationMs,
           result_structured: result.result_structured,
         },
@@ -350,21 +374,27 @@ export class AgentInvokeExecutor implements NodeExecutor {
       };
     } catch (err) {
       const durationMs = Date.now() - startTime;
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      const isTimeout = errorMsg.includes('abort') || errorMsg.includes('timeout');
+      const unreachable = collectorUnreachableFailure(err);
+      const errorMsg = unreachable
+        ? unreachable.message
+        : err instanceof Error ? networkErrorDetail(err) : String(err);
+      const isTimeout = !unreachable && (errorMsg.includes('abort') || errorMsg.includes('timeout'));
+      const failCode = unreachable ? 'COLLECTOR_UNREACHABLE' : isTimeout ? 'AGENT_INVOKE_TIMEOUT' : 'AGENT_INVOKE_FAILED';
+      const failDetails = unreachable?.details;
 
       const errorEnvelope = factory.error(
         taskEnvelope,
         'quox.flow.llm.failed',
         {
-          code: isTimeout ? 'AGENT_INVOKE_TIMEOUT' : 'AGENT_INVOKE_FAILED',
+          code: failCode,
           message: errorMsg,
           details: {
+            ...failDetails,
             nodeId: node.id,
             nodeName: node.name ?? node.id,
             nodeType: node.type,
             agent_id: agentId,
-            error_code: isTimeout ? 'AGENT_INVOKE_TIMEOUT' : 'AGENT_INVOKE_FAILED',
+            error_code: failCode,
             error_message: errorMsg,
             cancelled: false,
             partial_output: null,
@@ -379,8 +409,9 @@ export class AgentInvokeExecutor implements NodeExecutor {
         success: false,
         output: null,
         error: {
-          code: isTimeout ? 'AGENT_INVOKE_TIMEOUT' : 'AGENT_INVOKE_FAILED',
+          code: failCode,
           message: errorMsg,
+          ...(failDetails ? { details: failDetails } : {}),
         },
         envelopes: emitted,
       };

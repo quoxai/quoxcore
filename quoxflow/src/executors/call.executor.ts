@@ -7,6 +7,10 @@
 
 import { ulid } from 'ulid';
 import { promises as dns } from 'node:dns';
+import { isIP, isIPv4 } from 'node:net';
+import type { LookupFunction } from 'node:net';
+import type { LookupAddress } from 'node:dns';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { NodeExecutor, ExecutorResult, AmbiguousDispatchError } from './executor.interface.js';
 import { Node, CallNode } from '../core/workflow.js';
 import { ExecutionContext } from '../core/execution.js';
@@ -165,9 +169,10 @@ function isAllowlisted(ip: string): boolean {
 }
 
 function isLoopback(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
+  const norm = normaliseAddress(ip);
+  const parts = norm.split('.').map(Number);
   if (parts.length === 4 && parts[0] === 127) return true;
-  if (ip === '::1' || ip === '::') return true;
+  if (norm === '::1' || norm === '::') return true;
   return false;
 }
 
@@ -181,10 +186,66 @@ function isPrivateIP(ip: string): boolean {
     if (parts[0] === 192 && parts[1] === 168) return true;      // 192.168.0.0/16
     if (parts[0] === 169 && parts[1] === 254) return true;      // 169.254.0.0/16
     if (parts[0] === 0) return true;                             // 0.0.0.0/8
+    // 100.64.0.0/10: shared address space (CGNAT), also the Tailscale
+    // tailnet range, so it reaches internal hosts just like RFC1918.
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
   }
   // IPv6 loopback
   if (ip === '::1' || ip === '::') return true;
   return false;
+}
+
+/**
+ * Expand an IPv6 address to its 8 hextets (numbers). Handles '::'
+ * compression and a dotted IPv4 tail. Returns null if not parseable.
+ */
+function expandIPv6(ip: string): number[] | null {
+  let s = ip.toLowerCase();
+  const zone = s.indexOf('%');
+  if (zone !== -1) s = s.slice(0, zone);
+  if (isIP(s) !== 6) return null;
+  // Convert a dotted IPv4 tail into two hextets first.
+  const dotted = s.match(/^(.*:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dotted) {
+    const o = dotted[2].split('.').map(Number);
+    // eslint-disable-next-line no-bitwise
+    s = `${dotted[1]}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const [head, tail] = s.includes('::') ? s.split('::') : [s, undefined];
+  const headParts = head ? head.split(':') : [];
+  const tailParts = tail === undefined ? [] : (tail ? tail.split(':') : []);
+  const fill = tail === undefined ? 0 : 8 - headParts.length - tailParts.length;
+  const all = [...headParts, ...Array(fill).fill('0'), ...tailParts];
+  if (all.length !== 8) return null;
+  const nums = all.map(h => Number.parseInt(h, 16));
+  if (nums.some(n => !Number.isFinite(n) || n < 0 || n > 0xffff)) return null;
+  return nums;
+}
+
+/**
+ * Normalise an address for policy checks. IPv6 forms that embed an IPv4
+ * address (IPv4-mapped ::ffff:a.b.c.d in BOTH the dotted form and the hex
+ * form WHATWG URL rewrites it to, e.g. ::ffff:7f00:1; IPv4-compatible
+ * ::a.b.c.d; NAT64 64:ff9b::/96) are unwrapped to the dotted IPv4 so the
+ * IPv4 rules (and the IPv4 allowlist) apply. Anything else is returned
+ * lowercased with brackets and any zone id stripped.
+ */
+function normaliseAddress(ip: string): string {
+  const s = ip.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isIPv4(s)) return s;
+  const h = expandIPv6(s);
+  if (!h) return s;
+  const toV4 = () => `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+  const firstFiveZero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  if (firstFiveZero && h[5] === 0xffff) return toV4();                    // ::ffff:0:0/96
+  if (firstFiveZero && h[5] === 0) {
+    if (h[6] === 0 && (h[7] === 0 || h[7] === 1)) return h[7] === 0 ? '::' : '::1';
+    return toV4();                                                         // ::a.b.c.d (deprecated compat)
+  }
+  if (h[0] === 0x64 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return toV4();                                                         // 64:ff9b::/96 NAT64
+  }
+  return s;
 }
 
 // TRUST-PROOF audit finding (HIGH): isPrivateIP() above only recognises
@@ -192,39 +253,101 @@ function isPrivateIP(ip: string): boolean {
 // AAAA record landing in fe80::/10 (link-local) or fc00::/7 (unique-local,
 // the IPv6 analogue of RFC1918) would previously pass straight through.
 function isPrivateOrLinkLocalIPv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === '::1' || lower === '::') return true;
-  // Unique-local: fc00::/7 (first hex nibble c or d)
-  if (/^f[cd][0-9a-f]{2}:/.test(lower)) return true;
-  // Link-local (includes the 169.254.0.0/16 equivalent + metadata scope):
-  // fe80::/10
-  if (/^fe[89ab][0-9a-f]:/.test(lower)) return true;
-  // IPv4-mapped IPv6 (::ffff:a.b.c.d) — unwrap and check the embedded IPv4.
-  const v4Mapped = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (v4Mapped) return isPrivateIP(v4Mapped[1]);
+  const norm = normaliseAddress(ip);
+  if (isIPv4(norm)) return isPrivateIP(norm);
+  if (norm === '::1' || norm === '::') return true;
+  const h = expandIPv6(norm);
+  if (!h) return false;
+  // eslint-disable-next-line no-bitwise
+  if ((h[0] & 0xfe00) === 0xfc00) return true;   // fc00::/7 unique-local
+  // eslint-disable-next-line no-bitwise
+  if ((h[0] & 0xffc0) === 0xfe80) return true;   // fe80::/10 link-local
+  // eslint-disable-next-line no-bitwise
+  if ((h[0] & 0xffc0) === 0xfec0) return true;   // fec0::/10 site-local (deprecated)
   return false;
 }
 
 /**
- * Checks a single resolved address (from DNS or a redirect target) against
- * the same block rules as the literal-hostname path, honouring the
- * QUOXFLOW_ALLOWED_PRIVATE allowlist for IPv4. Returns a block reason, or
- * null if the address is allowed.
+ * Checks a single address (an IP literal hostname, a DNS result, or a
+ * connect-time lookup result) against the block rules, honouring the
+ * QUOXFLOW_ALLOWED_PRIVATE allowlist for IPv4 (including IPv4 embedded in
+ * IPv6). Loopback is never allowlistable. Returns a block reason, or null
+ * if the address is allowed.
  */
 function checkResolvedAddress(address: string): string | null {
-  if (isLoopback(address)) {
+  const norm = normaliseAddress(address);
+  if (isLoopback(norm)) {
     return `Loopback not allowed: ${address}`;
   }
-  const isIPv4 = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address);
-  if (isIPv4) {
-    if (isPrivateIP(address) && !isAllowlisted(address)) {
+  if (isIPv4(norm)) {
+    if (isPrivateIP(norm) && !isAllowlisted(norm)) {
       return `Private IP not allowed: ${address} (set QUOXFLOW_ALLOWED_PRIVATE to allowlist a CIDR range)`;
     }
     return null;
   }
   // IPv6
-  if (isPrivateOrLinkLocalIPv6(address)) {
+  if (isPrivateOrLinkLocalIPv6(norm)) {
     return `Private/link-local IPv6 address not allowed: ${address}`;
+  }
+  return null;
+}
+
+/**
+ * Connect-time DNS lookup used by every outbound call (via ssrfDispatcher).
+ * validateUrl() resolves and checks a hostname, but fetch() would otherwise
+ * resolve it AGAIN at connect time, a DNS rebinding window where a short
+ * TTL record flips to 127.0.0.1 / 169.254.169.254 between the two lookups.
+ * This lookup is the one the socket actually uses, so the address the
+ * connection is opened to is always an address that passed the check.
+ */
+export const ssrfGuardedLookup: LookupFunction = (hostname, options, callback) => {
+  // Node's own lookup reports failures as callback(err) with no address.
+  const fail = (err: NodeJS.ErrnoException) => (callback as (e: NodeJS.ErrnoException) => void)(err);
+  const opts: { family?: number | string; all?: boolean } =
+    typeof options === 'object' && options !== null ? options : { family: options as number | undefined };
+  const famRaw = opts.family;
+  const family = famRaw === 'IPv4' ? 4 : famRaw === 'IPv6' ? 6 : (typeof famRaw === 'number' ? famRaw : 0);
+  dns.lookup(hostname, { all: true, family })
+    .then((addresses: LookupAddress[]) => {
+      if (!addresses || addresses.length === 0) {
+        const err: NodeJS.ErrnoException = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.code = 'ENOTFOUND';
+        fail(err);
+        return;
+      }
+      for (const { address } of addresses) {
+        const blockReason = checkResolvedAddress(address);
+        if (blockReason) {
+          const err: NodeJS.ErrnoException = new Error(
+            `SSRF_BLOCKED: Hostname "${hostname}" resolves to a blocked address at connect time, ${blockReason}`,
+          );
+          err.code = 'SSRF_BLOCKED';
+          fail(err);
+          return;
+        }
+      }
+      if (opts.all) {
+        callback(null, addresses);
+      } else {
+        callback(null, addresses[0].address, addresses[0].family);
+      }
+    })
+    .catch((err: NodeJS.ErrnoException) => fail(err));
+};
+
+// One shared dispatcher so connection pooling still works; every connect
+// it opens resolves through ssrfGuardedLookup. IP-literal hosts skip the
+// lookup in net.connect, which is safe: literals cannot rebind and are
+// fully checked by validateUrl() before any request.
+const ssrfDispatcher = new Agent({ connect: { lookup: ssrfGuardedLookup } });
+
+/** Pull an SSRF_BLOCKED message out of a fetch error's cause chain. */
+function findSsrfBlock(error: unknown): string | null {
+  let cur: unknown = error;
+  for (let depth = 0; cur && depth < 5; depth++) {
+    const msg = (cur as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.startsWith('SSRF_BLOCKED:')) return msg;
+    cur = (cur as { cause?: unknown }).cause;
   }
   return null;
 }
@@ -249,17 +372,17 @@ export async function validateUrl(url: string): Promise<void> {
     throw new Error(`SSRF_BLOCKED: Hostname not allowed: ${hostname}`);
   }
 
-  // Loopback is always blocked — even allowlisted CIDRs cannot include it.
-  if (isLoopback(hostname)) {
-    throw new Error(`SSRF_BLOCKED: Loopback not allowed: ${hostname}`);
-  }
-
-  // Block private IPs UNLESS operator-allowlisted via QUOXFLOW_ALLOWED_PRIVATE.
-  // Typical fleet operations (Prometheus, internal APIs on the LAN) need
-  // this — the user sets QUOXFLOW_ALLOWED_PRIVATE=192.168.x.0/24,... and
-  // those ranges escape the block.
-  if (isPrivateIP(hostname) && !isAllowlisted(hostname)) {
-    throw new Error(`SSRF_BLOCKED: Private IP not allowed: ${hostname} (set QUOXFLOW_ALLOWED_PRIVATE to allowlist a CIDR range)`);
+  // IP-literal hosts get the SAME check as a resolved address: IPv4
+  // private/allowlist rules, loopback never allowlistable, IPv6 ULA and
+  // link-local, and IPv4-mapped IPv6 in dotted or hex form (WHATWG URL
+  // rewrites [::ffff:127.0.0.1] to [::ffff:7f00:1]). Previously only the
+  // IPv4 rules ran here, so [fd00::1], [fe80::1] and mapped loopback passed.
+  if (isIP(hostname) !== 0) {
+    const blockReason = checkResolvedAddress(hostname);
+    if (blockReason) {
+      throw new Error(`SSRF_BLOCKED: ${blockReason}`);
+    }
+    return;
   }
 
   // TRUST-PROOF audit finding (HIGH): the checks above only string-parse
@@ -730,16 +853,30 @@ export class CallExecutor implements NodeExecutor {
     let hops = 0;
 
     for (;;) {
-      const response = await fetch(currentUrl, {
-        method: config.method,
-        headers: config.headers,
-        body: config.body ? JSON.stringify(config.body) : undefined,
-        redirect: 'manual',
-        signal: combineAbortSignals(
-          AbortSignal.timeout(config.timeout),
-          config.cancellationSignal,
-        ),
-      });
+      let response: Response;
+      try {
+        // `dispatcher` pins the connection to an address checked at
+        // connect time (ssrfGuardedLookup), closing the DNS rebinding
+        // window between validateUrl() and the socket connect.
+        // undici's OWN fetch, never Node's bundled one: the dispatcher and
+        // the fetch must be the same undici version (Node 18 bundles
+        // undici 5.x; mixing versions is not supported by undici).
+        response = await undiciFetch(currentUrl, {
+          method: config.method,
+          headers: config.headers,
+          body: config.body ? JSON.stringify(config.body) : undefined,
+          redirect: 'manual',
+          signal: combineAbortSignals(
+            AbortSignal.timeout(config.timeout),
+            config.cancellationSignal,
+          ),
+          dispatcher: ssrfDispatcher,
+        }) as unknown as Response;
+      } catch (error) {
+        const ssrf = findSsrfBlock(error);
+        if (ssrf) throw new Error(ssrf);
+        throw error;
+      }
 
       const isRedirect = response.status >= 300 && response.status < 400;
       const location = isRedirect ? response.headers.get('location') : null;

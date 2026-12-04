@@ -280,7 +280,7 @@ export function registerPromptCommands(program, ctx) {
       formatOutput({
         columns: ['version', 'name', 'created_at', 'created_by'],
         headers: ['Version', 'Name', 'Created', 'By'],
-        rows: versions,
+        rows: (Array.isArray(versions) ? versions : []).map((v) => ({ ...v, created_at: formatTimestamp(v.created_at) })),
       }, { format: program.opts().output, emptyMessage: 'No version history found.' });
     });
 

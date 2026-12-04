@@ -46,7 +46,7 @@ export async function listSessions(authFetch, orgId) {
 }
 
 export async function destroySession(authFetch, sessionId) {
-  return execTool(authFetch, 'browser_session_destroy', { session_id: sessionId })
+  return execTool(authFetch, 'browser_session_close', { session_id: sessionId })
 }
 
 // ─── Sequence / Recorder APIs ────────────────────────────────────────
@@ -146,8 +146,15 @@ export async function getBrowserObjective(authFetch, objectiveId, orgId) {
   return res.json()
 }
 
-export async function approveStep(authFetch, objectiveId, stepId, orgId) {
-  const res = await authFetch(`${SCREENCAP_API}/browser-objectives/${objectiveId}/approve-step/${stepId}?org_id=${encodeURIComponent(orgId || 'default')}`, { method: 'POST', headers: { 'Content-Type': 'application/json' } })
+// BROWSERQ-P2 S7 VULCAN: ScreenCap answers 403 step_up_required without a live step-up token. Pass the
+// useStepUp() client as opts.stepUpFetch: it opens the PIN card, mints an approve-scoped token and retries.
+// A cancelled or refused step-up leaves the 403, which throws below (never reported as approved).
+export async function approveStep(authFetch, objectiveId, stepId, orgId, { stepUpFetch } = {}) {
+  const url = `${SCREENCAP_API}/browser-objectives/${objectiveId}/approve-step/${stepId}?org_id=${encodeURIComponent(orgId || 'default')}`
+  const init = { method: 'POST', headers: { 'Content-Type': 'application/json' } }
+  const res = stepUpFetch
+    ? await stepUpFetch(url, init, { scope: 'approve', subject: { line1: 'Approve a paused Browser-Q step' } })
+    : await authFetch(url, init)
   if (!res.ok) throw new Error(`Approve failed (${res.status}): ${await res.text().catch(() => '')}`)
   return res.json()
 }

@@ -38,7 +38,7 @@ function failoverOrder({ primary, keys = {}, enabled = true, order: configured =
 function createProviderCooldowns({ ms = 60000, now = () => Date.now() } = {}) {
   const until = new Map(); // `${widget}|${provider}` -> ts
   const key = (w, p) => `${w}|${p}`;
-  function mark(widgetId, provider) { until.set(key(widgetId, provider), now() + ms); }
+  function mark(widgetId, provider, forMs = ms) { until.set(key(widgetId, provider), now() + forMs); }
   function isCooling(widgetId, provider) {
     const t = until.get(key(widgetId, provider));
     if (!t) return false;
@@ -83,13 +83,48 @@ function isRetryableProviderError(err) {
  */
 function mayFailOver(err, { toolExecutions = 0, streamedChars = 0 } = {}) {
   if (toolExecutions > 0 || streamedChars > 0) return false;
-  return isRetryableProviderError(err);
+  return isRetryableProviderError(err) || isProviderAccountError(err);
 }
 
 // An account that is out of credit cannot answer at all. Telling the visitor
 // the bot is "receiving a lot of requests" (what prod said on 2026-10-10 when
 // its OpenAI account hit insufficient_quota) is false; say what is true.
 const OUT_OF_CREDIT_RE = /insufficient_quota|no credits remaining|credit balance is too low|billing|payment required|quota exceeded/i;
+const DEAD_KEY_RE = /invalid_api_key|incorrect api key|authentication_error|invalid x-api-key|api key not valid|permission_error/i;
+
+/**
+ * QUOXCHAT-BRUTALOOP W19 (2026-11-20): the provider ACCOUNT cannot answer
+ * (dead or revoked key, no permission, out of credit). Not an outage, so a
+ * same-provider retry is pointless and isRetryableProviderError stays false;
+ * but another provider the org configured can still answer, so it may fail
+ * over (under the same no-tool, no-token rule) and the dead provider cools
+ * down for longer than an outage would.
+ */
+function isProviderAccountError(err) {
+  if (!err) return false;
+  if (err.code === 'client_aborted' || /^client_aborted/.test(String(err.message || ''))) return false;
+  const status = Number(err.status);
+  if (status === 401 || status === 402 || status === 403) return true;
+  const msg = String(err.message || '');
+  return OUT_OF_CREDIT_RE.test(msg) || DEAD_KEY_RE.test(msg);
+}
+
+// A dead key or an empty account does not heal in a minute: keep it off the
+// primary slot for longer than an outage cooldown.
+const ACCOUNT_ERROR_COOLDOWN_MS = 10 * 60 * 1000;
+
+/**
+ * Cool a provider down after a failed call: the default window for an outage
+ * (retryable), the longer account window for a dead key or empty account.
+ * Anything else (a 400 we caused, a visitor abort) leaves it alone.
+ * Returns true when a cooldown was marked.
+ */
+function markProviderFailure(cooldowns, widgetId, provider, err) {
+  if (!cooldowns || !provider) return false;
+  if (isRetryableProviderError(err)) { cooldowns.mark(widgetId, provider); return true; }
+  if (isProviderAccountError(err)) { cooldowns.mark(widgetId, provider, ACCOUNT_ERROR_COOLDOWN_MS); return true; }
+  return false;
+}
 
 function providerUnavailableReply(err) {
   if (!err) return null;
@@ -104,4 +139,4 @@ function providerUnavailableReply(err) {
   return null;
 }
 
-module.exports = { AUTO_ORDER, failoverOrder, isRetryableProviderError, mayFailOver, createProviderCooldowns, providerUnavailableReply };
+module.exports = { AUTO_ORDER, failoverOrder, isRetryableProviderError, isProviderAccountError, ACCOUNT_ERROR_COOLDOWN_MS, markProviderFailure, mayFailOver, createProviderCooldowns, providerUnavailableReply };

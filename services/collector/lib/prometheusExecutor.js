@@ -22,7 +22,14 @@ function getPrometheusUrl() {
 
 module.exports = {
   async execute(toolId, input, ctx) {
-    const base = getPrometheusUrl();
+    // FND_01M6M9GA5AF135ZPF1R5THSX43: the instance Prometheus is the operator's;
+    // any other org (or no org) gets the honest per-org message, no fetch.
+    if (!['prometheus.query', 'prometheus.range', 'prometheus.alerts', 'prometheus.targets'].includes(toolId) && getPrometheusUrl()) {
+      return { success: false, error: `Unknown prometheus tool: ${toolId}` };
+    }
+    const prom = await require('./alertmanagerConfig.js').resolvePrometheusTarget(ctx && ctx.orgId, { readUrl: getPrometheusUrl });
+    if (prom.notConfiguredForOrg) return { success: false, error: prom.error };
+    const base = prom.url;
     if (!base) {
       return { success: false, error: 'Prometheus not configured. Set PROMETHEUS_URL environment variable.' };
     }

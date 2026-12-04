@@ -7,9 +7,24 @@
  * not fit breaks ONLY at unquoted whitespace and ends in " \" (shell line continuation), so a copied block is
  * still the same command. A single token longer than the row hard-breaks with a visible " ↩".
  *
- * Pure layout: rows of segments { t, role, bold? }. render.js paints them; no grey roles (owner rule).
+ * Pure layout: rows of segments { t, role, bold?, italic? }. render.js paints them; no grey roles (owner rule).
+ *
+ * SLOT-RICH (owner 2026-11-11: "one enormous amalgamous blob of white text ... multiple paragraphs or coloured
+ * text for bold parts or commands or details"): the text is made safe first (another party wrote it: escapes and
+ * control characters never reach the terminal), then given the SAME structure the Discord render uses
+ * (slotStructure.cjs: a wall of text gets a bold headline and one bullet per sentence, status words bold), then
+ * laid out: nested "- " bullets, "1." and "(1)" numbers with hanging indents, *italic*, and in prose the
+ * things a reader scans for (quox/$ commands, ids and SHAs, URLs) in their own colours. No marker is ever
+ * drawn raw: no asterisks, no backticks.
  */
 import { graphemes } from './textBuffer.js';
+import { safeForeignText } from './foreignText.js';
+import slotStructure from './slotStructure.cjs';
+
+const { structureSlotText, tokenSpans } = slotStructure;
+/** Slot text made safe to draw (see foreignText.js safeForeignText). */
+export const safeSlotText = safeForeignText;
+const TOKEN_ROLE = { link: 'link', command: 'command', id: 'id' };
 
 export const CONT = ' \\';
 export const HARD = ' ↩';
@@ -63,25 +78,44 @@ export function wrapShell(line, width) {
   return out;
 }
 
-/** Inline runs of one line: plain text, **bold**, `code`. */
+/** Inline runs of one line: plain text, **bold**, *italic*, `code`. An unpaired ** or ` marker is dropped. */
 function inlineRuns(text) {
   const out = [];
-  const re = /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*/g;
+  const re = /(`+)([^`]+?)\1|\*\*\*([^*]+?)\*\*\*|\*\*([^*]+?)\*\*|(?<![\w*])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![\w*])/g;
   let last = 0; let m;
   const s = String(text);
+  const plain = (t) => { t = t.replace(/\*\*+|`+/g, ''); if (t) out.push({ kind: 'text', t }); };
   while ((m = re.exec(s))) {
-    if (m.index > last) out.push({ kind: 'text', t: s.slice(last, m.index) });
+    if (m.index > last) plain(s.slice(last, m.index));
     if (m[1]) out.push({ kind: 'code', t: m[2].trim() });
-    else out.push({ kind: 'bold', t: m[3] });
+    else if (m[3] !== undefined) out.push({ kind: 'bold', t: m[3] });
+    else if (m[4] !== undefined) out.push({ kind: 'bold', t: m[4] });
+    else out.push({ kind: 'italic', t: m[5] });
     last = m.index + m[0].length;
   }
-  if (last < s.length) out.push({ kind: 'text', t: s.slice(last) });
+  if (last < s.length) plain(s.slice(last));
+  return out;
+}
+
+/** Prose runs split at the tokens a reader scans for (commands, ids, URLs): each part keeps its run's style. */
+function tokenRuns(runs) {
+  const out = [];
+  for (const r of runs) {
+    if (r.kind === 'code') { out.push(r); continue; }
+    let i = 0;
+    for (const sp of tokenSpans(r.t)) {
+      if (sp.start > i) out.push({ ...r, t: r.t.slice(i, sp.start) });
+      out.push({ ...r, t: r.t.slice(sp.start, sp.end), tok: TOKEN_ROLE[sp.kind] });
+      i = sp.end;
+    }
+    if (i < r.t.length) out.push({ ...r, t: r.t.slice(i) });
+  }
   return out;
 }
 
 /** Block structure: code (fenced, `$ ` lines, long inline spans), bullets, paragraphs, gaps. */
 function blocks(text) {
-  const src = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const src = structureSlotText(safeForeignText(text), { liftedOver: LONG_INLINE }).split('\n');
   const out = [];
   const push = (b) => {
     if (b.type === 'gap' && (!out.length || out[out.length - 1].type === 'gap')) return;
@@ -102,17 +136,26 @@ function blocks(text) {
       continue;
     }
     if (!line.trim()) { push({ type: 'gap' }); continue; }
-    const bullet = /^\s*(?:[-*•]|(\d+[.)]))\s+(.*)$/.exec(line);
+    // Lists: "- " / "* " / "• " bullets (nested by indent, two spaces a level), "1." / "1)" and "(1)" numbers.
+    // A "- (1) item" (the Discord structure's numbered bullet) shows as "(1) item", one marker not two.
+    const bullet = /^(\s*)(?:([-*•+])|(\d+[.)])|\((\d{1,2})\))\s+(.*)$/.exec(line);
     const heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
     const kind = bullet ? 'bullet' : 'para';
-    const body = bullet ? bullet[2] : heading ? `**${heading[1]}**` : line;
-    const mark = bullet ? (bullet[1] ? `${bullet[1]} ` : '• ') : '';
+    let body = bullet ? bullet[5] : heading ? `**${heading[1]}**` : line;
+    let mark = '';
+    if (bullet) {
+      const depth = Math.min(3, Math.floor(bullet[1].replace(/\t/g, '  ').length / 2));
+      const inner = bullet[2] && /^\((\d{1,2})\)\s+(.*)$/.exec(body);
+      if (inner) body = inner[2];
+      const m = bullet[3] ? `${bullet[3]} ` : bullet[4] ? `(${bullet[4]}) ` : inner ? `(${inner[1]}) ` : depth ? '◦ ' : '• ';
+      mark = '  '.repeat(depth) + m;
+    }
     // A long inline command is lifted out into its own block between the prose around it.
     let pending = [];
     let first = true;
     const flush = () => {
       if (!pending.length) return;
-      if (pending.some(r => r.kind !== 'text' || r.t.trim())) push({ type: kind, runs: pending, mark: first ? mark : (mark ? '  ' : '') });
+      if (pending.some(r => r.kind !== 'text' || r.t.trim())) push({ type: kind, runs: pending, mark: first ? mark : ' '.repeat(len(mark)) });
       first = false; pending = [];
     };
     for (const r of inlineRuns(body)) {
@@ -128,13 +171,13 @@ function blocks(text) {
 /** Word-wrap inline runs to `width`; code spans are unbreakable atoms (hard-split only if wider than the row). */
 function wrapRuns(runs, width, role, prefix) {
   const atoms = [];
-  for (const r of runs) {
+  for (const r of tokenRuns(runs)) {
     if (r.kind === 'code') { atoms.push({ t: r.t, role: 'code', sp: /^\s/.test(r.t) }); continue; }
     const parts = r.t.split(/(\s+)/);
     for (const p of parts) {
       if (!p) continue;
       if (/^\s+$/.test(p)) { atoms.push({ space: true }); continue; }
-      atoms.push({ t: p, role, bold: r.kind === 'bold' || undefined });
+      atoms.push({ t: p, role: r.tok || role, bold: r.kind === 'bold' || undefined, italic: r.kind === 'italic' || undefined });
     }
   }
   const rows = [];
@@ -143,7 +186,7 @@ function wrapRuns(runs, width, role, prefix) {
   const room = Math.max(8, width - ind);
   const add = (seg) => {
     const last = cur[cur.length - 1];
-    if (last && last.role === seg.role && last.bold === seg.bold) last.t += seg.t; else cur.push({ ...seg });
+    if (last && last.role === seg.role && last.bold === seg.bold && last.italic === seg.italic) last.t += seg.t; else cur.push({ ...seg });
   };
   const newRow = () => { rows.push(cur); cur = []; w = 0; };
   for (const a of atoms) {
@@ -152,19 +195,27 @@ function wrapRuns(runs, width, role, prefix) {
 
     let t = a.t;
     if (w + sep + len(t) > room && cur.length) newRow();
-    else if (sep) { add({ t: ' ', role, bold: undefined }); w += 1; }
-    while (len(t) > room) { const g = graphemes(t); add({ t: g.slice(0, room - w).join(''), role: a.role, bold: a.bold }); t = g.slice(room - w).join(''); newRow(); }
-    add({ t, role: a.role, bold: a.bold }); w += len(t);
+    else if (sep) { // a space inside one style (a bold headline, a command) keeps that style, so the run stays whole
+      const last = cur[cur.length - 1];
+      const same = last && last.role === a.role && last.bold === a.bold && last.italic === a.italic;
+      add(same ? { t: ' ', role: a.role, bold: a.bold, italic: a.italic } : { t: ' ', role, bold: undefined }); w += 1;
+    }
+    while (len(t) > room) { const g = graphemes(t).map(x => x.text); add({ t: g.slice(0, room - w).join(''), role: a.role, bold: a.bold, italic: a.italic }); t = g.slice(room - w).join(''); newRow(); }
+    add({ t, role: a.role, bold: a.bold, italic: a.italic }); w += len(t);
     gap = false;
   }
   if (cur.length) rows.push(cur);
-  return rows.map((r, i) => (prefix ? [{ t: i === 0 ? prefix : ' '.repeat(ind), role: 'bullet1' }, ...r] : r));
+  const depth = Math.floor((len(prefix) - len(prefix.trimStart())) / 2);
+  const markRole = ['bullet1', 'bullet2', 'bullet3'][depth % 3];
+  return rows.map((r, i) => (prefix ? [{ t: i === 0 ? prefix : ' '.repeat(ind), role: markRole }, ...r] : r));
 }
 
 /** A code block's rows: gutter, the code, and the continuation marker in the label colour. */
 export function codeRows(lines, width) {
   const rows = [];
-  for (const line of lines) {
+  // TUI-POLISH (owner 2026-11-12): a command handed over whole (a bash -c '...' script) keeps its own line breaks, one row
+  // per source line; only a line wider than the row gets a continuation mark.
+  for (const line of lines.flatMap((l) => String(l ?? '').split(/\r?\n/))) {
     for (const piece of wrapShell(line, Math.max(12, width - len(GUTTER)))) {
       const mk = piece.endsWith(CONT) ? CONT : piece.endsWith(HARD) ? HARD : '';
       const body = mk ? piece.slice(0, -mk.length) : piece;
@@ -191,5 +242,6 @@ export const rowsText = (rows) => rows.map(r => r.map(s => s.t).join(''));
 /** A short plain one-liner keeps the chat shape: on the header line after the time. */
 export function inlineable(text, room) {
   const t = String(text ?? '');
-  return !/[\n`]|\*\*/.test(t) && !/^\s*(?:[-*•]\s|\d+[.)]\s|\$ |#{1,6}\s)/.test(t) && len(t) <= room;
+  return !/[\n`]|\*\*/.test(t) && !/^\s*(?:[-*•]\s|\d+[.)]\s|\(\d{1,2}\)\s|\$ |#{1,6}\s)/.test(t) && len(t) <= room
+    && !structureSlotText(t, { liftedOver: LONG_INLINE }).includes('\n'); // SLOT-RICH: a wall the shared structure breaks into lines renders below
 }

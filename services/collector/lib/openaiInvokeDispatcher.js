@@ -56,6 +56,16 @@ function safeParseArgs(raw) {
 }
 
 const { classifyToolStatus: _classifyToolStatus, approvalFromResult: _approvalFromResult } = require('./conversationToolEvents.js'); // #889
+const routedToolField = (t, i) => { const rt = require('./conversationToolEvents.js').routedToolOf(t, i); return rt ? { routed_tool: rt } : {}; }; // TOOLS-ROUTING
+// BROWSERQ 2026-11-16 (obj_mwjf3397_a57c7m): a serialised Buffer ({"type":"Buffer","data":[...]})
+// pretty-prints one byte per line and, cut at 10000 chars, hides every later field from the model.
+// JSON.stringify replacer: byte arrays become a short byte-count marker, never model input.
+function withoutBufferBytes(_key, value) {
+  if (value && typeof value === 'object' && value.type === 'Buffer' && Array.isArray(value.data)) {
+    return `[binary omitted, ${value.data.length} bytes]`;
+  }
+  return value;
+}
 function serializeToolResultForModel(toolName, toolResult) {
   // A gated tool held for a human is not a failure: say so, with the id, so the model
   // reports "pending approval" instead of an empty tool_error (seen live 2026-10-08).
@@ -71,6 +81,7 @@ function serializeToolResultForModel(toolName, toolResult) {
             : 'tool_error',
       message: toolResult.error || toolResult.message,
       tool: toolName,
+      ...(toolResult.envelope_id ? { envelope_id: toolResult.envelope_id } : {}),
     });
   }
 
@@ -82,7 +93,7 @@ function serializeToolResultForModel(toolName, toolResult) {
     });
   }
 
-  return JSON.stringify(toolResult || {}, null, 2).substring(0, 10000);
+  return JSON.stringify(toolResult || {}, withoutBufferBytes, 2).substring(0, 10000);
 }
 
 /**
@@ -99,6 +110,27 @@ function serializeToolResultForModel(toolName, toolResult) {
  *   voltEmitter, storeAuditEnvelope, emitToolEvidence.
  */
 async function executeOpenAICompatibleToolLoop(req, opts, deps) {
+  // QLLAMA P3: a LOCAL turn (the caller passed opts.inferenceRecord) is recorded once, after it
+  // ends, fire-and-forget (lib/qllama/localTurnRecord.js). A cloud turn takes the loop unchanged.
+  if (!opts || !opts.inferenceRecord) return runToolLoop(req, opts, deps);
+  const rec = require('./qllama/localTurnRecord.js').startLocalTurn(opts);
+  // QLLAMA P7: a turn on a local Ollama host waits for an admission slot before each model call; the summed wait
+  // lands in the row's queue_wait_ms. Other local engines are not admission-controlled in this slice.
+  const admit = opts.inferenceRecord.provider === 'ollama'
+    ? require('./qllama/admission.js').createTurnAdmission(req, opts, deps && deps.admission)
+    : null;
+  if (admit) rec.opts._qllamaAdmit = admit.admitRound;
+  try {
+    const result = await runToolLoop(req, rec.opts, deps);
+    rec.finish(null, admit ? { queueWaitMs: admit.queueWaitMs() } : undefined);
+    return result;
+  } catch (err) {
+    rec.finish(err, admit ? { queueWaitMs: admit.queueWaitMs() } : undefined);
+    throw err;
+  }
+}
+
+async function runToolLoop(req, opts, deps) {
   const {
     apiUrl,
     headers,
@@ -112,6 +144,7 @@ async function executeOpenAICompatibleToolLoop(req, opts, deps) {
     providerLabel = 'openai-compatible',
     userId,
     orgId,
+    orgRole, // VULCAN MCP-02: the human caller's org role (lib/roleToolCap.js)
     userAccessToken,
     memory_context,
     quox_context,
@@ -172,7 +205,7 @@ async function executeOpenAICompatibleToolLoop(req, opts, deps) {
     throw new Error('executeOpenAICompatibleToolLoop: no fetch implementation available');
   }
 
-  const messages = buildOpenAIStyleConversationMessages(systemPrompt, userMessage, conversation_history);
+  const messages = buildOpenAIStyleConversationMessages(require('./cliToolOffer.js').appendRouteSteer(systemPrompt, toolOffer && toolOffer.routeSteer), userMessage, conversation_history);
   const openAITools = agentTools.length > 0 ? toOpenAIChatTools(agentTools) : [];
   const roundToolsFor = () => (toolOffer && agentTools.length > 0 ? toOpenAIChatTools(toolOffer.tools()) : openAITools);
   // QUOXON-ADV: provider-safe names out, registered names back (toolsmith.runScript <-> toolsmith__runScript)
@@ -181,7 +214,7 @@ async function executeOpenAICompatibleToolLoop(req, opts, deps) {
   const toolOutcomes = []; // #889
   const maxToolRounds = MAX_TOOL_ROUNDS;
   const toolCtx = buildGovernedToolCtx(req, {
-    selected_agent, userId, orgId, userAccessToken, memory_context, quox_context,
+    selected_agent, userId, orgId, orgRole, userAccessToken, memory_context, quox_context,
     conversation_history, session_id, effectiveSessionId, hatManifest,
   });
 
@@ -232,58 +265,66 @@ async function executeOpenAICompatibleToolLoop(req, opts, deps) {
       body: JSON.stringify(requestBody),
       ...(roundSignal ? { signal: roundSignal } : {}),
     }, timeoutMs);
-    let response = await sendRound();
-    if (!response.ok && Array.isArray(requestBody.tools) && requestBody.tools.length > 0 && requestBody.reasoning_effort === undefined) {
-      const firstErrText = await response.text();
-      if (toolCompat.isReasoningEffortToolsRefusal(response.status, firstErrText)) {
-        toolCompat.rememberNeedsEffortNone(apiUrl, model);
-        requestBody.reasoning_effort = 'none';
-        console.warn(`[OpenAILoop] ${providerLabel} model ${model} refuses function tools at its default reasoning effort; retrying with reasoning_effort none`);
-        response = await sendRound();
-      } else {
-        const replay = firstErrText;
-        response = { ok: false, status: response.status, text: async () => replay };
-      }
-    }
-
-    if (!response.ok) {
-      const errText = await response.text();
-      const err = new Error(toolCompat.plainProviderErrorMessage({ providerLabel, model, status: response.status, text: errText }));
-      err.status = response.status;
-      err.body = errText;
-      // #904 part 3: an out-of-credits / rate-limited key shows in status and LUCID before the next turn.
-      providerHealth.observeTurn({ orgId, scope: orgId || null, provider: healthProvider(providerLabel), ok: false, message: err.message, status: response.status, body: errText });
-      if (
-        roundTools.length > 0 &&
-        round === 0 &&
-        response.status === 400 &&
-        /(tool|function|tool_choice|tool_calls)/i.test(errText)
-      ) {
-        err.code = 'tool_calling_unsupported';
-      }
-      throw err;
-    }
-    if (round === 0) providerHealth.observeTurn({ orgId, scope: orgId || null, provider: healthProvider(providerLabel), ok: true });
-
+    // QLLAMA P7: a local Ollama turn holds one admission slot per model call (lib/qllama/admission.js), only until
+    // this round's answer is read: never across tool execution or an approval wait. Released in finally on every path.
+    const releaseRound = typeof opts._qllamaAdmit === 'function' ? await opts._qllamaAdmit() : null;
     let data;
-    if (streaming) {
-      let roundStarted = false;
-      data = await readOpenAIChatStream(response, {
-        providerLabel,
-        idleTimeoutMs: timeoutMs,
-        // A steer that arrives while the answer streams cuts it here (never mid tool call).
-        ...(roundAbort ? { interruptWhen: () => !stopReason() && hasSteer() } : {}),
-        onTextDelta: (d) => {
-          if (!roundStarted && fullText) appendText(ROUND_SEPARATOR);
-          roundStarted = true;
-          appendText(d);
-        },
-      });
-      if (data.steerInterrupted && roundAbort) roundAbort.abort();
-    } else {
-      data = await response.json();
+    try {
+      let response = await sendRound();
+      if (!response.ok && Array.isArray(requestBody.tools) && requestBody.tools.length > 0 && requestBody.reasoning_effort === undefined) {
+        const firstErrText = await response.text();
+        if (toolCompat.isReasoningEffortToolsRefusal(response.status, firstErrText)) {
+          toolCompat.rememberNeedsEffortNone(apiUrl, model);
+          requestBody.reasoning_effort = 'none';
+          console.warn(`[OpenAILoop] ${providerLabel} model ${model} refuses function tools at its default reasoning effort; retrying with reasoning_effort none`);
+          response = await sendRound();
+        } else {
+          const replay = firstErrText;
+          response = { ok: false, status: response.status, text: async () => replay };
+        }
+      }
+
+      if (!response.ok) {
+        const errText = await response.text();
+        const err = new Error(toolCompat.plainProviderErrorMessage({ providerLabel, model, status: response.status, text: errText }));
+        err.status = response.status;
+        err.body = errText;
+        // #904 part 3: an out-of-credits / rate-limited key shows in status and LUCID before the next turn.
+        providerHealth.observeTurn({ orgId, scope: orgId || null, provider: healthProvider(providerLabel), ok: false, message: err.message, status: response.status, body: errText });
+        if (
+          roundTools.length > 0 &&
+          round === 0 &&
+          response.status === 400 &&
+          /(tool|function|tool_choice|tool_calls)/i.test(errText)
+        ) {
+          err.code = 'tool_calling_unsupported';
+        }
+        throw err;
+      }
+      if (round === 0) providerHealth.observeTurn({ orgId, scope: orgId || null, provider: healthProvider(providerLabel), ok: true });
+
+      if (streaming) {
+        let roundStarted = false;
+        data = await readOpenAIChatStream(response, {
+          providerLabel,
+          idleTimeoutMs: timeoutMs,
+          // A steer that arrives while the answer streams cuts it here (never mid tool call).
+          ...(roundAbort ? { interruptWhen: () => !stopReason() && hasSteer() } : {}),
+          onTextDelta: (d) => {
+            if (!roundStarted && fullText) appendText(ROUND_SEPARATOR);
+            roundStarted = true;
+            appendText(d);
+          },
+        });
+        if (data.steerInterrupted && roundAbort) roundAbort.abort();
+      } else {
+        data = await response.json();
+      }
+      addRoundUsage(usage, data && data.usage);
+      if (opts._qllamaRound) opts._qllamaRound(data); // QLLAMA P3: local turns only (sync, never throws)
+    } finally {
+      if (releaseRound) releaseRound();
     }
-    addRoundUsage(usage, data && data.usage);
     const assistantMessage = data.choices?.[0]?.message || {};
     let content = flattenOpenAIMessageContent(assistantMessage.content);
     const roundReasoning = typeof assistantMessage.reasoning === 'string' ? assistantMessage.reasoning
@@ -405,9 +446,12 @@ async function executeOpenAICompatibleToolLoop(req, opts, deps) {
         input: parsedInput, argsError, toolCtx, emitEvent, selectedAgent: selected_agent,
         providerLabel, voltRunId, evidenceCorrId,
         deps: { executeTool, voltEmitter, storeAuditEnvelope, emitToolEvidence },
+        isToolAuthorized: (n) => (toolOffer ? toolOffer.isOffered(n) : agentTools.some((t) => t && t.name === n)),
       });
+      // QUOXON CHAT-LEAF: a lookup that surfaced a read leaf makes quox_cli runnable on the next round.
+      if (toolOffer && typeof toolOffer.noteToolResult === 'function') { try { toolOffer.noteToolResult(toolName, toolResult); } catch { /* offer widen only */ } }
 
-      try { toolOutcomes.push({ tool: toolName, status: _approvalFromResult(toolResult) ? 'denied' : _classifyToolStatus(toolResult) }); } catch { toolOutcomes.push({ tool: toolName, status: (toolResult && toolResult.success === false) ? 'failed' : 'ok' }); }
+      try { toolOutcomes.push({ tool: toolName, status: _approvalFromResult(toolResult) ? 'denied' : _classifyToolStatus(toolResult), ...routedToolField(toolName, parsedInput), ...require('./delegationToolCheck.js').delegatedToolsField(toolName, toolResult), ...require('./delegateAnswerRules.js').outcomeAnswerRuleField(toolResult, toolName) }); } catch { toolOutcomes.push({ tool: toolName, status: (toolResult && toolResult.success === false) ? 'failed' : 'ok' }); }
       messages.push({
         role: 'tool',
         tool_call_id: call.id,
@@ -427,4 +471,4 @@ async function executeOpenAICompatibleToolLoop(req, opts, deps) {
   };
 }
 
-module.exports = { executeOpenAICompatibleToolLoop, serializeToolResultForModel, MAX_TOOL_ROUNDS };
+module.exports = { executeOpenAICompatibleToolLoop, serializeToolResultForModel, withoutBufferBytes, MAX_TOOL_ROUNDS };

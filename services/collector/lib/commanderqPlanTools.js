@@ -46,6 +46,38 @@ async function callCollector(path, ctx, { method = 'GET', body } = {}) {
   }
 }
 
+// Models naturally send plan steps as plain strings, or as objects that name
+// the step "title"/"text"/"step"/"name" and skip the id. Normalise those to
+// { id, description } so a natural plan is accepted first time; anything else
+// is passed through untouched for the route's validator to judge.
+function normaliseSteps(steps) {
+  if (!Array.isArray(steps)) return [];
+  return steps.map((st, i) => {
+    if (typeof st === 'string' && st.trim()) return { id: `s${i + 1}`, description: st.trim() };
+    if (!st || typeof st !== 'object' || Array.isArray(st)) return st;
+    const out = { ...st };
+    if (typeof out.id !== 'string' || !out.id.trim()) out.id = `s${i + 1}`;
+    if (typeof out.description !== 'string' || !out.description.trim()) {
+      const alt = [out.title, out.text, out.step, out.name].find((v) => typeof v === 'string' && v.trim());
+      if (alt) out.description = alt.trim();
+    }
+    return out;
+  });
+}
+
+// A failed route call keeps its detail (validation errors, message) so the
+// model can correct its input instead of guessing (QUOXON-TOOLS 2026-11-04).
+function failure(r, what) {
+  const d = (r && r.data) || {};
+  return {
+    success: false,
+    error: d.error || `${what} failed (status ${r.status})`,
+    status: r.status,
+    ...(Array.isArray(d.errors) && d.errors.length ? { errors: d.errors } : {}),
+    ...(typeof d.message === 'string' && d.message ? { message: d.message } : {}),
+  };
+}
+
 const COMMANDERQ_PLAN_TOOLS = {
   plan_artifact_create: {
     name: 'plan_artifact_create',
@@ -84,12 +116,12 @@ const COMMANDERQ_PLAN_TOOLS = {
         body: {
           title: input.title,
           intent: input.intent,
-          steps: Array.isArray(input.steps) ? input.steps : [],
+          steps: normaliseSteps(input.steps),
           deviation_policy,
           approval: { required: approval_required },
         },
       });
-      if (!r.ok) return { success: false, error: (r.data && r.data.error) || `create failed (status ${r.status})`, status: r.status };
+      if (!r.ok) return failure(r, 'create');
       return { success: true, ...r.data };
     },
   },
@@ -105,7 +137,7 @@ const COMMANDERQ_PLAN_TOOLS = {
     async execute(input, ctx) {
       const id = encodeURIComponent(input.artifact_id || '');
       const r = await callCollector(`/api/v1/artifacts/${id}`, ctx, { method: 'GET' });
-      if (!r.ok) return { success: false, error: (r.data && r.data.error) || `get failed (status ${r.status})`, status: r.status };
+      if (!r.ok) return failure(r, 'get');
       return { success: true, ...r.data };
     },
   },
@@ -137,7 +169,7 @@ const COMMANDERQ_PLAN_TOOLS = {
         method: 'POST',
         body: { actual_steps: Array.isArray(input.actual_steps) ? input.actual_steps : [] },
       });
-      if (!r.ok) return { success: false, error: (r.data && r.data.error) || `diff failed (status ${r.status})`, status: r.status };
+      if (!r.ok) return failure(r, 'diff');
       return { success: true, ...r.data };
     },
   },

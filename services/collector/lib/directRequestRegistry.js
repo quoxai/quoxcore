@@ -55,11 +55,14 @@ function cleanHeldSlot(h) {
   const display = typeof h.display === 'string' ? h.display.trim().slice(0, 40) : '';
   return { name, session, display: display || null };
 }
-function markDirectRequest(conversationId, { userId, orgId, role, ask, message, agentId = null, heldSlot = null } = {}, now = Date.now()) {
+// AS-13 (VULCAN review of the OCULUS lane): `tainted` marks a turn the person did not type (the Quoxon OCULUS lane's
+// automatic turn, sent with auto:true). It starts tainted, so nothing treats it as their say-so; the flag can only
+// REDUCE authority, so trusting it from the client is safe. Their next typed turn (no flag) clears it, as usual.
+function markDirectRequest(conversationId, { userId, orgId, role, ask, message, agentId = null, heldSlot = null, tainted = false } = {}, now = Date.now()) {
   if (!conversationId || !userId || !orgId) return false;
   const words = typeof ask === 'string' && ask ? ask : (typeof message === 'string' && message ? message : null);
   _byConv.set(String(conversationId), {
-    userId: String(userId), orgId: String(orgId), at: now, tainted: false,
+    userId: String(userId), orgId: String(orgId), at: now, tainted: Boolean(tainted),
     role: typeof role === 'string' && role ? role : null,
     ask: words ? words.slice(0, ASK_MAX) : null,
     agentId: agentId ? String(agentId).toLowerCase() : null,
@@ -157,6 +160,19 @@ function askFor(conversationId, orgId, now = Date.now()) {
   return e.ask || null;
 }
 
+/**
+ * QUOXON owner decision (5), 2026-11-05: WHO the human on this conversation is talking to (their agent, and
+ * the specialist an aliased entry was delegated to), so a tool can tell its own agent's turn from a delegated
+ * hop on paths whose ctx carries no depth (the CLI tools/execute path). Identity, not authorization, so taint
+ * does not hide it; it can only make a caller stricter (propose instead of execute), never grant anything.
+ */
+function driverFor(conversationId, orgId, now = Date.now()) {
+  if (!conversationId || !orgId) return null;
+  const e = _byConv.get(String(conversationId));
+  if (!e || now - e.at > TTL_MS || e.orgId !== String(orgId)) return null;
+  return { agentId: e.agentId || null, delegatedTo: e.delegatedTo || null, userId: e.userId };
+}
+
 function _clear() { _byConv.clear(); }
 
-module.exports = { specialistNames, SPECIALIST_ASK_NOUNS, markDirectRequest, noteToolForTaint, isDirectRequest, heldSlotFor, askFor, isTaintingTool, aliasForSpecialist, askNamesAgent, _clear, TTL_MS };
+module.exports = { specialistNames, SPECIALIST_ASK_NOUNS, markDirectRequest, noteToolForTaint, isDirectRequest, heldSlotFor, askFor, driverFor, isTaintingTool, aliasForSpecialist, askNamesAgent, _clear, TTL_MS };

@@ -36,6 +36,7 @@ import { useGLTF, OrbitControls } from '@react-three/drei'
 import { EffectComposer, Bloom } from '@react-three/postprocessing'
 import { MeshSurfaceSampler } from 'three/examples/jsm/math/MeshSurfaceSampler.js'
 import * as THREE from 'three'
+import { watchWebglContext } from '../brain2/lib/webglContextWatch'
 
 const BRAIN_GLB_URL = '/assets/brain/rotten-brain-geo.glb'
 
@@ -774,6 +775,12 @@ export default function BrainOrgan3D({
   const reducedMotion = useReducedMotion()
   const [hoveredNote, setHoveredNote] = useState(null)
   const bandLabel = BAND_LABELS[status] || status
+  // QORTEX-VNEXT P1: a WebGL context the browser does not restore becomes a
+  // render error, so the view's renderer boundary offers "Switch to 2D view".
+  const [contextLost, setContextLost] = useState(false)
+  const stopWatchRef = useRef(null)
+  useEffect(() => () => stopWatchRef.current?.(), [])
+  if (contextLost) throw new Error('The browser dropped the 3D graphics context (WebGL context lost) and did not restore it.')
 
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>
@@ -784,6 +791,10 @@ export default function BrainOrgan3D({
           camera={{ position: [0, 0.4, 18], fov: 42, near: 0.1, far: 120 }}
           frameloop={reducedMotion ? 'demand' : 'always'}
           raycaster={{ params: { Points: { threshold: 0.16 } } }}
+          onCreated={({ gl }) => {
+            stopWatchRef.current?.()
+            stopWatchRef.current = watchWebglContext(gl.domElement, () => setContextLost(true))
+          }}
         >
           <color attach="background" args={['#080b14']} />
           {/* Fly the brain: zoom in past the surface, pan, and orbit. minDistance

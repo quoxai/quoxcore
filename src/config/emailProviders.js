@@ -3,9 +3,9 @@
  *
  * Single source of truth for the pre-filled IMAP/SMTP host and port values,
  * app-password help links, and the plain-language steps shown when a user
- * picks Gmail, iCloud or Outlook while connecting a mailbox. Kept in sync
+ * picks Gmail, iCloud, Outlook or Fastmail while connecting a mailbox. Kept in sync
  * by hand with the matching integration type definitions in
- * services/auth/config/integrationTypeRegistry.js (gmail/icloud/outlook).
+ * services/auth/config/integrationTypeRegistry.js (gmail/icloud/outlook/fastmail).
  *
  * cli/lib/commands/mail.js keeps its own small copy of these values
  * (PROVIDER_PRESETS) since the CLI package cannot import from src/.
@@ -59,6 +59,22 @@ export const EMAIL_PROVIDERS = {
             'Go to account.microsoft.com/security and create a new app password.',
             'Paste the app password below. Do not use your normal Microsoft password.'
         ]
+    },
+    fastmail: {
+        id: 'fastmail',
+        label: 'Fastmail',
+        imapHost: 'imap.fastmail.com',
+        imapPort: 993,
+        smtpHost: 'smtp.fastmail.com',
+        smtpPort: 465,
+        smtpSecure: true,
+        appPasswordUrl: 'https://app.fastmail.com/settings/security/integrations',
+        requires2fa: false,
+        steps: [
+            'Sign in to Fastmail and open Settings, then Privacy & Security, then Integrations.',
+            'Under App passwords, create a new one with IMAP and SMTP access.',
+            'Paste the app password below. Do not use your normal Fastmail password.'
+        ]
     }
 };
 
@@ -71,7 +87,9 @@ const DOMAIN_TO_PROVIDER = {
     'outlook.com': 'outlook',
     'hotmail.com': 'outlook',
     'live.com': 'outlook',
-    'msn.com': 'outlook'
+    'msn.com': 'outlook',
+    'fastmail.com': 'fastmail',
+    'fastmail.fm': 'fastmail'
 };
 
 /**

@@ -36,6 +36,59 @@ export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'ca
 export type ApprovalOrgScope = string | SystemScope;
 
 // ============================================================================
+// Approval Subject (QUOXPROPOSALS-P1)
+// ============================================================================
+
+/**
+ * What an approval decides, when it decides something the collector owns. One branch only: a proposal
+ * revision. For such an approval the collector's proposals decide() (quox-dashboard
+ * services/collector/lib/proposals/decision.js) is the ONLY decision writer; QuoxFlow refuses approve,
+ * deny, multi-decide and resume for it, and applies a decision only after verifying a collector receipt
+ * (POST /api/internal/proposal-decisions). Strict: unknown keys and any other type fail validation.
+ */
+export const ApprovalSubjectSchema = z.object({
+  type: z.literal('proposal_revision'),
+  proposal_id: z.string().min(1).max(255),
+  revision: z.number().int().min(1),
+  round: z.number().int().min(1),
+  action_hash: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+
+export type ApprovalSubject = z.infer<typeof ApprovalSubjectSchema>;
+
+/** Thrown for any approve / deny / multi-decide / resume aimed at a subject approval, whoever the caller. */
+export class ApprovalDecisionOwnedError extends Error {
+  readonly code = 'decision_owned_by_proposals';
+  readonly status = 409;
+  constructor(approvalId: string) {
+    super(`Approval ${approvalId} decides a proposal revision; only the proposals decision authority can decide it`);
+    this.name = 'ApprovalDecisionOwnedError';
+  }
+}
+
+/** Thrown when a second gate is created for the same org + proposal + revision + round (one gate per round). */
+export class ApprovalSubjectConflictError extends Error {
+  readonly code = 'proposal_gate_exists';
+  readonly status = 409;
+  constructor(subject: ApprovalSubject) {
+    super(`A gate already exists for proposal ${subject.proposal_id} revision ${subject.revision} round ${subject.round}`);
+    this.name = 'ApprovalSubjectConflictError';
+  }
+}
+
+/** Input to ApprovalStore.applySubjectDecision: a decision verified against a collector receipt. */
+export interface SubjectDecisionInput {
+  decision: 'approved' | 'denied';
+  /** 'proposals:' + the receipt's decided_by */
+  approver: string;
+  operationId: string;
+  receiptId: string;
+  comment?: string;
+  metadata?: Record<string, unknown>;
+  timestamp?: string;
+}
+
+// ============================================================================
 // Approval Request
 // ============================================================================
 
@@ -72,6 +125,11 @@ export const ApprovalRequestSchema = z.object({
     metadata: z.record(z.string(), z.unknown()).optional(),
   }).nullish(),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  /** QUOXPROPOSALS-P1: set only by the approval:gate executor; immutable once created. */
+  subject: ApprovalSubjectSchema.nullish(),
+  /** QUOXPROPOSALS-P1: the collector operation id whose receipt decided this subject approval. */
+  decisionOperationId: z.string().nullish(),
+  decisionReceiptId: z.string().nullish(),
 });
 
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
@@ -103,6 +161,16 @@ export interface CreateApprovalRequest {
   approvers: string[];
   timeoutMs?: number;
   metadata?: Record<string, unknown>;
+  /** QUOXPROPOSALS-P1: a proposal revision subject. Requires an empty approvers list. */
+  subject?: ApprovalSubject;
+}
+
+export interface SubjectGateListOptions {
+  statuses?: ApprovalStatus[];
+  proposalId?: string;
+  /** only gates resolved at or after this time (ISO); for the finish-paused reconcile pass */
+  resolvedSince?: string;
+  limit?: number;
 }
 
 // ============================================================================
@@ -196,6 +264,28 @@ export interface ApprovalStore {
    * Get pending approvals for a specific approver. Scoped like `get()`.
    */
   getPendingForApprover(approver: string, scope: ApprovalOrgScope): Promise<ApprovalRequest[]>;
+
+  /**
+   * QUOXPROPOSALS-P1: subject approvals only, scoped like `get()`, newest first.
+   */
+  listSubjectGates(scope: ApprovalOrgScope, options?: SubjectGateListOptions): Promise<ApprovalRequest[]>;
+
+  /**
+   * QUOXPROPOSALS-P1: the approval a collector operation id decided, scoped like `get()`.
+   */
+  getByDecisionOperationId(operationId: string, scope: ApprovalOrgScope): Promise<ApprovalRequest | null>;
+
+  /**
+   * QUOXPROPOSALS-P1: the ONE write that decides a subject approval. Fenced on status 'pending' (a
+   * conditional update): applied=true when this call moved it, applied=false (with the current row)
+   * when it was no longer pending. Throws for a non-subject approval or a reused operation id.
+   */
+  applySubjectDecision(id: string, input: SubjectDecisionInput, scope: ApprovalOrgScope): Promise<{ applied: boolean; approval: ApprovalRequest }>;
+
+  /**
+   * QUOXPROPOSALS-P1: move a pending approval's expiry earlier (never later).
+   */
+  clampExpiry(id: string, expiresAt: string): Promise<ApprovalRequest>;
 
   /**
    * Close the store

@@ -15,6 +15,7 @@ import * as identityStore from './lib/identityStore.js'
 // TRUST-GATE-1.12a: internal service auth (X-Service-Key + X-Org-Id/X-User-Id)
 // extracted so it can be unit-tested directly (services/memory/test/serviceAuth.test.js)
 import { authenticate, assertServiceKeyConfiguredForProduction } from './middleware/auth.js'
+import { audienceAllowsRequest } from './lib/turnAudienceRoutes.js'
 // D4: co-occurrence entity linker (revives the knowledge graph)
 import { linkCoOccurringEntities } from './lib/entityLinker.js'
 
@@ -188,6 +189,9 @@ function optionalAuth(req, res, next) {
   if (token) {
     try {
       const decoded = jwt.verify(token, JWT_SECRET)
+      // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: same audience rule as authenticate;
+      // a refused audience-bearing token is ignored like any invalid token.
+      if (!audienceAllowsRequest(decoded, req.method, req.originalUrl || req.url)) return next()
       req.user = decoded
       req.user_id = decoded.sub || decoded.user_id || decoded.userId
       // TRUST-GATE-MT: same personal-bucket rule as middleware/auth.js —
@@ -327,7 +331,8 @@ app.post('/api/memory/:id/reinstate', authenticate, (req, res) => {
     if (!m || m.org_id !== req.org_id) return res.status(404).json({ error: 'Memory not found' })
     // Own beliefs: the owner. Org-shared beliefs: an org admin/owner or the service.
     const role = req.user?.role
-    const mayOrg = m.user_id === store.ORG_SHARED_USER_ID && (req.service === true || role === 'admin' || role === 'owner')
+    // VULCAN FND_01M79A0S9BBWFE793SWDPWSP3R: a non-human token never corrects an org-shared belief, whatever its role.
+    const mayOrg = m.user_id === store.ORG_SHARED_USER_ID && (req.service === true || ((role === 'admin' || role === 'owner') && !isNonHumanClaims(req.user)))
     if (m.user_id !== req.user_id && !mayOrg) return res.status(403).json({ error: 'Access denied' })
     let out
     try { out = store.reinstateBelief(m.id, { by: req.user_id }) } catch (e) { return res.status(409).json({ error: e.message }) }
@@ -337,6 +342,42 @@ app.post('/api/memory/:id/reinstate', authenticate, (req, res) => {
     res.json(out)
   } catch (error) {
     console.error('[Memory] reinstate error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// Mirror of services/shared/principal.cjs isNonHumanClaims (the memory image is built from services/memory alone, so
+// it cannot require the shared file). Keep the two in step: any of these claims means the caller is not a person.
+function isNonHumanClaims(c) {
+  if (!c || typeof c !== 'object') return false
+  if (c.agent_id || c.agentId) return true
+  if (['agent', 'plugin', 'system'].includes(c.actor_type) || ['agent', 'plugin', 'system'].includes(c.actorType)) return true
+  if (c.agent_ops === true || c.agent_ops === 1 || c.agentOps === true) return true
+  if (c.attach_lease_id || c.attachLeaseId) return true
+  return false
+}
+
+// QORTEX (owner option b, 2026-11-13): mark a belief replaced by another (`quox memory supersede <old> --by <new>`).
+// Same ownership rule as reinstate; the replacing memory must be the same owner's (checked in the store).
+app.post('/api/memory/:id/supersede', authenticate, (req, res) => {
+  try {
+    const by = typeof req.body?.by === 'string' ? req.body.by.trim() : ''
+    if (!by) return res.status(400).json({ error: 'by is required: the id of the memory that replaces this one' })
+    const m = store.getMemory(req.params.id)
+    if (!m || m.org_id !== req.org_id) return res.status(404).json({ error: 'Memory not found' })
+    const role = req.user?.role
+    // An agent token never changes an org-shared belief, whatever role it carries (VULCAN review 2026-11-13).
+    const isAgent = req.service !== true && isNonHumanClaims(req.user)
+    const mayOrg = m.user_id === store.ORG_SHARED_USER_ID && !isAgent && (req.service === true || role === 'admin' || role === 'owner')
+    if (m.user_id !== req.user_id && !mayOrg) return res.status(403).json({ error: 'Access denied' })
+    let out
+    try { out = store.supersedeBelief(m.id, by, { by: req.user_id, reason: req.body?.reason }) } catch (e) { return res.status(409).json({ error: e.message }) }
+    quotaStore.decrementQuota(out.retired.org_id, out.retired.user_id, out.retired.memory_type)
+    const actor = req.service === true ? `service.${req.user_id}` : `${isAgent ? 'agent' : 'human'}.${req.user_id}`
+    storeAuditEnvelope(MEM_INTENTS.MEMORY_UPDATED, { memoryId: m.id, action: 'supersede', supersededBy: out.current.id, actor, org_id: req.org_id, via: req.service === true ? 'service' : 'api' })
+    res.json(out)
+  } catch (error) {
+    console.error('[Memory] supersede error:', error)
     res.status(500).json({ error: error.message })
   }
 })
@@ -536,7 +577,12 @@ app.get('/api/memory/search', authenticate, (req, res) => {
       // QUOXIDENTITY F8: agent-namespace search, internal service callers only.
       agent_scope: agent_scope === '1' && req.user?.role === 'service'
     })
-    res.json({ results, count: results.length })
+    // QORTEX 2026-11-14: each result carries the beliefs it replaced (same visibility as history), so a decision found
+    // by search also shows how it changed. A lookup failure leaves the results as they were and says so.
+    let replaced = new Map(), replacedError
+    try { replaced = store.replacedFor(results.map((m) => m.id), beliefScope(req)) } catch (e) { replacedError = e.message }
+    const out = results.map((m) => ({ ...m, replaced: replaced.get(m.id) || [] }))
+    res.json({ results: out, count: out.length, ...(replacedError ? { replaced_error: 'could not read what these memories replaced' } : {}) })
   } catch (error) {
     console.error('[Memory] Search error:', error)
     res.status(500).json({ error: error.message })
@@ -739,6 +785,42 @@ app.post('/api/entity', authenticate, (req, res) => {
 // Express matches routes in registration order, so /:id was catching
 // "search" as a literal id first and every search request 404'd with
 // "Entity not found" (id="search") before this handler was ever reached.
+// QORTEX-VNEXT P2 (entity mention index): the org's people, organisations and places for quoxbrain's edge job, which
+// records which notes mention them. Service key ONLY (req.service is set only on the service-key path, never from a
+// token claim), so no member can read another member's entities through it. Default: the org-wide entities. owner=all
+// adds every member's own entities, each row carrying its user_id; they are never merged into the org-wide set.
+const MENTION_ENTITY_TYPES = ['person', 'organization', 'organisation', 'company', 'location', 'place']
+const ORG_WIDE_ENTITY_CAP = 2000
+const PER_OWNER_ENTITY_CAP = 500
+app.get('/api/internal/entities', authenticate, (req, res) => {
+  if (req.service !== true) return res.status(403).json({ error: 'service key required' })
+  try {
+    const all = req.query.owner === 'all'
+    const marks = MENTION_ENTITY_TYPES.map(() => '?').join(',')
+    const db = getDatabase()
+    // Org-wide entities first, under their own cap, so one member's many private entities can never push them out
+    // (VULCAN review). Then each member's own entities, capped per owner.
+    const orgWide = db.prepare(`SELECT id, name, entity_type, user_id FROM entities
+      WHERE org_id = ? AND user_id = ? AND deleted_at IS NULL AND lower(entity_type) IN (${marks})
+      ORDER BY reference_count DESC, name LIMIT ?`).all(req.org_id, store.ORG_SHARED_USER_ID, ...MENTION_ENTITY_TYPES, ORG_WIDE_ENTITY_CAP)
+    let rows = orgWide
+    if (all) {
+      const perOwner = Math.min(Math.max(parseInt(req.query.per_owner, 10) || PER_OWNER_ENTITY_CAP, 1), PER_OWNER_ENTITY_CAP)
+      const own = db.prepare(`SELECT id, name, entity_type, user_id FROM (
+          SELECT id, name, entity_type, user_id,
+            ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY reference_count DESC, name) AS rn
+          FROM entities
+          WHERE org_id = ? AND user_id <> ? AND deleted_at IS NULL AND lower(entity_type) IN (${marks})
+        ) WHERE rn <= ? ORDER BY user_id, name`).all(req.org_id, store.ORG_SHARED_USER_ID, ...MENTION_ENTITY_TYPES, perOwner)
+      rows = [...orgWide, ...own]
+    }
+    res.json({ entities: rows, count: rows.length })
+  } catch (error) {
+    console.error('[Entity] internal list error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
 app.get('/api/entity/search', authenticate, (req, res) => {
   try {
     const { q, query, type, limit = 10 } = req.query

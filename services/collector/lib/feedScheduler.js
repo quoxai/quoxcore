@@ -39,6 +39,7 @@
 
 'use strict';
 
+const { runAttributed } = require('./jobs/defaultRunner.js');
 const feedWatermark = require('./feedWatermark.js');
 const brainFeedClient = require('./brainFeedClient.js');
 const { ingestConversations } = require('./feedConversationSource.js');
@@ -66,6 +67,21 @@ const { createFolderWatchManager, WATCHED_SOURCE_TYPES } = require('./feedFolder
 const DEFAULT_WARMUP_MS = 60 * 1000;
 // Interval: subsequent ticks every 30 minutes.
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
+// COLLECTOR-RES 2026-12-01 follow-up (VULCAN + SCOUT review of the loop-degraded gate). A gated tick re-checks the
+// loop after GATED_RECHECK_MS instead of waiting a whole interval (SCOUT: 1 to 2 minutes), one re-check pending at a
+// time. The starvation ceiling: once the loop has stayed degraded for GATED_STARVATION_MS of consecutive gated skips
+// the next tick runs anyway (logged, counted as a forced run) so a permanently degraded loop can never starve the
+// feed forever; the ceiling re-arms from that run. A pause is deliberate and is never forced.
+const GATED_RECHECK_MS = 90 * 1000;
+const GATED_STARVATION_MS = 2 * 60 * 60 * 1000;
+
+// The running scheduler's gate counters, read by the OPERATOR view of GET /api/v1/collector/runtime
+// (`feed_scheduler`, `quox collector status`). Instance-wide loop-health and stall timing, so never on a route any org
+// member can read (VULCAN, 2026-12-01: GET /api/feed/status carries none of it). null until a scheduler has started.
+let activeSchedulerStatus = null;
+function getSchedulerStatus() {
+  return activeSchedulerStatus ? { ...activeSchedulerStatus } : null;
+}
 // Per-source batch cap — the bound that keeps every tick's work bounded
 // regardless of how much backlog a source has.
 const DEFAULT_MAX_ITEMS = 50;
@@ -400,7 +416,7 @@ async function runFeedTick(orgIds, sourceIngesters, {
           .then(() => {
             const cap = maxItemsBySource[sourceType] ?? maxItems;
             // R02/R03: collect documents the brain client gave up on (poison) for last_status.
-            return brainFeedClient.collectSkips(poisonSkips, async () => {
+            return runAttributed('feed-ingest', () => brainFeedClient.collectSkips(poisonSkips, async () => {
               const callIngester = (n) => ingester(orgId, { maxConversations: n, maxItems: n, config: sourceConfig, scope: sourceScope, signal: controller.signal }, sourceDeps);
               let res = await callIngester(cap);
               // BRAIN2-FABLE11: while a source reports a backlog (first sync, long
@@ -427,7 +443,7 @@ async function runFeedTick(orgIds, sourceIngesters, {
                 if (batches > 0) console.log(`[Feed] org=${orgId} source=${sourceType}: catch-up ran ${batches} extra batch(es)${res?.moreWork ? ', backlog remains (next tick continues)' : ', backlog cleared'}`);
               }
               return res;
-            });
+            }), { org: orgId });
           });
       ingesterPromise.catch(() => {}).finally(() => cooldownState.inFlight.delete(cooldownKey));
       cooldownState.inFlight.add(cooldownKey);
@@ -715,7 +731,57 @@ async function startFeedScheduler(deps = {}) {
   // no return. Any tick with real progress (totalDocsPushed > 0) resets the
   // counter immediately; capped at ZERO_PROGRESS_BACKOFF_CAP_TICKS so the
   // effective gap between real attempts is bounded.
-  const runTick = async () => {
+  // COLLECTOR-RES 2026-12-01 (collector unhealthy under a host I/O stall; feed-ingest named in 20 of 50 loop blocks in
+  // 11 minutes): the same gates conv-summary-drain and the backfill have. loopDegraded (server.js: bootState's 1-minute
+  // loop-lag p99 over the degraded threshold) skips the whole tick while the loop is already behind; isPaused is an
+  // optional instance-wide pause. A skipped tick is logged and counted, never silent; nothing is ingested, no
+  // watermark moves, and the next tick picks the work up.
+  const flag = (fn) => { try { return typeof fn === 'function' && !!fn(); } catch { return false; } };
+  const nowFn = typeof deps.nowFn === 'function' ? deps.nowFn : Date.now;
+  const recheckMs = Number.isFinite(deps.gatedRecheckMs) ? deps.gatedRecheckMs : GATED_RECHECK_MS;
+  const starvationMs = Number.isFinite(deps.gatedStarvationMs) ? deps.gatedStarvationMs : GATED_STARVATION_MS;
+  const st = {
+    gated_skips: 0, consecutive_gated_skips: 0, last_skip: null, last_skip_at: null,
+    forced_runs: 0, last_forced_at: null, recheck_pending: false, last_tick_at: null,
+  };
+  // the start of the current run of loop-degraded skips (internal: drives the starvation ceiling)
+  let degradedSince = null;
+  activeSchedulerStatus = st;
+  const gatedSkip = (reason, t) => {
+    st.gated_skips += 1; st.consecutive_gated_skips += 1; st.last_skip = reason; st.last_skip_at = t;
+    return { skipped: reason, gatedSkips: st.gated_skips };
+  };
+  let runTick = null;
+  // SCOUT review note 1: the work should not wait a whole interval after a gated skip. One re-check at a time; the
+  // regular interval keeps running underneath. Not in runNow mode (the caller drives every tick there).
+  const scheduleRecheck = () => {
+    if (deps.runNow || st.recheck_pending) return;
+    st.recheck_pending = true;
+    const t = setTimeoutFn(() => { st.recheck_pending = false; return runTick(); }, recheckMs);
+    if (t && typeof t.unref === 'function') t.unref();
+  };
+  runTick = async () => {
+    const t = nowFn();
+    st.last_tick_at = t;
+    if (flag(deps.isPaused)) {
+      degradedSince = null; // a pause is deliberate: it never counts toward the ceiling and is never forced
+      const r = gatedSkip('paused', t);
+      console.log(`[Feed] tick skipped: paused (${st.gated_skips} gated skip(s))`);
+      return r;
+    }
+    if (flag(deps.loopDegraded)) {
+      if (degradedSince == null) degradedSince = t;
+      if (t - degradedSince < starvationMs) {
+        const r = gatedSkip('loop_degraded', t);
+        console.log(`[Feed] tick skipped: event loop degraded (${st.gated_skips} gated skip(s), ${Math.round((t - degradedSince) / 60000)} min into this stretch); re-check in ${Math.round(recheckMs / 1000)} s`);
+        scheduleRecheck();
+        return r;
+      }
+      st.forced_runs += 1; st.last_forced_at = t;
+      console.log(`[Feed] starvation ceiling: the event loop has been degraded for ${Math.round((t - degradedSince) / 60000)} min of gated skips; running this tick anyway (forced run ${st.forced_runs})`);
+    }
+    degradedSince = null;
+    st.consecutive_gated_skips = 0;
     if (backoffTicksRemaining > 0) {
       backoffTicksRemaining -= 1;
       console.log(`[Feed] tick skipped: backing off after ${consecutiveStalledTicks} consecutive zero-progress tick(s), ${backoffTicksRemaining} tick(s) of backoff remaining`);
@@ -842,6 +908,9 @@ module.exports = {
   OAUTH_SOURCE_INGESTERS,
   DEFAULT_WARMUP_MS,
   DEFAULT_INTERVAL_MS,
+  GATED_RECHECK_MS,
+  GATED_STARVATION_MS,
+  getSchedulerStatus,
   DEFAULT_MAX_ITEMS,
   DEFAULT_INGEST_TIMEOUT_MS,
   SOURCE_FAILURE_COOLDOWN_CAP_TICKS,

@@ -24,6 +24,8 @@ import {
     createHat,
     updateHatDefinition,
     resetHatToTemplate,
+    previewHatUpgrade,
+    applyHatUpgrade,
     deleteHat,
     getOrgSettings,
     listEnforceOrgs,
@@ -31,15 +33,17 @@ import {
     setUserPref,
     resolveEffectiveHat,
     bindConversationHat,
+    bindConversationHatByKey,
     loadBundleForConversation,
     getCatalogueForConversation,
 } from './quoxhatStore.js';
+import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
 
 function serviceKeyOk(req, res) {
     const expectedKey = process.env.INTERNAL_SERVICE_KEY;
     if (!expectedKey) { res.status(401).json({ error: 'Service key not configured' }); return false; }
     const serviceKey = req.headers['x-service-key'];
-    if (!serviceKey || serviceKey !== expectedKey) { res.status(401).json({ error: 'Unauthorized' }); return false; }
+    if (!serviceKeyMatches(serviceKey, expectedKey)) { res.status(401).json({ error: 'Unauthorized' }); return false; }
     return true;
 }
 
@@ -174,6 +178,45 @@ router.post('/orgs/:orgId/quoxhat/hats/:hatId/reset-to-template', requireAuth, r
     }
 });
 
+// Merge-upgrade (2026-10-19): preview (dry run, writes nothing) and apply the
+// 3-way merge of an org-edited built-in onto the current template. Preview is a
+// read for any member who can see the hat; apply needs the same permission as an
+// edit or reset. Apply takes expected_revision so a stale preview is refused (409).
+router.get('/orgs/:orgId/quoxhat/hats/:hatId/upgrade-preview', requireAuth, requireOrgMembership, (req, res) => {
+    try {
+        const result = previewHatUpgrade({ orgId: req.params.orgId, userId: req.user.id, hatId: req.params.hatId });
+        if (!result.ok) return res.status(result.status || 400).json({ error: result.error, template_version: result.template_version ?? null });
+        res.json({ preview: result.preview });
+    } catch (err) {
+        console.error('[quoxhat] upgrade-preview error:', err);
+        res.status(500).json({ error: 'failed_to_preview_upgrade' });
+    }
+});
+
+router.post('/orgs/:orgId/quoxhat/hats/:hatId/upgrade', requireAuth, requireOrgMembership, (req, res) => {
+    try {
+        const existing = getHat(req.params.orgId, req.params.hatId, req.user.id);
+        if (!existing) return res.status(404).json({ error: 'hat_not_found' });
+        const isOwnPrivate = existing.visibility === 'private' && existing.owner_user_id === req.user.id;
+        if (!isOwnPrivate && !resolveCap(req, Capabilities.ORG_MANAGE_SETTINGS)) {
+            return res.status(403).json({ error: 'insufficient_permissions' });
+        }
+        const result = applyHatUpgrade({
+            orgId: req.params.orgId,
+            userId: req.user.id,
+            hatId: req.params.hatId,
+            expectedRevision: req.body?.expected_revision ?? null,
+            ipAddress: req.ip,
+            userAgent: req.get('user-agent'),
+        });
+        if (!result.ok) return res.status(result.status || 400).json({ error: result.error, validation_errors: result.errors || null, current_revision: result.current_revision ?? null });
+        res.json({ hat: result.hat, preview: result.preview });
+    } catch (err) {
+        console.error('[quoxhat] upgrade error:', err);
+        res.status(500).json({ error: 'failed_to_upgrade_hat' });
+    }
+});
+
 router.put('/orgs/:orgId/quoxhat/settings', requireAuth, requireOrgMembership, (req, res) => {
     try {
         if (!resolveCap(req, Capabilities.ORG_MANAGE_SETTINGS)) {
@@ -265,6 +308,32 @@ router.get('/internal/orgs/:orgId/quoxhat/catalogue', (req, res) => {
     } catch (err) {
         console.error('[quoxhat] internal catalogue error:', err);
         res.status(500).json({ error: 'failed_to_get_catalogue' });
+    }
+});
+
+// QUOXHAT voice-bind (owner 2026-10-25) — bind a conversation to an org hat BY KEY
+// under the service key. The voice bridge binds its `comms` hat to tel_<call_sid>
+// at call start so a phone turn arms a doing tool-set instead of falling through to
+// the planning-only builtin default. Keyed (the bridge does not know the per-org hat
+// id) and idempotent in the store.
+router.put('/internal/orgs/:orgId/quoxhat/bindings/:conversationId', (req, res) => {
+    if (!serviceKeyOk(req, res)) return;
+    try {
+        const hatKey = req.body?.hat_key;
+        if (!hatKey) return res.status(400).json({ error: 'hat_key required' });
+        const result = bindConversationHatByKey({
+            orgId: req.params.orgId,
+            conversationId: req.params.conversationId,
+            hatKey,
+            selectedBy: req.body?.selected_by || 'service:voice',
+            ipAddress: req.ip,
+            userAgent: req.get('user-agent'),
+        });
+        if (!result.ok) return res.status(result.status || 400).json({ error: result.error || 'binding_failed' });
+        res.json({ binding: result.binding, already: result.already });
+    } catch (err) {
+        console.error('[quoxhat] internal binding error:', err);
+        res.status(500).json({ error: 'failed_to_bind' });
     }
 });
 

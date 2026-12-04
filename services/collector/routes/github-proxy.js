@@ -11,8 +11,12 @@
  * PAT written unencrypted to config/github.json on disk, never read back
  * once the org vault or connector bridge vault had it):
  *   1. Org-scoped vault credential (via github_org_mappings → integration_credentials)
- *   2. Connector bridge vault (via auth service)
- *   3. process.env.GITHUB_TOKEN
+ *   2. Connector bridge vault (via auth service), for THAT org only
+ *   3. process.env.GITHUB_TOKEN, for the instance operator org ONLY
+ *
+ * FND_01M6PRJHJZBFHFGMVPWXZ2C1VB: every cached token is keyed by org. There
+ * is no shared slot: a call with no org gets no token, and the env token is
+ * never served to an org that is not the instance operator.
  */
 
 const express = require('express');
@@ -20,6 +24,7 @@ const path = require('path');
 const fs = require('fs');
 const { requireAuth } = require('../utils/httpAuth');
 const { resolveConnectorCredentials, executeConnectorTool, _emitConnectorEvidence } = require('../lib/connectors/bridge');
+const { resolveFleetOperatorOrgId } = require('../lib/fleetOperatorOrg');
 // QUOXTRUST MF-3 (owner-blessed, trust-proof-self-audit): the WRITE routes
 // below used to call ghFetch() -> api.github.com DIRECTLY, never crossing the
 // governed choke (referenceMonitor.mediateGovernancePolicy ->
@@ -41,7 +46,11 @@ const { resolveConnectorCredentials, executeConnectorTool, _emitConnectorEvidenc
 const referenceMonitor = require('../lib/referenceMonitor');
 const { checkStorePolicies, isSafeUnderPolicyOutage, createApprovalRequest } = require('../lib/approvalGate');
 
+const { createStore: createGripeIdempotencyStore, KEY_RE: GRIPE_KEY_RE } = require('../lib/gripeIdempotency');
+const gripeIdempotency = createGripeIdempotencyStore();
+
 const router = express.Router();
+router.__gripeIdempotency = gripeIdempotency; // test seam (see test/githubProxyIssueIdempotency.test.js)
 
 const GITHUB_API = 'https://api.github.com';
 const AUTH_BASE_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
@@ -83,27 +92,41 @@ function readPolicies() {
   return {};
 }
 
-// In-memory token cache (populated from vault, config file, or env)
-// Keyed by orgId for org-scoped tokens, '_global' for fallback
+// In-memory token cache, keyed ONLY by org ('org:<orgId>'). There is no
+// shared/global entry (FND_01M6PRJHJZBFHFGMVPWXZ2C1VB): a token one org
+// resolved or stored is never served to another org.
 const _tokenCache = new Map();
+
+function _hasOrg(orgId) {
+  return typeof orgId === 'string' && orgId.trim() !== '' && orgId !== 'default';
+}
+
+function _orgKey(orgId) {
+  return `org:${orgId}`;
+}
 
 // ─── Token Resolution ───────────────────────────────────────────────
 
 /**
- * Resolve the GitHub PAT from available sources.
- * R2: org-scoped credentials take priority.
- * Priority: org mapping vault → connector bridge vault → config file → env var
+ * Resolve the GitHub PAT for ONE org.
+ * Priority: org mapping vault → connector bridge vault (same org) → env var
+ * (instance operator org only). Fails closed: no org means no token.
  *
- * @param {string|null} orgId - Quox org ID (from JWT)
+ * @param {string|null} orgId - Quox org ID (caller's JWT org, or the org of
+ *   the row a background job is processing)
+ * @returns {Promise<{token: string|null, source: string|null, error?: string}>}
  */
 async function getGitHubToken(orgId) {
-  // 1. Try org-scoped credential from vault (R2)
-  if (orgId && orgId !== 'default') {
-    const cacheKey = `org:${orgId}`;
-    if (_tokenCache.has(cacheKey)) {
-      return _tokenCache.get(cacheKey);
-    }
+  if (!_hasOrg(orgId)) {
+    return { token: null, source: null, error: 'org_required' };
+  }
+  const cacheKey = _orgKey(orgId);
+  if (_tokenCache.has(cacheKey)) {
+    return _tokenCache.get(cacheKey);
+  }
 
+  // 1. Org-scoped credential from vault (R2)
+  {
     try {
       // Look up the org's OWN GitHub mapping via auth's service-key internal
       // route, then resolve its credential with the org-checked resolve-by-id
@@ -111,7 +134,7 @@ async function getGitHubToken(orgId) {
       // with no user token (always 401) and decrypted with an AUTH_SERVICE_KEY
       // the collector never had, so NO org ever used its own credential; every
       // call fell through to the shared fallback below).
-      const { buildInternalServiceHeaders } = require('../lib/internalServiceHeaders');
+      const { buildInternalServiceHeaders, buildScopedServiceHeaders } = require('../lib/internalServiceHeaders');
       const resp = await fetch(`${AUTH_BASE_URL}/api/internal/orgs/${encodeURIComponent(orgId)}/github/mappings`, {
         headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(5000),
@@ -124,7 +147,7 @@ async function getGitHubToken(orgId) {
         if (mapping) {
           const byId = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve-by-id`, {
             method: 'POST',
-            headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+            headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
             body: JSON.stringify({ credential_id: mapping.credential_id, org_id: orgId }),
             signal: AbortSignal.timeout(5000),
           });
@@ -146,28 +169,28 @@ async function getGitHubToken(orgId) {
     }
   }
 
-  // 2. Try global cached token
-  if (_tokenCache.has('_global')) {
-    return _tokenCache.get('_global');
-  }
-
-  // 3. Try vault via connector bridge
+  // 2. Connector bridge vault, resolved for THIS org and cached under it.
   try {
-    const resolved = await resolveConnectorCredentials(orgId || 'default', 'github');
+    const resolved = await resolveConnectorCredentials(orgId, 'github');
     if (!resolved.error && resolved.credentials?.token) {
       const entry = { token: resolved.credentials.token, source: 'vault' };
-      _tokenCache.set('_global', entry);
+      _tokenCache.set(cacheKey, entry);
       return entry;
     }
   } catch (err) {
     // Vault not available — continue to fallbacks
   }
 
-  // 4. Fall back to environment variable
+  // 3. The instance's env GITHUB_TOKEN belongs to the instance operator org
+  //    only (resolveFleetOperatorOrgId, fail closed: unresolvable or unset
+  //    operator org means no env token for anyone). Not cached, so a change
+  //    of operator org takes effect on the predicate's own 60s cache.
   if (process.env.GITHUB_TOKEN) {
-    const entry = { token: process.env.GITHUB_TOKEN, source: 'env' };
-    _tokenCache.set('_global', entry);
-    return entry;
+    let operatorOrgId = null;
+    try { operatorOrgId = await resolveFleetOperatorOrgId(); } catch { operatorOrgId = null; }
+    if (_hasOrg(operatorOrgId) && operatorOrgId === orgId) {
+      return { token: process.env.GITHUB_TOKEN, source: 'env' };
+    }
   }
 
   return { token: null, source: null };
@@ -188,14 +211,24 @@ async function getGitHubToken(orgId) {
  * never actually gave once the vault or connector bridge had the token
  * anyway.
  */
-function storeToken(token, meta = {}) {
-  _tokenCache.set('_global', { token, source: 'session', ...meta });
+function storeToken(orgId, token, meta = {}) {
+  // FND_01M6PRJHJZBFHFGMVPWXZ2C1VB: stored for ONE org only; no org, no store.
+  if (!_hasOrg(orgId) || typeof token !== 'string' || !token) return false;
+  _tokenCache.set(_orgKey(orgId), { ...meta, token, source: 'session' });
+  return true;
 }
 
 /**
- * Clear cached token (for rotation/disconnect)
+ * Clear ONE org's cached token (for rotation/disconnect). No org is a no-op:
+ * one org's disconnect must never wipe another org's cache.
  */
-function clearTokenCache() {
+function clearTokenCache(orgId) {
+  if (!_hasOrg(orgId)) return false;
+  return _tokenCache.delete(_orgKey(orgId));
+}
+
+// Test seam only: reset every org's cache between test cases.
+function _resetTokenCacheForTests() {
   _tokenCache.clear();
 }
 
@@ -317,7 +350,9 @@ async function parallelLimit(fns, limit) {
  * convention in this file for the org a GitHub credential/policy applies to.
  */
 function resolveOrgId(req) {
-  return req.user?.org_id || req.query.orgId || null;
+  // FND_01M6PRJHJZBFHFGMVPWXZ2C1VB: the JWT org only, never req.query.orgId
+  // (a caller could otherwise name another org and borrow its credential).
+  return req.user?.org_id || null;
 }
 
 /**
@@ -344,7 +379,7 @@ function statusForGovernedResult(result) {
  * Returns 503 if no token is configured.
  */
 async function requireGitHubToken(req, res, next) {
-  const orgId = req.user?.org_id || req.query.orgId || null;
+  const orgId = resolveOrgId(req);
   const { token } = await getGitHubToken(orgId);
   if (!token) {
     return res.status(503).json({
@@ -371,6 +406,11 @@ router.post('/test-connection', async (req, res) => {
   if (!token || typeof token !== 'string') {
     return res.status(400).json({ error: 'Token is required' });
   }
+  // The token is stored for the caller's JWT org only (never body/query).
+  const orgId = resolveOrgId(req);
+  if (!orgId || orgId === 'default') {
+    return res.status(400).json({ error: 'org_required', message: 'A GitHub token can only be stored for an organisation.' });
+  }
 
   try {
     const [userResp, orgsResp] = await Promise.all([
@@ -379,7 +419,7 @@ router.post('/test-connection', async (req, res) => {
     ]);
 
     // Store the validated token
-    storeToken(token.trim(), { user: userResp.data.login });
+    storeToken(orgId, token.trim(), { user: userResp.data.login });
 
     res.json({
       success: true,
@@ -547,25 +587,41 @@ router.post('/issues', async (req, res) => {
     return res.status(400).json({ error: 'owner, repo, and title are required' });
   }
   const orgId = resolveOrgId(req);
+  // GRIPE-QUEUE: the same idempotency_key returns the issue already filed (a request that timed out client-side may
+  // have succeeded here), and the key rides in the body as a marker line so the issue itself records it.
+  const idemKey = typeof req.body.idempotency_key === 'string' && GRIPE_KEY_RE.test(req.body.idempotency_key) ? req.body.idempotency_key : null;
   try {
-    const result = await executeConnectorTool(orgId, 'github', 'create_issue', {
-      repo: `${owner}/${repo}`,
-      title,
-      body,
-      labels,
-      assignees,
-    }, {
-      agentId: 'github-proxy',
-      orgId,
-      // QUOXON-PRIVACY: set only by an authenticated human caller (CLI
-      // `quox gripe --public` after a y/N confirm).
-      humanConfirmedPublic: req.body.confirm_public === true,
-      corr: `GHPROXY_ISSUE_${req.user?.id || 'anon'}_${Date.now()}`,
-    });
-    if (result.success !== true) {
-      return res.status(statusForGovernedResult(result)).json({ error: result.error || result.message || 'github_write_blocked', ...result });
+    const create = async () => {
+      const result = await executeConnectorTool(orgId, 'github', 'create_issue', {
+        repo: `${owner}/${repo}`,
+        title,
+        body,
+        labels,
+        assignees,
+      }, {
+        agentId: 'github-proxy',
+        orgId,
+        // QUOXON-PRIVACY: set only by an authenticated human caller (CLI
+        // `quox gripe --public` after a y/N confirm).
+        humanConfirmedPublic: req.body.confirm_public === true,
+        corr: `GHPROXY_ISSUE_${req.user?.id || 'anon'}_${Date.now()}`,
+      });
+      if (result.success !== true) {
+        const e = new Error(result.error || result.message || 'github_write_blocked');
+        e.governed = result;
+        throw e;
+      }
+      return result.result;
+    };
+    let issue; let deduplicated = false;
+    try {
+      if (idemKey) ({ issue, deduplicated } = await gripeIdempotency.once(`${orgId}|${owner}/${repo}`, idemKey, create));
+      else issue = await create();
+    } catch (err) {
+      if (err.governed) return res.status(statusForGovernedResult(err.governed)).json({ error: err.governed.error || err.governed.message || 'github_write_blocked', ...err.governed });
+      throw err;
     }
-    res.json({ issue: result.result });
+    return res.json({ issue, ...(deduplicated ? { deduplicated: true } : {}) });
   } catch (err) {
     console.error('[GitHubProxy] POST /issues failed:', err.message);
     res.status(err.status || 502).json({ error: err.message });
@@ -980,7 +1036,7 @@ router.post('/releases/generate-notes', requireGitHubToken, async (req, res) => 
  * Returns whether a GitHub token is configured (without exposing the token).
  */
 router.get('/status', async (req, res) => {
-  const { token, source } = await getGitHubToken();
+  const { token, source } = await getGitHubToken(resolveOrgId(req));
   res.json({
     configured: !!token,
     source: source || 'none',
@@ -992,11 +1048,15 @@ router.get('/status', async (req, res) => {
  * Clears the stored token.
  */
 router.post('/disconnect', async (req, res) => {
+  const orgId = resolveOrgId(req);
+  if (!orgId || orgId === 'default') {
+    return res.status(400).json({ error: 'org_required' });
+  }
   try {
     if (fs.existsSync(CONFIG_PATH)) {
       fs.unlinkSync(CONFIG_PATH);
     }
-    clearTokenCache();
+    clearTokenCache(orgId);
     res.json({ success: true });
   } catch (err) {
     console.error('[GitHubProxy] disconnect failed:', err.message);
@@ -1016,3 +1076,4 @@ module.exports.ghFetch = ghFetch;
 // was actually removed, not just its read path).
 module.exports.storeToken = storeToken;
 module.exports.clearTokenCache = clearTokenCache;
+module.exports._resetTokenCacheForTests = _resetTokenCacheForTests;

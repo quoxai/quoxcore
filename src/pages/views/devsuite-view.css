@@ -1,46 +1,235 @@
-/* DevSuiteView — layout only. Visual atoms (cards, pills) come from the qx-* system. */
+/* ═══════════════════════════════════════════════════════════════════════════
+   DevSuiteView — full-bleed glass shell: header bar, tab board, BOB rail.
+   Layout + chrome only. Visual atoms (cards, pills, buttons) come from qx-*.
+   Mirrors the QuoxAgents console (infra.css): one glass card that fills the
+   content area, a scrollable centre board, and a collapsible agent rail.
+   (owner 2026-10-29: "where's its agent? full width page, no gaps")
+   ═══════════════════════════════════════════════════════════════════════════ */
 
 .ds-view {
+  --ds-accent: #38bdf8;         /* dev-servers cyan */
+  --ds-bob: #f59e0b;            /* BOB amber */
+  --ds-border: var(--m-border-default, rgba(255, 255, 255, 0.14));
+  --ds-text: rgba(255, 255, 255, 0.95);
+  --ds-text-dim: rgba(255, 255, 255, 0.55);
+  --ds-mono: 'SF Mono', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', monospace;
+
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  max-width: 1080px;
-  margin: 0 auto;
-  padding: 4px 0 40px;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  background: var(--m-bg-base, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--m-border-default, rgba(255, 255, 255, 0.18));
+  border-radius: var(--qx-radius, 20px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+  color: var(--ds-text);
+  overflow: hidden;
 }
 
-/* Compact head (owner correction 2026-08-14: no promo hero in the app) */
-.ds-head__row {
+.ds-view::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--qx-edges);
+  backdrop-filter: var(--qx-blur);
+  -webkit-backdrop-filter: var(--qx-blur);
+}
+
+/* Let the glass card own the content area and sit in the standard 16px gutter,
+   same handshake InfraView uses with the app shell. */
+.app-shell__content:has(.ds-view) { overflow: hidden; }
+.app-shell__content:has(.ds-view) .breadcrumbs { display: none; }
+
+/* ═══ Header bar ══════════════════════════════════════════════════════════ */
+
+.ds-head {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
-}
-.ds-head__title {
-  font-size: clamp(20px, 2.8vw, 26px);
-  letter-spacing: -0.01em;
-  font-weight: 700;
-  color: #fff;
-  margin: 0;
-}
-.ds-head .ds-hero__meta { margin-top: 0; }
-.ds-hero__meta {
-  margin-top: 18px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.7);
+  gap: 16px;
+  padding: 13px 20px;
+  min-height: 56px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--ds-border);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.02) 100%);
+  backdrop-filter: var(--qx-blur, blur(16px));
+  -webkit-backdrop-filter: var(--qx-blur, blur(16px));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
-/* BUNDLE POLISH B: the hub's call to action. The header named QLoop as the
-   flagship and offered no way to start one, so the marketed surface described
-   a capability rather than opening a door to it. */
-.ds-head__cta {
+.ds-head__left {
   display: flex;
-  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ds-head__title {
+  display: inline-flex;
   align-items: center;
-  gap: 10px 12px;
-  margin-top: 10px;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #fff;
+  flex-shrink: 0;
+}
+.ds-head__title svg { stroke: var(--ds-accent); }
+
+.ds-head__sub {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ds-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-head__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ds-head__right .qx-btn svg { margin-right: 5px; }
+
+/* BOB toggle — mirrors the qx-btn ghost grammar, tints to BOB amber when on. */
+.ds-chat-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--ds-mono);
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+.ds-chat-toggle:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.ds-chat-toggle--active {
+  color: var(--ds-bob);
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.4);
+}
+.ds-chat-toggle__label { line-height: 1; }
+
+/* ═══ Tab bar ═════════════════════════════════════════════════════════════ */
+
+.ds-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 16px 0;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--ds-border);
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.ds-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.6);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.ds-tab svg { opacity: 0.8; transition: opacity 0.15s ease; }
+.ds-tab:hover { color: rgba(255, 255, 255, 0.9); }
+.ds-tab:hover svg { opacity: 1; }
+.ds-tab--active {
+  color: #fff;
+  border-bottom-color: var(--ds-accent);
+}
+.ds-tab--active svg { opacity: 1; stroke: var(--ds-accent); }
+
+.ds-tabs__spacer { flex: 1; }
+
+/* A quiet "you are here" crumb at the end of the tab row — mono, dim. */
+.ds-tabs__here {
+  font-family: var(--ds-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.32);
+  padding: 0 4px 10px;
+}
+
+/* ═══ Body: centre board + BOB rail ══════════════════════════════════════ */
+
+.ds-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.ds-centre {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.ds-centre::-webkit-scrollbar { width: 5px; }
+.ds-centre::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.1); border-radius: 3px; }
+
+/* Let the hub panel auto-size inside the scrollable centre rather than trying
+   to own a fixed viewport height (same override InfraView applies). */
+.ds-centre .agent-fleet-panel { height: auto; overflow: visible; }
+.ds-centre .agent-grid,
+.ds-centre .agents-grid { flex: none; overflow: visible; }
+
+.ds-chat {
+  width: 400px;
+  flex-shrink: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--ds-border);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, rgba(255, 255, 255, 0.008) 100%);
+  transition: width 0.22s ease, opacity 0.22s ease;
+}
+.ds-chat--collapsed {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+  border-left-color: transparent;
+}
+
+/* ═══ Responsive ══════════════════════════════════════════════════════════ */
+
+@media (max-width: 1100px) {
+  .ds-head__sub { display: none; }
+}
+
+@media (max-width: 860px) {
+  .ds-chat { width: 0; opacity: 0; pointer-events: none; border-left-color: transparent; }
+  .ds-centre { padding: 16px; }
 }

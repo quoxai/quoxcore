@@ -19,7 +19,7 @@ import { createWorkflowStore, createInMemoryWorkflowStore } from './api/stores/w
 import { createExecutionStore, createInMemoryExecutionStore } from './api/stores/execution-store.js';
 import { createInMemoryStore, createPostgresStore } from './store/envelope-store.js';
 import { createCollectorForwarder } from './store/envelope-forwarder.js';
-import { reconcileUnsettledDispatchIntents } from './pipeline/dispatch-intent-reconciliation.js';
+import { startDispatchIntentReconcile } from './pipeline/dispatch-intent-reconciliation.js';
 import { createInMemoryPolicyStore, createPostgresPolicyStore } from './store/policy-store.js';
 import {
   createInMemoryApprovalStore,
@@ -125,6 +125,8 @@ import { scheduleExecutor } from './executors/schedule.executor.js';
 import { eventTriggerExecutor } from './executors/event-trigger.executor.js';
 import { toolCallExecutor } from './executors/tool-call.executor.js';
 import { ApprovalGateExecutor } from './executors/approval-gate.executor.js';
+import { createProposalsReader } from './executors/lib/proposals-reader.js';
+import { scheduleProposalReconcileSweep, type ProposalDecisionService } from './api/services/proposal-decision-service.js';
 import { HumanTaskExecutor } from './executors/human-task.executor.js';
 import { agentInvokeExecutor } from './executors/agent-invoke.executor.js';
 import { browserExecutor } from './executors/browser.executor.js';
@@ -320,20 +322,6 @@ async function main() {
   {
     const failed = await executionStore.failStale('running', new Date(Date.now() - 60_000));
     if (failed > 0) startupLog.info(`Failed ${failed} stale running executions from prior crash`);
-  }
-
-  // QUOXTRUST-B3: crash recovery for outward dispatch intents. The pass
-  // above handles a whole execution left 'running'; this handles a single
-  // node that crashed mid external-effect (HTTP call, agent/team invoke,
-  // HITL-approval creation, ...). A dispatch-intent with no correlated
-  // dispatch-settled/outcome_unknown after the same 60s threshold means the
-  // process died between recording intent and recording outcome, and the
-  // effect itself may or may not have fired. This NEVER re-runs it; it only
-  // durably records that the outcome is unknown. Idempotent across boots
-  // (see dispatch-intent-reconciliation.ts).
-  {
-    const reconciled = await reconcileUnsettledDispatchIntents(envelopeStore, 60_000, startupLog);
-    if (reconciled > 0) startupLog.info(`Recorded outcome_unknown for ${reconciled} unsettled dispatch intents from prior crash`);
   }
 
   // R5.med: Release stale budget reservations from crashed processes.
@@ -802,7 +790,12 @@ async function main() {
   });
 
   // Register approval gate and human task executors (both need engine instance)
-  const approvalGateExecutor = new ApprovalGateExecutor({ approvalEngine });
+  // QUOXPROPOSALS-P1: proposal gates read the collector's proposals surface (service key + X-Org-Id).
+  const proposalsReader = createProposalsReader({
+    collectorUrl: process.env.COLLECTOR_URL ?? 'http://collector:9848',
+    serviceKey: process.env.INTERNAL_SERVICE_KEY ?? '',
+  });
+  const approvalGateExecutor = new ApprovalGateExecutor({ approvalEngine, proposalsReader });
   executorRegistry.register(approvalGateExecutor);
 
   const humanTaskExecutor = new HumanTaskExecutor({ approvalEngine });
@@ -984,6 +977,7 @@ async function main() {
     envelopeStore,  // QSKL-SAFETY Gap 6: AOCL layer-5 gate emissions
   });
 
+  let proposalDecisionService: ProposalDecisionService | undefined;
   const app = createApp({
     envelopeStore,
     workflowStore,
@@ -1026,6 +1020,10 @@ async function main() {
     skillReviewQueueStore,  // QSKL-SAFETY.E — review queue store for promotion gate
     skillScoreboardReader,  // QSKL-7.7a — org-partitioned scoreboard reader (migration 016)
     lineageLlmClient,  // MEM-DECAY MD.3 — lineage graph LLM client
+    // QUOXPROPOSALS-P1: mounts POST /api/internal/proposal-decisions; the service it builds drives the
+    // reconcile sweep below, so push and sweep share one apply + resume path and one ExecutionService.
+    proposalsReader,
+    onProposalDecisionService: (service) => { proposalDecisionService = service; },
   });
 
   const port = parseInt(process.env.PORT || '3000', 10);
@@ -1044,6 +1042,25 @@ async function main() {
   });
 
   log.info(`Server listening at http://localhost:${port}`);
+
+  // QUOXTRUST-B3: crash recovery for outward dispatch intents. The
+  // failStale() pass (before listen) handles a whole execution left
+  // 'running'; this handles a single
+  // node that crashed mid external-effect (HTTP call, agent/team invoke,
+  // HITL-approval creation, ...). A dispatch-intent with no correlated
+  // dispatch-settled/outcome_unknown after the same 60s threshold means the
+  // process died between recording intent and recording outcome, and the
+  // effect itself may or may not have fired. This NEVER re-runs it; it only
+  // durably records that the outcome is unknown. Idempotent across boots
+  // (see dispatch-intent-reconciliation.ts).
+  //
+  // quoxai/quoxflow#38: this runs in the BACKGROUND, after listen. Its scan
+  // can take minutes on a large envelopes table and awaiting it before
+  // serve() left the server deaf (no /health, no routes) after every
+  // restart. No route depends on it having finished (see
+  // startDispatchIntentReconcile); a failure is counted and logged, never
+  // crashes boot.
+  startDispatchIntentReconcile(envelopeStore, 60_000, startupLog);
 
   // Bootstrap triggers for active workflows
   try {
@@ -1144,11 +1161,19 @@ async function main() {
   // the failure-accounting/backoff/retirement triad.
   const approvalExpiryScheduler = scheduleApprovalExpirySweep({ engine: approvalEngine });
 
+  // QUOXPROPOSALS-P1: proposal gate reconcile sweep (always on, every minute, backs off on zero progress,
+  // no env-only switch). Applies a collector receipt the push missed,
+  // cancels a gate whose round was superseded or expired, finishes a decided gate whose run is still paused.
+  const proposalReconcileSweep = proposalDecisionService
+    ? scheduleProposalReconcileSweep({ service: proposalDecisionService })
+    : null;
+
   // Graceful shutdown
   process.on('SIGTERM', () => {
     shutdownLog.info('SIGTERM received, stopping schedules...');
     scheduleExecutor.stopAll();
     approvalExpiryScheduler?.stop();
+    proposalReconcileSweep?.stop();
     eventBus.clear();
     shutdownLog.info('Triggers stopped. Exiting.');
     process.exit(0);
@@ -1158,6 +1183,7 @@ async function main() {
     shutdownLog.info('SIGINT received, stopping schedules...');
     scheduleExecutor.stopAll();
     approvalExpiryScheduler?.stop();
+    proposalReconcileSweep?.stop();
     eventBus.clear();
     process.exit(0);
   });

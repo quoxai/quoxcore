@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Archivist — keeper of remembered things</title>
+<g id="far-wing">
+<path id="far-sail" fill="#365e82" d="M 370 285 Q 301 166 300 92 Q 330 165 355 187 Q 335 206 346 244 L 365 275 Z"/>
+<path id="far-ribs" fill="none" stroke="#c88f5d" stroke-width="8" d="M 370 285 Q 301 166 300 92 M 370 285 Q 326 185 355 187 M 370 285 L 346 244"/>
+</g>
+<g id="tail">
+<path id="tapered-tail" fill="#287d79" d="M 257 336 C 197 335 185 410 125 406 C 75 402 64 356 89 331 Q 104 316 127 321 Q 87 325 89 355 C 90 389 131 391 158 368 Q 200 310 253 306 Z"/>
+<path id="tail-ridge" fill="none" stroke="#62bdb0" stroke-width="6" d="M 241 332 C 193 339 179 394 131 394 Q 85 394 83 360"/>
+</g>
+<g id="body">
+<path id="round-body" fill="#357f79" d="M 220 251 C 258 208 357 208 402 256 Q 450 302 412 365 Q 357 404 260 383 Q 202 361 199 309 Z"/>
+<path id="belly" fill="#c4b78a" d="M 332 262 Q 401 251 411 305 Q 423 349 379 373 L 325 364 Q 297 317 332 262 Z"/>
+<path id="belly-plates" fill="none" stroke="#946e4d" stroke-width="6" d="M 321 291 Q 361 309 409 295 M 315 321 Q 359 341 410 323 M 326 351 Q 360 364 396 349"/>
+<path id="haunch" fill="#286663" d="M 234 301 Q 281 278 302 314 L 295 356 L 321 382 L 305 404 L 219 400 Q 195 375 212 347 Z"/>
+<path id="haunch-highlight" fill="none" stroke="#67b8aa" stroke-width="8" d="M 228 342 Q 232 310 264 313 Q 285 315 283 344"/>
+<path id="rear-toes" fill="#f0cd96" d="M 226 383 L 215 406 L 238 400 L 251 382 L 248 407 L 273 400 L 284 383 L 283 405 L 311 399"/>
+</g>
+<g id="near-wing">
+<path id="folded-sail" fill="#294f77" d="M 316 277 Q 263 192 151 155 Q 189 215 153 261 Q 192 251 218 287 Q 251 269 283 308 Z"/>
+<path id="folded-highlight" fill="#487fa3" d="M 312 279 Q 254 221 151 155 Q 223 224 218 269 Q 260 264 283 308 Z"/>
+<path id="folded-ribs" fill="none" stroke="#d5a06c" stroke-width="8" d="M 316 277 Q 263 192 151 155 M 316 277 Q 233 219 153 261 M 316 277 Q 253 250 218 287"/>
+<path id="wing-root" fill="#56a69b" d="M 303 264 Q 323 252 335 275 Q 333 299 314 303 L 296 288 Z"/>
+</g>
+<g id="neck">
+<path id="neck-mass" fill="#47968b" d="M 350 202 L 405 192 Q 435 224 419 263 L 391 298 L 344 283 Q 370 247 350 202 Z"/>
+<path id="throat" fill="#d8d1ae" d="M 386 211 L 407 211 Q 426 241 400 270 L 384 287 L 363 276 Q 398 249 386 211 Z"/>
+</g>
+<g id="head">
+
+
+<path id="head-mass" fill="#66ada0" d="M 331 167 Q 349 136 390 141 Q 430 131 449 166 L 449 211 Q 422 242 374 231 L 336 209 Z"/>
+<path id="ear" fill="#4e9690" d="M 339 170 L 298 158 L 306 184 L 291 199 Q 324 210 346 194 Z"/>
+<path id="forehead" fill="#86c7b6" d="M 352 155 Q 390 138 418 152 L 400 168 L 371 166 Z"/>
+<path id="far-horn" fill="#f0f2ee" d="M 349 157 Q 317 139 328 103 Q 330 128 370 143 L 369 158 Z"/>
+<path id="near-horn" fill="#ffffff" d="M 402 151 Q 375 117 402 78 Q 391 112 430 133 L 430 148 Z"/>
+<path id="horn-roots" fill="none" stroke="#bed4ce" stroke-width="5" d="M 350 153 Q 359 158 369 151 M 405 145 Q 419 151 428 140"/>
+<path id="broad-muzzle" fill="#f2d29b" d="M 412 198 Q 452 185 476 208 Q 487 226 466 236 L 418 241 L 390 221 Z"/>
+<path id="mouth" fill="#080d19" d="M 411 229 Q 440 237 475 221 L 469 234 Q 440 249 417 240 Z"/>
+<path id="jaw" fill="#67a597" d="M 415 241 Q 446 251 469 235 Q 453 258 427 253 L 405 240 Z"/>
+<path id="nose" fill="#080d19" d="M 462 211 Q 473 206 473 217 L 462 221 Z"/>
+<path id="chin-whisker" fill="#e9d5ac" d="M 406 237 Q 396 261 416 276 Q 389 272 387 250 Z"/>
+</g>
+<g id="arms">
+<path id="far-hand" fill="#3c817b" d="M 404 278 Q 438 263 452 291 L 484 317 L 499 327 L 485 341 L 452 330 L 414 307 Z"/>
+<path id="reading-arm" fill="#59a597" d="M 358 286 Q 378 278 393 301 L 412 331 L 456 329 L 475 343 L 462 360 L 405 357 Q 384 351 373 328 Z"/>
+<path id="reading-claws" fill="#f6ddb0" d="M 445 330 L 460 316 L 462 331 L 477 324 L 474 340 L 486 336 L 473 355 L 454 354 Z"/>
+</g>
+<g id="reading-stand">
+<path id="stand" fill="none" stroke="#789da5" stroke-width="9" d="M 489 397 L 481 439 M 651 399 L 662 439 M 491 419 L 656 419"/>
+</g>
+<g id="book">
+<path id="book-cover" fill="#2c6867" d="M 452 349 L 526 335 L 567 350 L 609 331 L 689 348 L 681 397 L 571 418 L 460 398 Z"/>
+<path id="page-left" fill="#e9cd96" d="M 459 338 Q 513 326 567 350 L 567 404 Q 512 380 469 389 Z"/>
+<path id="page-right" fill="#f6dfb0" d="M 567 350 Q 620 321 680 336 L 675 385 Q 616 378 567 404 Z"/>
+<path id="spine" fill="none" stroke="#966846" stroke-width="6" d="M 567 350 L 567 405"/>
+<path id="page-lines" fill="none" stroke="#a78459" stroke-width="4" d="M 478 352 Q 514 348 550 363 M 481 365 Q 516 362 550 376 M 587 359 Q 623 343 661 350 M 587 373 Q 620 358 658 363"/>
+<path id="bookmark" fill="#439e98" d="M 607 340 L 619 337 L 619 396 L 612 388 L 606 399 Z"/>
+</g>
+<g id="memory">
+<path id="memory-shard" fill="none" stroke="#91fff0" stroke-width="5" d="M 557 277 L 578 261 L 599 277 L 578 299 Z M 578 261 L 578 299 M 557 277 L 599 277"/>
+<path id="memory-thread" fill="none" stroke="#51ddcb" stroke-width="4" d="M 574 339 Q 553 323 578 304"/>
+</g>
+<g id="glasses">
+<path id="far-spectacle" fill="none" stroke="#f6ce76" stroke-width="5" d="M 338 184 C 338 167.98374225 349.19288125 155 363 155 C 376.80711875 155 388 167.98374225 388 184 C 388 200.01625775 376.80711875 213 363 213 C 349.19288125 213 338 200.01625775 338 184 Z"/>
+<path id="near-spectacle" fill="none" stroke="#f6ce76" stroke-width="5" d="M 381 181 C 381 162.77460325 394.4314575 148 411 148 C 427.5685425 148 441 162.77460325 441 181 C 441 199.22539675 427.5685425 214 411 214 C 394.4314575 214 381 199.22539675 381 181 Z"/>
+<path id="spectacle-bridge" fill="none" stroke="#f6ce76" stroke-width="5" d="M 385 179 Q 389 171 391 177 M 339 181 L 316 173 M 441 177 L 451 169"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 342 184 C 342 170.19288125 351.40202025 159 363 159 C 374.59797975 159 384 170.19288125 384 184 C 384 197.80711875 374.59797975 209 363 209 C 351.40202025 209 342 197.80711875 342 184 Z"/>
+<path id="far-eye-white" fill="#ffffff" d="M 349 184 C 349 174.0588745 355.2680135 166 363 166 C 370.7319865 166 377 174.0588745 377 184 C 377 193.9411255 370.7319865 202 363 202 C 355.2680135 202 349 193.9411255 349 184 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 363 188 C 363 184.13400675 365.23857625 181 368 181 C 370.76142375 181 373 184.13400675 373 188 C 373 191.86599325 370.76142375 195 368 195 C 365.23857625 195 363 191.86599325 363 188 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 385 181 C 385 164.98374225 396.6405965 152 411 152 C 425.3594035 152 437 164.98374225 437 181 C 437 197.01625775 425.3594035 210 411 210 C 396.6405965 210 385 197.01625775 385 181 Z"/>
+<path id="near-eye-white" fill="#ffffff" d="M 392 181 C 392 168.8497355 400.50658975 159 411 159 C 421.49341025 159 430 168.8497355 430 181 C 430 193.1502645 421.49341025 203 411 203 C 400.50658975 203 392 193.1502645 392 181 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 411 185 C 411 181.13400675 413.23857625 178 416 178 C 418.76142375 178 421 181.13400675 421 185 C 421 188.86599325 418.76142375 192 416 192 C 413.23857625 192 411 188.86599325 411 185 Z"/>
+</g>
+</svg>

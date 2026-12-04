@@ -27,6 +27,9 @@ import { EventEmitter } from 'events';
 
 export const BACKUP_CONTAINER_PREFIX = 'quox-backup-';
 export const BACKUP_LABEL = 'quox.backup';
+// Marks a one-off job container. LUCID's container watch skips unhealthy alerts for
+// these; a real job failure still surfaces through the job's own exit_code path.
+export const JOB_LABEL = 'quox.job=backup';
 export const DOCKER_SOCKET = '/var/run/docker.sock';
 const MAX_OUTPUT = 100 * 1024;
 const ENV_PASSTHROUGH = /^(BACKUP_|QUOX_|QUOXBRAIN_|SQLITE_BACKUP_|CONTAINER_PREFIX$|TZ$)/;
@@ -109,7 +112,10 @@ export async function startBackupContainer(opts, deps = {}) {
     const startedAt = d.now();
     const deadline = startedAt + timeoutMs;
 
-    const args = ['run', '-d', '--name', name,
+    // --no-healthcheck: the auth image's HEALTHCHECK probes :3101, which a job container
+    // never serves, so it would sit "unhealthy" for the whole run.
+    const args = ['run', '-d', '--name', name, '--no-healthcheck',
+        '--label', JOB_LABEL,
         '--label', `${BACKUP_LABEL}=1`,
         '--label', `${BACKUP_LABEL}.id=${safeLabel(backupId)}`,
         '--label', `${BACKUP_LABEL}.org=${safeLabel(orgId)}`,

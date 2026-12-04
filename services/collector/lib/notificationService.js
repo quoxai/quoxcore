@@ -9,7 +9,7 @@
  */
 
 const channels = require('./channels');
-const { buildInternalServiceHeaders } = require('./internalServiceHeaders.js');
+const { buildInternalServiceHeaders, buildScopedServiceHeaders } = require('./internalServiceHeaders.js');
 
 // Env var defaults (last-resort fallback)
 const ENV_SLACK_WEBHOOK = process.env.NOTIFICATION_SLACK_WEBHOOK || '';
@@ -58,7 +58,8 @@ async function getInstanceSmtpConfig() {
     if (resp.ok) {
       const data = await resp.json();
       if (data?.configured) {
-        const result = { host: data.host, port: data.port, user: data.user, pass: data.pass, from: data.from };
+        const secure = data.secure !== undefined ? !!data.secure : Number(data.port) === 465;
+        const result = { host: data.host, port: data.port, secure, user: data.user, pass: data.pass, from: data.from };
         _instanceSmtpCache = result;
         _instanceSmtpCacheTime = now;
         return result;
@@ -86,7 +87,7 @@ async function resolveNotifCreds(channel, orgId = 'default') {
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ org_id: orgId, channels: [channel] }),
       signal: AbortSignal.timeout(3000)
     });
@@ -129,7 +130,7 @@ async function resolveCredentialsForChannel(channel, orgId) {
       // -> NOTIFICATION_SMTP_* env as a last-resort fallback.
       const instanceSmtp = await getInstanceSmtpConfig();
       if (instanceSmtp) return instanceSmtp;
-      return ENV_SMTP_HOST ? { host: ENV_SMTP_HOST, port: ENV_SMTP_PORT, user: ENV_SMTP_USER, pass: ENV_SMTP_PASS, from: ENV_SMTP_FROM } : null;
+      return ENV_SMTP_HOST ? { host: ENV_SMTP_HOST, port: ENV_SMTP_PORT, secure: ENV_SMTP_PORT === 465, user: ENV_SMTP_USER, pass: ENV_SMTP_PASS, from: ENV_SMTP_FROM } : null;
     }
     case 'msteams': {
       const webhook_url = process.env.NOTIFICATION_MSTEAMS_WEBHOOK || '';
@@ -191,6 +192,42 @@ async function resolveCredentialsForChannel(channel, orgId) {
 }
 
 /**
+ * WATCHQ external-channel wiring: resolve a USER's own saved notification
+ * destinations (telegram chat id / discord webhook / sms number) from auth's
+ * per-user notification-channels store, so an InboxQ watch alert can be routed
+ * to the channel the user chose. This is the DESTINATION sibling of
+ * resolveCredentialsForChannel (which resolves the per-ORG channel CREDENTIAL,
+ * e.g. the telegram bot token). Returns a { <channel>: '<destination>' } map
+ * containing only the channels that resolved; fail-soft (returns {} on any
+ * error) so a destination lookup can never break mail sync.
+ *
+ * @param {string} userId - the watch owner (createdBy)
+ * @param {string} orgId
+ * @param {string[]} channels - e.g. ['telegram','discord','sms']
+ * @returns {Promise<object>} - recipients map keyed by channel, resolved only
+ */
+async function resolveDestinationsForUser(userId, orgId, channels) {
+  if (!userId || !Array.isArray(channels) || !channels.length) return {};
+  try {
+    const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve-destinations`, {
+      method: 'POST',
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ user_id: userId, org_id: orgId || null, channels }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!resp.ok) return {};
+    const data = await resp.json();
+    const out = {};
+    for (const [channel, dest] of Object.entries(data.destinations || {})) {
+      if (dest) out[channel] = dest;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
  * Send a notification through a registered channel driver.
  * Resolves credentials automatically, then delegates to the registry.
  *
@@ -202,8 +239,24 @@ async function resolveCredentialsForChannel(channel, orgId) {
  *   NOTIFICATION_WEBHOOK_URL would otherwise hijack every widget alert).
  * @returns {Promise<object>} - { success, channel, message?, error? }
  */
+// Contact-book channel names -> driver ids. ContactsQ says 'sms'; the driver registry says 'twilio-sms'
+// (the unaliased name failed every contacts_send sms with "No driver registered for channel: sms").
+const CHANNEL_ALIASES = { sms: 'twilio-sms' };
+
+// DND fan-out (owner 2026-10-28): set at boot by server.js (lib/presenceHold.js createGate). A gate returns null to
+// send, or the held result. A gate failure FAILS OPEN (a broken queue must never swallow a push).
+let _presenceGate = null;
+function setPresenceGate(fn) { _presenceGate = typeof fn === 'function' ? fn : null; }
+
 async function sendNotification(input) {
-  const { channel, recipient, title, message, priority, orgId, attachments, html, credentials: credentialsOverride } = input;
+  if (_presenceGate) {
+    try {
+      const held = _presenceGate({ ...input, channel: CHANNEL_ALIASES[input.channel] || input.channel });
+      if (held) return held;
+    } catch (err) { console.error('[notificationService] presence gate failed, sending:', err.message); }
+  }
+  const { recipient, title, message, priority, orgId, attachments, html, credentials: credentialsOverride } = input;
+  const channel = CHANNEL_ALIASES[input.channel] || input.channel;
 
   // Resolve credentials from vault/env unless the caller supplied them.
   const credentials = credentialsOverride || await resolveCredentialsForChannel(channel, orgId);
@@ -266,4 +319,4 @@ function _resetInstanceSmtpCacheForTests() {
   _instanceSmtpCacheTime = 0;
 }
 
-module.exports = { sendNotification, sendTelegram, sendSlack, sendEmail, sendDiscord, resolveNotifCreds, _resetInstanceSmtpCacheForTests };
+module.exports = { setPresenceGate, sendNotification, sendTelegram, sendSlack, sendEmail, sendDiscord, resolveNotifCreds, resolveCredentialsForChannel, resolveDestinationsForUser, _resetInstanceSmtpCacheForTests };

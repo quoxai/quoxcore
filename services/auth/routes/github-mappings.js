@@ -17,6 +17,7 @@ import { requireCapability } from '../middleware/authorize.js';
 import { Capabilities } from '../utils/policy.js';
 import { getDb } from '../db/index.js';
 import { generateId } from '../utils/crypto.js';
+import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
 
 const router = Router();
 
@@ -77,7 +78,7 @@ router.get('/orgs/:orgId/github', authenticate(), requireOrgMembership, (req, re
 export function internalGithubMappingsHandler(req, res) {
     const expected = process.env.INTERNAL_SERVICE_KEY;
     const got = req.headers['x-service-key'];
-    if (!expected || !got || got !== expected) return res.status(401).json({ error: 'Unauthorized' });
+    if (!serviceKeyMatches(got, expected)) return res.status(401).json({ error: 'Unauthorized' });
     try {
         const mappings = getMappingsForOrg(req.params.orgId).map((m) => ({
             ...m,

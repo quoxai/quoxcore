@@ -6,6 +6,7 @@
 
 import { submitErrorReport } from './feedbackClient'
 import { queueSync } from './serverSyncQueue'
+import { isDynamicImportError, reloadOnceForStaleChunk, handleVitePreloadError } from './staleChunkReload'
 
 const SETTINGS_KEY = 'quox-settings'
 const MAX_QUEUE = 20
@@ -132,38 +133,12 @@ export function initErrorCapture() {
   if (initialized) return
   initialized = true
 
-  // A stale lazy chunk after a redeploy: the loaded index.html references a
-  // chunk hash that no longer exists on the server (new build = new hashes),
-  // so import() 404s with "Failed to fetch dynamically imported module". The
-  // remedy is to reload once and pull the fresh index.html + current hashes.
-  // Guarded to one reload per 10s so a genuinely broken deploy still surfaces
-  // instead of reload-looping.
-  const CHUNK_RELOAD_KEY = 'quox-chunk-reload-at'
-  const isDynamicImportError = (msg) => {
-    if (!msg) return false
-    const m = String(msg)
-    return m.includes('Failed to fetch dynamically imported module')
-      || m.includes('error loading dynamically imported module')
-      || m.includes('Importing a module script failed')
-      || m.includes('dynamically imported module')
-  }
-  const reloadForStaleChunk = () => {
-    try {
-      const last = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0)
-      if (Date.now() - last < 10000) return false // already reloaded recently — real error, let it surface
-      sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()))
-      window.location.reload()
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  // Vite emits this for its own dynamic-import preload helper. preventDefault()
-  // stops it becoming an uncaught rejection; then we reload for the fresh build.
+  // A stale lazy chunk after a redeploy: reload once per chunk to pull the
+  // fresh index.html (guard + rationale in ./staleChunkReload). When the guard
+  // refuses, the error is NOT swallowed: it propagates to the ErrorBoundary,
+  // which shows it with a Reload button.
   window.addEventListener('vite:preloadError', (event) => {
-    event.preventDefault()
-    reloadForStaleChunk()
+    handleVitePreloadError(event)
   })
 
   // Global unhandled JS errors
@@ -171,7 +146,7 @@ export function initErrorCapture() {
     // ResizeObserver loop errors are benign — triggered by React Flow, canvas visualizers,
     // and any component that measures layout. Safe to suppress entirely.
     if (event.message?.includes('ResizeObserver')) return
-    if (isDynamicImportError(event.message) && reloadForStaleChunk()) return
+    if (isDynamicImportError(event.message) && reloadOnceForStaleChunk(event.message)) return
     captureError({
       error_type: 'unhandled_error',
       message: event.message || String(event.error),
@@ -185,7 +160,7 @@ export function initErrorCapture() {
   window.addEventListener('unhandledrejection', (event) => {
     const reason = event.reason
     const message = reason?.message || String(reason)
-    if (isDynamicImportError(message) && reloadForStaleChunk()) return
+    if (isDynamicImportError(message) && reloadOnceForStaleChunk(message)) return
     captureError({
       error_type: 'unhandled_rejection',
       message,

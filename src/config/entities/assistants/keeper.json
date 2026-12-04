@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "devops",
   "identity": {
     "name": "KEEPER",
     "shortName": "K",
@@ -78,7 +79,6 @@
       "keeper_backup_verify",
       "keeper_restore",
       "keeper_schedule_list",
-      "keeper_schedule_manage",
       "keeper_update_check",
       "keeper_update_start",
       "keeper_update_rollback",
@@ -146,7 +146,7 @@
       "Is there an update available?",
       "Create a full system backup",
       "Walk me through restoring from a backup",
-      "Set up a daily backup schedule",
+      "Show my backup schedules",
       "Show the maintenance audit log",
       "Check system version"
     ]

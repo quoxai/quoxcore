@@ -6,7 +6,7 @@
  * token expiry through tiktokClient, which drives the collector's connector
  * execute route with the caller's auth. TikTok has its own dedicated vault
  * credential (not shared with any other plugin), and that credential's
- * access_token lives 24 hours with no auto-refresh, so tokenExpiry is
+ * access_token lives 24 hours (refreshed automatically), so tokenExpiry is
  * reported in HOURS.
  */
 

@@ -19,7 +19,12 @@ export interface QueueHumanReviewInput {
   version: string | number;
   orgId: string | null;
   author: string | null;
+  /** VULCAN: verified user ids of the people who asked for this skill (creator, lease holder, run starter,
+   * or ids a trusted internal relay forwarded). None of them may approve it. */
+  requestedBy?: string[];
   source: 'chat' | 'notesq' | 'agentic_executor' | 'api';
+  /** VULCAN: extra findings for the row (e.g. a deferred promotion to stable that approval applies). */
+  extraFindings?: unknown[];
 }
 
 export async function queueHumanReview(
@@ -32,10 +37,28 @@ export async function queueHumanReview(
     version: String(input.version),
     org_id: input.orgId,
     judge_run_id: null,
-    findings: [{ kind: 'human_review_required', source: input.source, author: input.author }],
+    findings: [{
+      kind: 'human_review_required', source: input.source, author: input.author,
+      ...(input.requestedBy && input.requestedBy.length ? { requested_by: [...new Set(input.requestedBy)] } : {}),
+    }, ...(input.extraFindings ?? [])],
     rubric_scores: null,
     rubric_version: 0,
   });
-  // null = a row already exists for (skill_id, version): still gated.
+  // null = a row already exists for (skill_id, version). VULCAN (FND_01M7H1F25H0279KZ74D74PPS44): an
+  // in-place edit (no version bump) lands here; if that row is still pending, record this edit's requesters
+  // on it so nobody who changed a pending item can approve it.
+  if (!row) {
+    const requesters = [...new Set(input.requestedBy ?? [])];
+    const extra = input.extraFindings ?? [];
+    if (requesters.length || extra.length) {
+      const existing = await store.findActiveBySkill(input.skillId);
+      if (existing && existing.status === 'pending' && existing.version === String(input.version)) {
+        await store.appendFindingsIfPending(existing.id, [
+          ...(requesters.length ? [{ kind: 'human_review_requester', source: input.source, requested_by: requesters }] : []),
+          ...extra,
+        ]);
+      }
+    }
+  }
   return { queued: true, row };
 }

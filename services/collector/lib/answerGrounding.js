@@ -73,6 +73,10 @@ const ID_RE = /\b(?:[A-Z][A-Z0-9]{1,}(?:-[A-Z0-9]{1,})+|[A-Z]{2,6}_[A-Za-z0-9]{6
 // Hyphenated all-caps words that are vocabulary, not record ids.
 const ID_VOCAB = new Set(['E-STOP', 'X-SERVICE-KEY', 'TLS-1', 'UTF-8', 'SHA-256', 'AES-256', 'ED-25519', 'CVE-ID', 'HTTP-403', 'COVID-19', 'B2B-SAAS']);
 
+// Evidence-label vocabulary (VERIFIED / REPORTED / NOT_MEASURED ...): labels an answer applies, never record ids.
+const EVIDENCE_LABELS = new Set(['VERIFIED', 'REPORTED', 'NOT_MEASURED', 'UNVERIFIED', 'DERIVED', 'OBSERVED', 'NOT_TESTED', 'NOT_VERIFIED', 'SELF_REPORTED', 'NON_COMPLIANT', 'NOT_PROVEN', 'NOT_COMPLIANT', 'UNPROVEN']);
+// The single decision "this token is an evidence label, not a record id" (hyphen and underscore are equivalent).
+function isEvidenceLabel(token) { return EVIDENCE_LABELS.has(String(token).replace(/-/g, '_')); }
 function inEvidence(evidenceLower, token) { return evidenceLower.includes(String(token).toLowerCase()); }
 
 /** -> ids in the answer that appear nowhere in the evidence. */
@@ -80,7 +84,7 @@ function findUngroundedIds(answer, evidence) {
   const ev = String(evidence || '').toLowerCase();
   const out = [];
   for (const id of new Set(String(answer || '').match(ID_RE) || [])) {
-    if (ID_VOCAB.has(id) || /^[A-Z]+-\d{4}-\d/.test(id)) continue; // vocabulary, CVE-2024-1234-style
+    if (ID_VOCAB.has(id) || isEvidenceLabel(id) || /^[A-Z]+-\d{4}-\d/.test(id)) continue; // vocabulary, CVE-2024-1234-style
     if (!/[A-Z]{2}/.test(id)) continue;
     if (!inEvidence(ev, id)) out.push(id);
   }
@@ -88,7 +92,11 @@ function findUngroundedIds(answer, evidence) {
 }
 
 const WORD_NUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20 };
-const NUM = '(\\d[\\d,]*|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)';
+// quox#1634: a digit count starts its own token. `\b` also fires after `.`/`:`/`/`/`-`, so the tail of
+// 192.0.2.81, 2001:db8::42, 10.0.0.0/24, 14:16:09.395 or CVE-2024-6387 was read as a count ("81 against agent").
+// A number after '-' still counts when the '-' follows a plain number (a range, '10-12 agents' checks 12), but not
+// inside a dotted or dashed string ('6.8.0-90-generic', 'CVE-2024-6387').
+const NUM = '((?<![.:/])(?<![^\\d]-)(?<![.:/-]\\d+-)\\d[\\d,]*|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)';
 const COUNT_NOUNS = 'skills?|agents?|specialists?|envelopes?|events?|entries|grants?|tools?|memories|memory items|hosts?|streams?|approvals?|messages?|emails?|crawls?|urls?|receipts?|notes?|incidents?|workflows?|phases?';
 const COUNT_RE = new RegExp(`\\b${NUM}\\s+(?:[a-z-]+\\s+){0,2}?(?:${COUNT_NOUNS})\\b`, 'gi');
 const AGE_RE = new RegExp(`\\b${NUM}\\s+(minutes?|hours?|days?|weeks?|months?)\\s+(?:old|ago|stale|overdue|waiting|pending|outstanding)\\b`, 'gi');
@@ -147,4 +155,4 @@ function checkAnswerGrounding({ answer, evidence, tree, now } = {}) {
   return { flags: { commands, ids, quantities }, note };
 }
 
-module.exports = { checkAnswerGrounding, findInventedCommands, findUngroundedIds, findUngroundedQuantities, loadCommandTree };
+module.exports = { isEvidenceLabel, checkAnswerGrounding, findInventedCommands, findUngroundedIds, findUngroundedQuantities, loadCommandTree };

@@ -1,0 +1,90 @@
+/* DevServersHubPanel — dev-server card layout.
+ *
+ * Scoped to .dsh-card so it lifts the Dev Servers card without touching the
+ * shared .agent-card used by AgentFleetPanel / GPUFleetPanel. The card keeps
+ * .agent-card's glass (bg, border, hover); these rules only reorganise its
+ * insides into clear tiers: identity + actions on top, the host line, a
+ * status-badge row, then labelled capabilities. The old single header row
+ * crammed host-id, five badges and two buttons together and overflowed
+ * (owner 2026-10-29: "component design felt rushed").
+ */
+
+.dsh-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+/* Verified hosts earn the cyan accent stripe; unverified stay neutral grey
+   (the base .agent-card border-left). */
+.dsh-card[data-verified="true"] { border-left-color: #38bdf8; }
+
+/* ── Tier 1: identity + actions ─────────────────────────────────────────── */
+.dsh-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dsh-card__id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.dsh-card__id .host-id {
+  font-size: 0.95rem;
+  font-weight: 650;
+}
+.dsh-card__ver {
+  font-family: 'SF Mono', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', monospace;
+  font-size: 0.68rem;
+  color: rgba(255, 255, 255, 0.4);
+  letter-spacing: 0.02em;
+}
+
+.dsh-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.dsh-card__actions .qx-btn svg { margin-right: 3px; }
+
+/* ── Tier 2: host line ──────────────────────────────────────────────────── */
+.dsh-card__host {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.6);
+}
+.dsh-card__dot { color: rgba(255, 255, 255, 0.3); }
+
+/* ── Tier 3: status badges, on their own row with a hairline above ──────── */
+.dsh-card__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* ── Tier 4: capabilities, labelled ─────────────────────────────────────── */
+.dsh-card__caps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dsh-card__caps-label {
+  font-size: 0.6rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: rgba(255, 255, 255, 0.34);
+}
+.dsh-card__caps .capabilities { gap: 5px; }

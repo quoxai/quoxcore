@@ -98,6 +98,13 @@ export interface ExecutionStore {
    */
   update(id: string, scope: ExecutionOrgScope, updates: Partial<StoredExecution>): Promise<StoredExecution>;
   /**
+   * VULCAN (FND_01M72S7W8Z0TKVTBNV9HQRMPXJ): compare-and-set on status. Moves the row from `from` to `to`
+   * only if it is still `from`, in one step, and returns the updated row; returns null when the row is
+   * missing, out of scope, or no longer `from` (someone else won the transition). Resume uses it so two
+   * concurrent resumes of one paused run cannot both run the remaining steps.
+   */
+  transitionStatus(id: string, scope: ExecutionOrgScope, from: ExecutionStatus, to: ExecutionStatus): Promise<StoredExecution | null>;
+  /**
    * R5.crit-1: Fail all executions with the given status that started before
    * olderThan. Used at boot to clean up executions left in a non-terminal
    * state from a prior crash. Deliberately cross-org (boot-time maintenance
@@ -208,6 +215,15 @@ export class InMemoryExecutionStore implements ExecutionStore {
       this.byCorrelation.set(updates.correlationId, id);
     }
 
+    return updated;
+  }
+
+  async transitionStatus(id: string, scope: ExecutionOrgScope, from: ExecutionStatus, to: ExecutionStatus): Promise<StoredExecution | null> {
+    // No await between the read and the write: the check-and-set is atomic on the event loop.
+    const existing = this.executions.get(id);
+    if (!existing || !orgMatches(existing.orgId, scope) || existing.status !== from) return null;
+    const updated: StoredExecution = { ...existing, status: to };
+    this.executions.set(id, updated);
     return updated;
   }
 
@@ -530,6 +546,19 @@ export class PostgresExecutionStore implements ExecutionStore {
     }
 
     return this.mapRow(result.rows[0]);
+  }
+
+  async transitionStatus(id: string, scope: ExecutionOrgScope, from: ExecutionStatus, to: ExecutionStatus): Promise<StoredExecution | null> {
+    // One conditional UPDATE: only the caller whose WHERE still sees `from` gets a row back.
+    const params: unknown[] = [id, to, from];
+    let query = 'UPDATE executions SET status = $2 WHERE id = $1 AND status = $3';
+    if (scope !== SYSTEM_SCOPE) {
+      query += ` AND org_id = $${params.length + 1}`;
+      params.push(scope);
+    }
+    query += ' RETURNING *';
+    const result = await this.pool.query(query, params);
+    return result.rows.length === 0 ? null : this.mapRow(result.rows[0]);
   }
 
   async failStale(status: ExecutionStatus, olderThan: Date): Promise<number> {

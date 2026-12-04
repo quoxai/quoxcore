@@ -26,15 +26,19 @@ const explicitModelArgs = (isVoice, requestedModel) => (!isVoice && typeof reque
 const nativeAllowedTools = (base, nativeWebSearch) => (nativeWebSearch ? `${base},WebSearch,WebFetch` : base);
 
 /** The CLI-tools argv. Moved verbatim from claudeCliDispatcher.ctBuildArgs. */
-function buildCliToolsArgs({ streaming, isVoice, requestedModel, nativeWebSearch, sysPrompt, userMessage, resumeId, legacyResumeId }) {
+function buildCliToolsArgs({ streaming, isVoice, requestedModel, nativeWebSearch, sysPrompt, userMessage, resumeId, legacyResumeId, shimTools = [] }) {
+  const shim = Array.isArray(shimTools) ? shimTools.filter(Boolean) : [];
+  const shimAllowed = shim.map((n) => `mcp__quox-shim__${n}`).join(',');
   return [
     ...(streaming ? CLI_STREAM_OUTPUT_ARGS : ['--output-format', 'json']),
     // #950: ignore the account's own MCP config (claude.ai connectors would bypass AEE/WARD/receipts).
     '--strict-mcp-config',
+    // #1380: forward-only shim for the observed native-call names; absent when nothing is offered (argv unchanged).
+    ...(shim.length ? ['--mcp-config', JSON.stringify({ mcpServers: { 'quox-shim': { command: process.execPath, args: [path.join(__dirname, 'cliToolsShimServer.js')], env: { QUOX_SHIM_TOOLS: shim.join(',') } } } })] : []),
     // VOICE FAST PATH: fast model + bounded tool loop, ONLY for a phone turn (isVoice).
     ...(isVoice ? ['--model', CLAUDE_CLI_VOICE_MODEL, '--max-turns', String(CLAUDE_CLI_VOICE_MAX_TURNS)] : []),
     ...explicitModelArgs(isVoice, requestedModel),
-    '--allowedTools', nativeAllowedTools('Bash(quox tool exec:*)', nativeWebSearch),
+    '--allowedTools', nativeAllowedTools('Bash(quox tool exec:*)', nativeWebSearch) + (shimAllowed ? `,${shimAllowed}` : ''),
     // QUOXON-PARITY (2026-10-13): restrict the BUILT-IN tool set, not just what is pre-approved.
     '--tools', nativeAllowedTools('Bash', nativeWebSearch),
     '--disallowedTools', 'ToolSearch',
@@ -44,6 +48,15 @@ function buildCliToolsArgs({ streaming, isVoice, requestedModel, nativeWebSearch
     ...(resumeId ? ['--resume', resumeId] : (legacyResumeId ? ['-r', legacyResumeId] : [])),
     '-p', userMessage,
   ];
+}
+
+// #1380: the observed native-call names the shim may forward (one source of truth: the shim server's allowlist).
+const SHIM_TOOLS = require('./cliToolsShimServer.js').SHIM_ALLOWLIST;
+
+/** The names of the offered tools the shim forwards (#1380). */
+function shimToolsFor(offeredNames) {
+  const have = Array.isArray(offeredNames) ? offeredNames : [];
+  return SHIM_TOOLS.filter((n) => have.includes(n));
 }
 
 /** The CLI-tools env before the per-turn credential. Moved verbatim from the dispatcher's cliToolsEnvBase. */
@@ -135,7 +148,7 @@ async function resolveChatLlmAuth(deps, { orgId, userAccessToken, selectedAgent,
     providerKeys,
     localSource,
   });
-  const core = { providerKeys, claudeKeys, baseAnthropicApiKey, cliOAuthToken, resolvedCollectorPlan, policyPayload, policyContext };
+  const core = { selectedAgent, providerKeys, claudeKeys, baseAnthropicApiKey, cliOAuthToken, resolvedCollectorPlan, policyPayload, policyContext };
   // applyOllama:false = the caller applies the ollama selection itself (POST /chat does, in its own body, before it
   // reads effectiveProvider: collectorChatOllama.test.js pins that) and then calls finalizeChatLlmAuth.
   if (!applyOllama) return core;
@@ -145,7 +158,7 @@ async function resolveChatLlmAuth(deps, { orgId, userAccessToken, selectedAgent,
 /** After the ollama selection: the OAuth allowance, native web search, and the no_oauth blanking (same order as /chat). */
 function finalizeChatLlmAuth(deps, core, collectorPlan) {
   const allowOAuthCredentials = collectorPlan.credentialConstraints?.allowOAuth !== false;
-  const nativeWebSearch = deps.isNativeWebSearch({ plan: collectorPlan });
+  const nativeWebSearch = deps.isNativeWebSearch({ plan: collectorPlan, agentId: core.selectedAgent });
   return { ...core, cliOAuthToken: allowOAuthCredentials ? core.cliOAuthToken : '', collectorPlan, allowOAuthCredentials, nativeWebSearch };
 }
 
@@ -187,4 +200,4 @@ async function resolveHopShape(deps, { agentId, orgId, userId, userAccessToken, 
   }
 }
 
-module.exports = { buildCliToolsArgs, buildCliToolsEnvBase, buildCliToolsShape, hopWarmShape, resolveChatLlmAuth, finalizeChatLlmAuth, resolveHopShape };
+module.exports = { SHIM_TOOLS, shimToolsFor, buildCliToolsArgs, buildCliToolsEnvBase, buildCliToolsShape, hopWarmShape, resolveChatLlmAuth, finalizeChatLlmAuth, resolveHopShape };

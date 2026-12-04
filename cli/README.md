@@ -12,7 +12,7 @@ npm install -g quoxcli
 
 Needs Node.js 20 or later. This installs two commands: `quox`, and `quoxon` (an alias that opens the conversation).
 
-Docs: https://cli.quox.ai/docs/start/
+Docs: https://quox.ai/cli/docs/quickstart/
 
 ## Prerequisite: a running QuoxCORE
 
@@ -110,7 +110,7 @@ Run `quox --help` for the full list, and `quox <command> --help` for each one.
 |---------|--------------|
 | `quox login` / `logout` / `whoami` | Sign in, sign out, show who you are |
 | `quox status` | Platform health overview |
-| `quox doctor` | Run diagnostics on the CLI and the platform |
+| `quox doctor` | Run diagnostics on the CLI and the platform. Also shares a summary with your Quox so chat can answer "is my setup healthy?" (check names, statuses and reason codes only; `--no-share` skips it) |
 | `quox chat "<message>"` | Chat with CommanderQ or any agent |
 | `quox agent` | Manage agents |
 | `quox workflow` | Manage workflows |
@@ -121,7 +121,8 @@ Run `quox --help` for the full list, and `quox <command> --help` for each one.
 | `quox mail` | InboxQ: connected mail accounts and triaged messages |
 | `quox calendar` | Calendar-Q: agenda and coverage |
 | `quox governance` | Policies, the WARD chain and evidence |
-| `quox config` | CLI configuration and profiles |
+| `quox config` | CLI configuration and profiles. `quox config profile list` also shares a summary with your Quox so chat can answer (profile names, org names and signed in, only for the server you are using now; `--no-share` skips it) |
+| `quox snapshots doctor` / `profiles` | Your last shared doctor or profile list summary, with its age (what chat reads) |
 
 Global options include `--json`, `-p/--profile`, `--org`, `--dry-run`, `-y/--yes` and `--debug`.
 
@@ -142,4 +143,4 @@ export NODE_EXTRA_CA_CERTS=/path/to/your-ca.pem
 Quox Community Source Licence 1.0. This is source-available software, not open source. You may self-host and inspect it freely; redistribution and repackaging are restricted. Read the full text in the `LICENSE` file or at https://github.com/quoxai/quoxcore.
 
 Website: https://quox.ai  
-CLI home: https://cli.quox.ai
+CLI home: https://quox.ai/cli

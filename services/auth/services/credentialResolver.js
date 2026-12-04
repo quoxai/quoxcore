@@ -279,7 +279,9 @@ export function resolveProviderKey(orgId, provider, options = {}) {
     // #481: and on repo, or the first repo resolved in a 30s window would
     // hand its token to every other repo asked for in the same window —
     // reintroducing the exact bug the repo scope exists to fix.
-    const cacheKey = `provider:${orgId}:${userId || '_'}:${provider}:${repo || '_'}`;
+    // VULCAN FND_01M6PRJKN756GE052ZFAV2HM16: the fallback flags change the answer, so they are part of the key, or a
+    // fallback-on resolve (the instance key) would be served to a fallback-off ask for the same org.
+    const cacheKey = `provider:${orgId}:${userId || '_'}:${provider}:${repo || '_'}:${fallbackToInstance ? 'i' : '-'}${fallbackToEnv ? 'e' : '-'}`;
     const cached = getCached(cacheKey);
     if (cached) return cached;
 

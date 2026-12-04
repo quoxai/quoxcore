@@ -13,11 +13,19 @@
  * and the hardcoded copy shipped in the bundle to everyone regardless. Stream
  * state lives in QuoxPlan (DEVSUITE) and docs/STATUS_AND_LIMITS_QLOOP.md.
  * A stale ?tab=state link falls back to Dev servers.
+ *
+ * 2026-10-29 (owner: "where's its agent? full width page, no gaps"): the view
+ * was a 1080px centred column with dead gutters and no resident agent, despite
+ * BOB being the Dev Suite's own agent. It is now a full-bleed glass shell like
+ * the QuoxAgents console (InfraView): a header bar, the tab board filling the
+ * content width, and BOB's chat rail on the right (DevServersChatSidebar),
+ * collapsible and responsive. Same two problems, one layout: board + agent.
  */
 
 import { useState, useEffect, useCallback } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import DevServersHubPanel from '../../components/core/devsuite/DevServersHubPanel';
+import DevServersChatSidebar from '../../components/core/devsuite/DevServersChatSidebar';
 // LICENSE-LAUNCH LL-7 quoxslots strip (2026-08-31): this file used to
 // `import SlotsDeckPanel` directly. That single line compiled the whole $39
 // QuoxSlots deck into the $39 Dev Servers bundle (this view is itself stripped,
@@ -33,7 +41,14 @@ import {
 } from '../../config/capabilityPanelRegistry';
 import DoneEnginePanel from '../../components/devsuite/DoneEnginePanel';
 import SessionsPanel from '../../components/devsuite/SessionsPanel';
+// QUOXIDENTITY AS-7: the org sessions index (the same one `quox sessions` reads), read-only.
+import SessionsBoard from '../../components/devsuite/SessionsBoard';
+// DEVSUITE-TERMINAL P12: owner-only mirrors of Metron/Precompacticus (`quox devbox usage`) and session mail (`quox devbox mail`).
+import DevboxUsageCard from '../../components/devsuite/DevboxUsageCard';
+import SessionMailPanel from '../../components/devsuite/SessionMailPanel';
 import './devsuite-view.css';
+
+const LS_SHOW_CHAT = 'devsuite-show-chat';
 
 const DoneEngineTabIcon = (
   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -76,6 +91,12 @@ const TABS = [
   // verbs are real"). Chequered flag per the icon registry.
   { id: 'doneengine', label: 'DoneEngine', icon: DoneEngineTabIcon },
 ];
+
+const ChatToggleIcon = (
+  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+  </svg>
+);
 
 /**
  * The Slots tab's content, resolved LATE (LICENSE-LAUNCH LL-7 quoxslots strip).
@@ -135,70 +156,123 @@ export default function DevSuiteView() {
     }
   }, [requestedTab, tab]);
 
-  return (
-    <div className="qx-view ds-view">
+  // BOB's rail is on by default (the Dev Suite's own agent should be visible),
+  // and the choice is remembered per browser. localStorage is a per-viewer
+  // convenience only — nothing here is state the server must know about.
+  const [showChat, setShowChat] = useState(() => {
+    try {
+      const saved = localStorage.getItem(LS_SHOW_CHAT);
+      return saved !== null ? saved === 'true' : true;
+    } catch { return true; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(LS_SHOW_CHAT, String(showChat)); } catch { /* private mode */ }
+  }, [showChat]);
 
-      {/* Compact header: what this is + where it runs. No promo hero. */}
-      <header className="qx-card qx-card--compact ds-head">
-        <div className="ds-head__row">
-          <h1 className="ds-head__title">Dev Suite</h1>
+  const activeTab = TABS.find((t) => t.id === tab) || TABS[0];
+
+  return (
+    <div className="ds-view" data-testid="dev-suite-view">
+
+      {/* Header bar: what this is, where to start, and the agent toggle. */}
+      <header className="ds-head">
+        <div className="ds-head__left">
+          <span className="ds-head__title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="7" rx="2" /><rect x="2" y="14" width="20" height="7" rx="2" />
+              <circle cx="6.5" cy="6.5" r="0.6" fill="currentColor" /><circle cx="6.5" cy="17.5" r="0.6" fill="currentColor" />
+            </svg>
+            Dev Suite
+          </span>
           {/* Was leaking a fleet hostname and IP plus four raw protocol
               acronyms to every customer (bundle audit theme S3). Same
               information, said in a way a buyer can read. */}
-          <div className="ds-hero__meta">
-            <span>Register your development machines, run governed AI coding loops on them, and see what each one is doing.</span>
-          </div>
-        </div>
-        {/*
-          BUNDLE POLISH B: the hub named QLoop as the flagship and then offered
-          no way to start one. Loops are created at /objectives, which a
-          customer landing here has no reason to guess, so the marketed surface
-          was a description of a capability rather than a door to it.
-
-          A link, not a duplicate form: the creation flow lives in one place and
-          gains nothing from a second implementation here that would drift.
-        */}
-        <div className="ds-head__cta">
-          <Link to="/objectives" className="qx-btn qx-btn--sm qx-btn--primary" data-testid="dev-suite-create-loop">
-            Start a loop
-          </Link>
-          <span className="qx-muted" style={{ fontSize: '0.78rem' }}>
-            Give a goal to a governed host and watch every turn get witnessed.
+          <span className="ds-head__sub">
+            Register your development machines, run governed AI coding loops on them, and see what each one is doing.
           </span>
         </div>
-        <div className="qx-tabs" role="tablist" aria-label="Dev suite tabs" style={{ marginTop: 12 }}>
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              className={`qx-tab${tab === t.id ? ' qx-tab--active' : ''}`}
-              role="tab"
-              aria-selected={tab === t.id}
-              onClick={() => setTab(t.id)}
-              type="button"
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                {t.icon}{t.label}
-              </span>
-            </button>
-          ))}
+        <div className="ds-head__right">
+          {/*
+            BUNDLE POLISH B: the hub named QLoop as the flagship and then offered
+            no way to start one. Loops are created at /objectives, which a
+            customer landing here has no reason to guess, so the marketed surface
+            was a description of a capability rather than a door to it.
+
+            A link, not a duplicate form: the creation flow lives in one place and
+            gains nothing from a second implementation here that would drift.
+          */}
+          <Link to="/objectives" className="qx-btn qx-btn--sm qx-btn--primary" data-testid="dev-suite-create-loop">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M5 3l14 9-14 9V3z" />
+            </svg>
+            Start a loop
+          </Link>
+          <button
+            type="button"
+            className={`ds-chat-toggle${showChat ? ' ds-chat-toggle--active' : ''}`}
+            onClick={() => setShowChat((v) => !v)}
+            aria-pressed={showChat}
+            title={showChat ? 'Hide BOB' : 'Ask BOB'}
+            data-testid="dev-suite-chat-toggle"
+          >
+            {ChatToggleIcon}
+            <span className="ds-chat-toggle__label">BOB</span>
+          </button>
         </div>
       </header>
 
-      {tab === 'servers' && (
-        <>
-          {/* The functional hub: live dev_servers registry, capability panels,
-              skill-pack status/sync. Bare mounts: these panels own their chrome. */}
-          <DevServersHubPanel />
-          {/* DocsPanel removed 2026-10-08: it listed Quox's own repo maps and STATUS docs to every org. Customer replacement is an owner call (DEVSUITE phase 25). */}
-        </>
-      )}
+      {/* Tabs row, full width under the header. */}
+      <div className="ds-tabs" role="tablist" aria-label="Dev suite tabs">
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            className={`ds-tab${tab === t.id ? ' ds-tab--active' : ''}`}
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => setTab(t.id)}
+            type="button"
+          >
+            {t.icon}
+            <span>{t.label}</span>
+          </button>
+        ))}
+        <span className="ds-tabs__spacer" aria-hidden="true" />
+        <span className="ds-tabs__here">{activeTab.label}</span>
+      </div>
 
-      {/* DEVSUITE-SLOTS phase 11: Slots gets its own tab rather than sitting
-          below two other panels inside Dev servers. */}
-      {tab === 'slots' && <SlotsTab />}
-      {tab === 'sessions' && <SessionsPanel />}
-      {tab === 'doneengine' && <DoneEnginePanel />}
+      {/* Body: the board fills the content width, BOB rides the right rail. */}
+      <div className="ds-body">
+        <div className="ds-centre" role="tabpanel">
+          {tab === 'servers' && (
+            <>
+              {/* The functional hub: live dev_servers registry, capability panels,
+                  skill-pack status/sync. Bare mounts: these panels own their chrome. */}
+              <DevServersHubPanel />
+              {/* DocsPanel removed 2026-10-08: it listed Quox's own repo maps and STATUS docs to every org. Customer replacement is an owner call (DEVSUITE phase 25). */}
+            </>
+          )}
+          {/* DEVSUITE-SLOTS phase 11: Slots gets its own tab rather than sitting
+              below two other panels inside Dev servers. */}
+          {tab === 'slots' && (
+            <>
+              <SlotsTab />
+              <SessionMailPanel />
+            </>
+          )}
+          {tab === 'sessions' && (
+            <>
+              <DevboxUsageCard />
+              <SessionsBoard />
+              <SessionsPanel />
+            </>
+          )}
+          {tab === 'doneengine' && <DoneEnginePanel />}
+        </div>
 
+        <aside className={`ds-chat${showChat ? '' : ' ds-chat--collapsed'}`} aria-label="BOB, the Dev Suite agent">
+          <DevServersChatSidebar />
+        </aside>
+      </div>
 
     </div>
   );

@@ -17,6 +17,7 @@ import { getDb, prepare } from '../db/index.js';
 import { generateId } from '../utils/crypto.js';
 import { logAudit, AuditActions } from '../utils/audit.js';
 import { safeCompare } from '../utils/crypto.js';
+import { resolveClientIp } from '../utils/clientIp.js';
 
 const router = Router();
 const internalRouter = Router();
@@ -211,7 +212,8 @@ router.post('/', async (req, res) => {
         const providerConsentJson = JSON.stringify(provider_consent || {});
 
         // Get client info for audit
-        const ipAddress = req.ip || req.connection?.remoteAddress || 'unknown';
+        // null when no real client IP is known, never the proxy/bridge address
+        const ipAddress = resolveClientIp(req);
         const userAgent = req.get('user-agent') || 'unknown';
 
         if (currentConsent) {

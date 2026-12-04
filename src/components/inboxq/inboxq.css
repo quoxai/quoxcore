@@ -72,6 +72,23 @@
   container: iq-main / inline-size;
 }
 .iq-zone-header { flex: 0 0 auto; min-width: 0; }
+
+/* Message-list search + sort bar (owner ask 2026-10-26). Row that wraps the
+ * sort control below the search box when the pane is narrow. */
+.iq-listbar { flex: 0 0 auto; min-width: 0; flex-wrap: wrap; }
+.iq-listbar__search { min-width: 180px; }
+@container iq-main (max-width: 439px) {
+  .iq-listbar__sort { width: 100%; }
+}
+/* Field filters under the search box (AQ-9E-10): From, Subject, Flag. Wraps
+ * on narrow panes; inputs shrink rather than overflow the list column. */
+.iq-filterbar { flex: 0 0 auto; min-width: 0; flex-wrap: wrap; align-items: center; color: var(--m-text-secondary); }
+.iq-filterbar__field { flex: 1 1 120px; min-width: 0; }
+.iq-filterbar__flag { flex: 0 0 auto; width: auto; }
+.iq-filterbar__clear { flex-shrink: 0; gap: 4px; }
+@container iq-main (max-width: 439px) {
+  .iq-filterbar__field, .iq-filterbar__flag { flex: 1 1 100%; width: 100%; }
+}
 .iq-overview { max-width: 976px; margin-inline: auto; }
 .iq-overview > * { flex: 0 0 auto; }
 .iq-mobile-nav-trigger { display: none; }

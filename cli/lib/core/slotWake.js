@@ -45,6 +45,30 @@ export function wakeQueued(text) {
   return typeof text === 'string' && QUEUED_RE.test(aboveFooter(text).split('\n').map(plain).join('\n'));
 }
 
+/** AS-23: is this box text a non-empty strict prefix of this slot's wake line (still rendering, not a human)? */
+export function isWakePrefix(lines, slot) {
+  if (!Array.isArray(lines) || !lines.length || !SLOT_RE.test(String(slot || ''))) return false;
+  const got = flat(lines.join(''));
+  const want = flat(wakeText(slot));
+  return got.length > 0 && got.length < want.length && want.startsWith(got);
+}
+
+// AS-23 (owner 2026-11-21: wakes sat unsent in VULCAN/HYPERION/SDK-TEAM): Claude Code's live spinner line
+// just above the box ("· Forming… (35s · ↓ 483 tokens)", "✻ Concocting… (7m 46s · ...)", seen live
+// 2026-11-21). A finished turn reads "✻ Worked for 32s · done 8:57 AM" (no ellipsis) and does not match.
+const SPINNER_RE = /^\s*[^\w\s]\s+\S+…\s*\((?:\s*\d+[hms]\b|.*esc to interrupt)/;
+const SPINNER_SPAN = 4; // only this many lines above the box's top rule are looked at
+/** Does the screen show a turn still running (Claude Code's spinner just above the last prompt box)? */
+export function turnRunning(text) {
+  if (typeof text !== 'string' || !text) return false;
+  const lines = text.split('\n').map(plain);
+  for (let i = lines.length - 1; i > 0; i -= 1) {
+    if (!PROMPT_RE.test(lines[i]) || !RULE_RE.test(lines[i - 1])) continue;
+    return lines.slice(Math.max(0, i - 1 - SPINNER_SPAN), i - 1).some((l) => SPINNER_RE.test(l) || /esc to interrupt/i.test(l));
+  }
+  return false;
+}
+
 /**
  * The state of the LAST Claude Code prompt box on screen: 'empty', 'draft' (typing would send a
  * human's unsent text) or 'unknown' (no box: a dialog, menu or pager; never treated as empty).
@@ -102,6 +126,11 @@ export function decideWake({ slot, before, after, firstSeenAt, nowMs, lastWokeAt
   const expired = nowMs - firstSeenAt > WAKE_TTL_MS;
   if (aboveFooter(before) !== aboveFooter(after)) {
     return expired ? { action: 'fail', result: `session still busy and the wake request is ${Math.floor((nowMs - firstSeenAt) / 60000)}m old (limit ${WAKE_TTL_MS / 60000}m); the page on ${slot} shows at its next prompt` } : { action: 'wait', reason: 'busy' };
+  }
+  // AS-23: a pane can hold still across the settle while a turn runs (15 wakes acked "queued" on 11-20/21);
+  // Claude Code's spinner says so. Never type into a running turn: wait like any other busy pane.
+  if (turnRunning(after)) {
+    return expired ? { action: 'fail', result: `not woken: the session is still mid-turn and the wake request is ${Math.floor((nowMs - firstSeenAt) / 60000)}m old (limit ${WAKE_TTL_MS / 60000}m); the page on ${slot} shows at its next prompt` } : { action: 'wait', reason: 'busy' };
   }
   const box = promptBoxState(after);
   // WAKE-REAL: the box holds OUR wake line, typed earlier but never submitted (Claude Code dropped its Enter;

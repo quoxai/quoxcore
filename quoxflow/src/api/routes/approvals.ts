@@ -6,12 +6,14 @@
 
 import { Hono, Context } from 'hono';
 import { z } from 'zod';
-import { ApprovalEngine, ApprovalOrgScope } from '../../approval/index.js';
+import { ApprovalEngine, ApprovalOrgScope, ApprovalDecisionOwnedError } from '../../approval/index.js';
 import { EnvelopeStore } from '../../store/envelope-store.js';
 import { envelopes, Intents } from '../../core/envelope.js';
 import { AppEnv } from '../types.js';
 import { resolveOrgScope, SYSTEM_SCOPE } from '../middleware/org-scope.js';
 import { approverPrincipal } from '../middleware/auth.js';
+import { governedDeciderRefusal, stepUpVerdictFor, deciderRefusalResponse } from '../middleware/decider-gate.js';
+import { actorFromString } from '../../core/execution.js';
 
 // Use AppEnv so c.get('user') resolves to AuthUser. SEC-FIX-1 introduced
 // the user lookup but the inline Variables type here didn't carry it,
@@ -31,6 +33,12 @@ const app = new Hono<AppEnv>();
 function toApprovalScope(c: Context<AppEnv>): ApprovalOrgScope {
   const scope = resolveOrgScope(c);
   return scope.kind === 'system' ? SYSTEM_SCOPE : scope.orgId;
+}
+
+/** QUOXPROPOSALS-P1: a proposal subject approval is decided only by the proposals decision authority. */
+function decisionOwnedResponse(c: Context<AppEnv>, id: string, requestId: string | undefined) {
+  const err = new ApprovalDecisionOwnedError(id);
+  return c.json({ success: false, error: { code: err.code, message: err.message, requestId } }, 409);
 }
 
 // ============================================================================
@@ -61,6 +69,20 @@ app.post('/', async (c) => {
 
   try {
     const body = await c.req.json();
+    // QUOXPROPOSALS-P1: a subject comes only from the approval:gate executor, never from this route.
+    if (body && typeof body === 'object' && 'subject' in body) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'subject is not accepted here: proposal gates are created only by the approval:gate executor',
+            requestId,
+          },
+        },
+        400
+      );
+    }
     const validated = CreateApprovalSchema.parse(body);
 
     // QF-MT WP6: resolved caller scope wins over any client-supplied
@@ -331,6 +353,11 @@ app.post('/:id/approve', async (c) => {
       );
     }
 
+    // QUOXPROPOSALS-P1: refused for every caller (the service key included), before any authority check.
+    if (existing.subject) {
+      return decisionOwnedResponse(c, id, requestId);
+    }
+
     // Check authorization
     if (!engine.isAuthorizedApprover(existing, approver, approverPrincipal(authUser))) {
       return c.json(
@@ -346,8 +373,26 @@ app.post('/:id/approve', async (c) => {
       );
     }
 
+    // VULCAN (FND_01M72S7W8Z0TKVTBNV9HQRMPXJ): the same decider gate as POST /api/executions/:id/resume
+    // (agent, self-approval by the run starter, live step-up token). Service-key callers skip it.
+    const principal = approverPrincipal(authUser);
+    if (principal) {
+      const executionStore = c.get('executionStore');
+      const run = executionStore && existing.executionId
+        ? await executionStore.get(existing.executionId, SYSTEM_SCOPE)
+        : null;
+      const refusal = governedDeciderRefusal({
+        principal,
+        starter: actorFromString(run?.triggeredBy),
+        stepUp: stepUpVerdictFor(c, authUser),
+        subject: `approval ${id}`,
+      });
+      if (refusal) return deciderRefusalResponse(c, refusal);
+    }
+
     // Scope threaded through again here for defense-in-depth at the store
-    // layer (the get() check above already gates the common path).
+    // layer (the get() check above already gates the common path). Single consumption: resolve() only
+    // moves a PENDING approval (conditional UPDATE in Postgres), so a second approve gets 409 below.
     const approval = await engine.approve(id, approver, comment, metadata, scope);
 
     return c.json({
@@ -375,6 +420,10 @@ app.post('/:id/approve', async (c) => {
         },
         400
       );
+    }
+
+    if (error instanceof ApprovalDecisionOwnedError) {
+      return decisionOwnedResponse(c, id, requestId);
     }
 
     if (error instanceof Error && error.message.includes('not pending')) {
@@ -448,6 +497,11 @@ app.post('/:id/deny', async (c) => {
       );
     }
 
+    // QUOXPROPOSALS-P1: refused for every caller (the service key included), before any authority check.
+    if (existing.subject) {
+      return decisionOwnedResponse(c, id, requestId);
+    }
+
     // Check authorization
     if (!engine.isAuthorizedApprover(existing, approver, approverPrincipal(authUser))) {
       return c.json(
@@ -490,6 +544,10 @@ app.post('/:id/deny', async (c) => {
         },
         400
       );
+    }
+
+    if (error instanceof ApprovalDecisionOwnedError) {
+      return decisionOwnedResponse(c, id, requestId);
     }
 
     if (error instanceof Error && error.message.includes('not pending')) {

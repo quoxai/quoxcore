@@ -17,7 +17,7 @@ const READINESS_REASON_META = {
   claude_cli_missing: {
     title: 'Claude CLI missing',
     message: 'Claude terminal login is unavailable because the Claude CLI is not installed.',
-    action: 'Needs a local build (Claude CLI not in prebuilt images), or use an OpenAI or Anthropic API key instead.',
+    action: 'Install Claude Code on this server with `quox provider install claude-code` (the Quox terminal offers it too), or use an OpenAI or Anthropic API key instead.',
   },
   claude_cli_unhealthy: {
     title: 'Claude CLI unhealthy',

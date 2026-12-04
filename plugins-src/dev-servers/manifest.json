@@ -2,7 +2,7 @@
   "id": "dev-servers",
   "name": "Quox Dev Servers",
   "displayName": "Quox Dev Servers",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Quox",
   "official": true,
   "tier": "standard",

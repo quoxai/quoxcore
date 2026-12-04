@@ -38,6 +38,8 @@ import { useWorkspace } from '../../contexts/WorkspaceContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { listTeams, provisionTeamRoom } from '../../services/teamService'
 import Modal from '../../components/ui/Modal'
+import { filterByTitle, isRoomFilterActive } from './matrixCommsRoomFilter.js'
+import { shouldClearThinking } from './matrixCommsThinking.js'
 import './matrix-comms-theme.css'
 
 // Agents live on the homeserver as `@_quoxagent_<id>:quox` (appservice-managed).
@@ -81,6 +83,15 @@ const RefreshIcon = () => (
     strokeLinecap="round" strokeLinejoin="round" style={{ stroke: 'currentColor' }}>
     <polyline points="23 4 23 10 17 10" />
     <path d="M20.49 15a9 9 0 11-2.12-9.36L23 10" />
+  </svg>
+)
+
+// quox#1984: room-list search field icon.
+const SearchIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" strokeWidth="2"
+    strokeLinecap="round" strokeLinejoin="round" style={{ stroke: 'currentColor' }} aria-hidden="true">
+    <circle cx="11" cy="11" r="7" />
+    <path d="M21 21l-4.3-4.3" />
   </svg>
 )
 
@@ -1799,6 +1810,8 @@ export default function MatrixCommsView() {
   )
   const [teams, setTeams] = useState([])
   const [roomSort, setRoomSort] = useState('group') // group | recent | alpha
+  // quox#1984: room-list text filter (title substring, every tab).
+  const [roomQuery, setRoomQuery] = useState('')
   const [status, setStatus] = useState('connecting') // connecting | ready | error
   const [error, setError] = useState(null)
   // M-ROOMS UX audit: neutral progress notices (team room provisioning) must
@@ -2043,8 +2056,16 @@ export default function MatrixCommsView() {
           if (cancelled || !room) return
           refreshRooms()
           // Any agent message landing clears this room's "thinking" pill —
-          // see the pendingAgentReply doc comment above.
-          if (event?.getType?.() === 'm.room.message' && isAgentUserId(event.getSender?.())) {
+          // see the pendingAgentReply doc comment above. quox#1988: in a
+          // dev_slot room the slot's own @slot_ puppet's reply clears it too.
+          const quoxRoomState = room.currentState?.getStateEvents?.('ai.quox.room', '')?.getContent?.() || {}
+          if (shouldClearThinking({
+            eventType: event?.getType?.(),
+            sender: event?.getSender?.(),
+            nodeType: quoxRoomState.node_type || null,
+            nodeId: quoxRoomState.node_id || null,
+            isAgentUserId,
+          })) {
             setPendingAgentReply((cur) => {
               if (cur && cur.roomId === room.roomId) {
                 if (pendingAgentTimeoutRef.current) {
@@ -2466,7 +2487,7 @@ export default function MatrixCommsView() {
   // Rooms after the active tab's filter (CORECOMM-UX #190), order is
   // untouched, so refreshRooms()'s last-activity sort still applies within
   // the filtered set.
-  const visibleRooms = useMemo(() => {
+  const tabRooms = useMemo(() => {
     if (activeTab === 'all') return scopedRooms
     if (activeTab === 'favourites') return favouriteRooms
     // Bridge tabs filter by member-namespace overlay (roomBridgeTab), not by
@@ -2477,6 +2498,15 @@ export default function MatrixCommsView() {
     return scopedRooms.filter((room) => roomTypeBucket(room, selfUserId) === activeTab)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopedRooms, favouriteRooms, activeTab, selfUserId, membersVersion])
+
+  // quox#1984: the search box narrows the active tab's rooms by title
+  // (case-insensitive substring). Blank query = the tab's rooms unchanged.
+  const roomFilterActive = isRoomFilterActive(roomQuery)
+  const visibleRooms = useMemo(
+    () => filterByTitle(tabRooms, roomQuery, (room) => roomDisplayTitle(room, selfUserId, clientRef.current) || room.roomId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tabRooms, roomQuery, selfUserId, membersVersion]
+  )
 
   // Group the joined-room list into Agent rooms / Team channels / DMs
   // (STREAM_MATRIX_BEGINS.md §6). Rooms already arrive sorted by last
@@ -2555,11 +2585,21 @@ export default function MatrixCommsView() {
 
   // The roster list for the active entity tab (null for room-list tabs).
   const activeRoster = useMemo(() => {
-    if (activeTab === 'agents') return coreAgents.map((e) => ({ entity: e, kind: 'agent' }))
-    if (activeTab === 'assistants') return customAssistants.map((e) => ({ entity: e, kind: 'assistant' }))
-    if (activeTab === 'agentic_team') return (teams || []).map((e) => ({ entity: e, kind: 'team' }))
-    return null
-  }, [activeTab, coreAgents, customAssistants, teams])
+    let roster = null
+    if (activeTab === 'agents') roster = coreAgents.map((e) => ({ entity: e, kind: 'agent' }))
+    else if (activeTab === 'assistants') roster = customAssistants.map((e) => ({ entity: e, kind: 'assistant' }))
+    else if (activeTab === 'agentic_team') roster = (teams || []).map((e) => ({ entity: e, kind: 'team' }))
+    if (!roster) return null
+    // quox#1984: the search box applies to roster tabs too, matching the
+    // entity name or, when it already has a room, that room's title.
+    return filterByTitle(roster, roomQuery, ({ entity, kind }) => {
+      const name = entity?.identity?.name || entity?.name || entity?.id || ''
+      const room = kind === 'team' ? roomByTeamId[entity.id] : roomByAgentId[entity.id]
+      const roomTitle = room ? (roomDisplayTitle(room, selfUserId, clientRef.current) || '') : ''
+      return `${name}\n${roomTitle}`
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, coreAgents, customAssistants, teams, roomQuery, roomByTeamId, roomByAgentId, selfUserId])
 
   // Flat, sorted room list for the 'recent' / 'alpha' sort modes.
   const flatRooms = useMemo(() => {
@@ -3552,6 +3592,23 @@ export default function MatrixCommsView() {
               </button>
             ))}
           </div>
+          {/* quox#1984: filter the active tab's rooms by title. Escape clears. */}
+          <div className="qx-row mc-room-search" style={{ padding: '0 10px 6px', flexShrink: 0 }}>
+            <div className="qx-search-wrap" style={{ minWidth: 0 }}>
+              <span className="qx-search-wrap__icon"><SearchIcon /></span>
+              <input
+                className="qx-input"
+                type="search"
+                placeholder="Search rooms"
+                aria-label="Search rooms"
+                value={roomQuery}
+                onChange={(e) => setRoomQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setRoomQuery('') }
+                }}
+              />
+            </div>
+          </div>
           <div className="qx-pad" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, paddingTop: 4 }}>
             {inviteRooms.length > 0 && (
               <div style={{ marginBottom: 10 }}>
@@ -3593,7 +3650,7 @@ export default function MatrixCommsView() {
               <div style={{ marginBottom: 10 }}>
                 {activeRoster.length === 0 && (
                   <div className="mc-empty-state" style={{ padding: '24px 16px', fontSize: 12, opacity: 0.6, textAlign: 'center' }}>
-                    {activeTab === 'agentic_team' ? 'No agentic teams installed yet' : 'None available yet'}
+                    {roomFilterActive ? 'No rooms match' : activeTab === 'agentic_team' ? 'No agentic teams installed yet' : 'None available yet'}
                   </div>
                 )}
                 {activeRoster.map(({ entity, kind }) => {
@@ -3628,7 +3685,11 @@ export default function MatrixCommsView() {
               </div>
             ) : roomSort === 'group' ? (
               <>
-                {activeTab !== 'all' && visibleRooms.length === 0 && (
+                {roomFilterActive && visibleRooms.length === 0 ? (
+                  <div className="mc-empty-state" style={{ padding: '24px 16px', fontSize: 12, opacity: 0.6, textAlign: 'center' }}>
+                    No rooms match
+                  </div>
+                ) : activeTab !== 'all' && visibleRooms.length === 0 && (
                   <div className={`mc-empty-state${BRIDGE_TAB_EMPTY[activeTab] ? ' mc-empty-state--bridge' : ''}`} style={{ padding: '24px 16px', fontSize: 12, opacity: 0.6, textAlign: 'center' }}>
                     {TAB_EMPTY_HINT[activeTab] || 'No rooms in this category yet'}
                   </div>
@@ -3667,8 +3728,8 @@ export default function MatrixCommsView() {
             ) : (
               <>
                 {visibleRooms.length === 0 && (
-                  <div className={`mc-empty-state${BRIDGE_TAB_EMPTY[activeTab] ? ' mc-empty-state--bridge' : ''}`} style={{ padding: '24px 16px', fontSize: 12, opacity: 0.6, textAlign: 'center' }}>
-                    {TAB_EMPTY_HINT[activeTab] || 'No rooms'}
+                  <div className={`mc-empty-state${!roomFilterActive && BRIDGE_TAB_EMPTY[activeTab] ? ' mc-empty-state--bridge' : ''}`} style={{ padding: '24px 16px', fontSize: 12, opacity: 0.6, textAlign: 'center' }}>
+                    {roomFilterActive ? 'No rooms match' : (TAB_EMPTY_HINT[activeTab] || 'No rooms')}
                   </div>
                 )}
                 {flatRooms.map((room) => (

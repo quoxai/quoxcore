@@ -25,8 +25,11 @@ function isSystemActorId(id) {
 // every tool added later, is refused. Memory lands under the system actor's own id; slot_say only
 // reaches the agent's bound slot; proof_status keeps its operator-only gate. A workflow agent that
 // needs another tool gets it added here, reviewed, never by default.
+// quox#1802: contacts_count (totals only, no names or identifiers) is a ContactsQ read scoped to the server-set
+// org; the agent must still hold it. contacts_search and every contacts write stay refused here.
 const SYSTEM_ACTOR_TOOLS = new Set([
   'memory_save', 'memory_search', 'slot_say', 'proof_status', 'time_now', 'quox_command_lookup',
+  'contacts_count',
 ]);
 
 /** null = allowed; otherwise a plain refusal for the model. */

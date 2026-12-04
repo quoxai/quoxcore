@@ -60,7 +60,7 @@ const CTL_BINARIES_STATUS_ONLY = new Set(['hostnamectl', 'timedatectl', 'loginct
 //   command -v <name>...         -v / -V only: bare `command <name>` RUNS the program
 //   which [-a] <name>...
 //   docker exec [-u <user>] <container> <bin> --version    the inner command must be the version probe above
-const VERSION_PROBE_BINARIES = new Set(['claude', 'codex', 'gemini', 'node', 'npm', 'git', 'docker', 'python3', 'quoxagent']);
+const VERSION_PROBE_BINARIES = new Set(['claude', 'codex', 'node', 'npm', 'git', 'docker', 'python3', 'quoxagent']);
 const NAME_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 function isVersionProbe(t) {
   if (t.length === 2 && t[0] === 'quoxagent' && t[1] === 'version') return true;
@@ -114,6 +114,66 @@ const VETTED_CRON_ALL_CMD = (() => {
   return null;
 })();
 
+// QUOXON-FLEETREAD: exact read-only Docker listings. `docker images|image ls|ps [-a, ps only]` plus ONLY
+// --format json / --format '{{json .}}' / --no-trunc / -q (each at most once). No filters, no other args.
+// The '{{json .}}' literal is swapped for a placeholder BEFORE the metachar check (it contains {}), and nothing
+// else containing braces/quotes can pass.
+const DOCKER_FMT_LITERAL = "'{{json .}}'";
+function isDockerListRead(cmd) {
+  if (!cmd.startsWith('docker ')) return false;
+  const safe = cmd.split(DOCKER_FMT_LITERAL).join('FMTJSON');
+  if (SHELL_METACHARS.test(safe) || /['"]/.test(safe)) return false;
+  const t = safe.trim().split(/\s+/);
+  let i = 1;
+  let kind;
+  if (t[i] === 'images') { kind = 'images'; i += 1; }
+  else if (t[i] === 'image' && t[i + 1] === 'ls') { kind = 'images'; i += 2; }
+  else if (t[i] === 'ps') { kind = 'ps'; i += 1; }
+  // VULCAN 2026-11-15: `docker system df [-v]` is a disk-usage listing (SEER proof fleet/t1-docker_fleet_system_df
+  // filed an owner card for it). Only `df`: prune, events and the other `system` verbs stay out.
+  else if (t[i] === 'system' && t[i + 1] === 'df') { kind = 'df'; i += 2; }
+  else return false;
+  const seen = new Set();
+  for (; i < t.length; i++) {
+    let f = t[i];
+    if (f === '--format') {
+      if (t[i + 1] !== 'json' && t[i + 1] !== 'FMTJSON') return false;
+      i += 1; f = '--format';
+    } else if (f === '-a') {
+      if (kind !== 'ps') return false;
+    } else if (f === '-v') {
+      if (kind !== 'df') return false;
+    } else if (kind === 'df' || (f !== '--no-trunc' && f !== '-q')) return false;
+    if (seen.has(f)) return false;
+    seen.add(f);
+  }
+  return true;
+}
+
+// HYPERION-NEXT P10 (fleet hardware health): bare-metal hardware reads, EXACT literals only.
+// ipmitool / storcli / dmidecode are dual-use (sel clear, chassis power, raw, lan set, user,
+// storcli set/del/add), so no prefix or flag matching: only these whole commands pass.
+const STORCLI = '/opt/MegaRAID/storcli/storcli64';
+const HARDWARE_READ_EXACT = new Set([
+  'ipmitool sdr elist',
+  'ipmitool sel elist',
+  'ipmitool sel info',
+  'ipmitool chassis status',
+  'ipmitool fru print 0',
+  'dmidecode -t 17',
+  `${STORCLI} /c0 show`,
+  `${STORCLI} /c0/bbu show`,
+  `${STORCLI} /c0/vall show`,
+  `${STORCLI} /c0/eall/sall show`,
+  'smartctl --scan',
+  'sensors',
+]);
+// smartctl health check on one whole SCSI/SATA disk node: /dev/sd + 1 or 2 lowercase letters.
+const SMARTCTL_HEALTH = /^smartctl -H \/dev\/sd[a-z]{1,2}$/;
+function isHardwareRead(cmd) {
+  return HARDWARE_READ_EXACT.has(cmd) || SMARTCTL_HEALTH.test(cmd);
+}
+
 function tokens(command) {
   return command.trim().split(/\s+/).filter(Boolean);
 }
@@ -132,11 +192,24 @@ function isAllowlistedFleetRead(command) {
   cmd = cmd.replace(/\s2>\/dev\/null$/, '');
   // Exact fixed-path file reads; the glob is this literal and nothing else.
   if (cmd === 'cat /etc/os-release' || cmd === 'cat /etc/*-release') return true;
+  // Discord bridge relay outbox poll (quox-discord-pro bridgeRelay.js): exactly ONE file, the discord-outbox mailbox.
+  // This allowlist is global (every agent, every host), so it never admits other session-mail mailboxes, which carry
+  // private cross-session messages (QUOXON review 2026-10-19). Exact literal only.
+  if (cmd === "cat ~/.claude/session-mail/'discord-outbox'.jsonl") return true;
+  if (isDockerListRead(cmd)) return true;
   if (SHELL_METACHARS.test(cmd)) return false;          // no shell power, at all
+  if (isHardwareRead(cmd)) return true;                 // exact hardware read literals (HYPERION-NEXT P10)
   // QUOXON-FLEETREAD: exact `cat /etc/crontab` and `cat /etc/cron.d/<name>` (plain filename, no slash/../glob).
   if (cmd === 'cat /etc/crontab') return true;
   {
     const m = /^cat \/etc\/cron\.d\/([A-Za-z0-9._-]+)$/.exec(cmd);
+    if (m && !m[1].includes('..')) return true;
+  }
+  // BASTION-JANUS P2: MOTD and pending-update reads, exact shapes only. `ls -la /etc/update-motd.d` is already an ls read.
+  if (cmd === 'cat /etc/motd' || cmd === 'test -f /var/run/reboot-required'
+    || cmd === 'cat /var/run/reboot-required.pkgs' || cmd === 'apt list --upgradable') return true;
+  {
+    const m = /^cat \/etc\/update-motd\.d\/([A-Za-z0-9._-]+)$/.exec(cmd);
     if (m && !m[1].includes('..')) return true;
   }
 

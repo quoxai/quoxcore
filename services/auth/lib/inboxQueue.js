@@ -19,12 +19,13 @@ import { prepare, transaction } from '../db/index.js';
 import { visibilityClause } from './openApprovals.js';
 import { decisionBrief } from './decisions.js';
 import { ulid } from '../utils/helpers.js';
+import { isProposalSubjectItem, decideOnProposalBody } from './proposalSubject.js';
 
 export const PRIORITY_RANK = { low: 1, normal: 2, high: 3, urgent: 4 };
 export const HOUSEKEEPING_KINDS = ['info', 'incident', 'task'];
 export const DECISION_KINDS = ['approval', 'override_required', 'question'];
 const ACTIVE = ['open', 'in_progress', 'waiting'];
-const ALL_STATUSES = ['open', 'in_progress', 'waiting', 'resolved', 'cancelled', 'expired'];
+const ALL_STATUSES = ['open', 'in_progress', 'waiting', 'resolved', 'cancelled', 'expired', 'withdrawn', 'returned']; // READ-COLD: returned = handed back as unclear
 const SORTS = ['priority', 'newest', 'oldest', 'due'];
 const KINDS = ['approval', 'question', 'task', 'incident', 'info', 'override_required'];
 export const BULK_DISMISS_MAX = 500;
@@ -292,6 +293,12 @@ function loadForHousekeeping({ orgId, itemId, userId, isOrgAdmin, personalInboxI
 export function closeItem({ orgId, itemId, userId, isOrgAdmin, personalInboxId, mode = 'dismiss', reason = '', actor = {} }) {
   if (!['dismiss', 'resolve'].includes(mode)) throw new HousekeepingError(400, 'bad_mode', 'mode must be dismiss or resolve');
   const row = loadForHousekeeping({ orgId, itemId, userId, isOrgAdmin, personalInboxId });
+  // QUOXPROPOSALS P4: resolving a proposal-subject card would read as handled; it is decided on its proposal.
+  // Dismiss (noise) and snooze stay available. Checked after visibility, so an unseen card is still 404.
+  if (mode === 'resolve' && isProposalSubjectItem(row)) {
+    const b = decideOnProposalBody(row);
+    throw new HousekeepingError(409, b.error, b.message);
+  }
   if (!ACTIVE.includes(row.status)) return { changed: false, status: row.status, note: `already ${row.status}` };
   const status = mode === 'resolve' ? 'resolved' : 'cancelled';
   const response = { action: mode === 'resolve' ? 'resolved' : 'dismissed', comment: String(reason || '').slice(0, 500), responded_by: actor.id ? `${actor.type || 'agent'}:${actor.id}` : `user:${userId}`, on_behalf_of: userId, responded_at: new Date().toISOString(), housekeeping: true };

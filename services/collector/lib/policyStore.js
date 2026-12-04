@@ -338,6 +338,12 @@ function updatePolicy(db, id, updates, ctx) {
   // policies table; the approval-resolution flow calls updatePolicy
   // again with enforce_4eyes=false to apply.
   if (c.enforce_4eyes) {
+    // The approver sees only real policy fields: control keys a caller sends
+    // with the change (enforce_4eyes, reason_for_change, actor_*) are not part
+    // of the proposed policy (QUOXON-TOOLS 2026-11-05).
+    const STAGED_FIELDS = ['name', 'category', 'enabled', 'priority', 'scope', 'conditions', 'effect', 'reason', 'framework_mapping', 'audit_required'];
+    const proposed = { ...existing };
+    for (const k of STAGED_FIELDS) if (updates[k] !== undefined) proposed[k] = updates[k];
     try {
       const pending = appendHistoryEntry(db, {
         policy_id: id,
@@ -345,8 +351,8 @@ function updatePolicy(db, id, updates, ctx) {
         operation: 'approval_requested',
         version_before: existing.version,
         version_after: existing.version, // not applied yet
-        snapshot_json: { ...existing, ...updates }, // the proposed state
-        diff_json: computeDiff(existing, { ...existing, ...updates }),
+        snapshot_json: proposed, // the proposed state
+        diff_json: computeDiff(existing, proposed),
         actor_id: c.actor_id,
         actor_email: c.actor_email,
         actor_label: c.actor_label,

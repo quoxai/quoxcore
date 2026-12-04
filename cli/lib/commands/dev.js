@@ -325,14 +325,12 @@ export function registerDevCommands(program, ctx) {
       printInfo(`Terms hash: ${offer.termsSha256} (presentation ${offer.presentationVersion})`);
 
       if (!options.iAccept) {
-        const { default: inquirer } = await import('inquirer');
-        const ans = await inquirer.prompt([{
-          type: 'confirm',
-          name: 'confirm',
-          message: `Do you accept these terms, on behalf of your organisation, for exactly this pack content?`,
-          default: false,
-        }]);
-        if (!ans.confirm) {
+        const { confirmInteractive } = await import('../core/confirm.js');
+        const accepted = await confirmInteractive(
+          `Do you accept these terms, on behalf of your organisation, for exactly this pack content?`,
+          { flag: '--i-accept', purpose: 'accept them as yourself' },
+        );
+        if (!accepted) {
           printInfo('Not accepted. Nothing was recorded.');
           return;
         }

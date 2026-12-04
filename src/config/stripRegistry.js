@@ -432,29 +432,6 @@ export const STRIP_REGISTRY = [
         note: 'LL-7 increment 3h. /routeros was minRole builder, preserved in manifest.routeGuards. Canonical id mikrotik-routeros, route /routeros. Dist-scan sentinel and markers live in scripts/strip-markers.mjs, never here.',
     },
     {
-        pluginId: 'web-terminal',
-        group: 'B',
-        status: STRIP_STATUS.STRIPPED,
-        routes: ['/terminal'],
-        // Only the /terminal WORKSPACE strips. The view still LIVES in src/ — the
-        // plugin entry imports it from there (plugins-src/web-terminal/index.jsx).
-        // What was deleted is the EDGE: the lazy() import + views-map entry in
-        // App.jsx, the row in routeRegistry.js, the barrel re-export in
-        // pages/views/index.js, and the navRegistry rail row. TerminalView holds all
-        // three of this row's dist-scan markers (vim-mode + observer microcopy), so
-        // it is the sole coreModule; the components/terminal panes it pulls ship with
-        // it transitively. /terminal/about (TerminalPromo) and /terminal/share
-        // (SnapshotViewer) stay in core, as do shared services like
-        // terminalMemoryBridge that other core code still imports. No free-build file
-        // imports TerminalView.
-        coreModules: [
-            'src/pages/views/TerminalView.jsx',
-        ],
-        entry: 'plugins-src/web-terminal',
-        bundle: 'services/auth/first-party-plugins/web-terminal/plugin.esm.js',
-        note: 'LL-7 increment 3e. /terminal carried minRole runner, preserved in manifest.routeGuards. Dist-scan sentinel and markers live in scripts/strip-markers.mjs, never here.',
-    },
-    {
         pluginId: 'action-tracker',
         group: 'B',
         status: STRIP_STATUS.STRIPPED,
@@ -682,7 +659,9 @@ export const STRIP_REGISTRY = [
         pluginId: 'local-inference',
         group: 'B',
         status: STRIP_STATUS.STRIPPED,
-        routes: [],
+        // QLLAMA P10: the signed bundle registers /qllama on activation; listing it here mounts the premium stub
+        // (loading state) until then, so a direct load of /qllama no longer flashes the catch-all 404 (as /nucleus).
+        routes: ['/qllama'],
         // The panel still LIVES in src/ — the plugin entry imports it from there
         // (plugins-src/local-inference/index.jsx). What was deleted is the EDGE,
         // and there were three of them into CORE SETTINGS: the lazy() import +
@@ -715,8 +694,15 @@ export const STRIP_REGISTRY = [
         // The collector's /api/v1/local-inference/* routes and the
         // handleLocalInferenceChat provider path are a BACKEND surface,
         // entitlement-gated at the service, and are not touched here.
+        //
+        // QLLAMA P10: the /qllama live monitor ships in the same bundle
+        // (plugins-src/local-inference/index.jsx registers the route + rail row,
+        // the quox-nucleus shape). QllamaView is listed so the ESLint boundary
+        // forbids any free-build import of it; its tabs/widgets/client ship with
+        // it transitively.
         coreModules: [
             'src/components/settings/LocalInferenceSettings.jsx',
+            'src/components/qllama/QllamaView.jsx',
         ],
         entry: 'plugins-src/local-inference',
         bundle: 'services/auth/first-party-plugins/local-inference/plugin.esm.js',

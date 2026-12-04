@@ -36,11 +36,12 @@ import {
     createLease, heartbeatLease, releaseLease, activeLeaseFor,
     grantAttach, revokeGrant, listGrants, hasGrant, LeaseConflictError,
     grantAttachAny, revokeGrantAny, findAssistantOrg,
-    listActiveTree, SplinterCapError,
+    listActiveTree, listActiveForOrg, SplinterCapError,
 } from '../lib/agentAttachStore.js';
 
 import { resolveMaxSplinters } from '../lib/splinterCap.js';
 import { humanGrantorOnly } from '../utils/principal.js';
+import { ATTACH_REQUEST_ID_RE, verifyAttachRequest, consumeAttachRequest } from '../lib/slotAttachRequestClient.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -103,6 +104,13 @@ function leaseView(lease) {
     };
 }
 
+/** SQLite 'YYYY-MM-DD HH:MM:SS' (UTC) -> ISO string. */
+function parseSqlUtc(t) {
+    const raw = String(t || '');
+    const ms = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(raw) ? raw : raw.replace(' ', 'T') + 'Z');
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 /** 'S<n>' forensic id for a lease (S1 = root). */
 function splinterId(lease) {
     return `S${lease?.splinter_ordinal ?? 1}`;
@@ -161,6 +169,14 @@ router.post('/:agentId/lease', async (req, res) => {
         return res.status(400).json({ error: 'invalid_ttl_seconds', message: `ttl_seconds must be a positive integer <= ${MAX_TTL_SECONDS}` });
     }
 
+    // QUOXIDENTITY AS-13 (VULCAN): request_id names a person's typed attach request (a slot message the collector
+    // holds). Then the AUTHORITY is the request's: its author must be allowed to attach as this agent, the caller
+    // only has to hold the slot it was sent to. Malformed ids are refused before anything is asked.
+    const requestId = req.body?.request_id;
+    if (requestId !== undefined && requestId !== null && (typeof requestId !== 'string' || !ATTACH_REQUEST_ID_RE.test(requestId))) {
+        return res.status(400).json({ error: 'invalid_request_id', message: 'request_id must be a slot message id (slotmsg_ and 24 hex characters)' });
+    }
+
     const db = getDb();
 
     // quox#576 flaw #3: a CUSTOM/org assistant (an `assistants` DB row) has
@@ -179,9 +195,37 @@ router.post('/:agentId/lease', async (req, res) => {
     // caller's own org membership alone — otherwise naming another org's
     // assistant id/slug would adopt it purely because the caller happens to
     // be an owner/admin or grantee of a DIFFERENT, unrelated org.
-    const admin = orgId === callerOrgId ? isOrgAdmin(req) : isAdminOfOrg(db, { orgId, userId: req.user.id });
-    if (!admin && !hasGrant(db, { orgId, agentId, userId: req.user.id })) {
-        return res.status(403).json({ error: 'not_authorized', message: 'org owner/admin or an active attach grant is required' });
+    let attachRequest = null;
+    const requestCheck = requestId ? {
+        org_id: callerOrgId,
+        agent: agentId,
+        caller_identities: [...new Set([req.user.email, typeof req.user.email === 'string' ? req.user.email.toLowerCase() : null, `user:${req.user.id}`].filter((v) => typeof v === 'string' && v))],
+        lease_holder: req.user.id,
+    } : null;
+    if (requestId) {
+        const v = await verifyAttachRequest(requestId, requestCheck);
+        if (!v.ok) return res.status(v.status).json({ error: v.error });
+        // Never trusted blindly: the answer must be for this id, this org and this agent, with a person behind it.
+        const r = v.request;
+        if (r.id !== requestId || r.org_id !== callerOrgId) return res.status(404).json({ error: 'attach_request_not_found' });
+        if (r.agent !== agentId) return res.status(403).json({ error: 'attach_request_wrong_agent' });
+        if (typeof r.requester_user_id !== 'string' || !r.requester_user_id) return res.status(403).json({ error: 'request_author_not_authorized', message: 'the attach request names no person' });
+        // The same rule a direct attach uses, evaluated for the request's AUTHOR in the lease's org.
+        const author = r.requester_user_id;
+        if (!isAdminOfOrg(db, { orgId, userId: author }) && !hasGrant(db, { orgId, agentId, userId: author })) {
+            return res.status(403).json({ error: 'request_author_not_authorized', message: 'the person who asked may not attach as this agent (org owner/admin or an active attach grant is required)' });
+        }
+        // VULCAN: takeover is the PERSON's typed call, stored with the request. A session may evict a different live
+        // holder only when the request carries takeover:true; asking for it otherwise is refused before consuming.
+        if (takeover === true && r.takeover !== true) {
+            return res.status(403).json({ error: 'takeover_not_requested', message: 'the attach request does not ask to take this agent over from the session holding it; nothing was used or attached' });
+        }
+        attachRequest = r;
+    } else {
+        const admin = orgId === callerOrgId ? isOrgAdmin(req) : isAdminOfOrg(db, { orgId, userId: req.user.id });
+        if (!admin && !hasGrant(db, { orgId, agentId, userId: req.user.id })) {
+            return res.status(403).json({ error: 'not_authorized', message: 'org owner/admin or an active attach grant is required' });
+        }
     }
 
     // Get-or-create the agent user row for this registry agent id — reuses
@@ -196,6 +240,12 @@ router.post('/:agentId/lease', async (req, res) => {
         }));
     } catch (err) {
         return res.status(409).json({ error: 'agent_user_conflict', message: err.message });
+    }
+
+    // Single use: consumed (atomically, at the collector) only after every check above passed, before minting.
+    if (attachRequest) {
+        const c = await consumeAttachRequest(requestId, requestCheck);
+        if (!c.ok) return res.status(c.status).json({ error: c.error });
     }
 
     const maxSplinters = await resolveMaxSplinters(orgId);
@@ -258,7 +308,7 @@ router.post('/:agentId/lease', async (req, res) => {
             targetType: 'agent_attach_lease',
             targetId: result.lease.id,
             status: 'success',
-            metadata: { agent_id: agentId, session_label },
+            metadata: { agent_id: agentId, session_label, ...(attachRequest ? { attach_request_id: attachRequest.id, requested_by_user_id: attachRequest.requester_user_id } : {}) },
         });
     }
 
@@ -363,6 +413,26 @@ router.post('/lease/:leaseId/release', async (req, res) => {
     auditRootPromoted(result.lease.org_id, result.lease.agent_id, result.promoted, 'user', req.user.id);
 
     return res.status(200).json({ lease: leaseView(result.lease) });
+});
+
+// ============================================================================
+// GET /  (org-wide list of live attaches; roster + `quox agent attaches`)
+// ============================================================================
+
+router.get('/', async (req, res) => {
+    const orgId = requireOrgContext(req, res);
+    if (!orgId) return;
+    if (!isOrgAdmin(req)) return res.status(403).json({ error: 'not_authorized', message: 'org owner/admin required', required_scope: 'org_admin' });
+    const attaches = listActiveForOrg(getDb(), { orgId }).map((l) => ({
+        agent_id: l.agent_id,
+        lease_id: l.id,
+        session_label: l.session_label,
+        splinter: splinterId(l),
+        holder_user_id: l.holder_user_id,
+        last_heartbeat_at: parseSqlUtc(l.last_heartbeat_at),
+        expires_at: parseSqlUtc(l.expires_at_sql),
+    }));
+    return res.status(200).json({ attaches });
 });
 
 // ============================================================================

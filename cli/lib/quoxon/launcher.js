@@ -4,7 +4,7 @@
  * Before this, /restart (and /update, /restart auto, a profile switch that restarts) ran the successor with
  * spawnSync from INSIDE the old client and waited for it. The old client froze but stayed resident with its
  * whole heap, so every restart nested one more TUI under the last: the owner's terminal reached 98 nested
- * clients and 15 GB RSS (dev-host-01, 2026-10-17).
+ * clients and 15 GB RSS (on the dev box, 2026-10-17).
  *
  * Now the first interactive `quox` on a terminal becomes this launcher: no React, no Ink, no api, no timers,
  * never touches stdin. It runs the client as its child and waits. A client that wants a restart writes a
@@ -14,10 +14,11 @@
  *
  * Tiny on purpose: it must import nothing heavy (bin/quox.js loads it before React, Ink or any command).
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, constants as osConstants } from 'node:os';
 import { join } from 'node:path';
+import { isWebPty, SHELL_REFUSED } from './webPty.js';
 
 /** The client asks its launcher for a restart with this exit code AND a handoff file (both, never one alone). */
 export const RESTART_EXIT_CODE = 75;
@@ -46,7 +47,7 @@ export function resetLauncherHandoff() { handoff = undefined; }
 
 /** Should this invocation become the launcher? Only an interactive client on a real terminal, never a launched child. */
 export function shouldLaunch({ argv = [], env = process.env, isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY) } = {}) {
-  if (!isTTY || env[LAUNCHER_HANDOFF_ENV] || env[NO_LAUNCHER_ENV] === '1') return false;
+  if (!isTTY || env[LAUNCHER_HANDOFF_ENV] || env[NO_LAUNCHER_ENV] === '1' || isWebPty(env)) return false;
   const head = argv.indexOf('--') === -1 ? argv : argv.slice(0, argv.indexOf('--'));
   return !head.some(a => a === '--print' || a.startsWith('--print=') || a === '-h' || a === '--help');
 }
@@ -98,6 +99,38 @@ export async function runLauncher({ argv = [], execPath = process.execPath, scri
     }
   } finally {
     for (const [s, f] of Object.entries(handlers)) d.signals.off(s, f);
+    d.rm(dir);
+  }
+}
+
+/**
+ * quox#1321: the restart of a client that has NO launcher (QUOX_NO_LAUNCHER=1, stdin not a tty, no handoff dir
+ * at its start). It used to run the successor as a child and wait (execRestart), and that successor, launcher-less
+ * too, nested its own restart one level deeper each time (60 deep on one terminal, blocked parents never reaping
+ * their children). Here the waiting client becomes the launcher for its successor: the child gets a handoff file,
+ * so each later restart exits back to this loop instead of nesting. One waiting client, one live one, never deeper.
+ * `plan` is restartPlan(...). -> { code, bin } | { error, bin } | null (no handoff dir: the caller nests once, as before).
+ */
+export function runRestartChain(plan, { deps = {} } = {}) {
+  const d = { spawn: spawnSync, mkdtemp: () => mkdtempSync(join(tmpdir(), 'quox-launch-')), read: (p) => readFileSync(p, 'utf8'), rm: (p) => rmSync(p, { force: true, recursive: true }), ...deps };
+  if (isWebPty(plan?.env)) return { error: SHELL_REFUSED, bin: null }; // QUOXON web PTY: reconnect the page instead of re-exec
+  if (!plan?.cmd) return null;
+  let dir;
+  try { dir = d.mkdtemp(); } catch { return null; }
+  const file = join(dir, 'restart.json');
+  const carry = (e) => Object.fromEntries(Object.entries(e).filter(([k]) => !ONE_SHOT.test(k) && k !== LAUNCHER_HANDOFF_ENV));
+  let next = { cmd: plan.cmd, args: plan.args || [], env: { ...(plan.env || {}) } }; // the first run carries its one-shots
+  try {
+    for (;;) {
+      d.rm(file);
+      const r = d.spawn(next.cmd, next.args, { stdio: 'inherit', env: { ...next.env, [LAUNCHER_HANDOFF_ENV]: file } });
+      if (r?.error) return { error: `${r.error.code || 'failed'}: ${r.error.message}`, bin: next.cmd };
+      let ask = null;
+      if (r.status === RESTART_EXIT_CODE) { try { ask = JSON.parse(d.read(file)); } catch { ask = null; } }
+      if (!ask?.cmd) return { code: r.status ?? (r.signal ? 128 + (osConstants.signals[r.signal] || 0) : 1), bin: next.cmd };
+      next = { cmd: ask.cmd, args: Array.isArray(ask.args) ? ask.args : [], env: { ...carry(next.env), ...(ask.env || {}) } };
+    }
+  } finally {
     d.rm(dir);
   }
 }

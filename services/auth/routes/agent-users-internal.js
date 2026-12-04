@@ -6,11 +6,12 @@
  */
 import { getDb } from '../db/index.js';
 import { listOrgAgentUsers } from '../lib/agentIdentity.js';
+import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
 
 export function internalOrgAgentUsersHandler(req, res) {
     const expected = process.env.INTERNAL_SERVICE_KEY;
     const got = req.headers['x-service-key'];
-    if (!expected || !got || got !== expected) return res.status(401).json({ error: 'Unauthorized' });
+    if (!serviceKeyMatches(got, expected)) return res.status(401).json({ error: 'Unauthorized' });
     try {
         res.json({ users: listOrgAgentUsers(getDb(), req.params.orgId) });
     } catch (err) {

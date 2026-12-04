@@ -3,8 +3,8 @@
  *
  * Sidebar for /wazuh. Wraps AgentChatSidebar with ARGUS context:
  * manager health, agent counts, top alert summary, current tab.
- * V1: conversational and advisory — reads SIEM state, guides triage, explains CVEs.
- * V2 (future): gains destructive actions (deploy/remove agents, active-response) via HITL inbox.
+ * Reads SIEM state, guides triage, explains CVEs. Its writes (deploy/remove agents,
+ * active response, hook install) are the governed wazuh_* tools, held for a human approval.
  */
 
 import { useCallback } from 'react'
@@ -71,6 +71,41 @@ const TAB_SUGGESTIONS = {
     'Which compliance frameworks are covered by the active SCA policies?',
     'How do I remediate a PCI-DSS SCA finding?',
   ],
+  incidents: [
+    'Which open Wazuh incidents need attention first?',
+    'Diagnose the newest level 12 incident and tell me what you found.',
+    'Was this host in a maintenance window or just deployed when it alerted?',
+    'Escalate this incident to QuoxSecurity as a finding.',
+    'Which incidents can I close as known noise?',
+  ],
+  triage: [
+    'Triage the last 24 hours: which rule groups matter most?',
+    'Which hosts are behind the noisiest rule groups?',
+    'Map these rule groups to MITRE ATT&CK techniques.',
+    'Which groups fired during maintenance or right after a deploy?',
+    'What should I tune to cut low-signal alerts?',
+  ],
+  coverage: [
+    'Which fleet hosts have no Wazuh agent?',
+    'Why would an agent have no vulnerability inventory?',
+    'Deploy the agent to the uncovered hosts (I will approve each one).',
+    'Which agents are disconnected and since when?',
+    'Is any Wazuh agent unknown to the fleet?',
+  ],
+  reports: [
+    'Generate a signed posture report for the whole fleet.',
+    'Verify the latest posture report.',
+    'What does this report say it cannot establish?',
+    'Which report sections were unavailable, and why?',
+    'How do I verify a report bundle offline?',
+  ],
+  hooks: [
+    'Is the Wazuh alert hook installed and receiving alerts?',
+    'Install the alert hook on the Wazuh manager (I will approve it).',
+    'When did the hook last receive an alert?',
+    'What alert level does the hook forward?',
+    'How do I rotate the hook secret?',
+  ],
 }
 
 export function WazuhChatSidebar({ activeTab = 'overview', onClose }) {
@@ -98,7 +133,8 @@ export function WazuhChatSidebar({ activeTab = 'overview', onClose }) {
     // Top alerts if on alerts tab or as background signal
     try {
       const alertsData = await wazuh.getAlerts({ limit: '5' })
-      const alerts = alertsData?.alerts || alertsData?.data?.affected_items || []
+      // The alerts route answers { success, data: [alert...], total }.
+      const alerts = Array.isArray(alertsData?.data) ? alertsData.data : (alertsData?.alerts || [])
       if (alerts.length) {
         summary.push({ label: 'Recent alerts (sample)', value: alerts.length })
         alerts.slice(0, 5).forEach(a => {
@@ -136,7 +172,7 @@ export function WazuhChatSidebar({ activeTab = 'overview', onClose }) {
       evidence,
       instructions: [
         `User is on the ${activeTab} tab of the Wazuh SIEM view. Tailor guidance and suggestions to that tab.`,
-        'V1 mode: you cannot directly execute Wazuh actions or modify agent state. Guide the user to the right panel action, or explain how to do it in the Setup/Agents tab.',
+        'Wazuh writes (deploy, remove, active response, hook install) are your governed wazuh_* tools and are always held for a human approval: when you file one, say it is awaiting approval and give the approval id; never say it is done.',
         'When triaging alerts, always cite rule level, MITRE technique (if available), and agent name. Prioritise by exploitability, not raw CVSS.',
         'For CVE questions, distinguish exploit-available vulnerabilities from theoretical ones.',
       ],

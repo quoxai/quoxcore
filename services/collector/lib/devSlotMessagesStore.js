@@ -73,8 +73,17 @@ function rowToRecord(row) {
     addressed_to: row.addressed_to || null,
     // SLOT-RUN (migration 047): a command the sender asks the human to run. Data only, never executed here.
     run: row.run_command || null,
+    // QUOXON RUN-REQUEST (migration 062): the sender says it needs the human's terminal; only on a run message.
+    ...(row.run_command && row.run_interactive === 1 ? { run_interactive: true } : {}),
+    // RUN-TTY (migration 066): it needs the human's terminal (it prompts), so only typed run here runs it there; only on a run message.
+    ...(row.run_command && row.run_needs_terminal === 1 ? { run_needs_terminal: true } : {}),
+    // QUOXIDENTITY AS-13 (migration 077): a person's typed attach request; only the say route's attach_request sets it.
+    ...(row.source === 'attach' && row.attach_agent ? { attach_request: { agent: row.attach_agent, ...(row.attach_takeover === 1 ? { takeover: true } : {}) } } : {}),
   };
 }
+
+// QUOXIDENTITY AS-13: the agent id an attach request may name (the same shape as an acting agent id).
+const ATTACH_AGENT_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
 // QUOXIDENTITY P10: a LEADING @all, @S<n> or @M<id> addresses a message.
 // Parsed server-side at insert so every ingress (say, inbound, matrix) agrees.
@@ -127,7 +136,18 @@ function validateSlotLabel(label) {
 // breaks (a second command), C0/DEL control characters (ESC sequences can hide text, CR can overwrite it)
 // and Unicode bidi/zero-width/line-separator characters (they reorder or hide what is displayed).
 const RUN_MAX_LEN = 2000;
-const RUN_BAD_RE = /[\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+const { RUN_BAD_RE, hiddenCharsRe } = require('./hiddenChars.js'); // FND_01M7NEY5Q68N0SSH9V7RS2FMQ2: the one shared class
+
+/**
+ * RUN-TTY: a run request's boolean flag in a say body (run_needs_terminal). Absent or null is false; true or false is
+ * itself; anything else (a string, a number) is refused, never coerced. -> { ok: true, value } | { ok: false, error }.
+ */
+function validateRunFlag(body, name) {
+  const v = body ? body[name] : undefined;
+  if (v === undefined || v === null) return { ok: true, value: false };
+  if (typeof v !== 'boolean') return { ok: false, error: `${name} must be true or false` };
+  return { ok: true, value: v };
+}
 
 /** -> { ok: true, value: string|null } | { ok: false, error }. Never trims or rewrites: stored verbatim. */
 function validateRunCommand(run) {
@@ -137,6 +157,16 @@ function validateRunCommand(run) {
   if (run.length > RUN_MAX_LEN) return { ok: false, error: `run too long (max ${RUN_MAX_LEN} characters)` };
   if (RUN_BAD_RE.test(run)) return { ok: false, error: 'run must be one command on one line, without control, bidi or zero-width characters' };
   return { ok: true, value: run };
+}
+
+// VULCAN: the why of a run request is shown to a person beside a command they may run, so it must not be able to
+// hide, recolour, link or reorder text on their terminal. Line breaks stay (\n, and the Unicode line/paragraph
+// separators become \n), a tab becomes a space; every other C0 control, DEL, every C1 control, bidi embeddings and
+// isolates, and zero-width characters are removed. What is left is inert text.
+const WHY_STRIP_RE = hiddenCharsRe({ keepNewline: true }); // the shared class, line breaks kept
+function sanitizeRunWhy(text) {
+  if (text === undefined || text === null) return '';
+  return String(text).replace(/[\u2028\u2029]/g, '\n').replace(/[\t\u00a0]/g, ' ').replace(WHY_STRIP_RE, '');
 }
 
 /**
@@ -180,16 +210,31 @@ function createDevSlotMessagesStore({ getDb, now = () => new Date().toISOString(
     return n;
   }
 
-  function appendMessage({ orgId, slotId, slotName, from, authorIdentity, text, source, fromSlot, run = null } = {}) {
+  function appendMessage({ orgId, slotId, slotName, from, authorIdentity, text, source, fromSlot, run = null, runInteractive = false, runNeedsTerminal = false, attachAgent = null, attachRequesterUserId = null, attachTakeover = false } = {}) {
     if (!orgId || !slotId || !slotName || !text) {
       throw new Error('appendMessage: orgId, slotId, slotName and text are required');
     }
+    // QUOXIDENTITY AS-13: the attach kind comes ONLY from attachAgent (the say route's typed attach_request). A
+    // caller-chosen source 'attach' (the inbound route passes its body's source through) is stored as a plain say.
+    if (attachAgent !== null && attachAgent !== undefined && (typeof attachAgent !== 'string' || !ATTACH_AGENT_RE.test(attachAgent) || run)) {
+      throw new Error('appendMessage: attachAgent must be an agent id and cannot carry run');
+    }
+    // VULCAN: takeover is typed (a boolean the person set) and only rides on an attach request.
+    if (typeof attachTakeover !== 'boolean' || (attachTakeover && (attachAgent === null || attachAgent === undefined))) {
+      throw new Error('appendMessage: attachTakeover must be a boolean and needs attachAgent');
+    }
+    const attach = typeof attachAgent === 'string' ? attachAgent : null;
+    const src = attach ? 'attach' : (source === 'attach' ? 'say' : (source || 'say'));
     const t = now();
     const id = newMessageId();
+    // run_interactive (migration 062) and run_needs_terminal (066) are written only when set: every other say inserts
+    // exactly the columns it always did. Needing a terminal implies the older hint, so an older window recommends r.
+    const tty = Boolean(run) && runNeedsTerminal === true;
+    const hint = Boolean(run) && (runInteractive === true || tty);
     db().prepare(`
-      INSERT INTO dev_slot_messages (id, org_id, slot_id, slot_name, from_label, author_identity, text, source, created_at, addressed_to, from_slot, run_command)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, orgId, slotId, slotName, from || null, authorIdentity || null, text, source || 'say', t, parseAddressedTo(text), fromSlot || null, run || null);
+      INSERT INTO dev_slot_messages (id, org_id, slot_id, slot_name, from_label, author_identity, text, source, created_at, addressed_to, from_slot, run_command${hint ? ', run_interactive' : ''}${tty ? ', run_needs_terminal' : ''}${attach ? ', attach_agent, attach_requester_user_id, attach_takeover' : ''})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${hint ? ', 1' : ''}${tty ? ', 1' : ''}${attach ? ', ?, ?, ?' : ''})
+    `).run(id, orgId, slotId, slotName, from || null, authorIdentity || null, text, src, t, parseAddressedTo(text), fromSlot || null, run || null, ...(attach ? [attach, attachRequesterUserId || null, attachTakeover ? 1 : 0] : []));
     const rec = rowToRecord(db().prepare('SELECT *, rowid AS _seq FROM dev_slot_messages WHERE id = ?').get(id));
     bus.emit(`${orgId}:${slotId}`, rec);
     return rec;
@@ -240,7 +285,27 @@ function createDevSlotMessagesStore({ getDb, now = () => new Date().toISOString(
     return { ok: false, code: 'claimed', claimed_by: row.claimed_by };
   }
 
-  return { appendMessage, listMessages, claimMessage, subscribe, listeners, _listenerCount: (k) => bus.listenerCount(k), _emit: (k, rec) => bus.emit(k, rec) };
+  /** QUOXIDENTITY AS-13: one message by id within an org (null when absent or in another org), with its attach state. */
+  function getAttachRequestRow({ orgId, id } = {}) {
+    if (!orgId || !id) return null;
+    const row = db().prepare('SELECT *, rowid AS _seq FROM dev_slot_messages WHERE id = ? AND org_id = ?').get(id, orgId);
+    if (!row) return null;
+    return { ...rowToRecord(row), attach_requester_user_id: row.attach_requester_user_id || null, attach_consumed_at: row.attach_consumed_at || null, attach_consumed_by: row.attach_consumed_by || null };
+  }
+  /**
+   * QUOXIDENTITY AS-13: mark an attach request used, once. The WHERE attach_consumed_at IS NULL (and created_at after
+   * the expiry cutoff) is the CAS: of two racing mints exactly one gets changes===1.
+   */
+  function consumeAttachRequest({ orgId, id, agent, consumedBy, createdAfter } = {}) {
+    if (!orgId || !id || !agent || !createdAfter) throw new Error('consumeAttachRequest: orgId, id, agent and createdAfter are required');
+    const info = db().prepare(`
+      UPDATE dev_slot_messages SET attach_consumed_at = ?, attach_consumed_by = ?
+      WHERE id = ? AND org_id = ? AND source = 'attach' AND attach_agent = ? AND attach_consumed_at IS NULL AND created_at > ?
+    `).run(now(), consumedBy || null, id, orgId, agent, createdAfter);
+    return info.changes === 1;
+  }
+
+  return { appendMessage, listMessages, claimMessage, getAttachRequestRow, consumeAttachRequest, subscribe, listeners, _listenerCount: (k) => bus.listenerCount(k), _emit: (k, rec) => bus.emit(k, rec) };
 }
 
 /**
@@ -429,6 +494,6 @@ function resolveFromSlot({ fromSlot, holderSession, identity, getSlot, listSlots
 module.exports = {
   resolveFromSlot,
   createDevSlotMessagesStore, deriveSlotAuthor, deriveCallerIdentity, deriveSayIdentity, deriveOnBehalfOf, validateSlotLabel,
-  checkSlotSayAuthor, parseAddressedTo, checkFromSlot, validateRunCommand, RUN_MAX_LEN,
+  checkSlotSayAuthor, parseAddressedTo, checkFromSlot, validateRunCommand, validateRunFlag, RUN_MAX_LEN, sanitizeRunWhy, ATTACH_AGENT_RE,
   parseCursor, cursorOf, isAfterCursor,
 };

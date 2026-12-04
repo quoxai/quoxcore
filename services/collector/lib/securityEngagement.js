@@ -308,7 +308,8 @@ async function verifyTarget(targetId, orgId, deps) {
     }
     // A url-type target stores a full URL; the fleet lookup matches a bare
     // host/IP exactly, so hand it the hostname, never the whole URL.
-    const membership = await deps.checkFleetMembership(fleetLookupValue(target));
+    // VULCAN: the engagement org rides along so membership is read inside the instance-fleet org boundary.
+    const membership = await deps.checkFleetMembership(fleetLookupValue(target), { orgId });
     verified = !!(membership && membership.member);
     ref = verified ? `fleet:${membership.hostId || target.value}` : null;
   } else {

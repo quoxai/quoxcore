@@ -34,8 +34,9 @@ function countManagedHosts(hosts) {
  * @param {Function} deps.isPluginLicensed (orgId, pluginId) => Promise<boolean>
  * @param {Function} [deps.licenseVerdict] (orgId, pluginId) => Promise<{licensed, unavailable}>
  * @param {Function} deps.listHosts () => Promise<Array|null> (null = bastion not configured)
+ * @param {Function} [deps.operatorVerdict] (ctx) => Promise<{verdict}> (default: the one instance-operator predicate)
  */
-function createFleetAllowanceGate({ isPluginLicensed, licenseVerdict, listHosts }) {
+function createFleetAllowanceGate({ isPluginLicensed, licenseVerdict, listHosts, operatorVerdict }) {
   if (typeof isPluginLicensed !== 'function') throw new TypeError('isPluginLicensed is required');
   if (typeof listHosts !== 'function') throw new TypeError('listHosts is required');
 
@@ -67,6 +68,19 @@ function createFleetAllowanceGate({ isPluginLicensed, licenseVerdict, listHosts 
         return res.status(503).json({ error: 'LICENSE_CHECK_UNAVAILABLE', plugin: pluginId, retryable: true });
       }
       const adding = String(req.method || 'GET').toUpperCase() === 'POST' && /\/hosts\/?$/.test(req.path || '/hosts');
+      if ((adding ? count + 1 : count) > FREE_FLEET_HOSTS) {
+        // VULCAN FND_01M727ND10AYXAK6QQTYV42D2E: listHosts() is the INSTANCE Bastion registry. Those hosts are the
+        // instance operator's (or everyone's on a single-tenant install with no operator org), never another org's:
+        // that org manages none of them, so it is not billed for them nor told how many there are. The instance
+        // fleet gates downstream refuse or empty the read for it. Not confirmable = no free pass.
+        let v;
+        try {
+          v = await (operatorVerdict || require('./operatorOnlyTools.js').instanceOperatorVerdict)({ orgId, userId: req.user.id });
+        } catch (_) {
+          v = { verdict: 'unconfirmed' };
+        }
+        if (v && v.verdict === 'not_operator') count = 0;
+      }
       const projected = adding ? count + 1 : count;
       if (projected <= FREE_FLEET_HOSTS) return next();
       return res.status(402).json({

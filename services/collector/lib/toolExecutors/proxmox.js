@@ -33,7 +33,10 @@ async function readJson(callBastion, o) {
     if (o.expect === 'array' && !Array.isArray(data)) {
       return { error: { success: false, error: `Proxmox API returned an unexpected shape for ${o.label}`, code: 'bad_response' } };
     }
-    return { data, via: 'rest' };
+    // A token that may not see a resource gets an empty list, not a 401. When the caller knows an empty answer is
+    // implausible (a PBS datastore holding data), retry through Bastion (root pvesh) instead of trusting it.
+    if (!(o.restEmptyIsSuspect && Array.isArray(data) && !data.length)) return { data, via: 'rest' };
+    restError = `the API token listed no ${o.label || 'items'} although some must exist; read again through Bastion`;
   } catch (err) {
     if (!proxmoxApi.restFallsBack(err)) {
       return { error: {
@@ -76,6 +79,12 @@ async function readJson(callBastion, o) {
 /**
  * proxmox_vms — list QEMU virtual machines across the cluster
  */
+/** Proxmox tags string ('a;b', commas tolerated) -> { tags: [...] }, or {} when the VM has none. */
+function pveTags(raw) {
+  const tags = String(raw || '').split(/[;,]/).map((t) => t.trim()).filter(Boolean);
+  return tags.length ? { tags } : {};
+}
+
 async function proxmoxVms(callBastion, input, opts = {}) {
   const host = input.host || 'hyp-01';
   const src = await readJson(callBastion, {
@@ -103,14 +112,17 @@ async function proxmoxVms(callBastion, input, opts = {}) {
       maxdisk: vm.maxdisk,
       maxcpu: vm.maxcpu,
       uptime: vm.uptime || 0,
-      type: 'qemu'
+      type: 'qemu',
+      // DEVFLEET INV-1: Proxmox tags (';'-separated) are the rack's categories; carried only when present.
+      ...pveTags(vm.tags),
     }))
     .sort((a, b) => a.vmid - b.vmid);
 
   return {
     success: true,
     ...(src.rest_error ? { rest_error: src.rest_error } : {}),
-    host,
+    // host = the Bastion host the read ran on; an org's own REST token has none (2026-11-23: 'hyp-01' leaked to scratch).
+    ...(src.via === 'bastion' || input.host || input.node ? { host } : {}),
     vms: formattedVMs,
     count: formattedVMs.length,
     // QUOXON 2026-10-17: mem here is the /cluster/resources figure. For a VM without a balloon report
@@ -179,7 +191,8 @@ async function proxmoxTemplatesList(callBastion, input, opts = {}) {
   return {
     success: true,
     ...(src.rest_error ? { rest_error: src.rest_error } : {}),
-    host,
+    // host = the Bastion host the read ran on; an org's own REST token has none (2026-11-23: 'hyp-01' leaked to scratch).
+    ...(src.via === 'bastion' || input.host || input.node ? { host } : {}),
     templates,
     count: templates.length
   };
@@ -219,7 +232,8 @@ async function proxmoxContainers(callBastion, input, opts = {}) {
   return {
     success: true,
     ...(src.rest_error ? { rest_error: src.rest_error } : {}),
-    host,
+    // host = the Bastion host the read ran on; an org's own REST token has none (2026-11-23: 'hyp-01' leaked to scratch).
+    ...(src.via === 'bastion' || input.host || input.node ? { host } : {}),
     containers: formattedCTs,
     count: formattedCTs.length
   };
@@ -252,7 +266,8 @@ async function proxmoxCluster(callBastion, input, opts = {}) {
   return {
     success: true,
     ...(src.rest_error ? { rest_error: src.rest_error } : {}),
-    host,
+    // host = the Bastion host the read ran on; an org's own REST token has none (2026-11-23: 'hyp-01' leaked to scratch).
+    ...(src.via === 'bastion' || input.host || input.node ? { host } : {}),
     status: {
       name: clusterInfo.name || 'Proxmox Cluster',
       version: clusterInfo.version,
@@ -294,10 +309,70 @@ async function proxmoxStorage(callBastion, input, opts = {}) {
   return {
     success: true,
     ...(src.rest_error ? { rest_error: src.rest_error } : {}),
-    host,
+    // host = the Bastion host the read ran on; an org's own REST token has none (2026-11-23: 'hyp-01' leaked to scratch).
+    ...(src.via === 'bastion' || input.host || input.node ? { host } : {}),
     storages: formattedStorages,
     count: formattedStorages.length
   };
+}
+
+/**
+ * HYPERION-NEXT P9: backup volumes on every storage whose content includes backup, the per-VM truth for
+ * "is each VM backed up?" (scheduled vzdump jobs log one job-wide task that names no VM). READ ONLY:
+ * GET /nodes/<node>/storage/<storage>/content?content=backup through readJson (REST first, the pvesh-read
+ * builtin, then raw pvesh). input.storages = proxmox_storage rows ({storage,node,status,type,used,total,
+ * shared,content}). A shared storage (PBS, NFS, Ceph) is one datastore: read once, from the next node if
+ * a node fails. A local one is read per node and labelled storage@node. A storage no node could read is
+ * {ok:false, error}, never an empty list. Storage and node ids are checked before any path is built.
+ */
+const PVE_ID_RE = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/;
+const PVE_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+async function proxmoxBackupVolumes(callBastion, input = {}, opts = {}) {
+  const rows = (Array.isArray(input.storages) ? input.storages : []).filter((r) => r && r.storage
+    && String(r.content || '').split(',').map((c) => c.trim()).includes('backup'));
+  const groups = new Map();
+  for (const r of rows) {
+    const shared = !!Number(r.shared) || r.shared === true || r.type === 'pbs';
+    const key = shared ? String(r.storage) : `${r.storage}@${r.node}`;
+    if (!groups.has(key)) groups.set(key, { key, storage: String(r.storage), shared, type: r.type || null, rows: [] });
+    groups.get(key).rows.push(r);
+  }
+  const readOne = async (g) => {
+    const used = Number(g.rows[0].used) || 0;
+    const total = Math.max(...g.rows.map((r) => Number(r.total) || 0));
+    const base = { storage: g.key, type: g.type, shared: g.shared, used, total };
+    if (!PVE_ID_RE.test(g.storage)) return { ...base, ok: false, error: 'storage id is not a Proxmox storage id; not read' };
+    const nodes = g.rows.filter((r) => PVE_NODE_ID_RE.test(String(r.node || ''))).sort((a, b) => (a.status === 'available' ? 0 : 1) - (b.status === 'available' ? 0 : 1)).map((r) => String(r.node));
+    if (!nodes.length) return { ...base, ok: false, error: 'no node with a valid Proxmox node name lists this storage; not read' };
+    let lastErr = null;
+    for (const node of nodes.slice(0, 3)) {
+      const p = `/nodes/${node}/storage/${g.storage}/content`;
+      const src = await readJson(callBastion, {
+        host: node, opts, expect: 'array', label: `backup volumes on ${g.storage}`,
+        restPath: p, restQuery: { content: 'backup' }, restEmptyIsSuspect: g.type === 'pbs' && used > 0,
+        bastionRead: { path: p, content: 'backup' }, // quoxbastion pvesh-read allows content=backup on this path (3d32b93)
+        pvesh: `pvesh get ${p} --content backup --output-format json`,
+      });
+      if (src.error) { lastErr = src.error; continue; }
+      const volumes = src.data.filter((v) => v && typeof v === 'object' && (v.content === undefined || v.content === 'backup'))
+        .map((v) => ({ volid: v.volid, vmid: Number(v.vmid), ctime: Number(v.ctime), size: Number(v.size) || 0, content: 'backup', format: v.format || null,
+          ...(v.verification && typeof v.verification === 'object' ? { verification: { state: v.verification.state || null } } : {}) }));
+      // Live 2026-11-18: a PBS datastore 86% full listed no volumes (the API token could not see them) and every VM
+      // read as never backed up. A PBS storage holding data must hold backups, so an empty list there is not an answer.
+      if (!volumes.length && g.type === 'pbs' && used > 0) {
+        return { ...base, read_from: node, ok: false, error: `${g.storage} holds data (${total ? Math.round((used / total) * 1000) / 10 : '?'}% used) but listed no backup volumes; the API token may not be allowed to see them, so it was not trusted` };
+      }
+      return { ...base, read_from: node, ok: true, volumes, ...(src.rest_error ? { rest_error: src.rest_error } : {}) };
+    }
+    return { ...base, ok: false, error: String((lastErr && (lastErr.error || lastErr.stderr)) || 'no answer').slice(0, 200) };
+  };
+  const list = [...groups.values()];
+  const out = new Array(list.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(6, list.length) }, async () => {
+    while (next < list.length) { const i = next++; out[i] = await readOne(list[i]); }
+  }));
+  return { success: true, storages: out };
 }
 
 const { isSafeShellArg } = require('../shellSafe.js');
@@ -449,7 +524,12 @@ async function proxmoxVmClone(callBastion, input, opts = {}) {
 /**
  * proxmox_vm_action — start/stop/reboot/shutdown/suspend/resume a VM or container
  */
-async function proxmoxVmAction(callBastion, input) {
+/**
+ * The exact command (and node) proxmoxVmAction runs, or { error }. Pure: shared with the
+ * approval card's grant_scope (VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4) so the card binds the
+ * same command the approved resume executes.
+ */
+function proxmoxVmActionCommand(input) {
   const node = input.node;
   const type = input.type || 'qemu';
   const vmid = input.vmid;
@@ -457,25 +537,32 @@ async function proxmoxVmAction(callBastion, input) {
 
   // Validate required fields
   if (!node || !vmid || !action) {
-    return { success: false, error: 'Missing required fields: node, vmid, action' };
+    return { error: 'Missing required fields: node, vmid, action' };
   }
 
   const validActions = ['start', 'stop', 'shutdown', 'reboot', 'suspend', 'resume'];
   if (!validActions.includes(action)) {
-    return { success: false, error: `Invalid action: ${action}. Valid: ${validActions.join(', ')}` };
+    return { error: `Invalid action: ${action}. Valid: ${validActions.join(', ')}` };
   }
 
   if (!['qemu', 'lxc'].includes(type)) {
-    return { success: false, error: `Invalid type: ${type}. Must be qemu or lxc` };
+    return { error: `Invalid type: ${type}. Must be qemu or lxc` };
   }
 
   const numVmid = parseInt(vmid);
   if (isNaN(numVmid) || numVmid < 100) {
-    return { success: false, error: `Invalid vmid: ${vmid}. Must be numeric >= 100` };
+    return { error: `Invalid vmid: ${vmid}. Must be numeric >= 100` };
   }
 
   // Build command — qm for QEMU, pct for LXC
   const cmd = type === 'qemu' ? `qm ${action} ${numVmid}` : `pct ${action} ${numVmid}`;
+  return { cmd, node, type, numVmid, action };
+}
+
+async function proxmoxVmAction(callBastion, input) {
+  const built = proxmoxVmActionCommand(input);
+  if (built.error) return { success: false, error: built.error };
+  const { cmd, node, type, numVmid, action } = built;
 
   const result = await callBastion(node, cmd);
   // AGENT-OVERHAUL TDD Wave C fix (error-body-as-data) — see proxmoxVms()
@@ -517,7 +604,8 @@ async function proxmoxHaStatus(callBastion, input, opts = {}) {
   return {
     success: true,
     ...(src.rest_error ? { rest_error: src.rest_error } : {}),
-    host,
+    // host = the Bastion host the read ran on; an org's own REST token has none (2026-11-23: 'hyp-01' leaked to scratch).
+    ...(src.via === 'bastion' || input.host || input.node ? { host } : {}),
     ha: {
       quorate: (src.data.find(i => i.type === 'quorum') || {}).quorate,
       manager: (src.data.find(i => i.type === 'master') || {}).node || null,
@@ -628,7 +716,9 @@ async function proxmoxExtRest(toolId, input, opts = {}) {
         return ok(JSON.stringify(await pveGet('/cluster/ha/status/current', undefined, o)));
       case 'proxmox.backup.status': {
         const node = input.node || 'hyp-01';
-        const tasks = await pveGet(`/nodes/${node}/tasks`, { typefilter: 'vzdump', limit: 20 }, o);
+        // HYPERION-NEXT P9: optional limit (default 20, unchanged); the per-VM backup view asks for more history.
+        const limit = Math.min(1000, Math.max(1, parseInt(input.limit, 10) || 20));
+        const tasks = await pveGet(`/nodes/${node}/tasks`, { typefilter: 'vzdump', limit }, o);
         return ok(JSON.stringify(tasks));
       }
       case 'proxmox.snapshots.list': {
@@ -666,6 +756,7 @@ async function proxmoxExtRest(toolId, input, opts = {}) {
 }
 
 module.exports = {
+  proxmoxBackupVolumes,
   readJson, // VM Doctor (lib/proxmoxDoctor.js) reads through the same REST-first path
   proxmoxHaStatus,
   proxmoxNodeResources,
@@ -678,6 +769,7 @@ module.exports = {
   proxmoxCluster,
   proxmoxStorage,
   proxmoxVmAction,
+  proxmoxVmActionCommand,
   proxmoxVmSnapshot,
   proxmoxVmClone
 };

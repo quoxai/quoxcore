@@ -11,11 +11,12 @@ import { WorkflowSchema, Workflow } from '../../core/workflow.js';
 import { validateBody, validateQuery, validateParams, IdParamSchema, PaginationQuerySchema } from '../middleware/validation.js';
 import { NotFoundError, ValidationError, ErrorCodes } from '../middleware/error-handler.js';
 import { requireOrgScope } from '../middleware/org-scope.js';
-import { WorkflowStore } from '../stores/workflow-store.js';
+import { WorkflowStore, StoredWorkflow } from '../stores/workflow-store.js';
 import { ExecutionStore } from '../stores/execution-store.js';
 import { EnvelopeStore } from '../../store/envelope-store.js';
 import { ExecutorRegistry } from '../../executors/executor.interface.js';
 import { ScheduleExecutor, validateScheduleConfig } from '../../executors/schedule.executor.js';
+import { findTemplateReferenceProblems } from '../../expression/template.js';
 import { EventBus } from '../../events/event-bus.js';
 import type { WebhookRegistry } from './webhook-triggers.js';
 import { WorkflowService } from '../services/workflow-service.js';
@@ -41,8 +42,20 @@ const ImportN8nSchema = z.object({
     .object({
       generateIds: z.boolean().optional(),
       includePositions: z.boolean().optional(),
+      // QUOXON (owner decision 2026-11-05): an imported workflow is stored inactive unless this is true.
+      activate: z.boolean().optional(),
     })
     .optional(),
+});
+
+/**
+ * QUOXON (owner decision 2026-11-05, "opt-in yes"): creating a workflow does NOT arm its schedule or trigger.
+ * `activate: true` on the create body is the explicit opt-in that registers its triggers at once; without it the
+ * workflow is stored inactive (the startup bootstrap only arms active rows) and is armed later by
+ * POST /api/workflows/:id/activate. `activate` is a request option and is never stored in the definition.
+ */
+const CreateWorkflowSchema = WorkflowSchema.extend({
+  activate: z.boolean().optional(),
 });
 
 const ImportObjectiveSchema = z.object({
@@ -137,6 +150,8 @@ function assertSchedulesFire(nodes: unknown): void {
  * A node type no executor handles can never run; refuse it on create and update, naming the valid types.
  * Read at request time, so executors registered after startup (approval:gate, human:task, ...) count.
  */
+const HTTP_GUESS_RE = /http|fetch|request|curl|url|web|get|ping|check/i;
+
 function assertKnownNodeTypes(nodes: unknown, executors?: ExecutorRegistry): void {
   if (!executors || !Array.isArray(nodes)) return;
   const unknown = (nodes as Array<{ id?: string; type?: unknown }>)
@@ -144,9 +159,78 @@ function assertKnownNodeTypes(nodes: unknown, executors?: ExecutorRegistry): voi
     .map((n) => ({ path: `nodes.${n.id ?? '?'}`, type: n.type as string }));
   if (unknown.length) {
     const valid = executors.getRegisteredTypes().sort();
+    // QUOXON ev_mw2xvgfj_b1bcf2: a guessed HTTP step type got the bare list and the author then doubted any step could
+    // make an HTTP request. Only for an HTTP-looking guess (keeps the message short otherwise): name the call step.
+    const httpGuess = executors.has('call') && unknown.some((u) => HTTP_GUESS_RE.test(u.type));
+    const httpHint = httpGuess ? ' HTTP request: "call" (output.status = status code).' : '';
     throw new ValidationError(
-      `Unknown node type${unknown.length > 1 ? 's' : ''}: ${unknown.map((u) => `${u.path} "${u.type}"`).join(', ')}. No executor runs ${unknown.length > 1 ? 'them' : 'it'}. Valid types: ${valid.join(', ')}`,
+      `Unknown node type${unknown.length > 1 ? 's' : ''}: ${unknown.map((u) => `${u.path} "${u.type}"`).join(', ')}. No executor runs ${unknown.length > 1 ? 'them' : 'it'}.${httpHint} Valid types: ${valid.join(', ')}`,
       { unknown, valid_node_types: valid },
+    );
+  }
+}
+
+/**
+ * quox#1540: the workflow's REAL trigger state after a create or update, so a caller (chat) reports it instead of
+ * guessing. `active` is the stored flag; `schedules` are the registrations the live scheduler holds for this workflow
+ * in this org (expression, timezone, next run); `stale` is true when a saved schedule expression differs from the one
+ * the running trigger uses (update does not re-arm: deactivate then activate picks up the new graph).
+ */
+export interface TriggerState {
+  active: boolean;
+  armed: boolean;
+  next_run_at: string | null;
+  schedules: Array<{ node_id: string; expression: string; saved_expression: string | null; timezone: string; state: 'active' | 'paused'; next_run_at: string | null }>;
+  stale: boolean;
+  scheduler: 'quoxflow' | 'not_owned';
+}
+
+export function describeTriggerState(stored: StoredWorkflow, orgId: string, scheduleExecutor?: ScheduleExecutor): TriggerState {
+  const savedExpr = new Map<string, string>();
+  for (const n of stored.definition.nodes || []) {
+    if (n.type === 'trigger:schedule') {
+      const cfg = (n.config || {}) as { expression?: string; cron?: string };
+      savedExpr.set(n.id, String(cfg.expression || cfg.cron || ''));
+    }
+  }
+  const owned = process.env.QUOXFLOW_OWN_SCHEDULER === 'true' && !!scheduleExecutor;
+  const regs = owned
+    ? scheduleExecutor!.getActiveSchedules().filter(s => s.workflowId === stored.id && s.orgId === orgId)
+    : [];
+  const schedules = regs.map(s => ({
+    node_id: s.nodeId,
+    expression: s.expression,
+    saved_expression: savedExpr.has(s.nodeId) ? savedExpr.get(s.nodeId)! : null,
+    timezone: s.timezone,
+    state: (s.active ? 'active' : 'paused') as 'active' | 'paused',
+    next_run_at: s.nextRun ? s.nextRun.toISOString() : null,
+  }));
+  const nexts = schedules.map(s => s.next_run_at).filter((x): x is string => !!x).sort();
+  const hasLiveTrigger = schedules.some(s => s.state === 'active') ||
+    (stored.active && (stored.definition.nodes || []).some(n => n.type === 'trigger:webhook' || n.type === 'trigger:event'));
+  return {
+    active: stored.active,
+    armed: stored.active && hasLiveTrigger,
+    next_run_at: nexts[0] ?? null,
+    schedules,
+    stale: schedules.some(s => s.saved_expression !== null && s.saved_expression !== s.expression) ||
+      [...savedExpr.keys()].some(id => stored.active && owned && !regs.some(r => r.nodeId === id)),
+    scheduler: owned ? 'quoxflow' : 'not_owned',
+  };
+}
+
+/**
+ * QUOXON (SEER automation journey): refuse a template reference that can never resolve (unknown node,
+ * a call output field that does not exist), naming the field path and the expression. Runtime still
+ * fails the step for anything only provable at run time (TEMPLATE_UNRESOLVED).
+ */
+function assertTemplateRefs(nodes: unknown): void {
+  const problems = findTemplateReferenceProblems(nodes);
+  if (problems.length) {
+    throw new ValidationError(
+      `Unresolvable reference${problems.length > 1 ? 's' : ''}: ${problems.map((p) => p.message).join('; ')}. ` +
+        'Read an earlier step as {{<nodeId>.output.<field>}} (a call step: output.status, statusText, headers, data) or the previous step as ${input.<field>}.',
+      { errors: problems },
     );
   }
 }
@@ -173,12 +257,14 @@ export function createWorkflowRoutes(deps: {
   const app = new Hono<AppEnv>();
 
   // POST /api/workflows - Create workflow
-  app.post('/', validateBody(WorkflowSchema), async c => {
+  app.post('/', validateBody(CreateWorkflowSchema), async c => {
     const orgId = requireOrgScope(c);
-    const workflow = c.get('validatedBody') as Workflow;
+    const { activate, ...workflow } = c.get('validatedBody') as z.infer<typeof CreateWorkflowSchema>;
+    const wantsArmed = activate === true;
     assertKnownNodeTypes(workflow.nodes, deps.executors);
     assertSchedulesFire(workflow.nodes);
-    const stored = await deps.workflowStore.save(workflow, { orgId });
+    assertTemplateRefs(workflow.nodes);
+    const stored = await deps.workflowStore.save(workflow as Workflow, { orgId, active: wantsArmed });
 
     // QF-MT WP3: null means this id already exists under a different org —
     // the write is rejected (never reassigns ownership). 404 hides row
@@ -187,9 +273,10 @@ export function createWorkflowRoutes(deps: {
       throw new NotFoundError(ErrorCodes.WORKFLOW_NOT_FOUND, `Workflow ${workflow.id} not found`);
     }
 
-    // Auto-register triggers if workflow has trigger nodes and deps are available
+    // Register triggers only on the explicit opt-in (owner decision 2026-11-05). An upsert of an existing row keeps
+    // its own active flag, so a re-save of an already-armed workflow is not disarmed here.
     const hasTriggers = stored.definition.nodes.some(n => n.type.startsWith('trigger:'));
-    if (hasTriggers && deps.scheduleExecutor && deps.eventBus && deps.executionStore && deps.envelopeStore && deps.executors) {
+    if (wantsArmed && hasTriggers && deps.scheduleExecutor && deps.eventBus && deps.executionStore && deps.envelopeStore && deps.executors) {
       try {
         const result = await activateWorkflow({
           workflowId: stored.id,
@@ -208,13 +295,15 @@ export function createWorkflowRoutes(deps: {
           replayOnlyResolver: deps.replayOnlyResolver,
           approvalEngine: deps.approvalEngine,
         });
-        console.log(`[Workflows] Auto-activated triggers for ${stored.id}: ${result.triggersRegistered} triggers`);
+        console.log(`[Workflows] Activated triggers on create (opt-in) for ${stored.id}: ${result.triggersRegistered} triggers`);
       } catch (err) {
-        console.error(`[Workflows] Auto-activate failed for ${stored.id}:`, err instanceof Error ? err.message : err);
+        console.error(`[Workflows] Activate on create failed for ${stored.id}:`, err instanceof Error ? err.message : err);
       }
     }
 
-    return success(c, stored, 201);
+    // quox#1540: answer with the state AFTER arming (stored was read before activateWorkflow ran).
+    const fresh = (await deps.workflowStore.get(stored.id, orgId)) || stored;
+    return success(c, { ...fresh, trigger_state: describeTriggerState(fresh, orgId, deps.scheduleExecutor) }, 201);
   });
 
   // GET /api/workflows - List workflows
@@ -262,20 +351,46 @@ export function createWorkflowRoutes(deps: {
       );
     }
 
-    // Save the converted workflow
-    const stored = await deps.workflowStore.save(result.workflow!, { orgId });
+    // Save the converted workflow: inactive unless the caller opted in (owner decision 2026-11-05).
+    const wantsArmed = options?.activate === true;
+    const stored = await deps.workflowStore.save(result.workflow!, { orgId, active: wantsArmed });
 
     // QF-MT WP3: see POST / above — cross-org id reuse rejected, 404 hides existence.
     if (!stored) {
       throw new NotFoundError(ErrorCodes.WORKFLOW_NOT_FOUND, `Workflow ${result.workflow!.id} not found`);
     }
 
+    let activated = false;
+    let triggersRegistered = 0;
+    if (wantsArmed && deps.executionStore && deps.envelopeStore && deps.executors && deps.scheduleExecutor && deps.eventBus) {
+      const activationResult = await activateWorkflow({
+        workflowStore: deps.workflowStore,
+        scope: orgId,
+        executionStore: deps.executionStore,
+        envelopeStore: deps.envelopeStore,
+        executors: deps.executors,
+        scheduleExecutor: deps.scheduleExecutor,
+        eventBus: deps.eventBus,
+        workflowId: stored.id,
+        budgetEvaluator: deps.budgetEvaluator,
+        budgetScopeResolver: deps.budgetScopeResolver,
+        policyEvaluator: deps.policyEvaluator,
+        replayOnlyResolver: deps.replayOnlyResolver,
+        approvalEngine: deps.approvalEngine,
+      });
+      activated = activationResult.success;
+      triggersRegistered = activationResult.triggersRegistered;
+    }
+    const fresh = (await deps.workflowStore.get(stored.id, orgId)) || stored;
+
     return success(
       c,
       {
-        workflow: stored,
+        workflow: fresh,
         warnings: result.warnings,
         nodeMapping: result.nodeMapping,
+        activated,
+        triggersRegistered,
       },
       201
     );
@@ -308,8 +423,9 @@ export function createWorkflowRoutes(deps: {
       );
     }
 
-    // Save the converted workflow
-    const stored = await deps.workflowStore.save(result.workflow, { orgId });
+    // Save the converted workflow: inactive unless options.activate (owner decision 2026-11-05), so the startup
+    // bootstrap never arms an import nobody asked to switch on.
+    const stored = await deps.workflowStore.save(result.workflow, { orgId, active: importOptions?.activate === true });
 
     // QF-MT WP3: see POST / above — cross-org id reuse rejected, 404 hides existence.
     if (!stored) {
@@ -410,11 +526,12 @@ export function createWorkflowRoutes(deps: {
 
     assertKnownNodeTypes(updates.nodes, deps.executors);
     assertSchedulesFire(updates.nodes);
+    assertTemplateRefs(updates.nodes);
     const updated = await deps.workflowStore.update(id, orgId, updates);
     if (!updated) {
       throw new NotFoundError(ErrorCodes.WORKFLOW_NOT_FOUND, `Workflow ${id} not found`);
     }
-    return success(c, updated);
+    return success(c, { ...updated, trigger_state: describeTriggerState(updated, orgId, deps.scheduleExecutor) });
   });
 
   // POST /api/workflows/:id/validate - Validate workflow

@@ -13,6 +13,10 @@ import {
   CreateApprovalRequest,
   ApprovalTrigger,
   ApprovalOrgScope,
+  ApprovalSubjectSchema,
+  ApprovalDecisionOwnedError,
+  SubjectDecisionInput,
+  SubjectGateListOptions,
 } from './types.js';
 import { SYSTEM_SCOPE } from '../api/middleware/org-scope.js';
 
@@ -50,6 +54,16 @@ const ORG_ROLE_GROUPS: Record<string, readonly string[]> = {
   'org:admins': ['owner', 'admin'],
   'org:members': ['owner', 'admin', 'builder', 'runner'],
 };
+
+/**
+ * quoxflow#14 / VULCAN (FND_01M7H1F25H0279KZ74D74PPS44): does the verified principal hold an org role group
+ * (e.g. 'org:admins') IN this org? A person only: an agent never qualifies, whatever role it carries; an
+ * org-less or placeholder org never matches. isAuthorizedApprover and the skill review queue both use it.
+ */
+export function principalHoldsOrgRoleGroup(group: string, principal: ApproverPrincipal | undefined, orgId: string | null | undefined): boolean {
+  return !!(principal && !principal.isAgent && orgId && orgId !== UNSCOPED_ORG_ID && principal.orgId === orgId
+    && principal.role && ORG_ROLE_GROUPS[group]?.includes(principal.role));
+}
 
 export class ApprovalEngine {
   private store: ApprovalStore;
@@ -107,6 +121,14 @@ export class ApprovalEngine {
    * Create a new approval request directly
    */
   async createApproval(request: CreateApprovalRequest): Promise<ApprovalRequest> {
+    // QUOXPROPOSALS-P1: a subject is validated strictly, and a subject approval names no approvers (nobody in
+    // QuoxFlow can decide it; the proposals decision authority does).
+    if (request.subject !== undefined && request.subject !== null) {
+      request = { ...request, subject: ApprovalSubjectSchema.parse(request.subject) };
+      if (request.approvers.length > 0) {
+        throw new Error('A proposal subject approval must not name approvers; the proposals decision authority decides it');
+      }
+    }
     const approval = await this.store.create({
       ...request,
       timeoutMs: request.timeoutMs ?? this.defaultTimeoutMs,
@@ -138,6 +160,7 @@ export class ApprovalEngine {
     approver: string,
     comment?: string
   ): Promise<ApprovalRequest> {
+    await this.refuseSubject(approvalId, SYSTEM_SCOPE);
     const updated = await this.store.recordMultiDecision(approvalId, approver, 'approved', comment);
     if (updated.status === 'approved' && this.onApprovalResolved) {
       await this.onApprovalResolved(updated);
@@ -153,6 +176,7 @@ export class ApprovalEngine {
     approver: string,
     comment?: string
   ): Promise<ApprovalRequest> {
+    await this.refuseSubject(approvalId, SYSTEM_SCOPE);
     const updated = await this.store.recordMultiDecision(approvalId, approver, 'denied', comment);
     if (updated.status === 'denied' && this.onApprovalResolved) {
       await this.onApprovalResolved(updated);
@@ -173,6 +197,7 @@ export class ApprovalEngine {
     metadata: Record<string, unknown> | undefined,
     scope: ApprovalOrgScope
   ): Promise<ApprovalRequest> {
+    await this.refuseSubject(approvalId, scope);
     const response: ApprovalResponse = {
       approvalId,
       decision: 'approved',
@@ -201,6 +226,7 @@ export class ApprovalEngine {
     metadata: Record<string, unknown> | undefined,
     scope: ApprovalOrgScope
   ): Promise<ApprovalRequest> {
+    await this.refuseSubject(approvalId, scope);
     const response: ApprovalResponse = {
       approvalId,
       decision: 'denied',
@@ -217,6 +243,47 @@ export class ApprovalEngine {
     }
 
     return approval;
+  }
+
+  /**
+   * QUOXPROPOSALS-P1: approve / deny / multi-decide refuse a subject approval for EVERY caller (the service
+   * key included). The subject is set at creation and never changes, so checking before the write is sound.
+   */
+  private async refuseSubject(approvalId: string, scope: ApprovalOrgScope): Promise<void> {
+    const approval = await this.store.get(approvalId, scope);
+    if (approval?.subject) throw new ApprovalDecisionOwnedError(approvalId);
+  }
+
+  /**
+   * QUOXPROPOSALS-P1: the ONLY way a subject approval is decided, called after the caller verified a collector
+   * receipt (operation id derived from it, action hash equal). Fenced on pending; applied=false when the
+   * approval was already decided (the caller tells already_applied from conflict by the operation id).
+   */
+  async applyProposalDecision(
+    approvalId: string,
+    input: SubjectDecisionInput,
+    scope: ApprovalOrgScope
+  ): Promise<{ applied: boolean; approval: ApprovalRequest }> {
+    const out = await this.store.applySubjectDecision(approvalId, { ...input, timestamp: input.timestamp ?? new Date().toISOString() }, scope);
+    if (out.applied && this.onApprovalResolved) {
+      await this.onApprovalResolved(out.approval);
+    }
+    return out;
+  }
+
+  /** QUOXPROPOSALS-P1: subject approvals, scoped like `get()`. */
+  async listSubjectGates(scope: ApprovalOrgScope, options: SubjectGateListOptions = {}): Promise<ApprovalRequest[]> {
+    return this.store.listSubjectGates(scope, options);
+  }
+
+  /** QUOXPROPOSALS-P1: the approval a collector operation id decided, scoped like `get()`. */
+  async getByDecisionOperationId(operationId: string, scope: ApprovalOrgScope): Promise<ApprovalRequest | null> {
+    return this.store.getByDecisionOperationId(operationId, scope);
+  }
+
+  /** QUOXPROPOSALS-P1: move a pending approval's expiry earlier, never later. */
+  async clampExpiry(approvalId: string, expiresAt: string): Promise<ApprovalRequest> {
+    return this.store.clampExpiry(approvalId, expiresAt);
   }
 
   /**
@@ -321,6 +388,12 @@ export class ApprovalEngine {
    * Check if an approver is authorized to resolve an approval
    */
   isAuthorizedApprover(approval: ApprovalRequest, approver: string, principal?: ApproverPrincipal): boolean {
+    // VULCAN (FND_01M72S7W8Z0TKVTBNV9HQRMPXJ): an agent principal never decides an approval, whatever the
+    // list says. Before this, approvers ['*'] (or a list naming the agent's id) admitted an agent token.
+    if (principal?.isAgent) {
+      return false;
+    }
+
     // Check if approver is in the list
     if (approval.approvers.includes(approver)) {
       return true;
@@ -344,9 +417,8 @@ export class ApprovalEngine {
       // quoxflow#14: org role groups. Resolved ONLY from the verified principal (the JWT, built by the auth
       // middleware), never from the approver string, and only for a human in the approval's own org.
       // An agent token never qualifies, whatever role it carries. Unknown org:* names match nothing.
-      if (allowedApprover.startsWith('org:') && principal && !principal.isAgent && principal.userId === approver
-        && approval.orgId && approval.orgId !== UNSCOPED_ORG_ID && principal.orgId === approval.orgId && principal.role
-        && ORG_ROLE_GROUPS[allowedApprover]?.includes(principal.role)) {
+      if (allowedApprover.startsWith('org:') && principal && principal.userId === approver
+        && principalHoldsOrgRoleGroup(allowedApprover, principal, approval.orgId)) {
         return true;
       }
     }

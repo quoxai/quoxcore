@@ -134,11 +134,26 @@ async function checkMembership(orgId, userId) {
   }
 }
 
+// ENQRYPT-NOTES RT-02: the actor class comes from the verified credential, never from a request body. This is a
+// copy of services/shared/principal.cjs isNonHumanClaims (the brain image is built from services/quoxbrain only, so
+// it cannot require the shared module); test/notesqSealedRedteam.test.js pins the two to the same answers.
+export function isNonHumanClaims(c) {
+  if (!c || typeof c !== 'object') return false
+  if (c.agent_id || c.agentId) return true
+  if (c.actor_type === 'agent' || c.actorType === 'agent') return true
+  if (c.actor_type === 'plugin' || c.actorType === 'plugin') return true
+  if (c.actor_type === 'system' || c.actorType === 'system') return true
+  if (c.agent_ops === true || c.agent_ops === 1 || c.agentOps === true) return true
+  if (c.attach_lease_id || c.attachLeaseId) return true
+  return false
+}
+
 /**
  * Authenticate a request either as an internal service (X-Service-Key +
  * X-Org-Id/X-User-Id scoping headers) or as a user (JWT Bearer/cookie).
  * On success sets req.org_id, req.user_id, req.user (and req.service=true
- * for the service-key path).
+ * for the service-key path), and req.actor_type: 'service' for the service key, 'agent' for a token carrying any
+ * non-human marker (agent_id, actor_type agent/plugin/system, agent_ops, attach_lease_id), otherwise 'human'.
  */
 export async function authenticate(req, res, next) {
   const serviceKey = req.headers['x-service-key']
@@ -148,6 +163,7 @@ export async function authenticate(req, res, next) {
     req.user_id = req.headers['x-user-id'] || 'service'
     req.user = { org_id: req.org_id, sub: req.user_id, role: 'service' }
     req.service = true
+    req.actor_type = 'service'
     return next()
   }
 
@@ -169,7 +185,14 @@ export async function authenticate(req, res, next) {
     if (decoded.type !== undefined && decoded.type !== 'access') {
       return res.status(401).json({ error: 'Invalid token type' })
     }
+    // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: an audience-bearing token (the
+    // collector's per-turn tools token, aud 'quox:tools-execute') is never a
+    // login here; the collector reaches quoxbrain with the service key.
+    if (decoded.aud !== undefined) {
+      return res.status(401).json({ error: 'Invalid token' })
+    }
     req.user = decoded
+    req.actor_type = isNonHumanClaims(decoded) ? 'agent' : 'human'
     req.user_id = decoded.sub || decoded.user_id || decoded.userId
     // TRUST-GATE-MT: a user token without an org claim is legitimate (login
     // before org creation) — but bucketing ALL such users into a shared

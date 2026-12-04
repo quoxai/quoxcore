@@ -352,6 +352,29 @@ function getTools(credentials) {
     },
 
     {
+      name: 'get_me',
+      description: 'Get the connected member identity (sub, name, email) and the member URN to use as the author of member posts. Needs the openid and profile scopes on the token.',
+      input_schema: {
+        type: 'object',
+        properties: {},
+      },
+      execute: async (_input, creds) => {
+        // OpenID Connect userinfo lives outside /rest, so linkedinFetch takes
+        // the absolute URL (and still sends the Bearer token + error mapping).
+        const me = await linkedinFetch('https://api.linkedin.com/v2/userinfo', creds)
+        if (!me || !me.sub) {
+          throw new Error('LinkedIn userinfo returned no sub. The token needs the openid and profile scopes.')
+        }
+        return {
+          sub: me.sub,
+          name: me.name || null,
+          ...(me.email ? { email: me.email } : {}),
+          member_urn: `urn:li:person:${me.sub}`,
+        }
+      },
+    },
+
+    {
       name: 'get_posts',
       description: 'List recent posts for a member or organisation',
       input_schema: {

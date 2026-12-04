@@ -5,20 +5,30 @@
       "password"
     ],
     "actions": [
+      "add",
+      "delete",
+      "done",
       "get",
-      "list"
+      "list",
+      "move"
     ],
     "active": [],
     "admin": [
       "agent-identity",
       "config",
+      "dream-orgs",
+      "egress",
       "email",
       "enforcement",
       "key",
       "logs",
+      "orgs",
       "retention",
+      "scratch-orgs",
       "service",
-      "stats"
+      "stats",
+      "users",
+      "webterm"
     ],
     "aee": [
       "conversations",
@@ -32,6 +42,7 @@
       "attach",
       "attach-heartbeat",
       "attach-status",
+      "attaches",
       "bind-slot",
       "create",
       "deactivate",
@@ -51,12 +62,21 @@
       "update"
     ],
     "approvals": [
+      "approve",
+      "call-me",
+      "deny",
       "grants",
+      "human-proof",
+      "list",
       "result",
-      "walkthrough"
+      "walkthrough",
+      "withdraw",
+      "workflows"
     ],
     "aside": [],
     "ask": [
+      "cancel",
+      "clarity",
       "loosening",
       "status",
       "wait"
@@ -77,11 +97,15 @@
       "area",
       "ask",
       "blind",
+      "brief",
       "deck",
       "do",
+      "event",
       "feeds",
       "forget",
+      "goals",
       "herald",
+      "insights",
       "journal",
       "lessons",
       "replay",
@@ -91,13 +115,20 @@
       "subjects",
       "teach",
       "told",
-      "why"
+      "why",
+      "world"
     ],
     "awareness": [
       "list",
       "post",
       "remove",
       "summary"
+    ],
+    "away": [
+      "digest",
+      "off",
+      "on",
+      "status"
     ],
     "backup": [
       "create",
@@ -109,20 +140,31 @@
       "server",
       "verify"
     ],
+    "blog": [
+      "draft"
+    ],
     "brain": [
       "add",
       "brief",
       "check",
       "citations",
       "context",
+      "contradictions",
       "decide",
       "delete",
       "distill",
+      "dream",
+      "edges",
       "eval",
       "export",
+      "first",
       "history",
+      "import-chat",
       "judge",
       "judgements",
+      "layout",
+      "map",
+      "mentions",
       "neighbors",
       "neighbours",
       "note",
@@ -136,11 +178,53 @@
       "subscribe",
       "subscriptions",
       "suggest",
+      "timeline",
       "unsubscribe",
       "update",
       "usage",
       "vaults",
+      "view",
       "why"
+    ],
+    "brand": [
+      "archive",
+      "check",
+      "default",
+      "discover",
+      "gaps",
+      "history",
+      "ingest",
+      "language",
+      "list",
+      "new",
+      "palette",
+      "palette-extract",
+      "resolve",
+      "rules",
+      "show",
+      "unarchive"
+    ],
+    "browser": [
+      "capabilities",
+      "click",
+      "console",
+      "describe",
+      "doctor",
+      "extract",
+      "fill",
+      "inspect",
+      "network",
+      "origins",
+      "pdf",
+      "read",
+      "run",
+      "screenshot",
+      "select",
+      "sequence",
+      "session",
+      "state",
+      "type",
+      "video"
     ],
     "budget": [
       "create",
@@ -154,11 +238,13 @@
       "dispatch",
       "history",
       "latest",
+      "queue",
       "status",
       "targets"
     ],
     "calendar": [
       "agenda",
+      "connections",
       "coverage",
       "layers",
       "propose",
@@ -172,12 +258,32 @@
     "chat-status": [],
     "claude": [],
     "codex": [],
+    "collector": [
+      "jobs",
+      "read-model",
+      "status"
+    ],
+    "commitments": [
+      "add",
+      "confirm",
+      "done",
+      "drop",
+      "export",
+      "list",
+      "show",
+      "transition"
+    ],
     "completion": [],
+    "compliance": [
+      "jobs",
+      "reports"
+    ],
     "config": [
       "get",
       "profile",
       "set"
     ],
+    "connect": [],
     "consent": [
       "grant",
       "history",
@@ -213,8 +319,10 @@
       "resolve",
       "retention",
       "rewrap",
+      "scheduled",
       "search",
       "selftest",
+      "send",
       "settings",
       "show",
       "strict-names",
@@ -224,6 +332,21 @@
       "timeline",
       "unblock",
       "unmerge"
+    ],
+    "content": [
+      "approve",
+      "brief",
+      "briefs",
+      "cancel",
+      "discard",
+      "draft",
+      "drafts",
+      "edit",
+      "grants",
+      "queue",
+      "schedule",
+      "show",
+      "slots"
     ],
     "conversation": [
       "get",
@@ -245,6 +368,11 @@
       "sessions",
       "skills",
       "supervisor"
+    ],
+    "devbox": [
+      "mail",
+      "repobrain-feed",
+      "usage"
     ],
     "discord": [
       "bind",
@@ -284,6 +412,8 @@
       "jobs",
       "list",
       "propose",
+      "reconcile",
+      "reconciliations",
       "regrade-finding",
       "report",
       "report-finding",
@@ -295,6 +425,7 @@
       "show",
       "sync-issues",
       "tools",
+      "verify",
       "verify-finding",
       "verify-target"
     ],
@@ -307,6 +438,16 @@
       "search",
       "unrelate"
     ],
+    "evidence": [
+      "bundle",
+      "status",
+      "verify"
+    ],
+    "ext": [
+      "add",
+      "list",
+      "remove"
+    ],
     "facebook": [
       "insights",
       "lead-forms",
@@ -314,6 +455,11 @@
       "pages",
       "post",
       "posts"
+    ],
+    "fairness": [
+      "queue",
+      "show",
+      "try"
     ],
     "fetch": [
       "allow"
@@ -329,6 +475,7 @@
     ],
     "fleet": [
       "agents",
+      "bastion",
       "codex-provision",
       "enrol",
       "enroll",
@@ -337,13 +484,17 @@
       "health",
       "host-update",
       "hosts",
+      "hw",
+      "ping",
+      "recipe",
       "rehome-agent",
       "status",
       "summary",
       "tools",
+      "unenrol",
+      "unenroll",
       "watch"
     ],
-    "gemini": [],
     "governance": [
       "approval",
       "cert",
@@ -362,6 +513,7 @@
       "list",
       "reset",
       "show",
+      "upgrade",
       "use"
     ],
     "health": [],
@@ -369,12 +521,17 @@
       "deck",
       "status"
     ],
+    "image": [
+      "generate"
+    ],
     "inbox": [
+      "delete",
       "get",
       "list",
       "respond",
       "show",
       "stats",
+      "unread",
       "walkthrough"
     ],
     "instagram": [
@@ -394,10 +551,69 @@
       "test",
       "update"
     ],
+    "intel": [
+      "add-target",
+      "evidence",
+      "hypothesis",
+      "observe",
+      "predict",
+      "resolve",
+      "show",
+      "targets",
+      "withdraw"
+    ],
     "inventory": [],
+    "investigate": [
+      "add",
+      "close",
+      "critique",
+      "decide",
+      "handoff",
+      "list",
+      "open",
+      "research",
+      "show"
+    ],
     "invites": [
       "accept",
       "list"
+    ],
+    "kuma": [
+      "coverage",
+      "diagnose",
+      "down",
+      "hooks",
+      "incidents",
+      "maintenance",
+      "monitors",
+      "refresh",
+      "sla",
+      "status",
+      "status-incident",
+      "uptime"
+    ],
+    "ladon": [
+      "approvals",
+      "brief",
+      "close",
+      "debrief",
+      "delegations",
+      "prep",
+      "review",
+      "rhythm",
+      "status"
+    ],
+    "lens": [
+      "accept-risk",
+      "add",
+      "apply",
+      "edit",
+      "findings",
+      "library",
+      "list",
+      "panel",
+      "show",
+      "sweep"
     ],
     "licence": [
       "catalog-sign",
@@ -423,7 +639,30 @@
       "comment",
       "org",
       "post",
-      "posts"
+      "posts",
+      "whoami"
+    ],
+    "llama": [
+      "bench",
+      "benches",
+      "fit",
+      "history",
+      "hosts",
+      "hw",
+      "models",
+      "pin",
+      "ps",
+      "pull",
+      "queue",
+      "rm",
+      "status",
+      "token",
+      "top",
+      "unload",
+      "unpin",
+      "warm",
+      "watch",
+      "why"
     ],
     "llm": [
       "status"
@@ -435,16 +674,26 @@
     ],
     "login": [],
     "logout": [],
+    "loop": [
+      "core-local",
+      "list",
+      "status",
+      "watch"
+    ],
     "lucid": [
       "ack",
       "area",
       "ask",
       "blind",
+      "brief",
       "deck",
       "do",
+      "event",
       "feeds",
       "forget",
+      "goals",
       "herald",
+      "insights",
       "journal",
       "lessons",
       "replay",
@@ -454,23 +703,40 @@
       "subjects",
       "teach",
       "told",
-      "why"
+      "why",
+      "world"
     ],
     "mail": [
+      "account",
       "accounts",
+      "block",
+      "blocked",
+      "cleanup",
       "connect",
       "disconnect",
       "import",
+      "junk",
       "list",
+      "move",
       "moves",
       "proposals",
       "propose",
       "report",
       "resolve",
+      "search",
       "sync",
+      "sync-status",
+      "trust",
+      "unblock",
       "undo",
+      "waiting",
       "watch",
+      "withdraw",
       "zones"
+    ],
+    "mcp": [
+      "bundle",
+      "token"
     ],
     "memory": [
       "core",
@@ -485,6 +751,8 @@
       "reinstate",
       "search",
       "stats",
+      "supersede",
+      "sync",
       "timeline",
       "unpin",
       "update"
@@ -505,6 +773,7 @@
       "config",
       "docker",
       "metrics",
+      "silences",
       "wazuh"
     ],
     "monitoring": [
@@ -538,10 +807,12 @@
       "rm",
       "schedule",
       "scorecard",
+      "seal",
       "search",
       "settings",
       "show",
       "split",
+      "split-preview",
       "suggest",
       "tag",
       "templates"
@@ -555,6 +826,7 @@
     "objective": [
       "approve",
       "approve-checkpoint",
+      "archive",
       "cancel",
       "checkpoints",
       "create",
@@ -562,14 +834,50 @@
       "get",
       "halt",
       "list",
+      "retry",
       "start"
     ],
+    "oculus": [
+      "ask",
+      "feed",
+      "off",
+      "on",
+      "status",
+      "watch"
+    ],
     "offload": [
+      "leases",
       "release",
       "status"
     ],
     "onboard": [],
     "open": [],
+    "opp": [
+      "defer",
+      "investigate",
+      "list",
+      "merge",
+      "mine",
+      "promote",
+      "qualify",
+      "reassess",
+      "reject",
+      "score",
+      "show"
+    ],
+    "opportunities": [
+      "defer",
+      "investigate",
+      "list",
+      "merge",
+      "mine",
+      "promote",
+      "qualify",
+      "reassess",
+      "reject",
+      "score",
+      "show"
+    ],
     "org": [
       "audit",
       "create",
@@ -581,11 +889,21 @@
       "switch",
       "update"
     ],
+    "outcomes": [
+      "define",
+      "list",
+      "record",
+      "resolve",
+      "show"
+    ],
     "peek": [],
     "plan": [
       "add",
+      "brief",
       "completed",
       "focus",
+      "followup",
+      "followups",
       "list",
       "move",
       "note",
@@ -599,7 +917,8 @@
       "stats",
       "status",
       "timeline",
-      "update"
+      "update",
+      "watch"
     ],
     "plugin": [
       "assign",
@@ -649,9 +968,24 @@
       "update",
       "versions"
     ],
+    "proposals": [
+      "create",
+      "decide",
+      "dispatches",
+      "draft",
+      "from-seo",
+      "link",
+      "list",
+      "receipts",
+      "show"
+    ],
     "provider": [
       "connect",
+      "install",
       "list",
+      "login",
+      "logout",
+      "status",
       "test"
     ],
     "qlarity": [
@@ -661,6 +995,7 @@
       "eval",
       "health",
       "inspectors",
+      "key",
       "login",
       "network",
       "origins",
@@ -681,13 +1016,40 @@
     "quoxchat": [
       "availability",
       "conversations",
+      "create",
+      "delete",
+      "golive",
+      "knowledge",
+      "knowledge-add",
+      "knowledge-remove",
+      "knowledge-upload",
+      "purges",
+      "readiness",
       "reply",
+      "scenarios",
+      "settings",
+      "simulate",
       "transcript",
       "widgets"
     ],
     "reach": [
       "agent",
       "unused"
+    ],
+    "reports": [
+      "generate",
+      "list",
+      "show"
+    ],
+    "research": [
+      "ask",
+      "domains"
+    ],
+    "restore": [],
+    "review": [
+      "attest",
+      "missing",
+      "show"
     ],
     "role": [
       "agent",
@@ -699,11 +1061,13 @@
       "tool"
     ],
     "router": [
+      "config",
       "conflicts",
       "free-ip",
       "health",
       "inventory",
       "leases",
+      "pin",
       "pools",
       "trust",
       "vpn",
@@ -711,6 +1075,7 @@
     ],
     "rows": [
       "add",
+      "adopt",
       "contract",
       "edit",
       "import",
@@ -727,6 +1092,14 @@
       "get",
       "list",
       "resume"
+    ],
+    "run-request": [
+      "cancel",
+      "decide",
+      "list",
+      "pending",
+      "send",
+      "show"
     ],
     "safety": [
       "defcon",
@@ -755,7 +1128,11 @@
       "crawls",
       "gaps",
       "health",
+      "history",
+      "issues",
       "keywords",
+      "queries",
+      "queue",
       "remove-site",
       "report",
       "sites",
@@ -769,6 +1146,12 @@
       "config",
       "diag",
       "doctor",
+      "go",
+      "install",
+      "list",
+      "mark",
+      "remove",
+      "roles",
       "rollback",
       "status",
       "uninstall",
@@ -778,12 +1161,28 @@
       "health"
     ],
     "sessions": [
+      "all",
       "attach",
+      "connect",
+      "core",
       "kill",
+      "list",
       "ls",
-      "report"
+      "peek",
+      "progress-report",
+      "rally",
+      "report",
+      "restart",
+      "restore",
+      "stalls",
+      "start",
+      "status",
+      "stop",
+      "type",
+      "watch"
     ],
     "settings": [
+      "capabilities",
       "get",
       "history",
       "list",
@@ -794,6 +1193,18 @@
       "config",
       "license",
       "status"
+    ],
+    "shortcut": [
+      "add",
+      "remove"
+    ],
+    "signal": [
+      "ideas",
+      "items",
+      "proposals",
+      "settings",
+      "sources",
+      "stats"
     ],
     "signup": [],
     "sitrep": [],
@@ -821,6 +1232,7 @@
       "claim",
       "control",
       "create",
+      "discord",
       "heartbeat",
       "join",
       "leave",
@@ -832,7 +1244,12 @@
       "retire",
       "rooms",
       "say",
+      "scheduled",
       "wait"
+    ],
+    "snapshots": [
+      "doctor",
+      "profiles"
     ],
     "sso": [
       "providers"
@@ -852,6 +1269,10 @@
       "members",
       "provision-room",
       "update"
+    ],
+    "terminal": [
+      "recording",
+      "recordings"
     ],
     "tg": [
       "bind-owner",
@@ -876,8 +1297,10 @@
       "exec",
       "get",
       "install",
+      "installed",
       "list",
       "publish",
+      "uninstall",
       "update"
     ],
     "trace": [
@@ -899,12 +1322,22 @@
       "workflow-activate",
       "workflow-deactivate"
     ],
+    "trust": [
+      "anchor-backfill",
+      "anchor-export",
+      "anchors",
+      "audit",
+      "keys",
+      "signer",
+      "ward-format"
+    ],
     "tui": [],
     "update": [],
     "vault": [
       "activity",
       "assign",
       "assignments",
+      "connect",
       "create",
       "cross-org",
       "delete",
@@ -913,8 +1346,10 @@
       "get",
       "health",
       "lease",
+      "lease-enforcement",
       "list",
       "migrate",
+      "oauth-app",
       "repos",
       "rotate",
       "scan",
@@ -929,6 +1364,8 @@
     ],
     "vm": [
       "agents",
+      "backup-status",
+      "backups",
       "cluster",
       "doctor",
       "ha",
@@ -948,6 +1385,7 @@
     ],
     "voice": [
       "calls",
+      "fixtures",
       "identities",
       "insights",
       "numbers"
@@ -964,6 +1402,28 @@
     "watch": [
       "fleet",
       "services"
+    ],
+    "wazuh": [
+      "active-response",
+      "agents",
+      "alerts",
+      "connect",
+      "coverage",
+      "deploy",
+      "deploy-bulk",
+      "deploy-history",
+      "fim",
+      "hooks",
+      "incidents",
+      "indexer",
+      "remove",
+      "report",
+      "rootcheck",
+      "sca",
+      "status",
+      "triage",
+      "vuln-exceptions",
+      "vulns"
     ],
     "webhook": [
       "create",
@@ -990,6 +1450,7 @@
     ],
     "wrap": [],
     "x": [
+      "accounts",
       "delete",
       "like",
       "media",
@@ -1001,7 +1462,16 @@
       "search",
       "status",
       "thread",
-      "timeline"
+      "timeline",
+      "whoami"
+    ],
+    "youtube": [
+      "analytics",
+      "channel",
+      "comment",
+      "thumbnail",
+      "upload",
+      "videos"
     ]
   }
 }

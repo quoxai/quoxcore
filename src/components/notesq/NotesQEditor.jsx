@@ -16,6 +16,8 @@ import NotesQMarkdown from './NotesQMarkdown'
 import NotesQToolbar from './NotesQToolbar'
 import NotesQRail from './NotesQRail'
 import NotesQAgentEditBar from './NotesQAgentEditBar'
+import SealedNotePanel from './SealedNotePanel'
+import { isSealedNote } from './lib/sealed'
 import { api } from './lib/api'
 import { saveReducer, INITIAL_SAVE_STATE, shouldAutosave, STATUS_LABEL, AUTOSAVE_DELAY_MS } from './lib/saveMachine'
 import { saveDraft, loadDraft, clearDraft } from './lib/draftBuffer'
@@ -111,6 +113,9 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
   const uploadFile = useAttachmentUpload(noteId)
   const stateRef = useRef(state); stateRef.current = state
   const draftRef = useRef(draft); draftRef.current = draft
+  // ENQRYPT E6: once any copy of this note (cache or server) is sealed, the browser never writes it again.
+  // The browser holds no key; edit, save and autosave are all gated on this, not only the rendering.
+  const sealedRef = useRef(false)
 
   // Rich mode is only entered when the note survives markdown -> doc -> markdown
   // unchanged, so rich editing can never silently rewrite a note (HTML blocks,
@@ -134,6 +139,17 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
 
   // Paint a note into the editor (from the cache or the server).
   const apply = useCallback((n) => {
+    if (isSealedNote(n)) {
+      // Never restore a local draft over a sealed note, and drop any plaintext draft this browser kept.
+      sealedRef.current = true
+      clearDraft(noteId)
+      setRestored(false)
+      setDraft({ markdown: '', properties: {} })
+      setNote(n)
+      endStage('note')
+      dispatch({ type: 'LOAD', hash: n.content_hash })
+      return
+    }
     const server = { markdown: n.markdown ?? n.body ?? '', properties: { ...(n.properties || {}), tags: n.properties?.tags ?? n.tags ?? [] } }
     setNote(n)
     endStage('note')
@@ -162,6 +178,7 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
       const n = await fetchNote(noteId, api.getNote)
       if (!cached) { apply(n); return }
       if (n.content_hash === cached.content_hash) return
+      if (isSealedNote(n)) { apply(n); return } // sealed elsewhere: show it sealed, never a Keep mine overwrite
       const st = stateRef.current
       if (!st.dirty) apply(n)
       else if (st.status !== 'conflict') dispatch({ type: 'SAVE_CONFLICT', currentHash: n.content_hash })
@@ -183,6 +200,7 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
         if (!live) return
         const st = stateRef.current
         if (n.content_hash === st.baseHash) return
+        if (isSealedNote(n)) { apply(n); return }
         if (st.status === 'saved' && !st.dirty) apply(n)
         else if (st.status !== 'conflict') dispatch({ type: 'SAVE_CONFLICT', currentHash: n.content_hash })
       } catch { /* best effort: the next edit or save surfaces real errors */ }
@@ -191,6 +209,7 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
   }, [refreshTick])
 
   const save = useCallback(async () => {
+    if (sealedRef.current) return
     const d = draftRef.current
     const baseHash = stateRef.current.baseHash
     dispatch({ type: 'SAVE_START' })
@@ -209,15 +228,16 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
   }, [noteId, onSaved])
 
   useEffect(() => {
-    if (!shouldAutosave(state)) return undefined
+    if (sealedRef.current || !shouldAutosave(state)) return undefined
     const t = setTimeout(save, autosaveMs)
     return () => clearTimeout(t)
   }, [state, draft, save, autosaveMs])
 
-  const edit = (next) => { setDraft(next); saveDraft(noteId, next); dispatch({ type: 'EDIT' }) }
+  const edit = (next) => { if (sealedRef.current) return; setDraft(next); saveDraft(noteId, next); dispatch({ type: 'EDIT' }) }
 
   const loadLatest = async () => { clearDraft(noteId); setRestored(false); forgetNote(noteId); await load() }
   const keepMine = async () => {
+    if (sealedRef.current) return
     try {
       const { note: n } = await api.getNote(noteId)
       dispatch({ type: 'KEEP_MINE', hash: n.content_hash })
@@ -375,6 +395,9 @@ export default function NotesQEditor({ noteId, scope, collections, onSaved, onDe
       </section>
     )
   }
+
+  // A sealed note never reaches the editor, toolbar, rail (restore, split, bridges) or agent edit bar.
+  if (sealedRef.current || isSealedNote(note)) return <SealedNotePanel note={note} onBack={onBack} />
 
   const title = deriveTitle(draft.markdown) || note.title
   return (

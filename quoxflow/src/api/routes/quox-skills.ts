@@ -13,13 +13,15 @@
  */
 
 import { queueHumanReview } from '../../agentic/skill-human-review.js';
+import { queueAndConfirmHumanReview, rollbackSkillWrite, STABLE_PROMOTION_FINDING, requestsStablePromotion, hasApprovedReviewOf } from '../../agentic/skill-review-write-gate.js';
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { AppEnv } from '../types.js';
 import { z } from 'zod';
 import { validateBody, validateParams, IdParamSchema } from '../middleware/validation.js';
 import { NotFoundError, ErrorCodes, ApiError } from '../middleware/error-handler.js';
 import { requireOrgScope, SYSTEM_SCOPE } from '../middleware/org-scope.js';
-import { QuoxSkillsStore, QuoxSkillInput } from '../../store/quox-skills-store.js';
+import { QuoxSkillsStore, QuoxSkillInput, QuoxSkillRecord } from '../../store/quox-skills-store.js';
 import { QuoxSkillPatchesStore } from '../../store/quox-skill-patches-store.js';
 import { SkillLibraryStore } from '../../store/skill-library-store.js';
 import { applySkillPatch } from '../../agentic/skill-patch-flow.js';
@@ -35,6 +37,10 @@ import type { SkillFirewallLogStore } from '../../store/skill-firewall-log-store
 import type { SkillReviewQueueStore } from '../../store/skill-review-queue-store.js';
 import { emitQsklSafetyAocl } from '../../security/qskl-safety-aocl.js';
 import type { SkillOverridesStore, SkillOverrideScope } from '../../store/skill-overrides-store.js';
+import { approverPrincipal } from '../middleware/auth.js';
+import { governedDeciderRefusal, stepUpVerdictFor, deciderRefusalResponse } from '../middleware/decider-gate.js';
+import { principalHoldsOrgRoleGroup } from '../../approval/approval-engine.js';
+import type { SkillReviewQueueRow } from '../../store/skill-review-queue-store.js';
 import { mergeSkillOverridesForRead, findNonOverridableFields } from '../../agentic/skill-overrides-merge.js';
 
 const _aoclFactory = new EnvelopeFactory('agent.qskl-routes');
@@ -61,6 +67,10 @@ const CreateSkillSchema = z.object({
   /** quox#748: agent-authored skills (chat skill_manage, NotesQ propose) are queued for human review and gated until approved. */
   requireHumanReview: z.boolean().optional(),
   reviewSource: z.enum(['chat', 'notesq', 'api']).optional(),
+  /** VULCAN: user ids of the people behind an agent-authored skill, forwarded by a TRUSTED internal relay
+   * (service key: the collector's skill_manage / NotesQ). Ignored for JWT callers, whose own verified
+   * identity is recorded instead. */
+  requestedBy: z.array(z.string().min(1)).max(8).optional(),
   orgId: z.string().min(1),
   scopeId: z.string().min(1).nullable(),
   name: z.string().min(1),
@@ -191,6 +201,20 @@ function resolveUserId(c: HonoCtx): string | null {
   const header = (c.req as unknown as { header?: (k: string) => string | undefined }).header?.('x-user-id');
   return header ?? null;
 }
+
+/**
+ * VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): is this caller anything other than a verified person?
+ * Only an access JWT that the auth middleware classified as NOT an agent is a person. Agent JWTs,
+ * attach-lease tokens, service-key relays and any caller kind we do not recognise fail closed and
+ * count as agent-origin, so their skill writes always queue for human review.
+ * No user at all means auth is disabled (dev/test), where no caller can be told apart: unchanged.
+ */
+export function isAgentOriginCaller(user: AppEnv['Variables']['user'] | undefined): boolean {
+  if (!user) return false;
+  return !(user.type === 'access' && user.isAgent === false);
+}
+
+const queueAndConfirmReview = queueAndConfirmHumanReview;
 
 /**
  * PG numeric columns come back as strings. Normalise them to JS numbers so
@@ -401,25 +425,95 @@ export function createQuoxSkillsRoutes(deps: {
     return success(c, enriched);
   });
 
-  app.post('/review-queue/:qid/approve', async c => {
+  /**
+   * VULCAN (FND_01M7H1F25H0279KZ74D74PPS44): who may decide a review queue item.
+   *   approve: a person (never an agent, attach lease or bare service key), org owner/admin, NOT the skill's
+   *            author, with a live step-up token bound to this item ('skill_review:<qid>'), via the same
+   *            decider gate the approval routes use.
+   *   reject:  a person who is org owner/admin, or the skill's author withdrawing their own item. No token.
+   * Both: an org-less row is refused for every org; another org's row is 403; a decided row is 409.
+   * Returns the refusal response, or the verified reviewer id, org id and row to proceed with.
+   */
+  async function reviewDecisionGate(
+    c: Context<AppEnv>,
+    decision: 'approve' | 'reject',
+  ): Promise<Response | { reviewerId: string; orgId: string; row: SkillReviewQueueRow }> {
     if (!deps.reviewQueueStore) {
       return failure(c, 'REVIEW_QUEUE_NOT_CONFIGURED', 'Review queue store not wired.', 503);
     }
-    const qid = c.req.param('qid');
+    const qid = c.req.param('qid') as string;
     const row = await deps.reviewQueueStore.getById(qid, SYSTEM_SCOPE);
     if (!row) {
       return failure(c, 'NOT_FOUND', `Review queue item ${qid} not found`, 404);
     }
+    const authUser = c.get('user') as AppEnv['Variables']['user'] | undefined;
+    const principal = approverPrincipal(authUser);
+    if (!authUser || !principal) {
+      return failure(c, 'REVIEWER_NOT_AUTHORIZED', 'A person must decide a skill review; a service key cannot', 403);
+    }
+    if (principal.isAgent) {
+      return failure(c, 'REVIEWER_NOT_AUTHORIZED', 'An agent cannot decide a skill review; a person must decide it', 403);
+    }
+    if (!principal.userId || principal.userId === 'unknown') {
+      return failure(c, 'REVIEWER_NOT_AUTHORIZED', 'The reviewer could not be identified', 403);
+    }
     const orgId = requireOrgScope(c);
-    if (row.org_id && row.org_id !== orgId) {
+    if (!row.org_id) {
+      return failure(c, 'FORBIDDEN', 'Review queue item has no org and cannot be decided', 403);
+    }
+    if (row.org_id !== orgId) {
       return failure(c, 'FORBIDDEN', 'Review queue item belongs to a different org', 403);
     }
     if (row.status !== 'pending') {
       return failure(c, 'ALREADY_DECIDED', `Review queue item is already ${row.status}`, 409);
     }
 
-    const user = c.get('user') as { user_id?: string } | undefined;
-    const reviewerId = user?.user_id ?? null;
+    const skill = row.skill_id ? await deps.store.findByIdUnchecked(row.skill_id) : null;
+    const author = typeof skill?.author === 'string' && skill.author.length > 0 ? skill.author : undefined;
+    // The verified people who asked for this skill (recorded at queue time), besides the free-text author.
+    const requesters = new Set<string>();
+    for (const f of Array.isArray(row.findings) ? row.findings : []) {
+      const rb = (f as { requested_by?: unknown } | null)?.requested_by;
+      if (Array.isArray(rb)) for (const id of rb) if (typeof id === 'string' && id) requesters.add(id);
+    }
+    const isAuthorPerson = (author !== undefined && author === principal.userId) || requesters.has(principal.userId);
+    const isOrgAdmin = principalHoldsOrgRoleGroup('org:admins', principal, row.org_id);
+
+    if (decision === 'reject') {
+      if (!isOrgAdmin && !isAuthorPerson) {
+        return failure(c, 'REVIEWER_NOT_AUTHORIZED', 'Only an org owner or admin, or the skill author withdrawing it, can reject this item', 403);
+      }
+      return { reviewerId: principal.userId, orgId, row };
+    }
+
+    if (!isOrgAdmin) {
+      return failure(c, 'REVIEWER_NOT_AUTHORIZED', 'Only an org owner or admin can approve a skill review', 403);
+    }
+    if (requesters.has(principal.userId)) {
+      return deciderRefusalResponse(c, { code: 'SELF_APPROVAL_REFUSED', message: 'You cannot approve a skill you asked for yourself' });
+    }
+    const subject = `skill_review:${qid}`;
+    // Like auth's requireStepUpAlways (Bastion approvals): approving a skill ALWAYS needs the item-bound
+    // step-up token; the QUOX_STEP_UP_ENFORCE rollout switch never relaxes this gate.
+    const verdict = stepUpVerdictFor(c, authUser, subject);
+    const refusal = governedDeciderRefusal({
+      principal,
+      // the skill's author stands where a run's starter does: unknown author fails closed.
+      starter: author ? { kind: 'user', userId: author } : undefined,
+      stepUp: verdict ? { ...verdict, enforced: true } : undefined,
+      subject,
+      selfApprovalMessage: 'You cannot approve a skill you wrote yourself',
+    });
+    if (refusal) return deciderRefusalResponse(c, refusal);
+    return { reviewerId: principal.userId, orgId, row };
+  }
+
+  app.post('/review-queue/:qid/approve', async c => {
+    const gate = await reviewDecisionGate(c, 'approve');
+    if (gate instanceof Response) return gate;
+    const { reviewerId, orgId, row } = gate;
+    const qid = row.id;
+    const reviewQueueStore = deps.reviewQueueStore!;
 
     let comment: string | null = null;
     try {
@@ -428,7 +522,28 @@ export function createQuoxSkillsRoutes(deps: {
     } catch { /* comment is optional */ }
 
     // DB write FIRST — no governance theater
-    await deps.reviewQueueStore.markDecision({ id: qid, status: 'approved', reviewer_id: reviewerId, comment });
+    // VULCAN: decided only if still pending; a concurrent decision that landed first wins.
+    const decided = await reviewQueueStore.markDecision({ id: qid, status: 'approved', reviewer_id: reviewerId, comment });
+    if (!decided) {
+      const current = await reviewQueueStore.getById(qid, SYSTEM_SCOPE);
+      // VULCAN: still pending means the store refused because this reviewer became a requester of the item
+      // after the gate read it (an in-place edit landed in between).
+      if (current?.status === 'pending') {
+        return deciderRefusalResponse(c, { code: 'SELF_APPROVAL_REFUSED', message: 'You cannot approve a skill you asked for yourself' });
+      }
+      return failure(c, 'ALREADY_DECIDED', `Review queue item is already ${current?.status ?? 'decided'}`, 409);
+    }
+
+    // VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): an agent's deferred promotion to stable is applied by this approval.
+    let promotion: { to_edition: 'stable'; applied: boolean; error?: string } | null = null;
+    if (row.skill_id && requestsStablePromotion(row.findings)) {
+      try {
+        await deps.store.update(row.skill_id, { edition: 'stable' });
+        promotion = { to_edition: 'stable', applied: true };
+      } catch (promoErr) {
+        promotion = { to_edition: 'stable', applied: false, error: promoErr instanceof Error ? promoErr.message : String(promoErr) };
+      }
+    }
 
     // Emit envelope fire-and-forget
     if (deps.envelopeStore) {
@@ -463,29 +578,16 @@ export function createQuoxSkillsRoutes(deps: {
       });
     }
 
-    const updated = await deps.reviewQueueStore.getById(qid, SYSTEM_SCOPE);
-    return success(c, updated);
+    const updated = await reviewQueueStore.getById(qid, SYSTEM_SCOPE);
+    return success(c, promotion ? { ...updated, promotion } : updated);
   });
 
   app.post('/review-queue/:qid/reject', async c => {
-    if (!deps.reviewQueueStore) {
-      return failure(c, 'REVIEW_QUEUE_NOT_CONFIGURED', 'Review queue store not wired.', 503);
-    }
-    const qid = c.req.param('qid');
-    const row = await deps.reviewQueueStore.getById(qid, SYSTEM_SCOPE);
-    if (!row) {
-      return failure(c, 'NOT_FOUND', `Review queue item ${qid} not found`, 404);
-    }
-    const orgId = requireOrgScope(c);
-    if (row.org_id && row.org_id !== orgId) {
-      return failure(c, 'FORBIDDEN', 'Review queue item belongs to a different org', 403);
-    }
-    if (row.status !== 'pending') {
-      return failure(c, 'ALREADY_DECIDED', `Review queue item is already ${row.status}`, 409);
-    }
-
-    const user = c.get('user') as { user_id?: string } | undefined;
-    const reviewerId = user?.user_id ?? null;
+    const gate = await reviewDecisionGate(c, 'reject');
+    if (gate instanceof Response) return gate;
+    const { reviewerId, orgId, row } = gate;
+    const qid = row.id;
+    const reviewQueueStore = deps.reviewQueueStore!;
 
     let comment: string | null = null;
     try {
@@ -494,7 +596,12 @@ export function createQuoxSkillsRoutes(deps: {
     } catch { /* comment is optional */ }
 
     // DB write FIRST — no governance theater
-    await deps.reviewQueueStore.markDecision({ id: qid, status: 'rejected', reviewer_id: reviewerId, comment });
+    // VULCAN: decided only if still pending; a concurrent decision that landed first wins.
+    const decided = await reviewQueueStore.markDecision({ id: qid, status: 'rejected', reviewer_id: reviewerId, comment });
+    if (!decided) {
+      const current = await reviewQueueStore.getById(qid, SYSTEM_SCOPE);
+      return failure(c, 'ALREADY_DECIDED', `Review queue item is already ${current?.status ?? 'decided'}`, 409);
+    }
 
     // Emit envelope fire-and-forget
     if (deps.envelopeStore) {
@@ -529,7 +636,7 @@ export function createQuoxSkillsRoutes(deps: {
       });
     }
 
-    const updated = await deps.reviewQueueStore.getById(qid, SYSTEM_SCOPE);
+    const updated = await reviewQueueStore.getById(qid, SYSTEM_SCOPE);
     return success(c, updated);
   });
 
@@ -738,13 +845,42 @@ export function createQuoxSkillsRoutes(deps: {
       );
     }
 
+    // VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): an agent-origin create is ALWAYS queued for human review;
+    // the body's requireHumanReview cannot opt out. Without a review queue it cannot be gated, so refuse.
+    const agentOrigin = isAgentOriginCaller(c.get('user') as AppEnv['Variables']['user'] | undefined);
+    if (agentOrigin && !deps.reviewQueueStore) {
+      return failure(c, 'REVIEW_QUEUE_NOT_CONFIGURED', 'An agent-authored skill needs human review, but no review queue is wired', 503);
+    }
+
     try {
-      const { requireHumanReview, reviewSource, ...skillBody } = body;
+      const { requireHumanReview, reviewSource, requestedBy: relayedRequestedBy, ...skillBody } = body;
       const record = await deps.store.create(skillBody as QuoxSkillInput);
 
+      // VULCAN: the verified people behind this skill. `author` is free text the caller chose, so it is not
+      // proof of who asked. A JWT caller is recorded as itself (plus the human holding its attach lease);
+      // only a service-key relay may name the requesters.
+      const creator = c.get('user') as AppEnv['Variables']['user'] | undefined;
+      const requestedBy = creator?.type === 'access'
+        ? [creator.user_id, creator.holderUserId].filter((x): x is string => !!x && x !== 'unknown')
+        : creator?.type === 'service' ? (relayedRequestedBy ?? []) : [];
+
       // quox#748: queue agent-authored skills for human review (skill_view refuses them until approved).
-      const humanReview = requireHumanReview
-        ? await queueHumanReview(deps.reviewQueueStore, { skillId: record.id, version: record.version, orgId, author: body.author ?? null, source: reviewSource ?? 'api' })
+      // VULCAN: an agent-origin create is gated or it does not exist. The store assigns the id on create,
+      // so the row cannot be queued first; if it cannot be queued, remove the skill and refuse.
+      let agentReview: Awaited<ReturnType<typeof queueAndConfirmReview>> = null;
+      if (agentOrigin) {
+        agentReview = await queueAndConfirmReview(deps.reviewQueueStore, { skillId: record.id, version: record.version, orgId, author: body.author ?? null, requestedBy, source: reviewSource ?? 'api' });
+        if (!agentReview) {
+          try { await deps.store.delete(record.id); } catch (delErr) {
+            console.error('[POST /api/quox-skills] could not remove an ungated agent-origin skill', record.id, delErr);
+          }
+          return failure(c, 'REVIEW_QUEUE_WRITE_FAILED', 'The skill could not be queued for human review, so it was not created', 503);
+        }
+      }
+      const humanReview = agentReview
+        ? { queued: true, row: { id: agentReview.queue_row_id } }
+        : requireHumanReview
+        ? await queueHumanReview(deps.reviewQueueStore, { skillId: record.id, version: record.version, orgId, author: body.author ?? null, requestedBy, source: reviewSource ?? 'api' })
         : null;
 
       // ALLOW path: log with real skill_id now that DB row exists
@@ -825,6 +961,30 @@ export function createQuoxSkillsRoutes(deps: {
   app.patch('/:id', validateParams(IdParamSchema), validateBody(UpdateSkillSchema), async c => {
     const { id } = c.get('validatedParams') as z.infer<typeof IdParamSchema>;
     const patch = c.get('validatedBody') as z.infer<typeof UpdateSkillSchema>;
+
+    // VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): a new version written by an agent-origin caller is queued
+    // for human review, so an agent cannot edit an approved skill into something that runs unreviewed.
+    const editor = c.get('user') as AppEnv['Variables']['user'] | undefined;
+    const agentOrigin = isAgentOriginCaller(editor);
+    if (agentOrigin && !deps.reviewQueueStore && c.req.query('dry_run') !== 'true') {
+      return failure(c, 'REVIEW_QUEUE_NOT_CONFIGURED', 'An agent-authored skill edit needs human review, but no review queue is wired', 503);
+    }
+    // Snapshot of the row before an agent-origin edit, so a failed review-queue write can roll it back.
+    const beforeEdit = agentOrigin ? await deps.store.findByIdUnchecked(id) : null;
+    const queueAgentEdit = async (skill: QuoxSkillRecord, extraFindings: unknown[] = []) => {
+      const requestedBy = editor?.type === 'access'
+        ? [editor.user_id, editor.holderUserId].filter((x): x is string => !!x && x !== 'unknown')
+        : [];
+      return queueAndConfirmReview(deps.reviewQueueStore, {
+        skillId: skill.id, version: skill.version, orgId: requireOrgScope(c), author: skill.author ?? null, requestedBy, source: 'api', extraFindings,
+      });
+    };
+    // VULCAN: an agent-origin edit that cannot be gated is undone. A new immutable version row is removed
+    // and the previous row un-superseded; an in-place edit has the changed fields restored.
+    const rollbackAgentEdit = async (skill: QuoxSkillRecord, changed: Record<string, unknown>) => {
+      await rollbackSkillWrite(deps.store, { priorId: id, written: skill, before: beforeEdit, changed });
+      return failure(c, 'REVIEW_QUEUE_WRITE_FAILED', 'The edit could not be queued for human review, so it was rolled back', 503);
+    };
 
     // body_md (camelCase: bodyMd) present → go through the patch audit flow
     if (patch.bodyMd !== undefined) {
@@ -967,7 +1127,12 @@ export function createQuoxSkillsRoutes(deps: {
         });
       }
 
-      return success(c, { skill: result.skill, patch: result.patch });
+      let review: Awaited<ReturnType<typeof queueAgentEdit>> = null;
+      if (agentOrigin) {
+        review = await queueAgentEdit(result.skill);
+        if (!review) return rollbackAgentEdit(result.skill, { bodyMd, ...metadataPatch });
+      }
+      return success(c, review ? { skill: result.skill, patch: result.patch, review } : { skill: result.skill, patch: result.patch });
     }
 
     // metadata-only patch (no bodyMd) — skip audit flow
@@ -1025,9 +1190,26 @@ export function createQuoxSkillsRoutes(deps: {
       }
     }
 
+    // VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): an agent-origin promotion to stable is not applied here; it is
+    // recorded on the review row and a person's approval applies it, unless this exact version already passed
+    // review. Persons are unchanged.
+    const promotionRequested = agentOrigin && patch.edition === 'stable' && !!beforeEdit && !!deps.reviewQueueStore
+      && !(await hasApprovedReviewOf(deps.reviewQueueStore, beforeEdit.id, beforeEdit.version));
+    const applied: typeof patch = { ...patch };
+    if (promotionRequested) delete applied.edition;
+
     try {
-      const record = await deps.store.update(id, patch);
-      return success(c, record);
+      const record = Object.keys(applied).length > 0 || !promotionRequested
+        ? await deps.store.update(id, applied)
+        : beforeEdit;
+      if (!record) throw new NotFoundError(ErrorCodes.NOT_FOUND, `Skill ${id} not found`);
+      let review: Awaited<ReturnType<typeof queueAgentEdit>> = null;
+      if (agentOrigin) {
+        review = await queueAgentEdit(record, promotionRequested ? [{ ...STABLE_PROMOTION_FINDING }] : []);
+        if (!review) return rollbackAgentEdit(record, applied as Record<string, unknown>);
+      }
+      const reviewOut = review && promotionRequested ? { ...review, promotion: { to_edition: 'stable', status: 'pending_human_review' } } : review;
+      return success(c, reviewOut ? { ...record, review: reviewOut } : record);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('not found')) {
@@ -1081,6 +1263,14 @@ export function createQuoxSkillsRoutes(deps: {
       return failure(c, 'INVALID_TARGET_VERSION', `Version ${to_version} not found for skill "${skill.name}"`, 422);
     }
 
+    // VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): a revert by an agent-origin caller can bring back a version
+    // nobody approved as the live one, so it is queued for human review like any agent edit (fail closed).
+    const reverter = c.get('user') as AppEnv['Variables']['user'] | undefined;
+    const agentRevert = isAgentOriginCaller(reverter);
+    if (agentRevert && !deps.reviewQueueStore) {
+      return failure(c, 'REVIEW_QUEUE_NOT_CONFIGURED', 'An agent-requested revert needs human review, but no review queue is wired', 503);
+    }
+
     const userId = (c.req as any).header?.('x-user-id') ?? 'http:revert';
     const revertReason = `manual revert to ${to_version}${reason ? ' — ' + reason : ''}`;
 
@@ -1119,6 +1309,19 @@ export function createQuoxSkillsRoutes(deps: {
     // narrowed only to satisfy the ApplySkillPatchResult union.
     if ('dryRun' in result) {
       throw new Error('applySkillPatch returned a dry-run result on a non-dry-run call');
+    }
+    if (agentRevert) {
+      const requestedBy = reverter?.type === 'access'
+        ? [reverter.user_id, reverter.holderUserId].filter((x): x is string => !!x && x !== 'unknown')
+        : [];
+      const review = await queueAndConfirmReview(deps.reviewQueueStore, {
+        skillId: result.skill.id, version: result.skill.version, orgId, author: result.skill.author ?? null, requestedBy, source: 'api',
+      });
+      if (!review) {
+        await rollbackSkillWrite(deps.store, { priorId: id, written: result.skill, before: skill, changed: { bodyMd: targetVersion.bodyMd } });
+        return failure(c, 'REVIEW_QUEUE_WRITE_FAILED', 'The revert could not be queued for human review, so it was rolled back', 503);
+      }
+      return success(c, { skill: result.skill, patch: result.patch, review });
     }
     return success(c, { skill: result.skill, patch: result.patch });
   });

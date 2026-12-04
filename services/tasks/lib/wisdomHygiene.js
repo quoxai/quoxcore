@@ -26,6 +26,14 @@ export const NOT_EVENT_LOG_SQL = `category NOT IN (${EVENT_LOG_CATEGORIES.map((c
 
 const USER_GUARD_SQL = `confidence < 1.0 AND category != 'user' AND COALESCE(tags, '') NOT LIKE '%"user"%'`
 
+/**
+ * WAZ-10: a plugin may read its OWN outcome counters (event keys) back for an advisory, so GET /api/wisdom honours
+ * include_events=1 from internal service-key callers only. User-token searches stay #1112-filtered.
+ */
+export function wisdomSearchIncludesEvents(req) {
+  return !!(req && req.viaServiceKey === true && req.query && req.query.include_events === '1')
+}
+
 export function isEventLogWisdom(w) {
   if (!w) return false
   if (EVENT_LOG_CATEGORIES.includes(w.category)) return true

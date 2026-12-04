@@ -88,8 +88,11 @@ function guardOpenPemBlock(buffer, cut) {
  * Create a stream redactor. `emit(text)` is called with already-redacted,
  * non-empty chunks as they become safe to send.
  */
-function createStreamRedactor({ window = DEFAULT_WINDOW, emit } = {}) {
+// scrubOpts (Brand Canon P0): optional () => opts for scrubEmDashes, read at
+// each emit so a brand resolved after the redactor is created still applies.
+function createStreamRedactor({ window = DEFAULT_WINDOW, emit, scrubOpts } = {}) {
   if (typeof emit !== 'function') throw new Error('createStreamRedactor requires an emit(text) callback');
+  const voiceOpts = () => (typeof scrubOpts === 'function' ? scrubOpts() : undefined);
   let buffer = '';
 
   function maybeFlush() {
@@ -100,7 +103,7 @@ function createStreamRedactor({ window = DEFAULT_WINDOW, emit } = {}) {
     if (cut <= 0) return;
     const safe = buffer.slice(0, cut);
     buffer = buffer.slice(cut);
-    const redacted = scrubEmDashes(sanitiseString(safe));
+    const redacted = scrubEmDashes(sanitiseString(safe), voiceOpts());
     if (redacted.length > 0) emit(redacted);
   }
 
@@ -113,7 +116,7 @@ function createStreamRedactor({ window = DEFAULT_WINDOW, emit } = {}) {
   /** Redact + emit whatever remains (call once at stream end). */
   function flush() {
     if (buffer.length === 0) return;
-    const redacted = scrubEmDashes(sanitiseString(buffer));
+    const redacted = scrubEmDashes(sanitiseString(buffer), voiceOpts());
     buffer = '';
     if (redacted.length > 0) emit(redacted);
   }

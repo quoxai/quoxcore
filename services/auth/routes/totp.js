@@ -15,7 +15,7 @@
 
 import { Router } from 'express';
 import { generate, createGuardrails } from 'otplib';
-import { authorizeInternalServiceRequest } from '../utils/internalServiceAuth.js';
+import { authorizeInternalServiceRequest, sendInternalAuthDenied } from '../utils/internalServiceAuth.js';
 import { getDecryptedCredential } from '../db/integrations.js';
 import { evaluateLeaseGate } from '../lib/leaseGate.js';
 import { writeLeaseAccessAudit } from '../lib/credentialReleaseAudit.js';
@@ -48,7 +48,7 @@ function requireInternal(req, res) {
     const auth = authorizeInternalServiceRequest(req);
     if (!auth.authorized) {
         console.warn(`[Security] Rejected credential-totp request from: ${auth.clientIp} (${auth.reason})`);
-        res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+        sendInternalAuthDenied(res, auth);
         return null;
     }
     return auth;

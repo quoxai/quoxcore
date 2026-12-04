@@ -125,7 +125,7 @@ export const pickRow = (rows, type) => {
  * `caps` is the server's capabilities answer, the source of truth for whether each provider is usable
  * (providers.js, shared with /model and /doctor). Anything neither can answer is "? unknown".
  */
-export function connectionLines(res, caps = null) {
+export function connectionLines(res, caps = null, { includeOthers = true } = {}) {
   const STATUS_PROVIDERS = [PROVIDERS.openai, PROVIDERS.anthropic, PROVIDERS.ollama, PROVIDERS.openrouter, PROVIDERS.huggingface, PROVIDERS.groq, PROVIDERS.together, PROVIDERS.lmstudio, PROVIDERS.vllm, PROVIDERS.custom];
   const out = [];
   const ok = res && res.ok && Array.isArray(res.rows);
@@ -136,7 +136,7 @@ export function connectionLines(res, caps = null) {
     const st = providerState({ cap: p.id, vault: p.type }, caps, res);
     const def = st.row;
     if (st.state === 'unknown') out.push([`? ${p.name}  unknown (vault not readable)`, 'warn']);
-    else if (st.state === 'connected' && def) out.push([`● ${p.name}  connected · ${def.label || def.id} · ${testTag(def)}`, def.test_status === 'failed' ? 'warn' : 'ok']);
+    else if (st.state === 'connected' && def) out.push([`● ${p.name}  connected · ${def.label || def.id} · ${testTag(def)}${def.test_status === 'failed' ? ` · re-test: quox provider test ${p.id}` : ''}`, def.test_status === 'failed' ? 'warn' : 'ok']);
     else if (st.state === 'connected') out.push([`● ${p.name}  ready on this server (an instance-wide key, not in your org vault)`, 'ok']);
     else if (st.state === 'stored') out.push([`◐ ${p.name}  stored but not the default · quox vault set-default ${st.row.id}`, 'warn']);
     else if (st.state === 'unavailable') out.push([`○ ${p.name}  not available here${st.reason ? `: ${st.reason}` : ''}`]);
@@ -145,7 +145,7 @@ export function connectionLines(res, caps = null) {
   const sub = providerState({ cap: 'claude_subscription' }, caps, res);
   if (sub.state === 'connected') out.push([`● ${SUBSCRIPTION_NAME}  ready on this server · /model claude-cli`, 'ok']);
   else if (sub.state === 'unknown') out.push([`? ${SUBSCRIPTION_NAME}  unknown (the server did not say)`, 'warn']);
-  else out.push([`○ ${SUBSCRIPTION_NAME}  ${sub.reason || 'not signed in on this server'} · sign in from the dashboard Terminal`]);
+  else out.push([`○ ${SUBSCRIPTION_NAME}  ${sub.reason || 'not signed in on this server'} · sign in from here: /claude login`]);
   if (!ok) { out.push([`  could not read the vault: ${res?.error || 'no answer'}`, 'warn']); return out; }
   const known = new Set(Object.values(PROVIDERS).map(p => p.type));
   const others = new Map();
@@ -155,7 +155,9 @@ export function connectionLines(res, caps = null) {
     if (!cur || (r.is_default && !cur.is_default)) others.set(r.integration_type, r);
   }
   const list = [...others.values()];
-  if (list.length) {
+  if (!includeOthers) {
+    if (list.length) out.push([`  ${list.length} other integration${list.length === 1 ? '' : 's'} in your vault: quox provider list --all`]);
+  } else if (list.length) {
     out.push(['Integrations in your vault:']);
     for (const r of list.slice(0, 12)) out.push([`● ${r.integration_type}  ${r.label || r.id} · ${testTag(r)}`, r.test_status === 'failed' ? 'warn' : undefined]);
     if (list.length > 12) out.push([`  +${list.length - 12} more · quox vault list`]);

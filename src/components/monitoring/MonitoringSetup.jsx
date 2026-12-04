@@ -151,6 +151,8 @@ export function MonitoringSetup({ serviceId, onConnected, currentUrl }) {
       const slug = extractStatusPageSlug(url)
       // Build test payload — include token for Proxmox so we can verify auth
       const testBody = { url: testUrl, service: serviceId }
+      // Proxmox ships a self-signed cert; the collector honours this for admins, or for the SAVED url only.
+      if (serviceId === 'proxmox') testBody.selfSigned = true
       if (meta.needsToken === 'proxmox' && pveUser && pveTokenId && pveSecret) {
         testBody.token = `${pveUser.trim()}!${pveTokenId.trim()}=${pveSecret.trim()}`
       } else if (meta.needsToken && token.trim()) {

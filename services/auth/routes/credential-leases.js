@@ -258,7 +258,7 @@ router.get('/orgs/:orgId/integrations/leases/:leaseId', authenticate(), requireO
  * POST /orgs/:orgId/integrations/leases/:leaseId/approve
  * Approve a pending lease with a duration
  */
-router.post('/orgs/:orgId/integrations/leases/:leaseId/approve', authenticate(), requireOrg(), requireOrgScope(), requireCapability(Capabilities.SECRETS_WRITE), (req, res) => {
+router.post('/orgs/:orgId/integrations/leases/:leaseId/approve', authenticate(), requireOrg(), requireOrgScope(), requireCapability(Capabilities.SECRETS_WRITE), async (req, res) => {
     try {
         if (!requireHumanDecider(req, res)) return;
         const { duration_minutes } = req.body;
@@ -283,7 +283,7 @@ router.post('/orgs/:orgId/integrations/leases/:leaseId/approve', authenticate(),
         }
 
         // QUOXON-STEPUP: leases are agent-requested; a human JWT alone is not a person.
-        if (!requireStepUpAlways(req, res, { orgId: req.params.orgId })) return;
+        if (!await requireStepUpAlways(req, res, { orgId: req.params.orgId })) return;
 
         // Check against max duration
         const cred = getCredentialById(lease.credential_id);

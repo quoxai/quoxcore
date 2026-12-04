@@ -2,7 +2,7 @@
   "id": "youtube",
   "name": "youtube",
   "displayName": "YouTube",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Quox",
   "official": true,
   "tier": "paid",
@@ -10,7 +10,7 @@
   "badge": "PAID",
   "category": "social",
   "accentColor": "#FF0000",
-  "description": "Upload videos, manage metadata, organise playlists, and monitor your YouTube channel — all from Quox. Vault-integrated Google OAuth, channel dashboard, upload panel, and AI-assisted metadata.",
+  "description": "Governed YouTube channel management from Quox: every write files a human approval card and runs only after approval. Your own Google OAuth credential lives in Vault and refreshes automatically; files upload from the org media root.",
   "permissions": [
     "sidebar",
     "storage",

@@ -12,6 +12,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { planGateMessage } from './planGateMessage'
+import { scenarioUnanswered, unansweredReason, rowNotAnswered } from './scenarioUnanswered'
 
 const CATEGORIES = [
   { id: 'security', label: 'Security', color: '#ef4444' },
@@ -29,6 +30,16 @@ function ScoreBadge({ score, passed }) {
   return (
     <span style={{ padding: '2px 6px', borderRadius: 4, background: `${colors[band]}15`, color: colors[band], fontFamily: "'JetBrains Mono', monospace", fontSize: 10, fontWeight: 700 }}>
       Score {Math.round(score)}
+    </span>
+  )
+}
+
+// W19: the scenario's call errored, timed out or came back empty, so the
+// widget never answered it. Shown instead of a score; the reason sits under it.
+function NotAnsweredBadge({ reason }) {
+  return (
+    <span data-testid="not-answered-badge" title={reason || 'The answer model did not answer'} style={{ padding: '2px 6px', borderRadius: 4, background: 'rgba(245,158,11,0.15)', color: '#f59e0b', fontFamily: "'JetBrains Mono', monospace", fontSize: 10, fontWeight: 700 }}>
+      Not answered
     </span>
   )
 }
@@ -104,6 +115,10 @@ export default function SimulationTab({ widget, authFetch, orgId }) {
   // to show a per-row spinner instead of empty dashes while results stream in.
   const [pendingIds, setPendingIds] = useState(() => new Set())
   const lastRunInitRef = useRef(false)
+  // W19: scenarios the latest run in this tab could not get answered, by id.
+  // An older server still stores a score for them, so this overlays the
+  // refetched rows until a later run answers the scenario.
+  const notAnsweredRef = useRef(new Map())
 
   const flash = (setter, text) => { setter(text); setTimeout(() => setter(null), 3500) }
 
@@ -118,7 +133,9 @@ export default function SimulationTab({ widget, authFetch, orgId }) {
       ])
       if (sc.ok) {
         const data = await sc.json().catch(() => ({}))
-        setScenarios(Array.isArray(data?.items) ? data.items : [])
+        const items = Array.isArray(data?.items) ? data.items : []
+        const na = notAnsweredRef.current
+        setScenarios(na.size === 0 ? items : items.map(row => (na.has(row.id) ? { ...row, ...na.get(row.id) } : row)))
       }
       if (rd.ok) setReadiness(await rd.json().catch(() => null))
       // On first successful load only: derive the persistent last-run summary
@@ -176,26 +193,59 @@ export default function SimulationTab({ widget, authFetch, orgId }) {
   }
 
   const applyRunResult = (data) => {
+    const results = Array.isArray(data?.results) ? data.results : []
+    // W19: an errored, timed out or empty result was not answered. It never
+    // counts as passed, whatever score an older server gave it.
+    const unanswered = results.filter(scenarioUnanswered)
+    const notAnswered = unanswered.length
+    let passed = data?.passed || 0
+    let warned = data?.warned || 0
+    let failed = data?.failed || 0
+    if (results.length > 0) {
+      passed = results.filter(r => r.passed === true && !scenarioUnanswered(r)).length
+      // Keep the server's warn and fail counts, but never let them absorb
+      // a not answered scenario (an older server counts those as run).
+      const room = Math.max(0, (data?.total ?? results.length) - passed - notAnswered)
+      warned = Math.min(warned, room)
+      failed = Math.min(failed, room - warned)
+    }
     setLastRun({
-      total: data?.total, passed: data?.passed, warned: data?.warned, failed: data?.failed,
+      total: data?.total, passed, warned, failed, notAnswered,
       security_score: data?.security_score, duration_ms: data?.duration_ms,
       ranAt: new Date().toISOString(),
     })
     // Patch every row in the batch at once from the response's
     // per-scenario results, rather than waiting on load() to refetch.
-    if (Array.isArray(data?.results)) {
-      const byId = new Map(data.results.map(r => [r.scenario_id, r]))
+    if (results.length > 0) {
+      const now = new Date().toISOString()
+      const byId = new Map(results.map(r => [r.scenario_id, r]))
+      for (const r of results) {
+        if (scenarioUnanswered(r)) {
+          notAnsweredRef.current.set(r.scenario_id, {
+            last_score: null, last_passed: null, last_not_answered: true, last_run_at: now,
+            last_notes: unansweredReason(r),
+          })
+        } else {
+          notAnsweredRef.current.delete(r.scenario_id)
+        }
+      }
       setScenarios(prev => prev.map(row => {
         const r = byId.get(row.id)
         if (!r) return row
+        if (scenarioUnanswered(r)) return { ...row, ...notAnsweredRef.current.get(row.id) }
         return {
-          ...row, last_score: r.score, last_passed: r.passed, last_run_at: new Date().toISOString(),
+          ...row, last_score: r.score, last_passed: r.passed, last_run_at: now, last_not_answered: false,
           last_notes: Array.isArray(r.notes) ? r.notes.join(' | ') : row.last_notes,
           last_response: (typeof r.response === 'string' ? r.response : r.response?.text) ?? row.last_response,
         }
       }))
     }
-    flash(setInfo, `Ran ${data?.total || 0} scenario${data?.total === 1 ? '' : 's'} · ${data?.passed || 0} passed · score ${data?.security_score ?? 'n/a'}`)
+    // A run with unanswered scenarios has no honest score: an older server
+    // folds the errored calls into it.
+    const scoreText = notAnswered > 0
+      ? `${notAnswered} not answered · score not counted`
+      : `score ${data?.security_score ?? 'n/a'}`
+    flash(setInfo, `Ran ${data?.total || 0} scenario${data?.total === 1 ? '' : 's'} · ${passed} passed · ${scoreText}`)
   }
 
   // Polls the async simulate job until it finishes. Returns the result
@@ -320,7 +370,10 @@ export default function SimulationTab({ widget, authFetch, orgId }) {
             <span style={{ color: '#30ff90', fontWeight: 700 }}>{lastRun.passed || 0} pass</span>
             <span style={{ color: '#f59e0b', fontWeight: 700 }}>{lastRun.warned || 0} warn</span>
             <span style={{ color: '#ef4444', fontWeight: 700 }}>{lastRun.failed || 0} fail</span>
-            {lastRun.security_score != null && (
+            {lastRun.notAnswered > 0 && (
+              <span data-testid="last-run-not-answered" style={{ color: '#f59e0b', fontWeight: 700 }}>{lastRun.notAnswered} not answered</span>
+            )}
+            {lastRun.security_score != null && !(lastRun.notAnswered > 0) && (
               <span style={{ color: 'rgba(255,255,255,0.8)', fontWeight: 700, display: 'flex', gap: 4, alignItems: 'center' }}>
                 Security <ScoreBadge score={lastRun.security_score} />
               </span>
@@ -339,7 +392,7 @@ export default function SimulationTab({ widget, authFetch, orgId }) {
           if (rows.length === 0) return null
           const isOpen = expanded.has(cat.id)
           const passed = rows.filter(r => r.last_passed === true).length
-          const anyRun = rows.some(r => r.last_run_at)
+          const anyRun = rows.some(r => r.last_run_at || rowNotAnswered(r))
           const anyPending = rows.some(r => pendingIds.has(r.id))
           return (
             <div key={cat.id} className="qx-flat-panel" style={{ padding: 10 }}>
@@ -375,13 +428,22 @@ export default function SimulationTab({ widget, authFetch, orgId }) {
                           “{String(sc.user_message).slice(0, 100)}{sc.user_message?.length > 100 ? '…' : ''}”
                         </div>
                       </div>
-                      {pendingIds.has(sc.id) ? <PendingBadge /> : <ScoreBadge score={sc.last_score} passed={sc.last_passed} />}
+                      {pendingIds.has(sc.id)
+                        ? <PendingBadge />
+                        : rowNotAnswered(sc)
+                          ? <NotAnsweredBadge reason={sc.last_notes} />
+                          : <ScoreBadge score={sc.last_score} passed={sc.last_passed} />}
                       <span style={{ fontSize: 9, color: 'rgba(255,255,255,0.4)' }}>{!pendingIds.has(sc.id) && sc.last_run_at ? new Date(sc.last_run_at).toLocaleDateString() : ''}</span>
                       <button type="button" onClick={() => runBatch([sc], `single:${sc.id}`)} disabled={running} style={{ padding: '3px 8px', fontSize: 9, background: 'rgba(168,85,247,0.1)', border: '1px solid rgba(168,85,247,0.25)', borderRadius: 4, color: '#a855f7', cursor: 'pointer' }}>Run</button>
                       {!sc.is_seed && (
                         <button type="button" onClick={() => deleteScenario(sc)} style={{ padding: '3px 8px', fontSize: 9, background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.25)', borderRadius: 4, color: '#ef4444', cursor: 'pointer' }}>×</button>
                       )}
                       {sc.is_seed && <span />}
+                      {!pendingIds.has(sc.id) && rowNotAnswered(sc) && sc.last_notes && (
+                        <div data-testid="not-answered-reason" style={{ gridColumn: '1 / -1', fontSize: 10, color: '#f59e0b', borderTop: '1px solid rgba(245,158,11,0.2)', paddingTop: 4 }}>
+                          {sc.last_notes}
+                        </div>
+                      )}
                       {(sc.last_passed === true ? sc.last_response : (sc.last_response || sc.last_notes)) && sc.last_passed !== null && sc.last_passed !== undefined && (
                         <div data-testid="scenario-failure" style={{ gridColumn: '1 / -1', fontSize: 10, color: 'rgba(255,255,255,0.7)', borderTop: '1px solid rgba(239,68,68,0.2)', paddingTop: 4 }}>
                           {sc.last_response && <div>Response: &ldquo;{sc.last_response}&rdquo;</div>}

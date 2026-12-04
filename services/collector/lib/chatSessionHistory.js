@@ -24,7 +24,12 @@ const { encrypt, decrypt } = require('./encryption.js');
 
 const DEFAULT_DB_PATH = process.env.CHAT_SESSION_TURNS_DB_PATH || '/var/lib/quox/chat-session-turns.db';
 const SVC_IDENTITY = '__svc__';
+// MODEL_TURN_CHARS bounds what one turn contributes to the MODEL-facing history (hydrate); STORE_TURN_CHARS bounds
+// what is stored and shown when a conversation is reopened. Live 2026-11-06: storing at 4,000 cut a 5,300-char reply
+// mid-word with no marker. Stored text past the bound is marked, never silently cut.
 const MAX_TURN_CHARS = 4000;
+const STORE_TURN_CHARS = 32000;
+const storeClip = (t) => (t.length > STORE_TURN_CHARS ? `${t.slice(0, STORE_TURN_CHARS)}\n\n[truncated ${t.length - STORE_TURN_CHARS} chars]` : t);
 const MAX_TURNS_PER_SESSION = 50;
 const PRUNE_BATCH = 500;
 const DEFAULT_TTL_DAYS = 7;
@@ -159,8 +164,8 @@ function recordExchange({ orgId, userId, sessionId, prompt, reply, turnId, activ
   // Fail CLOSED: no key / cipher error means nothing is stored, never plaintext.
   let encUser, encReply, encActivity = null;
   try {
-    encUser = encrypt(prompt.slice(0, MAX_TURN_CHARS));
-    encReply = encrypt(reply.slice(0, MAX_TURN_CHARS));
+    encUser = encrypt(storeClip(prompt));
+    encReply = encrypt(storeClip(reply));
     if (typeof activity === 'string' && activity.trim()) encActivity = encrypt(activity.slice(0, MAX_ACTIVITY_CHARS));
   } catch (err) {
     console.error(`[ChatSessionHistory] encryption unavailable, turn NOT stored: ${err.message.split('\n')[0]}`);
@@ -241,6 +246,7 @@ function hydrateHistory({ orgId, userId, sessionId, clientHistory, includeActivi
         continue;
       }
       if (messages >= lim) break;
+      if (text.length > MAX_TURN_CHARS) text = text.slice(0, MAX_TURN_CHARS); // model-facing clip, as stored before
       if (used + text.length > budget) break;
       used += text.length;
       messages++;
@@ -258,6 +264,31 @@ function hydrateHistory({ orgId, userId, sessionId, clientHistory, includeActivi
   }
 }
 
+
+/**
+ * Evidence for the grounding contract: the stored tool activity and assistant replies of this
+ * conversation (same tenancy rule as hydrateHistory), newest 20 rows within `maxAgeMs`.
+ * @returns {Array<{tool:string,text:string,at:number}>}
+ */
+function recallEvidence({ orgId, userId, sessionId } = {}, { dbPath, maxAgeMs = 6 * 3600 * 1000, now = Date.now() } = {}) {
+  if (!orgId || !sessionId) return [];
+  const db = resolveDb(dbPath);
+  if (!db) return [];
+  try {
+    const live = hasCompactionColumns(db) ? 'AND compacted = 0' : '';
+    const rows = db.prepare(`SELECT role, content, ts FROM chat_session_turns
+      WHERE org_id = ? AND identity = ? AND session_id = ? AND role IN ('${ACTIVITY_ROLE}', 'assistant') AND ts >= ? ${live}
+      ORDER BY ts DESC, id DESC LIMIT 20`).all(String(orgId), identityOf(userId), String(sessionId), now - maxAgeMs);
+    const out = [];
+    for (const r of rows) {
+      try { out.push({ tool: r.role === ACTIVITY_ROLE ? 'tool-activity' : 'earlier-reply', text: decrypt(r.content), at: r.ts }); } catch { /* undecryptable: skip */ }
+    }
+    return out;
+  } catch (err) {
+    console.error(`[ChatSessionHistory] recallEvidence failed: ${err.message}`);
+    return [];
+  }
+}
 
 /**
  * CLI-QUOXON Q2: conversation index for this caller (org + identity scoped, same
@@ -301,6 +332,57 @@ function listSessions({ orgId, userId, limit } = {}, { dbPath } = {}) {
   } catch (err) {
     console.error(`[ChatSessionHistory] listSessions failed: ${err.message}`);
     return [];
+  }
+}
+
+const SEARCH_SCAN_ROWS = 3000;
+
+/**
+ * QORTEX 2026-11-12: search the caller's own chat conversations. Content is encrypted, so the
+ * newest SEARCH_SCAN_ROWS user/assistant rows of this org+identity are decrypted and matched
+ * here (the table is 7-day working memory, so that bound covers it). Every term must appear
+ * somewhere in the conversation, case-insensitively; more hits rank first, then newest.
+ * @returns {Array<{id:string,title:string,snippet:string,matches:number,updated_at:number}>}
+ */
+function searchSessions({ orgId, userId, query, limit } = {}, { dbPath } = {}) {
+  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
+  if (!orgId || !terms.length) return [];
+  // A store that cannot answer is marked failed, never reported as "no results".
+  const failed = (why) => Object.assign([], { failed: why });
+  const db = resolveDb(dbPath);
+  if (!db) return failed('chat history store unavailable');
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 50);
+  try {
+    const rows = db.prepare(`SELECT id, session_id, role, content, ts FROM chat_session_turns
+      WHERE org_id = ? AND identity = ? AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT ?`)
+      .all(String(orgId), identityOf(userId), SEARCH_SCAN_ROWS);
+    const bySession = new Map();
+    for (const r of rows) {
+      let text;
+      try { text = decrypt(r.content); } catch { continue; } // never match on ciphertext
+      let s = bySession.get(r.session_id);
+      if (!s) { s = { id: r.session_id, updated: r.ts, seen: new Set(), matches: 0, snippet: '', title: '', firstId: Infinity }; bySession.set(r.session_id, s); }
+      if (r.role === 'user' && r.id < s.firstId) { s.firstId = r.id; s.title = text.replace(/\s+/g, ' ').trim().slice(0, 80); }
+      const low = text.toLowerCase();
+      for (const t of terms) {
+        let at = low.indexOf(t);
+        if (at < 0) continue;
+        s.seen.add(t);
+        if (!s.snippet) {
+          const start = Math.max(0, at - 50);
+          s.snippet = text.slice(start, at + t.length + 70).replace(/\s+/g, ' ').trim();
+        }
+        while (at >= 0) { s.matches++; at = low.indexOf(t, at + t.length); }
+      }
+    }
+    return [...bySession.values()]
+      .filter((s) => s.seen.size === terms.length)
+      .sort((a, b) => b.matches - a.matches || b.updated - a.updated)
+      .slice(0, lim)
+      .map((s) => ({ id: s.id, title: s.title, snippet: s.snippet, matches: s.matches, updated_at: s.updated }));
+  } catch (err) {
+    console.error(`[ChatSessionHistory] searchSessions failed: ${err.message}`);
+    return failed('search failed');
   }
 }
 
@@ -740,7 +822,8 @@ function _backdateCliFilesForTest(dbPath, ms) {
 }
 
 module.exports = {
-  recordExchange, hydrateHistory, listSessions, listMessages, listOrgSessionsSince, listSessionTurnsSince, lastMessageId, lastTurnAt, getCliSession, recordCliSession, purgeUser, purgeOrg,
+  recallEvidence,
+  recordExchange, hydrateHistory, listSessions, searchSessions, listMessages, listOrgSessionsSince, listSessionTurnsSince, lastMessageId, lastTurnAt, getCliSession, recordCliSession, purgeUser, purgeOrg,
   compactionSource, storeSummary, conversationStats, resetCliSessions, SUMMARY_PREFIX, MAX_SUMMARY_CHARS,
   setCliProjectsDir, recordCliSessionFile, listCliSessionFiles, isKnownCliSession, pruneCliSessionFiles,
   _resetForTest, _backdateForTest, _rawRowsForTest, _resetCliSessionsForTest, _backdateCliFilesForTest,

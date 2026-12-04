@@ -158,4 +158,17 @@ function applyPriceChange(chunks, { visitorTexts = [], now = new Date() } = {}) 
   return { chunks: out, premise: premises.length ? premises.join(' ') : null, applied };
 }
 
-module.exports = { parseNotices, applyPriceChange, eventDateFrom, sourceCarries, lineQualifies };
+/**
+ * QC-BRUTALOOP-W19: the auth service runs the price-change check on the upload
+ * bytes, which it can only read for plain-text files. For a binary document
+ * (DOCX, XLSX, PDF, ...) the upload response carries the extracted text so a
+ * DOCX notice or an XLSX price list is checked too. Plain text returns null.
+ */
+const PRICE_TEXT_MAX = 200000;
+function priceTextFor({ fileName = '', mimeType = '', text = '' } = {}) {
+  const textish = /^text\//i.test(mimeType || '') || /\.(txt|md|csv|json)$/i.test(fileName || '');
+  if (textish || typeof text !== 'string' || !text.trim()) return null;
+  return text.slice(0, PRICE_TEXT_MAX);
+}
+
+module.exports = { parseNotices, applyPriceChange, eventDateFrom, sourceCarries, lineQualifies, priceTextFor };

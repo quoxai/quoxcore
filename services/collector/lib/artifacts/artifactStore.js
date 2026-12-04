@@ -28,6 +28,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isSignerFacade, unsignedRecord } = require('../bundleSigner.js');
 const {
   SCHEMA_VERSION,
   validateArtifact,
@@ -69,10 +70,21 @@ async function signArtifactMessage(message, getHookKeypair) {
     message,
   };
 
+  let kp = null;
+  let kpErr = null;
+  try { kp = getKp(); } catch (err) { kpErr = err; }
+
+  // TRUST-LAYER P2 signer mode: this collector holds no private key, and a general artifact message has no
+  // typed signer request (only ward-tip, volt-bundle and report do), so it is left unsigned and says why.
+  // Never an ephemeral or HMAC stand-in. Reports go through signReportMessage below.
+  if (isSignerFacade(kp)) {
+    return unsignedRecord(base, Object.assign(new Error('no typed signer request for this artifact kind'), { code: 'signer_mode_artifact_unsupported' }));
+  }
+
   // Primary: persistent WARD keypair (trust-anchored, verifiable against
   // ward-pub.pem — the same anchor external verifiers use for WARD tips).
   try {
-    const kp = getKp();
+    if (kpErr) throw kpErr;
     if (kp && kp.privateKey && kp.publicKey && kp.keyId) {
       const sigBuf = crypto.sign(null, data, kp.privateKey);
       const pubDer = kp.publicKey.export({ type: 'spki', format: 'der' });
@@ -117,6 +129,34 @@ async function signArtifactMessage(message, getHookKeypair) {
     public_key: null,
     warning: 'ephemeral_key_not_verifiable',
   };
+}
+
+/**
+ * TRUST-LAYER P2: sign a report signing message. In local mode this IS signArtifactMessage(message), unchanged.
+ * In signer mode the signer gets the typed request { kind, report_id, report }, rebuilds report_sha256 and the
+ * message itself, and the answer is used only if its message equals the one this collector built; otherwise
+ * (or when the signer cannot sign) the record is unsigned with the reason.
+ *
+ * @param {{kind:string, reportId:string, report:object, message:object}} input
+ * @param {function} getHookKeypair
+ */
+async function signReportMessage({ kind, reportId, report, message }, getHookKeypair) {
+  const getKp = typeof getHookKeypair === 'function' ? getHookKeypair : () => null;
+  let kp = null;
+  try { kp = getKp(); } catch { return signArtifactMessage(message, getKp); }
+  if (!isSignerFacade(kp)) return signArtifactMessage(message, () => kp);
+  const base = { sig_version: '0.1', signer_id: 'quox-signer', signed_ts: new Date().toISOString(), scope: 'artifact', message };
+  try {
+    if (typeof kp.signReport !== 'function') throw Object.assign(new Error('signer not configured'), { code: 'signer_not_configured' });
+    const r = await kp.signReport({ kind, reportId, report }, { expectedBytes: Buffer.from(canonicalize(message), 'utf-8') });
+    if (!r || !r.message || canonicalize(r.message) !== canonicalize(message)) {
+      throw Object.assign(new Error('signer message differs from the report message'), { code: 'signer_message_mismatch' });
+    }
+    return { ...base, signed_ts: r.signed_at || base.signed_ts, sig_type: 'ed25519', key_id: r.key_id, signature: r.sig, public_key: r.public_key };
+  } catch (err) {
+    console.warn('[Artifact/Sign] signer mode: report left unsigned:', (err && (err.code || err.message)) || err);
+    return unsignedRecord(base, err);
+  }
 }
 
 /**
@@ -253,4 +293,5 @@ module.exports = {
   createArtifact,
   verifyArtifact,
   signArtifactMessage,
+  signReportMessage,
 };

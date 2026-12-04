@@ -68,6 +68,7 @@ const path = require('node:path');
 const xPostingStore = require('./xPostingStore');
 const { resolveConnectorCredentials } = require('./connectors/bridge');
 const { buildOAuth1Header } = require('./connectors/oauth1.js');
+const { scopedServiceKey } = require('./internalServiceHeaders.js');
 const { uploadImage, validateImageForUpload, validateAltText } = require('./xMediaUpload.js');
 
 const MAX_POST_CHARS = 280;
@@ -716,13 +717,14 @@ function mapVaultCredsToOAuth(vaultCreds = {}) {
  * for multi-field connectors). Returns the raw (snake_case) credential
  * fields; callers map via mapVaultCredsToOAuth. */
 async function resolveCredentialById(credentialId, orgId) {
-  if (!INTERNAL_SERVICE_KEY) {
+  // VULCAN #447: resolve-by-id is a credential route (CREDENTIAL_SERVICE_KEY when set).
+  if (!scopedServiceKey('credential')) {
     return { error: 'INTERNAL_SERVICE_KEY not configured — cannot resolve credential by id' };
   }
   try {
     const res = await fetch(`${AUTH_SERVICE_URL}/api/setup/internal/resolve-by-id`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-service-key': INTERNAL_SERVICE_KEY },
+      headers: { 'Content-Type': 'application/json', 'x-service-key': scopedServiceKey('credential') },
       body: JSON.stringify({ credential_id: credentialId, org_id: orgId || null }),
       signal: AbortSignal.timeout(5000),
     });
@@ -1407,6 +1409,9 @@ module.exports = {
   validatePostText,
   executeXDecision,
   handleApprovalDecide,
+  // CO-P4: the ONE publish-time hat check, shared with the ContentQ publish lane (lib/contentq/adapters.js), so a
+  // ContentQ X send is revalidated by exactly the code the decide path runs.
+  revalidateHatForPublish: defaultRevalidateHatForPublish,
   mapVaultCredsToOAuth,
   compute429Wait,
 };

@@ -33,7 +33,41 @@ function shapeCall(c) {
     duration_sec: dur,
     turns: Array.isArray(c.transcript) ? c.transcript.length : 0,
     summary: String(c.summary || '').slice(0, 400),
+    outcome: c.outcome || 'unknown',
+    ...(c.outcome_reason ? { outcome_reason: c.outcome_reason } : {}),
   };
+}
+
+const MAX_TURNS = 200;
+
+function callTurns(orgId, callId, limitIn) {
+  try {
+    const call = require('./telephony/voiceCallStore.js').getForOrg(orgId, callId);
+    if (!call) return { success: false, error: 'Call not found for this organization.' };
+    const asked = parseInt(limitIn, 10);
+    const cap = Math.min(Math.max(asked || MAX_TURNS, 1), MAX_TURNS);
+    const all = call.transcript;
+    const turns = all.slice(0, cap).map((t) => {
+      const ts = t && (t.ts || t.timestamp || t.at);
+      const ms = typeof ts === 'number' ? (ts < 1e11 ? ts * 1000 : ts) : Date.parse(ts);
+      return {
+        speaker: String((t && (t.role || t.speaker)) || 'unknown'),
+        text: String((t && (t.content != null ? t.content : t.text)) || ''),
+        timestamp: Number.isFinite(ms) ? new Date(ms).toISOString() : null,
+      };
+    });
+    return {
+      success: true,
+      source: 'QuoxVoice call record',
+      as_of: new Date().toISOString(),
+      call: shapeCall(call),
+      total_turns: all.length,
+      truncated: all.length > turns.length,
+      turns,
+    };
+  } catch (e) {
+    return { success: false, error: `The QuoxVoice call record could not be read (${(e && e.code) || 'error'}). Say so; do not answer from another source.` };
+  }
 }
 
 const voice_calls = {
@@ -44,12 +78,14 @@ const voice_calls = {
     properties: {
       limit: { type: 'number', description: 'How many recent calls to return (1-50, default 20; 0 for totals only, the cheap answer to how-many asks).' },
       direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'Optional filter.' },
+      call_id: { type: 'string', description: 'A call_sid from the list: returns that one call\'s turns (speaker, text, timestamp; max 200, truncated:true when more) so "read me what was said" can be answered. Same record as `quox voice calls` JSON.' },
     },
     required: [],
   },
   execute: async (input, ctx) => {
     const orgId = ctx && ctx.orgId;
     if (!orgId) return NO_ORG;
+    if (input && input.call_id) return callTurns(orgId, String(input.call_id), input.limit);
     // limit 0 = totals only (a count ask never needs the rows).
     const asked = parseInt(input && input.limit, 10);
     const limit = asked === 0 ? 0 : Math.min(Math.max(asked || 20, 1), 50);
@@ -119,12 +155,38 @@ const voice_numbers = {
   },
 };
 
+// LUCID-INTELLIGENCE 2026-11-12 (proof voice/chatgen-voice-identities-list ev_mwdn7p8i_e7cb8d): which caller numbers act
+// on whose behalf, the same mapping `quox voice identities list` reads (lib/telephony/telephonyIdentityStore.js). Chat
+// had no read for it, used the line list, found it empty and said none existed. Org from the turn; numbers masked.
+const voice_identities = {
+  name: 'voice_identities',
+  description: 'List this org\'s QuoxVoice caller identities: which caller phone numbers are mapped to which user, so a call from that number acts on that person\'s behalf. The same mapping `quox voice identities list` reads. Use it for "which numbers can act for someone" or "whose number is this"; phone lines and how they answer are voice_numbers. Read-only; caller numbers are masked to their last four digits.',
+  input_schema: { type: 'object', properties: {}, required: [] },
+  execute: async (_input, ctx) => {
+    const orgId = ctx && ctx.orgId;
+    if (!orgId) return NO_ORG;
+    try {
+      const store = require('./telephony/telephonyIdentityStore.js');
+      const rows = store.listForOrg(orgId);
+      return {
+        success: true,
+        source: 'QuoxVoice caller identities',
+        as_of: new Date().toISOString(),
+        count: rows.length,
+        identities: rows.map((r) => ({ number: maskPeer(r.number), user_id: r.user_id, label: r.label || null })),
+      };
+    } catch (e) {
+      return { success: false, error: `The QuoxVoice caller identities could not be read (${(e && e.code) || 'error'}). Say so; do not answer from another source.` };
+    }
+  },
+};
+
 // class 5: the exact real TUI / CLI command for an ask (lib/commandGuidance.js).
 const { quox_command_lookup } = require('./commandGuidance');
 
 // QUOXON-AGG (quox#900): named aggregate reads (lib/aggregateReadTools.js).
 const { AGGREGATE_READ_TOOLS } = require('./aggregateReadTools');
 
-const GOVERNED_STORE_READ_TOOLS = { voice_calls, voice_numbers, quox_command_lookup, ...AGGREGATE_READ_TOOLS };
+const GOVERNED_STORE_READ_TOOLS = { voice_calls, voice_numbers, voice_identities, quox_command_lookup, ...AGGREGATE_READ_TOOLS };
 
 module.exports = { GOVERNED_STORE_READ_TOOLS, maskPeer, shapeCall };

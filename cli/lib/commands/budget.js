@@ -224,8 +224,9 @@ export function registerBudgetCommands(program, ctx) {
         query,
       });
       const payload = data.data || data;
+      const usage = payload.usage || {};
 
-      formatDetail(payload.usage, {
+      formatDetail({ ...usage, summary: usageSummary(usage) }, {
         format: program.opts().output,
         title: `Budget Usage: ${id}`,
       });
@@ -238,4 +239,22 @@ export function registerBudgetCommands(program, ctx) {
         }, { format: program.opts().output, emptyMessage: 'No daily usage recorded.' });
       }
     });
+}
+
+/**
+ * One plain sentence naming every usage total, tool calls included (chatgen9 budget-usage-objective: chat read the
+ * usage and still said the tool-call count was not reported). A zero is a stated value, never a missing one.
+ */
+export function usageSummary(u = {}) {
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const tokens = n(u.totalTokens);
+  const micro = n(u.totalCostUsdMicro);
+  const calls = n(u.totalToolCalls);
+  const iters = n(u.totalIterations);
+  const ms = n(u.totalDurationMs);
+  const cost = `$${(micro / 1e6).toFixed(micro && micro < 10000 ? 6 : 2)} (${micro} micro-USD)`;
+  const parts = `${tokens} tokens (${n(u.tokensIn)} in, ${n(u.tokensOut)} out), ${cost} cost, ${calls} tool calls, ${iters} iterations, ${ms} ms`;
+  return tokens === 0 && micro === 0 && calls === 0 && iters === 0 && ms === 0
+    ? `Nothing used yet: ${parts}.`
+    : `Used so far: ${parts}.`;
 }

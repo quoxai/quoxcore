@@ -8,6 +8,9 @@ import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxApiError, QuoxValidationError } from '../core/errors.js';
 import { confirmDestructive } from '../core/confirm.js';
 import { passwordProblem } from '../quoxon/onboarding/finish.js';
+import {
+  renderLinkCard, renderLinkedCard, linkedDetails, startWaiting, colorFor, animateFor,
+} from './licenceLinkView.js';
 
 // The auth service's rule (services/auth/utils/passwordValidation.js), said up front.
 export const PASSWORD_POLICY = 'Passwords need at least 12 characters, with an uppercase letter, a lowercase letter, a number and a special character (for example - or !).';
@@ -348,93 +351,142 @@ export function registerSetupCommands(program, ctx) {
         interval,
       });
 
+      // QUOXON (owner 2026-11-05): a framed card with the code, the full
+      // link and a countdown, then a live waiting line on a TTY. Not a TTY
+      // (CI, logs): plain lines, no ANSI, nothing animated.
+      const term = ctx.term || process.stdout;
+      const format = program.opts().output;
+      const pretty = !json && (format === undefined || format === 'table');
+      const color = pretty && colorFor(term);
+      const verificationUrl = started.verification_url || 'https://quox.ai/link';
+      let waiting = null;
       if (!json) {
-        printInfo(`Open ${started.verification_url || 'https://quox.ai/link'} and enter this code:`);
-        console.log('');
-        console.log(chalk.bold.cyan(`    ${started.user_code}`));
-        console.log('');
-        printInfo(`The code is good for ${Math.round(expiresIn / 60)} minutes. Waiting for approval...`);
+        if (pretty) {
+          console.log(renderLinkCard({
+            userCode: started.user_code, url: verificationUrl, remainingMs: expiresIn * 1000, color, cols: term.columns || 80,
+          }));
+          if (term.isTTY) {
+            waiting = startWaiting({ term, deadline, totalMs: expiresIn * 1000, color, animate: animateFor(term) });
+          }
+        } else {
+          printInfo(`Open ${verificationUrl} and enter this code:`);
+          console.log('');
+          console.log(chalk.bold.cyan(`    ${started.user_code}`));
+          console.log('');
+          printInfo(`The code is good for ${Math.round(expiresIn / 60)} minutes. Waiting for approval...`);
+        }
       }
+      try {
+        await pollUntilDone();
+      } finally {
+        if (waiting) waiting.stop();
+      }
+      return;
 
-      const pollEp = resolveEndpoint('setup.licensing.device.poll');
-      let lastState = 'started';
+      async function pollUntilDone() {
+        const pollEp = resolveEndpoint('setup.licensing.device.poll');
+        let lastState = 'started';
 
-      while (Date.now() < deadline) {
-        await sleepFn(interval * 1000);
+        while (Date.now() < deadline) {
+          await sleepFn(interval * 1000);
 
-        let result;
-        try {
-          result = await client.post(pollEp.path, {
-            service: pollEp.service,
-            body: { device_code: deviceCode, interval },
-          });
-        } catch (err) {
-          // 503 means quox.ai blipped, NOT that the activation died: the code
-          // is still live upstream and the customer may still be approving it.
-          // Anything else (409 seat_limit_reached, 403, 400) is terminal.
-          if (err instanceof QuoxApiError && err.status === 503) {
-            if (lastState !== 'unreachable') {
-              emit({ state: 'unreachable', message: err.message });
-              if (!json) printInfo('The licence server is unreachable right now. Still waiting...');
-              lastState = 'unreachable';
+          let result;
+          try {
+            result = await client.post(pollEp.path, {
+              service: pollEp.service,
+              body: { device_code: deviceCode, interval },
+            });
+          } catch (err) {
+            // 503 means quox.ai blipped, NOT that the activation died: the code
+            // is still live upstream and the customer may still be approving it.
+            // Anything else (409 seat_limit_reached, 403, 400) is terminal.
+            if (err instanceof QuoxApiError && err.status === 503) {
+              if (lastState !== 'unreachable') {
+                emit({ state: 'unreachable', message: err.message });
+                if (waiting) waiting.note('licence server unreachable, still waiting');
+                else if (!json) printInfo('The licence server is unreachable right now. Still waiting...');
+                lastState = 'unreachable';
+              }
+              continue;
             }
-            continue;
+            throw enrichLicenseError(err);
           }
-          throw enrichLicenseError(err);
-        }
 
-        const state = result.state || 'pending';
+          const state = result.state || 'pending';
 
-        if (state === 'slow_down') {
-          interval = Number(result.interval) > 0 ? Number(result.interval) : interval + 5;
-        } else if (Number(result.interval) > 0) {
-          interval = Number(result.interval);
-        }
-
-        if (state !== lastState) {
-          emit({ state, interval, ...(result.error ? { error: result.error } : {}) });
-          lastState = state;
-        }
-
-        if (state === 'approved') {
-          const lease = result.lease || {};
-          emit({ state: 'approved', lease });
-          if (!json) {
-            formatDetail({
-              license_id: lease.license_id || null,
-              entitlements: lease.entitlements || [],
-              lease_expires_at: lease.expires_at || null,
-            }, { format: program.opts().output, title: 'Licence activated' });
-            printSuccess('This instance is activated. No key was ever pasted into it.');
+          if (state === 'slow_down') {
+            interval = Number(result.interval) > 0 ? Number(result.interval) : interval + 5;
+          } else if (Number(result.interval) > 0) {
+            interval = Number(result.interval);
           }
-          return;
+
+          if (state !== lastState) {
+            emit({ state, interval, ...(result.error ? { error: result.error } : {}) });
+            lastState = state;
+          }
+
+          if (state === 'approved') {
+            const lease = result.lease || {};
+            // QUOXON (owner 2026-11-05): read the licence back through the
+            // route `quox licence status` uses, so the run NAMES what was
+            // linked (plan, plugins, seats). A failed read never hides the
+            // activation: the lease is the fallback, and the failure is said.
+            let status = null;
+            let readBackError = null;
+            if (json || pretty) {
+              try {
+                const readEp = resolveEndpoint('setup.licensing.entitlements.list');
+                status = await client.get(readEp.path, { service: readEp.service });
+              } catch (err) {
+                readBackError = err && err.message ? err.message : String(err);
+              }
+            }
+            const details = linkedDetails(lease, status, result);
+            // --json: the pre-existing { state, lease } plus an ADDITIVE `licence`.
+            emit({ state: 'approved', lease, licence: details });
+            if (waiting) { waiting.stop(); waiting = null; }
+            if (pretty) {
+              console.log(renderLinkedCard(details, {
+                color, cols: term.columns || 80, leaseExpiresAt: lease.expires_at || null,
+                profile: program.opts().profile || null, readBackError,
+              }));
+            } else if (!json) {
+              formatDetail({
+                license_id: lease.license_id || null,
+                entitlements: lease.entitlements || [],
+                lease_expires_at: lease.expires_at || null,
+              }, { format: program.opts().output, title: 'Licence activated' });
+              printSuccess('This instance is activated. No key was ever pasted into it.');
+            }
+            return;
+          }
+
+          if (state === 'denied') {
+            throw new QuoxApiError(403, 'access_denied',
+              'The activation was denied on quox.ai. Nothing was activated on this instance.');
+          }
+          if (state === 'expired') {
+            throw new QuoxApiError(410, 'expired_token',
+              'The code expired before it was approved. Run `quox setup license link` again for a fresh one.');
+          }
+          if (state === 'consumed') {
+            throw new QuoxApiError(409, 'consumed',
+              'That code was already used. Run `quox setup license link` again for a fresh one.');
+          }
+          if (state === 'activation_failed') {
+            throw new QuoxApiError(502, result.error || 'activation_failed',
+              `The approval landed but the licence could not be stored on this instance: ${result.message || result.error || 'unknown error'}. `
+              + 'Run `quox setup license link` again.');
+          }
+          if (state === 'error') {
+            throw new QuoxApiError(502, result.error || 'device_poll_failed',
+              result.message || 'Device activation failed.');
+          }
         }
 
-        if (state === 'denied') {
-          throw new QuoxApiError(403, 'access_denied',
-            'The activation was denied on quox.ai. Nothing was activated on this instance.');
-        }
-        if (state === 'expired') {
-          throw new QuoxApiError(410, 'expired_token',
-            'The code expired before it was approved. Run `quox setup license link` again for a fresh one.');
-        }
-        if (state === 'consumed') {
-          throw new QuoxApiError(409, 'consumed',
-            'That code was already used. Run `quox setup license link` again for a fresh one.');
-        }
-        if (state === 'activation_failed') {
-          throw new QuoxApiError(502, result.error || 'activation_failed',
-            `The approval landed but the licence could not be stored on this instance: ${result.message || result.error || 'unknown error'}. `
-            + 'Run `quox setup license link` again.');
-        }
-        if (state === 'error') {
-          throw new QuoxApiError(502, result.error || 'device_poll_failed',
-            result.message || 'Device activation failed.');
-        }
+        throw new QuoxApiError(410, 'expired_token',
+          'The code expired before it was approved. Run `quox setup license link` again for a fresh one.');
       }
-
-      throw new QuoxApiError(410, 'expired_token',
-        'The code expired before it was approved. Run `quox setup license link` again for a fresh one.');
     });
 
   license

@@ -87,8 +87,10 @@ function tokenOverlapCount(a, b) {
  * synthetic internal_events/team_schedules/workflow_cron layer, which has
  * no generation concept at all — see layers.js's syntheticCoverage).
  */
-function resolveOccurrence(orgId, occurrenceKey) {
-  const connections = store.listConnections(orgId);
+function resolveOccurrence(orgId, occurrenceKey, connectionIds = null) {
+  // AQ-1C: with a readable set, only those connections are searched.
+  const connections = store.listConnections(orgId)
+    .filter((c) => !Array.isArray(connectionIds) || connectionIds.includes(c.id));
   for (const conn of connections) {
     const published = store.readPublishedOccurrences(orgId, conn.id);
     if (!published) continue;
@@ -126,12 +128,20 @@ function describeReference(message, nowMs) {
  * @throws Error('occurrence_not_found') when occurrenceKey does not resolve
  *   in any of this org's connections' latest published generations.
  */
-function getPrep(orgId, { occurrenceKey, nowMs = Date.now() } = {}) {
+/**
+ * @param {object} [opts.access] AQ-1C: { connectionIds, accountIds } the person may read
+ *   (lib/connectionOwnership.js accessFor). When given, the occurrence is looked up only in
+ *   readable calendars and mail is joined only from readable mailboxes. Omitted = internal.
+ */
+function getPrep(orgId, { occurrenceKey, nowMs = Date.now(), access = null } = {}) {
   if (!orgId) throw new Error('getPrep requires orgId');
   if (!occurrenceKey) throw new Error('getPrep requires occurrenceKey');
+  const scoped = Boolean(access && typeof access === 'object');
 
-  const row = resolveOccurrence(orgId, occurrenceKey);
+  const row = resolveOccurrence(orgId, occurrenceKey, scoped ? (Array.isArray(access.connectionIds) ? access.connectionIds : []) : null);
   if (!row) throw new Error('occurrence_not_found');
+  // Read only after the occurrence is authorized and found (the mailbox set may be lazy).
+  const readableAccountIds = scoped ? (Array.isArray(access.accountIds) ? access.accountIds : []) : null;
 
   const occurrence = row.payload || {};
   const missingContext = [];
@@ -140,13 +150,18 @@ function getPrep(orgId, { occurrenceKey, nowMs = Date.now() } = {}) {
   // "attach this thread to this event" write path, so this lane is always
   // empty. Nothing to join, so nothing honest to report as missing either.
 
-  const accounts = inboxqStore.listAccounts(orgId);
+  const orgAccounts = inboxqStore.listAccounts(orgId);
+  const accounts = orgAccounts.filter((a) => !scoped || readableAccountIds.includes(a.id));
   if (accounts.length === 0) {
-    missingContext.push('no InboxQ account connected for this organisation');
+    // Honest either way: nothing connected in the org at all, or mailboxes exist but none is
+    // this person's to read (never claims the org has none when it does).
+    missingContext.push(orgAccounts.length === 0 ? 'no InboxQ account connected for this organisation' : 'no InboxQ mailbox you can read is connected');
     const prep = {
       v: '1', orgId, occurrenceKey, eventSourceVersion: row.sourceVersion,
       references: [],
-      summary: 'No InboxQ account is connected, so no related email threads could be checked for this meeting.',
+      summary: orgAccounts.length === 0
+        ? 'No InboxQ account is connected, so no related email threads could be checked for this meeting.'
+        : 'No InboxQ mailbox you can read is connected, so no related email threads could be checked for this meeting.',
       missingContext, generatedAt: nowMs,
     };
     const validated = validateMeetingPrepV1(prep);
@@ -165,7 +180,7 @@ function getPrep(orgId, { occurrenceKey, nowMs = Date.now() } = {}) {
   // this org, newest first, capped at the store's own hard limit (500).
   // Filtered to the 90-day scan window in-process below (read-only
   // consumption of inboxq/store.js — never modified by this phase).
-  const recent = inboxqStore.listMessages(orgId, { limit: MAX_SCAN_MESSAGES })
+  const recent = inboxqStore.listMessages(orgId, { limit: MAX_SCAN_MESSAGES, accountIds: readableAccountIds })
     .filter((m) => typeof m.dateTs === 'number' && m.dateTs >= sinceMs);
 
   const eventTokens = titleTokens(occurrence.title);

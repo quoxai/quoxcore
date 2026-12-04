@@ -71,6 +71,13 @@ export interface SaveOptions {
    * legacy/hidden 'default' bucket (loud, greppable — see module docstring). */
   orgId: WorkflowOrgScope;
   createdBy?: string;
+  /**
+   * QUOXON (owner decision 2026-11-05): the active flag a NEW row is stored with. The API create and import routes
+   * pass it explicitly (false unless the caller opted in to arming). An upsert of an existing row never changes its
+   * active flag; arming and disarming go through activateWorkflow / deactivateWorkflow. Undefined keeps the old
+   * store default (true) for local callers such as the CLI runner.
+   */
+  active?: boolean;
 }
 
 export interface WorkflowStore {
@@ -143,7 +150,7 @@ export class InMemoryWorkflowStore implements WorkflowStore {
       notes: workflow.notes,
       version: workflow.version || '1.0.0',
       definition: workflow,
-      active: true,
+      active: existing ? existing.active : (options.active ?? true),
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       createdBy: options.createdBy || existing?.createdBy,
@@ -297,7 +304,7 @@ export class PostgresWorkflowStore implements WorkflowStore {
     // the caller gets null (same 404-hides-existence signal as get/update).
     let query = `
       INSERT INTO workflows (id, org_id, name, description, notes, version, definition, active, created_by, metadata)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9)
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         description = EXCLUDED.description,
@@ -324,6 +331,7 @@ export class PostgresWorkflowStore implements WorkflowStore {
         JSON.stringify(workflow),
         options.createdBy,
         workflow.metadata ? JSON.stringify(workflow.metadata) : null,
+        options.active ?? true,
       ]
     );
 

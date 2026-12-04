@@ -1,0 +1,24 @@
+{
+  "_comment": "BASTION-JANUS: built-in fleet recipes, read-only defaults visible to every org. Merged at read time by lib/fleetRecipes.js, never written into org rows. Every recipe runs through the governed ssh_exec gate.",
+  "recipes": [
+    {
+      "name": "motd-audit",
+      "title": "MOTD audit",
+      "description": "Show the dynamic MOTD scripts and the static /etc/motd. Read only.",
+      "risk": "read",
+      "commands": [
+        "ls -la /etc/update-motd.d",
+        "cat /etc/motd"
+      ]
+    },
+    {
+      "name": "reboot-required",
+      "title": "Reboot required?",
+      "description": "Print the packages that need a reboot, or 'none'. Read only.",
+      "risk": "read",
+      "commands": [
+        "if [ -f /var/run/reboot-required ]; then cat /var/run/reboot-required.pkgs 2>/dev/null || echo \"reboot required (package list missing)\"; else echo none; fi"
+      ]
+    }
+  ]
+}

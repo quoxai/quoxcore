@@ -31,6 +31,7 @@ import path from 'node:path';
 import { formatOutput, formatDetail, printSuccess, printWarning, printInfo } from '../core/output.js';
 import { resolveOrgId, parseJSON } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { withStepUp } from '../core/stepUpPrompt.js';
 import { shortLicenceLabel } from './skillRightsFormat.js';
 import { loadOrBuildManifest, readSkillFrontmatter } from './skillManifest.js';
 
@@ -84,6 +85,8 @@ export function registerSkillsCommands(program, ctx) {
           for (const it of Array.isArray(items) ? items : []) if (it && it.skill_id) active.set(it.skill_id, it.status || status);
         }
         rows = rows.map((r) => ({ ...r, review_status: active.get(r.id) || null, runnable: !active.has(r.id) }));
+        // Runnable first (stable): a skill that can run leads, so the first row is never one skill_view must refuse.
+        rows = [...rows.filter((r) => r.runnable), ...rows.filter((r) => !r.runnable)];
       } catch (err) {
         printWarning(`Skill review queue could not be read, so which skills can run is unknown: ${err.message}`);
       }
@@ -231,7 +234,11 @@ export function registerSkillsCommands(program, ctx) {
       const body = {};
       if (options.comment) body.comment = options.comment;
       const ep = resolveEndpoint('skills.reviewQueue.approve', { qid });
-      const data = await client.post(ep.path, { service: ep.service, body });
+      // VULCAN: QuoxFlow approves a skill only with the person's step-up PIN, bound to this item.
+      const data = await withStepUp(
+        (headers) => client.post(ep.path, { service: ep.service, headers, body }),
+        { client, io: ctx.stepUpIO, what: 'Approving this skill', subject: `skill_review:${qid}` },
+      );
       printSuccess(`Review queue item ${qid} approved.`);
       formatDetail(data.data || data, { format: program.opts().output });
     });
@@ -585,11 +592,27 @@ export function registerSkillsCommands(program, ctx) {
   sealed
     .command('show')
     .description('Show a sealed skill\'s manifest (name, description, input contract, content hash). Manifest only.')
-    .argument('<sealedId>', 'sealed skill ID')
-    .action(async (sealedId) => {
+    .argument('<sealedId>', 'sealed skill ID or name')
+    .action(async (idOrName) => {
       auth.requireAuth();
-      const ep = resolveEndpoint('skills.sealed.get', { sealedId });
-      const data = await client.get(ep.path, { service: ep.service });
+      let sealedId = idOrName;
+      let data;
+      try {
+        const ep = resolveEndpoint('skills.sealed.get', { sealedId });
+        data = await client.get(ep.path, { service: ep.service });
+      } catch (err) {
+        // Coverage wave (ev_mvg4iwfp_d0b2e3): chat passed the skill's name. A 404 that matches exactly one sealed
+        // skill's name resolves to its id; anything else keeps the original error.
+        if (err.status !== 404) throw err;
+        const lep = resolveEndpoint('skills.sealed.list');
+        const list = await client.get(lep.path, { service: lep.service });
+        const rows = (list && (list.sealed ?? list)) || [];
+        const hits = (Array.isArray(rows) ? rows : []).filter((r) => r && r.name === idOrName);
+        if (hits.length !== 1) throw err;
+        sealedId = hits[0].sealedId;
+        const ep = resolveEndpoint('skills.sealed.get', { sealedId });
+        data = await client.get(ep.path, { service: ep.service });
+      }
       printInfo('Manifest only. The sealed content is never returned by the API.');
       formatDetail(data, { format: program.opts().output, title: `Sealed skill: ${sealedId}` });
     });
@@ -625,7 +648,8 @@ export function registerSkillsCommands(program, ctx) {
       try {
         const ep = resolveEndpoint('skills.sealed.create');
         const data = await client.post(ep.path, { service: ep.service, body });
-        printSuccess(`Sealed. sealedId ${data.sealedId}`);
+        // the collector answers { sealed: {...}, evidence }; an older/flat body carries sealedId at the top
+        printSuccess(`Sealed. sealedId ${(data && data.sealed && data.sealed.sealedId) || (data && data.sealedId)}`);
         formatDetail(data, { format: program.opts().output, title: 'Sealed skill' });
         printInfo(SEALED_SECTION_G_SENTENCE);
       } catch (err) {

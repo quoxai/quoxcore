@@ -156,6 +156,21 @@ async function tryStackModeDispatch(opts, deps) {
         : { ...candidate, attemptable: false, skipReason: 'no_dispatcher' }
     ));
 
+    // QUOXON 2026-11-06 (Wazuh journey ev_mw4g6qod_ae9d82): ONE shape for every leg's result, evidence included.
+    // The legs used to be rebuilt field by field and dropped toolExecutions, so C5.toolExecutions (ctx.skillResults,
+    // the response contract's evidence) was always empty on a governed turn: a delegated specialist's grounded answer
+    // after five ok tool runs was replaced by "I don't have current information", and a real send read as a phantom.
+    const legResult = (r, candidate, path) => ({
+      text: typeof r?.text === 'string' ? r.text : '',
+      tokensUsed: typeof r?.tokensUsed === 'number' ? r.tokensUsed : 0,
+      toolsUsed: Array.isArray(r?.toolsUsed) ? r.toolsUsed : [],
+      toolOutcomes: Array.isArray(r?.toolOutcomes) ? r.toolOutcomes : [], // #889
+      quoxEvents: Array.isArray(r?.quoxEvents) ? r.quoxEvents : [], // quox chat --no-stream
+      toolExecutions: Array.isArray(r?.toolExecutions) ? r.toolExecutions : [], // the contract's evidence
+      model: r?.model || candidate.model || null,
+      path,
+    });
+
     const attemptCandidate = async (candidate, aoclCtxArg, promptArg) => {
       if (candidate.provider === 'anthropic') {
         let handler = null;
@@ -174,39 +189,16 @@ async function tryStackModeDispatch(opts, deps) {
           throw authErr;
         }
         const r = await handler({ aoclCtx: aoclCtxArg, prompt: promptArg, model: candidate.model });
-        return {
-          text: typeof r?.text === 'string' ? r.text : '',
-          tokensUsed: typeof r?.tokensUsed === 'number' ? r.tokensUsed : 0,
-          toolsUsed: Array.isArray(r?.toolsUsed) ? r.toolsUsed : [],
-          toolOutcomes: Array.isArray(r?.toolOutcomes) ? r.toolOutcomes : [], // #889
-          model: r?.model || candidate.model || null,
-          path: handlerPath,
-          outcome: r?.outcome,
-          decisionEvidence: r?.decisionEvidence,
-        };
+        return { ...legResult(r, candidate, handlerPath), outcome: r?.outcome, decisionEvidence: r?.decisionEvidence };
       }
       // QUOXHAT P3: gemini leg (guaranteed attemptable by supported() above)
       if (candidate.provider === 'gemini') {
         const r = await invokeGemini({ candidate, aoclCtx: aoclCtxArg, prompt: promptArg });
-        return {
-          text: typeof r?.text === 'string' ? r.text : '',
-          tokensUsed: typeof r?.tokensUsed === 'number' ? r.tokensUsed : 0,
-          toolsUsed: Array.isArray(r?.toolsUsed) ? r.toolsUsed : [],
-          toolOutcomes: Array.isArray(r?.toolOutcomes) ? r.toolOutcomes : [], // #889
-          model: r?.model || candidate.model || null,
-          path: 'gemini',
-        };
+        return legResult(r, candidate, 'gemini');
       }
       // openai (guaranteed by the supported() prefilter above)
       const r = await invokeOpenAi({ candidate, aoclCtx: aoclCtxArg, prompt: promptArg });
-      return {
-        text: typeof r?.text === 'string' ? r.text : '',
-        tokensUsed: typeof r?.tokensUsed === 'number' ? r.tokensUsed : 0,
-        toolsUsed: Array.isArray(r?.toolsUsed) ? r.toolsUsed : [],
-        toolOutcomes: Array.isArray(r?.toolOutcomes) ? r.toolOutcomes : [], // #889
-        model: r?.model || candidate.model || null,
-        path: 'openai',
-      };
+      return legResult(r, candidate, 'openai');
     };
 
     dispatch = async (aoclCtxArg, promptArg) => {
@@ -363,6 +355,7 @@ async function tryStackModeDispatch(opts, deps) {
     agent_used: selected_agent,
     tools_used: toolsUsed,
     ...(Array.isArray(c5.toolOutcomes) && c5.toolOutcomes.length ? { tool_outcomes: c5.toolOutcomes } : {}), // #889
+    ...(Array.isArray(c5.quoxEvents) && c5.quoxEvents.length ? { quox_events: c5.quoxEvents } : {}), // quox chat --no-stream: same chain as tool_outcomes
     can_continue: true,
     needs_approval: needsApproval,
     stack_used: true,
@@ -400,7 +393,14 @@ async function tryStackModeDispatch(opts, deps) {
   }
 
   // === Response Contract enforcement (AGH-RESP-2 / AGH-RESP-3) ===
-  if (process.env.RESPONSE_CONTRACT_ENABLED === 'true') {
+  // AGH-Chain on/off, resolved here (before the response contract) so the contract can hand future-tense promises
+  // to AGH-Chain's promise ledger instead of stripping them first (QUOXON, 2026-11-05).
+  const aghChainOrgId = jwtOrgId || aoclCtx?.orgId || aoclCtx?.C1?.orgId || null;
+  const aghChainEnabled = require('./platformSettingsStore.js')
+    .getEffectiveFlag(deps && deps.voltDb, aghChainOrgId, 'AGH_CHAIN_ENABLED').on;
+
+  // QUOXON (owner decision 2026-11-05): on by default; only RESPONSE_CONTRACT_ENABLED=false turns it off.
+  if (require('./responseContract/contractSwitch.js').responseContractStatus().enabled) {
     try {
       const { enforceResponseContract } = require('./responseContract/enforceResponseContract');
       const enforced = enforceResponseContract(body.result, {
@@ -409,6 +409,8 @@ async function tryStackModeDispatch(opts, deps) {
         userLang: ctx.userLang,
         channel: ctx.channel,
         orgId: ctx.orgId || ctx.C1?.orgId,
+        // the chain guards below record future-tense promises; leave those sentences for them
+        promiseLedger: !!(aghChainEnabled && deps && deps.chainGuardsDeps),
       });
       // Capture original before overwriting (for VOLT diff preview)
       body.result_before_contract = body.result;
@@ -463,9 +465,6 @@ async function tryStackModeDispatch(opts, deps) {
   // the same platform settings store server.js wires everywhere else), so
   // an org's override (Settings > Execution Policy) applies live. ctx.orgId
   // isn't resolved yet at this point — the org comes from jwtOrgId/aoclCtx.
-  const aghChainOrgId = jwtOrgId || aoclCtx?.orgId || aoclCtx?.C1?.orgId || null;
-  const aghChainEnabled = require('./platformSettingsStore.js')
-    .getEffectiveFlag(deps && deps.voltDb, aghChainOrgId, 'AGH_CHAIN_ENABLED').on;
   if (aghChainEnabled) {
     try {
       const { enforceChainGuards } = require('./chainGuards/enforceChainGuards');

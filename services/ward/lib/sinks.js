@@ -4,7 +4,7 @@
  * Central registry for external tip publication backends.
  * Each sink is a module in ./sinks/ with { type, publish(tip, config), verify(sink_ref) }.
  *
- * Default configuration: RFC 3161 TSA is always enabled (zero-config).
+ * Default configuration: RFC 3161 TSA and OpenTimestamps (ots) are always enabled (zero-config).
  * Additional sinks (webhook, gitea) are enabled via environment variables.
  *
  * SPEC §12.3 — sink_ref format: <type>:<identifier>#<tip_seq>
@@ -12,19 +12,22 @@
 
 // ── Built-in sinks ──
 import * as tsaSink from './sinks/tsa.js';
+import * as otsSink from './sinks/ots.js';
 import * as giteaSink from './sinks/gitea.js';
 import * as webhookSink from './sinks/webhook.js';
 import * as githubSink from './sinks/github.js';
 import * as gitlabSink from './sinks/gitlab.js';
 import * as s3Sink from './sinks/s3.js';
 import * as quoxVerifiedSink from './sinks/quox-verified.js';
-import { getDb, updateTipReceipt } from './store.js';
+import { publishTipAndStore } from './tipPublish.js';
 import { resolveSinkCredential } from './sinkCredentials.js';
 import { getInstanceNumber } from './configResolver.js';
 
 // ── Registry ──
 const sinkRegistry = new Map();
 sinkRegistry.set('tsa', tsaSink);
+// TRUST-LAYER-PQC: hash-only OpenTimestamps anchor (SHA-256 + Bitcoin proof of work, no signature).
+sinkRegistry.set('ots', otsSink);
 sinkRegistry.set('gitea', giteaSink);
 sinkRegistry.set('webhook', webhookSink);
 sinkRegistry.set('github', githubSink);
@@ -161,6 +164,12 @@ export async function getActiveSinks() {
     });
   }
 
+  // OpenTimestamps (TRUST-LAYER-PQC): always on beside TSA unless explicitly disabled, the same zero-config
+  // shape. Only the 32-byte tip hash is sent. Calendars: WARD_OTS_CALENDARS (comma list) or the two public pools.
+  if (process.env.WARD_OTS_DISABLED !== '1') {
+    active.push({ type: 'ots', config: { calendars: otsSink.resolveCalendars() } });
+  }
+
   // Webhook (SETEC S4, 2026-10-09): vault-first from the dedicated
   // 'ward_webhook' credential type (url + auth_header, the header is sent as
   // Authorization), WARD_WEBHOOK_URL / WARD_WEBHOOK_AUTH_HEADER env last. A
@@ -278,7 +287,7 @@ export async function getActiveSinks() {
  * @param {object} tip - Signed WARD tip
  * @returns {Promise<Array<{type: string, success: boolean, sink_ref: string|null, error: string|null}>>}
  */
-export async function publishToAllSinks(tip) {
+export async function publishToAllSinks(tip, { exclude } = {}) {
   const activeSinks = await getActiveSinks();
   const results = [];
 
@@ -287,7 +296,10 @@ export async function publishToAllSinks(tip) {
     return [{ type: 'none', success: false, sink_ref: null, error: 'No sinks configured' }];
   }
 
+  // FND_01M85RQW698NNFTKPZFB4V3TRC: a retry names the sinks that already hold this tip, so they are not posted twice.
+  const skip = new Set(Array.isArray(exclude) ? exclude : []);
   for (const { type, config } of activeSinks) {
+    if (skip.has(type)) continue;
     const sink = sinkRegistry.get(type);
     if (!sink) {
       results.push({ type, success: false, sink_ref: null, error: `Unknown sink type: ${type}` });
@@ -345,33 +357,15 @@ export async function createAndPublishTip(createTipFn, chainId, opts) {
 
   if (!tip) return { tip: null, published: false, sink_ref: null, error: 'No tip created' };
 
-  // Publish to all active sinks
-  const results = await publishToAllSinks(tip);
-  const firstSuccess = results.find(r => r.success);
-
-  // Store all successful sink_refs on the tip
-  if (firstSuccess) {
-    try {
-      const allRefs = results.filter(r => r.success).map(r => r.sink_ref).join(',');
-      getDb().prepare('UPDATE ward_tips SET sink_ref = ? WHERE tip_id = ?')
-        .run(allRefs, tip.tip_id);
-      tip.sink_ref = allRefs;
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  // AUDIT-REAL #3: persist the RFC 3161 receipt DER from the `tsa` sink
-  // (previously discarded — see hooks.js publishTipToSinks for the same fix
-  // on the primary auto-tip path).
-  const tsaResult = results.find(r => r.type === 'tsa' && r.success && r.tsr_base64);
-  if (tsaResult) {
-    try {
-      updateTipReceipt(tip.tip_id, tsaResult.tsr_base64);
-      tip.tsr = tsaResult.tsr_base64;
-    } catch {
-      // Non-fatal
-    }
+  // Publish and store through the one shared publish-and-store (lib/tipPublish.js): sink_ref, the RFC 3161
+  // receipt (AUDIT-REAL #3) and, on a failed publish, the attempt bookkeeping the backfill retries from.
+  const r = await publishTipAndStore(tip);
+  const results = r.results || [];
+  const firstSuccess = results.find(x => x && x.success);
+  if (r.outcome !== 'store_failed') {
+    if (firstSuccess && r.sink_ref) tip.sink_ref = r.sink_ref;
+    if (r.tsr_stored) tip.tsr = results.find(x => x && x.type === 'tsa' && x.success && x.tsr_base64).tsr_base64;
+    if (r.ots_stored) tip.ots = results.find(x => x && x.type === 'ots' && x.success && x.ots_base64).ots_base64;
   }
 
   return {
@@ -379,6 +373,6 @@ export async function createAndPublishTip(createTipFn, chainId, opts) {
     published: !!firstSuccess,
     sink_ref: firstSuccess?.sink_ref || null,
     results,
-    error: firstSuccess ? null : results.map(r => r.error).filter(Boolean).join('; ')
+    error: firstSuccess ? null : results.map(x => x.error).filter(Boolean).join('; ')
   };
 }

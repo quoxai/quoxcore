@@ -14,8 +14,9 @@
  * in-memory (per browser-session, cleared on reload) cache only — never
  * localStorage — for read data.
  *
- * v1 is proposal-only: creating/resolving a proposal records intent, it
- * never performs the underlying mail action (no send, no move, no block).
+ * InboxQ performs real mail actions: folder moves, block-to-Junk on the next
+ * sync, flag writes (\Seen) and folder create. It still does not send or
+ * delete mail. Proposals record intent for actions awaiting approval.
  * See services/collector/lib/inboxq/api.js's header comment.
  */
 
@@ -140,12 +141,13 @@ export const api = {
    * GET /messages?accountId=&zone=&limit= -> { messages, zones }.
    * zone is one of focus|fyi|auto|screened; omit for all zones.
    */
-  listMessages({ accountId, zone, limit = 50, offset = 0 } = {}, opts) {
+  listMessages({ accountId, zone, limit = 50, offset = 0, sort } = {}, opts) {
     const qs = new URLSearchParams();
     if (accountId) qs.set('accountId', accountId);
     if (zone) qs.set('zone', zone);
     if (limit) qs.set('limit', limit);
     if (offset) qs.set('offset', offset);
+    if (sort) qs.set('sort', sort);
     const qsStr = qs.toString();
     return request(`${API_BASE}/messages${qsStr ? `?${qsStr}` : ''}`, {
       cacheKey: `messages:${qsStr}`,
@@ -196,14 +198,15 @@ export const api = {
    * folder past that size is shown honestly as "first N of total" by the
    * caller rather than paginated.
    */
-  listByFolder({ accountId, folder, limit = 200 } = {}, opts) {
+  listByFolder({ accountId, folder, limit = 200, sort } = {}, opts) {
     const qs = new URLSearchParams();
     if (accountId) qs.set('accountId', accountId);
     if (folder) qs.set('folder', folder);
     if (limit) qs.set('limit', limit);
+    if (sort) qs.set('sort', sort);
     const qsStr = qs.toString();
     return request(`${API_BASE}/messages/search${qsStr ? `?${qsStr}` : ''}`, {
-      cacheKey: `folder:${accountId || ''}:${folder || ''}`,
+      cacheKey: `folder:${accountId || ''}:${folder || ''}:${sort || ''}`,
       ...opts
     });
   },
@@ -246,6 +249,20 @@ export const api = {
     return data;
   },
 
+  /** POST /messages/:id/seen {seen} -> { seen, imap }. Marks read/unread; the
+   * server also writes the \\Seen flag to the real mail server (imap:false when
+   * only the local state could be updated). */
+  async setSeen(messageId, seen) {
+    const data = await mutate(`${API_BASE}/messages/${encodeURIComponent(messageId)}/seen`, {
+      body: { seen: !!seen }
+    });
+    invalidateCache('messages:');
+    invalidateCache('message:');
+    invalidateCache('zones:');
+    invalidateCache('folder:');
+    return data;
+  },
+
   /** POST /messages/move-to-folder {messageIds, folder, accountId} -> { moved[], failed[], moves[] }.
    * Human-authoritative instant manual sort: real IMAP UID MOVE of the given
    * messages into `folder` (an inboxq_folders id, name, or imap_path), not
@@ -257,12 +274,19 @@ export const api = {
    * from a sender so they can be filed in one direct move. Server-capped at 200;
    * callers report "N of total" honestly when total exceeds that.
    */
-  searchMessages({ accountId, from, fromDomain, text, limit = 200 } = {}, opts) {
+  searchMessages({ accountId, from, fromDomain, subject, text, zone, folder, flag, sinceTs, beforeTs, sort, limit = 200 } = {}, opts) {
     const qs = new URLSearchParams();
     if (accountId) qs.set('accountId', accountId);
     if (from) qs.set('from', from);
     if (fromDomain) qs.set('fromDomain', fromDomain);
+    if (subject) qs.set('subject', subject);
     if (text) qs.set('text', text);
+    if (flag) qs.set('flag', flag);
+    if (sinceTs != null && Number.isFinite(Number(sinceTs))) qs.set('sinceTs', String(sinceTs));
+    if (beforeTs != null && Number.isFinite(Number(beforeTs))) qs.set('beforeTs', String(beforeTs));
+    if (zone) qs.set('zone', zone);
+    if (folder) qs.set('folder', folder);
+    if (sort) qs.set('sort', sort);
     if (limit) qs.set('limit', limit);
     const s = qs.toString();
     return request(`${API_BASE}/messages/search${s ? `?${s}` : ''}`, { cacheKey: `search:${s}`, ...opts });

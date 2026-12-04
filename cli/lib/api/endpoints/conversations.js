@@ -13,6 +13,13 @@ export const conversations = {
     path: () => `/api/v1/conversations`,
     tags: ['live-safe'],
   },
+  // QORTEX 2026-11-12: search over the same chat conversations list reads.
+  'conversations.chat.search': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/conversations/search`,
+    tags: ['live-safe'],
+  },
   'conversations.chat.turns': {
     method: 'GET',
     service: 'collector',

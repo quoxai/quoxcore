@@ -84,8 +84,18 @@ function buildReport({ account, messages = [], reportDate = null, topN = 10, tot
   const date = reportDate || new Date().toISOString().slice(0, 10);
   const mailbox = account?.emailAddress || 'mailbox';
   // codex F11: if the caller sampled a bounded window, the report cannot honestly
-  // claim a whole-inbox "clear". truncated => qualify the wording.
+  // claim a whole-inbox "clear". truncated => qualify the wording. Computed from
+  // the RAW sample (before the incoming-only filter below) so it still reflects
+  // whether the caller sampled a window, not the Sent/Archive exclusion.
   const truncated = totalStored != null && totalStored > messages.length;
+
+  // AQ-9E-9 Branch 3 / delta 0: the daily brief is an INCOMING triage digest.
+  // Branch 1 made Sent/Archive sync and classify; those folders must never
+  // appear in the brief's zone tallies or any section. Drop them up front so
+  // every count and list below is incoming-only (a DENYLIST — INBOX, Junk and
+  // custom filing folders all still count).
+  const specialFolders = new Set([account?.specialFolders?.sent, account?.specialFolders?.archive].filter((p) => typeof p === 'string' && p.length > 0));
+  if (specialFolders.size) messages = messages.filter((m) => !m.folder || !specialFolders.has(m.folder));
 
   const byZone = { focus: 0, fyi: 0, auto: 0, screened: 0, unclassified: 0 };
   for (const m of messages) byZone[m.zone || 'unclassified'] = (byZone[m.zone || 'unclassified'] || 0) + 1;

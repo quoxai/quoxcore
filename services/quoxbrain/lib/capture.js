@@ -13,7 +13,7 @@
 
 import { redactSecrets } from './redact.js'
 import { createHash } from 'crypto'
-import matter from 'gray-matter'
+import matter from './safeMatter.js'
 import { getDatabase } from './db.js'
 import * as store from './vaultStore.js'
 import * as notesq from './notesq.js'
@@ -303,7 +303,7 @@ async function applyMetadataToExact({ orgId, userId, authorKind, existing, expli
     markdown = /^\s*#\s+[^\n]*/.test(content) ? content.replace(/^(\s*)#\s+[^\n]*/, `$1# ${t}`) : `# ${t}\n\n${content}`
   }
   let out
-  try { out = await notesq.updateNote({ orgId, userId, id: existing.id, markdown, properties: props, baseHash: cur.content_hash, authorKind }) } catch (e) {
+  try { out = await notesq.updateNote({ orgId, userId, id: existing.id, markdown, properties: props, baseHash: cur.content_hash, authorKind, sourceUrl: sourceUrl || undefined }) } catch (e) {
     if (e instanceof notesq.NotesqError && e.status === 409) return { noteId: existing.id, status: 'unchanged', title: cur.title }
     throw e
   }
@@ -377,10 +377,10 @@ export async function captureNote({ orgId, userId, scope = 'user', text, title, 
     if (updateNoteId) {
       const cur = notesq.getNote({ orgId, userId, id: updateNoteId })
       if (!cur) throw new CaptureError(404, 'update_target_not_found')
-      const out = await notesq.updateNote({ orgId, userId, id: updateNoteId, markdown, properties, baseHash: cur.content_hash, authorKind })
+      const out = await notesq.updateNote({ orgId, userId, id: updateNoteId, markdown, properties, baseHash: cur.content_hash, authorKind, sourceUrl: sourceUrl || undefined })
       return { noteId: updateNoteId, status: out.unchanged ? 'unchanged' : 'updated', title: noteTitle }
     }
-    const out = await notesq.createNote({ orgId, userId, scope, markdown, properties, authorKind })
+    const out = await notesq.createNote({ orgId, userId, scope, markdown, properties, authorKind, sourceUrl: sourceUrl || undefined })
     return { noteId: out.note.id, status: 'created', title: noteTitle, ...(existing ? { possibleDuplicateOf: existing.id } : {}) }
   })
   return pdfMeta ? { ...result, truncated: true, ...pdfMeta } : result
@@ -391,13 +391,16 @@ export function registerCaptureRoutes(app, { authenticate, deps } = {}) {
     // JWT user (CLI / dashboard acting directly) or service key + X-Org-Id /
     // X-User-Id (collector agent tool). Org + user come from auth, never the body.
     if (!req.user_id) return res.status(401).json({ error: 'unauthenticated' })
-    // BRAIN2-W7 063: a direct JWT caller (dashboard/CLI) is a human unless it says
-    // otherwise; the service-key path (collector agent tool) defaults to agent.
+    // BRAIN2-W7 063 + ENQRYPT-NOTES RT-02: the author kind comes from the authenticated identity, never the body.
+    // Human only for a plain human JWT (dashboard/CLI acting directly); an agent-marked token (agent_ops, agent_id,
+    // attach lease, ...) and the service-key path (collector agent tool) are agents. A body may only downgrade a
+    // human to agent, never claim human, so the sealed-note guard in notesq.updateNote sees the real actor.
     try {
       const { text, title, url, tags, scope, pdf_base64, author_kind, update_note_id } = req.body || {}
+      const authorKind = req.actor_type === 'human' && author_kind !== 'agent' ? 'human' : 'agent'
       const out = await captureNote({
         orgId: req.org_id, userId: req.user_id, scope: scope || 'user', text, title, url, tags,
-        pdfBase64: pdf_base64, authorKind: author_kind === 'human' || author_kind === 'agent' ? author_kind : (req.service ? 'agent' : 'human'), updateNoteId: typeof update_note_id === 'string' ? update_note_id : undefined
+        pdfBase64: pdf_base64, authorKind, updateNoteId: typeof update_note_id === 'string' ? update_note_id : undefined
       }, deps)
       res.status(out.status === 'created' ? 201 : 200).json({
         noteId: out.noteId, status: out.status, created: out.status === 'created', updated: out.status === 'updated', title: out.title,

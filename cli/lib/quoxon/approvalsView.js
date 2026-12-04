@@ -1,9 +1,17 @@
 // QUOXON-APPROVALS: pure helpers for /approvals rows, filters, detail and /approve|/deny argument parsing.
 import { describeInboxItem, approvalSourceLabel, isPrivileged } from './events.js';
+import { startsBackgroundWork, BACKGROUND_NOTE } from './backgroundWork.js';
+import { inputFieldRows } from './inputFields.js';
+import { safeForeignText } from './foreignText.js';
+import { rowsText } from './slotFormat.js';
 import { commandOf, hostsOf, whereText, whoText, whyText, excerptOf, accessOf, clipVisible } from './approvalFacts.js';
 
 // quox ask: a decision request is an inbox item of kind question with payload.type 'decision'.
+/** The ONE rule for "a yes needs the step-up PIN": approval_context.risk high or a high_risk flag. `quox approvals approve` and the walkthrough both use it. */
+export const needsPin = (it) => it?.payload?.approval_context?.risk === 'high' || it?.payload?.high_risk === true;
 export const isDecision = (it) => it?.payload?.type === 'decision' && Array.isArray(it.payload.options);
+/** OCULUS-FOUNDATIONS (quox#1830): the server already told the asking slot (respond answered slot_notice posted or already_posted), so the window must not post a second line. */
+export const slotPostedByServer = (res) => res?.slot_notice === 'posted' || res?.slot_notice === 'already_posted';
 /** Who stands behind a recommendation: an explicit recommended_by, else the asking session or agent, else Quox. Never invented when there is no recommendation. */
 export const recommenderOf = (p) => String(p.recommended_by || p.session || p.agent || 'Quox');
 /** Display order only: the recommended option first, the rest in their original order. Keys never move with it. No recommendation = original order. */
@@ -20,7 +28,7 @@ export function decisionRow(it, n, { cols = 100, now = Date.now() } = {}) {
   const body = `${head} ${opts}`;
   const room = cols - (tail ? tail.length + 3 : 0);
   const mid = body.length > room ? body.slice(0, Math.max(10, room - 1)) + '…' : body;
-  return tail ? `${mid} · ${tail}` : mid;
+  return safeForeignText(tail ? `${mid} · ${tail}` : mid); // FND_01M7MWWZ43BXNM6DXBY7TDBKR0: the one output point, card text is foreign
 }
 
 /** Full detail for a decision: who, what, why, every option. */
@@ -35,7 +43,7 @@ export function decisionDetail(it, n, { now = Date.now() } = {}) {
     ['expires', l ? `${l.soon ? '⚠ ' : ''}${l.text} (${it.due_at || p.expires_at})` : null],
     ['risk', p.high_risk ? 'high risk: answering needs your step-up PIN' : null],
   ].filter((r) => r[1]);
-  return rows.map(([k, v]) => `  ${String(k).padEnd(8)}${v}`);
+  return rows.map(([k, v]) => safeForeignText(`  ${String(k).padEnd(8)}${v}`)); // FND_01M7MWWZ43BXNM6DXBY7TDBKR0: the one output point
 }
 
 /**
@@ -110,12 +118,70 @@ export function filterPredicate(f, { userId = null, conversationId = null, now =
   return (it) => matchesAgent(it, f);
 }
 
+/** What the item says it will do, in its own words: the server's what.summary or the post text, whichever is not just the generic "tool target". Null when there is nothing more specific. */
+export function distinctWhat(it) {
+  const p = it?.payload || {}; const w = p.what && typeof p.what === 'object' ? p.what : {};
+  const generic = [w.action, w.target].filter(Boolean).join(' ').toLowerCase().replace(/\s+/g, ' ').trim();
+  const one = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
+  for (const c of [w.summary, p.action_params?.text, p.action_params?.body, p.action_params?.message]) {
+    const t = one(c); if (t && t.toLowerCase() !== generic) return t;
+  }
+  return null;
+}
+/** The content being approved, in full: summary, post text, images, body_md. */
+export function contentRows(it) {
+  const p = it?.payload || {}; const w = p.what && typeof p.what === 'object' ? p.what : {}; const ap = p.action_params || {};
+  const imgs = [].concat(ap.image_paths || ap.images || []).filter(Boolean).map(String);
+  const text = ap.text ?? ap.body ?? ap.message ?? null;
+  const body = typeof p.body_md === 'string' ? p.body_md : null;
+  return [
+    ['summary', w.summary ? String(w.summary) : null],
+    ['content', text != null && String(text).trim() ? String(text).trim() : null],
+    ['images', imgs.length ? imgs.join(', ') : null],
+    ['details', body && body.trim() && body.trim() !== String(text ?? '').trim() ? body.trim() : null]
+  ].filter(r => r[1]);
+}
+
+export const INFERRED_WHY = '(guessed from the command, not stated by the caller)';
+/** The exact command or tool input in full (never clipped), broken inside a token that cannot fit, one block under the label. */
+function commandRows(label, text, cols) {
+  const lead = '  ' + label.padEnd(8); const pad = ' '.repeat(lead.length);
+  const room = cols ? Math.max(20, cols - lead.length - 1) : 0;
+  const out = [];
+  for (const raw of String(text).split('\n')) {
+    if (!room) { out.push(raw); continue; }
+    let l = raw; if (!l.length) { out.push(''); continue; }
+    while (l.length > room) { let cut = l.lastIndexOf(' ', room); if (cut < room / 2) cut = room; out.push(l.slice(0, cut)); l = l.slice(cut).replace(/^ /, ''); }
+    out.push(l);
+  }
+  return out.map((l, k) => (k ? pad : lead) + l);
+}
+
+/** A plain approval (not a quox ask) shaped as a y/n card so the walkthrough can show it. The original id stays, so /approve N routes by the same list. */
+export function approvalAsWalkItem(it) {
+  if (isDecision(it)) return it;
+  const p = it?.payload || {}; const c = p.approval_context || {};
+  const dw = distinctWhat(it); const d = describeInboxItem(it);
+  const body = contentRows(it).filter(r => r[0] !== 'summary').map(r => `${r[0]}: ${r[1]}`).join('\n');
+  const inferred = c.reason && typeof c.reason === 'object' && c.reason.source === 'inferred' && c.reason.text;
+  const whyHead = inferred ? `${INFERRED_WHY}\n${decodeEntities(c.reason.text)}` : (whyText(it) || c.why || p.reason || '');
+  const why = [whyHead, body].filter(Boolean).join('\n');
+  return { ...it, __approval: true, __payloadType: p.type || null, title: dw || d.title || it.title || it.id,
+    payload: { ...p, type: 'decision', session: requesterNames(it)[0] || approvalSourceLabel(it), why, high_risk: c.risk === 'high' || p.high_risk === true,
+      options: [{ key: 'y', label: 'Approve' }, { key: 'n', label: 'Deny' }] } };
+}
+
 /** One line: [N] age  who  what  (risk). Clipped to `cols`. */
 export function approvalRow(it, n, { cols = 100, now = Date.now() } = {}) {
   if (isDecision(it)) return decisionRow(it, n, { cols, now });
+  return safeForeignText(plainRow(it, n, { cols, now })); // FND_01M7MWWZ43BXNM6DXBY7TDBKR0: the one output point for a plain row
+}
+
+function plainRow(it, n, { cols, now }) {
   const d = describeInboxItem(it);
   const who = requesterNames(it)[0] || approvalSourceLabel(it);
   let what = [d.tool, d.target && d.target !== d.tool ? d.target : null].filter(Boolean).join(' ') || d.title || it.id;
+  const dw = distinctWhat(it); if (dw && commandOf(it)?.kind !== 'command') what = dw; // two posts to the same account must not read the same
   const risk = ctxOf(it).risk ? ` (${ctxOf(it).risk})` : '';
   const priv = isPrivileged({ tool: d.tool, risk: ctxOf(it).risk, flag: it?.payload?.privileged === true || ctxOf(it).privileged === true, title: it.title }) ? ' [privileged]' : '';
   const cmd = commandOf(it);
@@ -124,12 +190,15 @@ export function approvalRow(it, n, { cols = 100, now = Date.now() } = {}) {
     const on = count > 1 ? ` on ${count} ${/ssh|exec|host|shell/i.test(String(d.tool || it?.payload?.toolName || '')) ? 'hosts' : 'targets'} (${list.slice(0, 2).join(', ')}, +${count - 2} more)` : (count === 1 ? ` on ${list[0]}` : '');
     const one = cmd.text.replace(/\s*\n\s*/g, ' ; ');
     const head = `  [${n}] ${ageText(d.at, now).padStart(3)}  ${String(who).slice(0, 18).padEnd(18)}  ${d.tool || 'run'} `;
-    const room = Math.max(24, cols - head.length - on.length - risk.length - priv.length - 2);
-    return `${head}\`${clipVisible(one, room, n)}\`${on}${risk}${priv}`;
+    const bg = startsBackgroundWork(cmd.text) ? ' · runs in background' : '';
+    const room = Math.max(24, cols - head.length - on.length - risk.length - priv.length - bg.length - 2);
+    return `${head}\`${clipVisible(one, room, n)}\`${on}${risk}${priv}${bg}`;
   }
   const line = `  [${n}] ${ageText(d.at, now).padStart(3)}  ${String(who).slice(0, 18).padEnd(18)}  ${what}${risk}${priv}`;
   return line.length > cols ? line.slice(0, Math.max(10, cols - 1)) + '…' : line;
 }
+
+const DETAIL_WIDTH = 90; // value column of /approvals N detail (the 10-col key gutter sits before it)
 
 /** Full detail for /approvals N: one line per fact. */
 export function approvalDetail(it, n, { now = Date.now() } = {}) {
@@ -145,11 +214,12 @@ export function approvalDetail(it, n, { now = Date.now() } = {}) {
     ['id', it.id],
     ['tool', d.tool], ['target', hostsOf(it).count > 1 ? null : d.target],
     ['command', cmdFull && cmdFull.kind === 'command' ? cmdFull.text : null],
-    ['args', cmdFull && cmdFull.kind === 'command' ? null : (args == null ? null : (typeof args === 'string' ? args : JSON.stringify(args)).slice(0, 300))],
+    ['args', cmdFull && cmdFull.kind === 'command' ? null : (args == null ? null : typeof args === 'string' ? safeForeignText(args).slice(0, 300) : rowsText(inputFieldRows(args, DETAIL_WIDTH)).join('\n'))], // QUOXON-RENDER: labelled fields, never JSON
     ['where', hostsOf(it).count ? whereText(it, { all: true }) : null],
     ['who', whoText(it)],
     ['why', why ? String(why) : null],
     ['request', excerptOf(it) ? `"${excerptOf(it)}"` : null],
+    ...contentRows(it).filter(r => !(r[0] === 'summary' && String(r[1]) === String(why ?? ''))),
     ['class', accessOf(it)],
     ['from', requesterNames(it).join(', ') || approvalSourceLabel(it)],
     ['asked', d.at ? `${ageText(d.at, now)} ago (${String(d.at)})` : null],
@@ -157,7 +227,7 @@ export function approvalDetail(it, n, { now = Date.now() } = {}) {
     ['receipt', receipt],
     ['url', it.dashboard_url || null]
   ].filter(r => r[1]);
-  return rows.flatMap(([k, v]) => String(v).split('\n').map((line, i) => `  ${(i ? '' : k).padEnd(8)}${line}`));
+  return rows.flatMap(([k, v]) => String(v).split('\n').map((ln) => safeForeignText(ln)).join('\n').split('\n').map((line, i) => `  ${(i ? '' : k).padEnd(8)}${line}`));
 }
 
 /**
@@ -235,7 +305,7 @@ export function walkNoCatch(it) {
 }
 /** A title without the asker's own name in front of it ("SEER: Publish?" asked by SEER -> "Publish?"), whitespace and line breaks folded. */
 export function cleanTitle(it) {
-  const p = it.payload || {}; const t = String(it.title || it.id || '').replace(/\s+/g, ' ').trim();
+  const p = it.payload || {}; const t = decodeEntities(String(it.title || it.id || '')).replace(/\s+/g, ' ').trim();
   for (const name of [p.session, p.agent].filter(Boolean).map(String)) {
     if (t.toLowerCase().startsWith(name.toLowerCase() + ':')) { const rest = t.slice(name.length + 1).trim(); if (rest) return rest; }
   }
@@ -252,12 +322,84 @@ export function hang(label, text, cols) {
   if (cur || !out.length) out.push(cur);
   return out.map((l, k) => (k ? pad : lead) + l);
 }
+/** Word-wrap `text` to `width`, breaking a token longer than the width inside it, so no line is ever wider than `width`. */
+function wrapWords(text, width) {
+  const w = Math.max(1, width); const out = []; let cur = '';
+  for (let tok of String(text).split(' ')) {
+    while (tok.length > w) { // a token that can never fit: break it, never let it outdent or overflow
+      if (cur) { out.push(cur); cur = ''; }
+      out.push(tok.slice(0, w)); tok = tok.slice(w);
+    }
+    if (cur && cur.length + 1 + tok.length > w) { out.push(cur); cur = tok; } else cur = cur ? cur + ' ' + tok : tok;
+  }
+  if (cur || !out.length) out.push(cur);
+  return out;
+}
+/** A "Files (3): - a - b - c" that arrived with its line breaks flattened becomes a header line plus one "- item" line each. */
+function unflattenList(text) {
+  const t = String(text ?? '');
+  if (t.includes('\n')) return t;
+  const m = /^(.*?\(\d+\):)\s+- (.+)$/.exec(t.trim());
+  return m ? [m[1], ...m[2].split(/\s+- /).map(x => '- ' + x)].join('\n') : t;
+}
+/** Like hang, but keeps the text's own line breaks: each line (a "- " list item too) starts a fresh line under the label, wrapped items indented past the dash. */
+export function hangBlock(label, text, cols) {
+  const segs = unflattenList(text).split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  if (segs.length <= 1) return hang(label, segs[0] || '', cols);
+  const lead = '  ' + label.padEnd(8); const pad = ' '.repeat(lead.length);
+  const room = Math.max(20, (cols || 0) - lead.length - 1); const out = [];
+  for (const seg of segs) {
+    if (!cols) { out.push(seg); continue; }
+    const item = /^[-*] /.test(seg);
+    const lines = item ? wrapWords(seg.slice(2), room - 2).map((l, k) => (k ? '  ' : seg.slice(0, 2)) + l) : wrapWords(seg, room);
+    out.push(...lines);
+  }
+  return out.map((l, k) => (k ? pad : lead) + l);
+}
+/** Slot and server text can arrive HTML-escaped ("-&gt;"); decode for display. Never renders HTML. */
+export function decodeEntities(t) {
+  return String(t ?? '').replace(/&(amp|lt|gt|quot|apos|#39|#x27);/gi, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", '#x27': "'" })[e.toLowerCase()]);
+}
 /** Owner 2026-10-17: a test or guard loosening needs a plain justification. True when the title, kind or tags say the ask would make a check easier to pass. */
 export const LOOSEN_RE = /loosen|weaken|relax|widen|(?:delete|remove|skip|disable|replace|rewrite|change|edit|update)\w*\s+(?:\w+\s+){0,3}?(?:tests?|guards?|checks?|assertions?|proof cases?)\b|test.?pin|goal ?post/i;
 export const isLoosening = (it) => { const p = it?.payload || {}; return p.loosening === true || LOOSEN_RE.test([it?.title, p.kind, p.category, ...(Array.isArray(p.tags) ? p.tags : [])].filter(Boolean).join(' ')); };
 export const NO_REASON = 'No reason given: ask the session, or say no.';
 export const NO_JUSTIFICATION = 'No plain justification given: ask the session, or say no.';
 const justificationOf = (p) => String(p.justification || p.plain_justification || '').replace(/\s+/g, ' ').trim();
+/** ADVICE for a test-edit (loosening) card: only facts the card carries (payload.diff_stats), never the asker's own recommendation, which has its own star line. */
+/** ADVICE for an ordinary decision whose asker starred an option: the star line already shows the asker's pick, so ADVICE must not echo it back as if it were an independent view (owner 2026-11-08: "it's a bad reason"). */
+export const NO_INDEPENDENT_VIEW_ASK = 'No independent view: the star marks the asker\'s own pick. Judge the WHY, or press ? to ask about it.';
+export const NO_INDEPENDENT_VIEW = 'No independent view: judge the JUSTIFY text and the diff (/diff or the files listed).';
+/** The `quox ask loosening` verb titles its card "Approve test edits: <paths>", which isLoosening does not match. */
+const TEST_EDIT_RE = /approve\s+(?:loosening|test)\b/i;
+function looseAdvice(p) {
+  const d = p.diff_stats || p.diff; if (!d || typeof d !== 'object') return NO_INDEPENDENT_VIEW;
+  const rm = Number(d.assertions_removed), ad = Number(d.assertions_added), fc = Number(d.files_changed);
+  const bits = [];
+  if (Number.isFinite(rm) && Number.isFinite(ad)) bits.push(rm === 0 ? `nothing removed, ${ad} added` : `${rm} assertion${rm === 1 ? '' : 's'} removed, ${ad} added`);
+  else if (Number.isFinite(rm)) bits.push(`${rm} assertion${rm === 1 ? '' : 's'} removed`);
+  if (d.new_test) bits.unshift('a new test');
+  if (Number.isFinite(fc)) bits.push(`${fc} file${fc === 1 ? '' : 's'} changed`);
+  return bits.length ? `From the diff: ${bits.join(', ')}. Judge the JUSTIFY text against that.` : NO_INDEPENDENT_VIEW;
+}
+/**
+ * READ-COLD: may `u` (unclear, rewrite) hand this walk card back? A quox ask decision always (a session filed it); a plain
+ * approval only when it resumes nothing: never a platform tool approval, Bastion grant, credential lease, checkpoint,
+ * QuoxPlan/callback or run-linked card (those keep their own keys). The server decides finally (400 not_returnable).
+ */
+const UNCLEAR_PLATFORM_TYPES = new Set(['native_tool_approval', 'bastion_approval', 'credential_lease']);
+export function unclearAllowed(it) {
+  if (!isDecision(it)) return false;
+  if (!it.__approval) return true;
+  const p = it.payload || {};
+  if (UNCLEAR_PLATFORM_TYPES.has(it.__payloadType)) return false;
+  if (p.approval_id || it.approval_id || it.approvalId || it.aee_correlation_id || it.run_id || it.quoxflow_execution_id || it.tasks_objective_id) return false;
+  if (Object.prototype.hasOwnProperty.call(p, 'callback_url') || p.source === 'quoxplan' || p.source === 'objective_checkpoint') return false;
+  if (p.approval_context && (p.approval_context.method?.tool || p.approval_context.approval_id)) return false;
+  return true;
+}
+export const UNCLEAR_CHOICE = '[u] Unclear, rewrite';
+
 export function walkCard(it, i, total, { cols = 0 } = {}) {
   const p = it.payload; const who = p.session || p.agent || 'A session';
   const loose = isLoosening(it); const just = justificationOf(p); // JUSTIFY shows whenever the asker gave one, loosening title or not
@@ -265,14 +407,16 @@ export function walkCard(it, i, total, { cols = 0 } = {}) {
   const yn = p.options.some(o => o.key === 'y') && p.options.some(o => o.key === 'n');
   const rec = bareLoose ? null : (p.options.find(o => o.key === p.recommend) || null);
   const dflt = bareLoose ? (p.options.find(o => o.key === 'n') || null) : (p.options.find(o => o.key === p.default) || null);
-  const why = String(p.why || '').replace(/\s+/g, ' ').trim();
+  const why = decodeEntities(String(p.why || '')).split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
   const what = yn
-    ? `Yes lets ${who} go ahead with this; no stops it.${p.high_risk ? ' High risk: a yes needs your PIN.' : ''}`
+    ? `Yes lets ${who} go ahead with this; no stops it.${it.__approval && commandOf(it)?.kind === 'command' && startsBackgroundWork(commandOf(it).text) ? ` This ${BACKGROUND_NOTE}.` : ''}${p.high_risk ? ' High risk: a yes needs your PIN.' : ''}`
     : `${who} needs you to choose how to settle this.${p.high_risk ? ' High risk: a yes needs your PIN.' : ''}`;
   const advice = bareLoose
     ? `${yn ? 'I would say no' : 'Do not approve this yet'}: this makes a check easier to pass and nothing explains why that is safe.${dflt ? ` Safe default: ${optWord(dflt)} (${dflt.key}).` : ''}`
+    : rec && (loose || TEST_EDIT_RE.test(String(it.title || '')))
+    ? looseAdvice(p)
     : rec
-    ? `I would ${yn ? (rec.key === 'y' ? 'say yes' : 'say no') : `go with ${optWord(rec)} (${rec.key})`}. The asker recommended it.`
+    ? NO_INDEPENDENT_VIEW_ASK
     : `${who} gave no recommendation, and I will not guess one.${dflt ? ` If nobody answers it would take ${optWord(dflt)} (${dflt.key}).` : ''}`;
   const keyClash = (k) => p.options.some(o => o.key === k);
   const choices = [
@@ -280,11 +424,15 @@ export function walkCard(it, i, total, { cols = 0 } = {}) {
     { key: keyClash('s') ? 'skip' : 's', label: 'Skip for now', defer: true },
     { key: keyClash('?') ? 'ask' : '?', label: 'Ask about it', ask: true },
   ];
+  const cmdFact = it.__approval ? commandOf(it) : null; // the same facts the single approval card shows (approvalFacts), here in full
+  const whereFact = it.__approval ? whereText(it, { all: true }) : null;
   const lines = [
-    `Decision ${i} of ${total} · ${who} asks`,
+    `${p.__approval ? 'Approval' : 'Decision'} ${i} of ${total} · ${who} asks`,
     ...hang('', cleanTitle(it), cols).map(l => l.slice(8)),
     ...hang('WHAT', what, cols),
-    ...(why ? hang('WHY', why, cols) : []),
+    ...(cmdFact ? commandRows(cmdFact.kind === 'input' ? 'INPUT' : 'COMMAND', cmdFact.text, cols) : []),
+    ...(whereFact ? hang('WHERE', whereFact, cols) : []),
+    ...(why ? hangBlock('WHY', why, cols) : []),
     ...(loose || just ? hang('JUSTIFY', just || NO_JUSTIFICATION, cols) : []),
     ...(!why && !just && !loose ? hang('WHY', NO_REASON, cols) : []),
     ...hang('ADVICE', advice, cols),
@@ -292,11 +440,14 @@ export function walkCard(it, i, total, { cols = 0 } = {}) {
   // RECO-HIGHLIGHT: a real recommendation is its own first line (the TUI paints it bold in the accent colour), marked in text so a no-colour terminal still sees it.
   let recoLine = null;
   if (rec) { recoLine = lines.length; lines.push(`  ★ [${rec.key}] ${optWord(rec)}  ★ recommended by ${recommenderOf(p)}`); }
-  lines.push('  ' + choices.filter(c => !(rec && c.key === rec.key)).map(c => `[${c.key}] ${c.label}`).join('  ')); // the recommended key is on the star line above: each key is offered once
+  const unclearHint = unclearAllowed(it) ? `  ${keyClash('u') ? '[unclear] Unclear, rewrite' : UNCLEAR_CHOICE}` : ''; // READ-COLD: shown, not a choice (u asks for a note first)
+  const choiceLine = '  ' + choices.filter(c => !(rec && c.key === rec.key)).map(c => `[${c.key}] ${c.label}`).join('  '); // the recommended key is on the star line above: each key is offered once
+  if (cols && unclearHint && (choiceLine + unclearHint).length > cols) lines.push(choiceLine, unclearHint); // a narrow window: the unclear hint gets its own row
+  else lines.push(choiceLine + unclearHint);
   return { lines, choices, recommendKey: rec ? rec.key : null, recoLine, displayKeys: displayOptions(p).map(o => o.key), source: rec ? 'asker' : null };
 }
 
-/** The reply to a walkthrough card -> { key, note } | { defer:true } | { ask:true } | null. "y because X": text after the choice is the note, kept in full. */
+/** The reply to a walkthrough card -> { key, note } | { defer:true } | { ask:true } | { unclear:true, note } | null. "y because X": text after the choice is the note, kept in full. */
 export function walkReply(it, text) {
   const p = it.payload; const raw = String(text ?? '').trim();
   if (!raw) return null;
@@ -306,6 +457,7 @@ export function walkReply(it, text) {
   const note = () => cleanNote(rawTail(raw, 1));
   const hasKey = (k) => p.options.some(o => o.key.toLowerCase() === k);
   if (hasKey(f)) return { key: p.options.find(o => o.key.toLowerCase() === f).key, note: note() };
+  if ((f === 'u' || f === 'unclear') && unclearAllowed(it)) return { unclear: true, note: note() }; // READ-COLD: hand it back to be rewritten
   if (/^(skip|s|later|next)$/.test(f)) return { defer: true };
   if (f === '?' || /^(ask|why|explain|help)$/.test(f)) return { ask: true };
   if (/^(yes|yep|yeah|ok|okay)$/.test(f)) return yn ? { key: 'y', note: note() } : (notYesNo ? { notYesNo: true } : null);

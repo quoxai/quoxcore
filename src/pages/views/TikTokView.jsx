@@ -262,9 +262,10 @@ export default function TikTokView() {
               Until TikTok approves this app's audit, everything published through it is
               restricted to private (SELF_ONLY) viewing, no matter what privacy level is
               requested. Submitting the audit is free and owner paperwork; it typically takes
-              weeks to clear. Separately, the access token above lives exactly 24 hours and
-              there is no automatic refresh built yet, so a real countdown is shown rather than
-              a token that quietly stops working. Every health check on this tab is a real
+              weeks to clear. Separately, the access token above lives exactly 24 hours; Quox
+              refreshes it automatically from the refresh token and writes the new tokens back
+              to the vault, and a real countdown is shown rather than a token that quietly
+              stops working. Every health check on this tab is a real
               TikTok API call (get_profile) through your own vaulted credential, never a cached
               or global status.
             </div>
@@ -291,10 +292,11 @@ export default function TikTokView() {
                 TikTok app can only post content as private (SELF_ONLY) until TikTok approves
                 the app's audit, a TikTok-side gate submitted as free paperwork that typically
                 takes weeks to clear, not something this plugin can work around. Second, access
-                tokens live exactly 24 hours with no automatic refresh built yet (the shared
-                refresh machinery is a separate stream), so the honest contract today is a
-                daily manual rotate of the access_token, tracked by the countdown on the
-                Health tab.
+                tokens live exactly 24 hours. Tokens refresh and write back to the vault
+                automatically (the pasted credential still needs all four fields: access_token,
+                refresh_token, client_key, client_secret); if TikTok rejects the refresh token
+                you must re-authorise the app and paste a fresh credential. The countdown on
+                the Health tab tracks the current token.
               </p>
               <p>
                 <strong>Works today:</strong> HITL video publishing from a file already under

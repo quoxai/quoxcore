@@ -12,6 +12,7 @@
  * that straight onto SkillTestExecuteContext's `emitted` field.
  */
 
+import { collectorFetch, resolveCollectorRetry, type CollectorRetryOptions } from '../executors/lib/collector-client.js';
 import type { QuoxSkillRecord } from '../store/quox-skills-store.js';
 import type { SkillTestExecuteContext } from './skill-test-runner.js';
 
@@ -20,6 +21,8 @@ export interface CollectorSkillExecuteContextConfig {
   collectorUrl: string;
   /** Service-to-service API key */
   serviceKey: string;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 /**
@@ -42,6 +45,7 @@ export function createCollectorSkillExecuteContext(
   config: CollectorSkillExecuteContextConfig,
 ): SkillTestExecuteContext {
   const { collectorUrl, serviceKey } = config;
+  const retry = resolveCollectorRetry(config.retry);
 
   return {
     async executeSkill(skill: QuoxSkillRecord, input: Record<string, unknown>) {
@@ -52,14 +56,14 @@ export function createCollectorSkillExecuteContext(
         org_id: skill.orgId,
       };
 
-      const response = await fetch(`${collectorUrl}/api/internal/agents/invoke`, {
+      const response = await collectorFetch(`${collectorUrl}/api/internal/agents/invoke`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Service-Key': serviceKey,
         },
         body: JSON.stringify(body),
-      });
+      }, { retry });
 
       if (!response.ok) {
         const text = await response.text().catch(() => '<unreadable>');

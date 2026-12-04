@@ -10,25 +10,14 @@
  * ACTIVE items only (open, in_progress, waiting), under the same visibility.
  */
 import { prepare } from '../db/index.js';
-import { openApprovals, APPROVAL_OR_DECISION_SQL, expireDueDecisions } from './openApprovals.js';
+import { openApprovals, APPROVAL_OR_DECISION_SQL, expireDueDecisions, visibilityClause as sharedVisibility } from './openApprovals.js';
 
 export function computeInboxStats({ orgId, userId, isOrgAdmin = false, personalInboxId = null }) {
   if (!orgId || !userId) throw new Error('computeInboxStats: orgId and userId required');
 
-  const visibilityClause = isOrgAdmin
-    ? { sql: '', params: [] }
-    : {
-      sql: `AND (
-        ii.inbox_id = ?
-        OR EXISTS (
-          SELECT 1 FROM inbox_item_assignees iia
-          WHERE iia.inbox_item_id = ii.id
-          AND iia.assignee_type = 'user'
-          AND iia.assignee_id = ?
-        )
-      )`,
-      params: [personalInboxId, userId],
-    };
+  // One shared definition with the list and openApprovals() (quox#827): personal inbox, filed by, or assigned.
+  // A private copy here missed `created_by`, so stats undercounted what a member lists (proof approvals/chatgen-inbox-list).
+  const visibilityClause = sharedVisibility({ isOrgAdmin, personalInboxId, userId });
 
   const stats = prepare(`
     SELECT ii.status, COUNT(*) as count

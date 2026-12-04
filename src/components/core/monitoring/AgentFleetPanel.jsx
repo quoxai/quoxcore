@@ -8,6 +8,7 @@
 
 import React, { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import './monitoring.css';
+import { runFleetCommand } from '../../../services/fleetExecClient';
 
 // Use proxied collector URLs (through nginx) for browser access
 const getCollectorUrl = () => {
@@ -104,50 +105,21 @@ function AgentDetailModal({ agent, onClose, onRunJob }) {
     fetchData();
   }, [activeTab, agentUrl]);
 
+  // BASTION-HARDEN: this used to POST an UNSIGNED job straight to the agent's /api/v1/jobs, which every
+  // correctly configured agent rejects. It now rides the governed collector path `quox fleet exec --tool
+  // ssh_exec` uses: policy and the approval gate apply, and anything signed is signed server-side.
   const handleRunJob = async () => {
-    if (!jobCommand.trim() || !agentUrl) return;
+    if (!jobCommand.trim() || !agent?.host_id) return;
 
     setLoading(true);
     setJobResult(null);
 
     try {
-      // Generate a proper UUID for the job
-      const jobId = crypto.randomUUID();
-
-      const res = await fetch(`${agentUrl}/api/v1/jobs`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: jobId,
-          timestamp: new Date().toISOString(),
-          origin: 'dashboard',
-          targets: [agent.host_id],
-          job: {
-            name: 'Dashboard Command',
-            type: 'script',  // Use script type for shell commands
-            command: jobCommand,
-            timeout: 30000000000  // 30 seconds in nanoseconds
-          }
-        })
-      });
-
-      // Handle both JSON and text responses
-      const text = await res.text();
-      let data;
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { message: text };
-      }
-      setJobResult({ success: res.ok, data });
-
-      if (res.ok) {
-        // Refresh jobs list
-        const jobsRes = await fetch(`${agentUrl}/api/v1/jobs`);
-        if (jobsRes.ok) {
-          const jobsData = await jobsRes.json();
-          setJobs(jobsData.jobs || []);
-        }
+      const r = await runFleetCommand({ hostId: agent.host_id, command: jobCommand });
+      if (r.pending) {
+        setJobResult({ success: false, pending: true, data: { message: `Held for approval (${r.approvalId}). Nothing has run yet; it runs once a person approves it in the inbox.` } });
+      } else {
+        setJobResult({ success: r.ok, data: r.result, error: r.error });
       }
     } catch (err) {
       setJobResult({ success: false, error: err.message });
@@ -401,33 +373,27 @@ function AgentDetailModal({ agent, onClose, onRunJob }) {
                 <button
                   className="run-btn"
                   onClick={handleRunJob}
-                  disabled={loading || !jobCommand.trim() || !agentUrl}
+                  disabled={loading || !jobCommand.trim() || !agent?.host_id}
                 >
                   {loading ? 'Running...' : 'Run'}
                 </button>
               </div>
 
-              {!agentUrl && (
-                <div className="warning-box">
-                  Cannot connect directly to this agent. Agent URL not configured.
-                </div>
-              )}
-
               <div className="info-box" style={{ marginTop: '0.5rem', padding: '0.75rem', background: 'rgba(59, 130, 246, 0.1)', borderRadius: '6px', fontSize: '0.85rem', color: '#93c5fd' }}>
-                <strong>Note:</strong> Running commands requires agents in dev mode (MHA_DEV=1) or signed job envelopes.
-                For quick commands, use the Bastion SSH panel instead.
+                <strong>Note:</strong> Commands run through the governed fleet path (the same as <code>quox fleet exec --tool ssh_exec</code>).
+                A risky command is held for approval in the inbox before anything runs.
               </div>
 
               {jobResult && (
                 <div className={`job-result ${jobResult.success ? 'success' : 'error'}`}>
-                  <h4>{jobResult.success ? 'Job Submitted' : 'Error'}</h4>
-                  <pre>{typeof jobResult.data === 'object'
-                    ? JSON.stringify(jobResult.data, null, 2)
-                    : (jobResult.data?.message || jobResult.error || JSON.stringify(jobResult.data))}</pre>
-                  {!jobResult.success && jobResult.data?.message?.includes('signature') && (
-                    <p style={{ marginTop: '0.5rem', color: '#fbbf24', fontSize: '0.85rem' }}>
-                      Agents require MHA_DEV=1 environment variable or signed job envelopes.
-                    </p>
+                  <h4>{jobResult.pending ? 'Awaiting approval' : (jobResult.success ? 'Completed' : 'Error')}</h4>
+                  <pre>{jobResult.pending
+                    ? jobResult.data.message
+                    : (jobResult.data && typeof jobResult.data === 'object'
+                      ? JSON.stringify(jobResult.data, null, 2)
+                      : (jobResult.error || String(jobResult.data ?? '')))}</pre>
+                  {!jobResult.pending && !jobResult.success && jobResult.error && jobResult.data && (
+                    <p style={{ marginTop: '0.5rem', color: '#fbbf24', fontSize: '0.85rem' }}>{jobResult.error}</p>
                   )}
                 </div>
               )}

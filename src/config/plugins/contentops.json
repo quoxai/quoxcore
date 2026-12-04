@@ -1,0 +1,42 @@
+{
+  "name": "contentops",
+  "version": "0.1.0",
+  "displayName": "ContentOps",
+  "tagline": "BrandQ and ContentQ together.",
+  "description": "The ContentOps bundle: BrandQ (brand profile, rules, check) and ContentQ (content work against the brand profile).",
+  "shortDescription": "Bundle: BrandQ + ContentQ",
+  "author": "QUOX",
+  "license": "paid",
+  "_pricingNote": "PROVISIONAL. Final pricing is set after CO P4 (owner decision 3a: per org, unlimited brands). This figure exists so the manifest is well-formed, not as an approved price.",
+  "price": 0,
+  "priceDisplay": "Pricing to be announced",
+  "priceModel": "one-time",
+  "tier": "tier_b",
+  "featured": false,
+  "icon": "package",
+  "accentColor": "#f97316",
+  "marketingPoints": [
+    "BrandQ: brand profile with layered rules and audited revisions",
+    "ContentQ: content work checked against that brand profile"
+  ],
+  "features": {
+    "brandq": {
+      "name": "BrandQ",
+      "description": "Brand profile, layered rules, check.",
+      "icon": "badge-check"
+    },
+    "contentq": {
+      "name": "ContentQ",
+      "description": "Content work against the brand profile.",
+      "icon": "pen-tool"
+    }
+  },
+  "requirements": {
+    "quox": ">=4.0.0",
+    "includes": [
+      "brandq",
+      "contentq"
+    ]
+  },
+  "category": "Productivity"
+}

@@ -65,6 +65,8 @@ export function alreadyResolvedBody(db, item, requestedAction) {
     try { prior = item.response_json ? JSON.parse(item.response_json) : null; } catch { prior = null; }
     const outcome = item.status === 'expired' ? 'expired'
         : item.status === 'cancelled' ? 'cancelled'
+        : item.status === 'withdrawn' ? 'withdrawn'
+        : item.status === 'returned' ? 'returned as unclear'
         : (outcomeOf(prior) || 'resolved');
     let name = prior?.responded_by_name || null;
     if (!name && item.resolved_by) {
@@ -72,13 +74,15 @@ export function alreadyResolvedBody(db, item, requestedAction) {
     }
     const at = toIso(item.resolved_at) || toIso(prior?.responded_at) || (outcome === 'expired' ? toIso(item.expires_at) || toIso(item.updated_at) : null);
     const requested = String(requestedAction || '').trim().toLowerCase() || null;
-    const matches = Boolean(requested) && outcome !== 'expired' && outcome !== 'cancelled' && normalise(requested) === outcome;
+    const matches = Boolean(requested) && outcome !== 'expired' && outcome !== 'cancelled' && outcome !== 'withdrawn' && outcome !== 'returned as unclear' && normalise(requested) === outcome;
 
     let message;
     if (outcome === 'expired') {
         message = item.kind === 'approval'
             ? `This approval expired at ${humanUtc(at)}; nothing was approved. Ask for it again.`
             : `This item expired at ${humanUtc(at)}; nothing was recorded.`;
+    } else if (outcome === 'withdrawn') {
+        message = `This request was withdrawn at ${humanUtc(at)}${name ? ` by ${name}` : ''}; nothing was decided and nothing ran.`;
     } else if (outcome === 'cancelled') {
         message = `This item was cancelled at ${humanUtc(at)}${name ? ` by ${name}` : ''}; there is nothing to respond to.`;
     } else {

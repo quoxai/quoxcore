@@ -18,7 +18,24 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('node:crypto');
 
-const FINDINGS_DIR = path.join(__dirname, '..', 'eval', 'lenses', 'findings');
+// QINTEL (ROADY 2026-11-27): two findings roots.
+//   - SEED_FINDINGS_DIR is the findings the repo ships, baked into the image at
+//     /app/eval/lenses/findings. No volume covers /app/eval, so anything written
+//     there at runtime is lost (or overwritten by the repo copy) on the next
+//     collector build. It is READ-ONLY at runtime: a fallback for reads.
+//   - durableFindingsDir() is where every runtime write lands. Default
+//     /var/lib/quox/lens-findings (the collector-data volume, same home as
+//     VOLT_DB_PATH and AEE_DB_PATH); QUOXLENS_FINDINGS_DIR overrides it. Read per
+//     call, not at module load, so the instance setting is honoured as set.
+// Layout under both roots is identical: the owner org at the root, every other
+// org under orgs/<org_id>/ (routes/quoxlens.js owns that scoping).
+const SEED_FINDINGS_DIR = path.join(__dirname, '..', 'eval', 'lenses', 'findings');
+const DEFAULT_DURABLE_FINDINGS_DIR = '/var/lib/quox/lens-findings';
+
+/** The durable root for runtime findings writes (QUOXLENS_FINDINGS_DIR, default /var/lib/quox/lens-findings). */
+function durableFindingsDir() {
+  return process.env.QUOXLENS_FINDINGS_DIR || DEFAULT_DURABLE_FINDINGS_DIR;
+}
 
 /**
  * `lapsed` exists because absence is not evidence of repair. A model that
@@ -432,8 +449,31 @@ function summarise(findings, now) {
  * @param {string} scope - lens id plus an artifact-set name, e.g. "honesty-and-claims__quox-website"
  * @returns {Array<object>}
  */
+/**
+ * QINTEL 2b: a scope is one flat file name under FINDINGS_DIR, never a path.
+ * Refuses separators, "." / "..", absolute paths and anything that resolves
+ * outside FINDINGS_DIR (FINDINGS_DIR/orgs/ holds other orgs' sweep findings,
+ * so a nested scope could otherwise read or overwrite them).
+ *
+ * @param {string} scope
+ * @returns {string} the contained file path
+ */
+function scopeFilePath(scope, findingsRoot = durableFindingsDir()) {
+  if (typeof scope !== 'string' || !/^[A-Za-z0-9._-]+$/.test(scope) || scope === '.' || scope === '..') {
+    throw new Error(`invalid findings scope "${scope}": must be a single plain name, not a path`);
+  }
+  const root = path.resolve(findingsRoot);
+  const resolved = path.resolve(root, `${scope}.json`);
+  if (path.dirname(resolved) !== root) {
+    throw new Error(`invalid findings scope "${scope}": escapes the findings directory`);
+  }
+  return resolved;
+}
+
 function loadFindings(scope) {
-  const filePath = path.join(FINDINGS_DIR, `${scope}.json`);
+  // Durable copy first (it holds every runtime lifecycle edit), else the seed.
+  const durablePath = scopeFilePath(scope);
+  const filePath = fs.existsSync(durablePath) ? durablePath : scopeFilePath(scope, SEED_FINDINGS_DIR);
   if (!fs.existsSync(filePath)) return [];
   const raw = fs.readFileSync(filePath, 'utf8');
   const parsed = JSON.parse(raw);
@@ -449,8 +489,9 @@ function loadFindings(scope) {
  * @returns {void}
  */
 function saveFindings(scope, findings) {
-  fs.mkdirSync(FINDINGS_DIR, { recursive: true });
-  const filePath = path.join(FINDINGS_DIR, `${scope}.json`);
+  // Always the durable root, never the image-baked seed dir.
+  const filePath = scopeFilePath(scope);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(findings, null, 2));
 }
 
@@ -462,4 +503,7 @@ module.exports = {
   summarise,
   loadFindings,
   saveFindings,
+  SEED_FINDINGS_DIR,
+  DEFAULT_DURABLE_FINDINGS_DIR,
+  durableFindingsDir,
 };

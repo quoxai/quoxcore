@@ -51,10 +51,16 @@ function firstString(v) {
 // timing (QUOXON-LATENCY, optional): a lib/turnTiming.js record; finish() emits its
 // summary as turn.timing just before turn.finished and logs it once.
 function createTurnStream({ turnId, conversationId = null, write, now = () => new Date().toISOString(), timing = null, log = console }) {
-  const state = { started: false, finished: false, failed: false, interrupted: false, startedAt: Date.now(), usage: null };
+  const state = { started: false, finished: false, failed: false, interrupted: false, okToolCalls: 0, objectiveCreated: false, startedAt: Date.now(), usage: null };
 
   const stamp = (type, fields) => ({ type, turn_id: turnId, ts: now(), ...fields });
-  const emit = (type, fields = {}) => write(stamp(type, fields));
+  const emit = (type, fields = {}) => {
+    if (type === 'tool.finished' && fields && fields.status === 'ok') state.okToolCalls += 1; // a tool answered: no capability handoff (suggestHandoff)
+    // QLOOP: this turn's own tools already created a loop/objective; the offer card would make a second one for the same ask.
+    if (type === 'tool.finished' && fields && fields.status === 'ok' && /(^|__|\.)orchestrate_objective$/.test(String(fields.tool || ''))
+        && !(fields.result && fields.result.success === false)) state.objectiveCreated = true;
+    return write(stamp(type, fields));
+  };
 
   function send(data) {
     if (data && data.type === 'error') state.failed = true;
@@ -92,8 +98,23 @@ function createTurnStream({ turnId, conversationId = null, write, now = () => ne
   // At most once per turn, and only while the turn is open; the TUI shows it as a y/N card.
   function suggestHandoff(h) {
     if (!h || typeof h !== 'object' || state.finished || state.handoff) return;
+    // A turn whose in-role tool call returned ok was answered; a capability notice after it is a false alarm.
+    if (state.okToolCalls > 0) return;
     state.handoff = true;
     emit('turn.handoff_suggested', { handoff_suggested: h });
+  }
+
+  // QUOXON objective offer (2026-10-25): a multi-step ask the attached agent lacks tools for (lib/objectiveSuggest.js).
+  // Once per turn; it REPLACES the single-turn handoff card (one ask, not two), so it also closes the handoff.
+  function suggestObjective(o) {
+    if (!o || typeof o !== 'object' || state.finished || state.objective) return;
+    // One ask, one loop: a turn whose tools already created the objective never also offers one.
+    if (state.objectiveCreated) { state.handoff = true; return; }
+    // No okToolCalls guard (unlike suggestHandoff): a multi-step ask with a tool gap is real even when the agent answered
+    // part of it with its own tools. Owner 2026-10-26 03:41: SEER ran the SEO dailies (ok), then the offer was eaten.
+    state.objective = true;
+    state.handoff = true;
+    emit('turn.objective_suggested', { objective_suggested: o });
   }
 
   function finish() {
@@ -109,7 +130,7 @@ function createTurnStream({ turnId, conversationId = null, write, now = () => ne
     emit('turn.finished', { status, conversation_id: conversationId, usage: { elapsed_ms: Date.now() - state.startedAt, ...(state.usage || {}) } });
   }
 
-  return { send, emit, trace, started, finish, suggestHandoff, markInterrupted, setUsage, effectUnknown, state, turnId };
+  return { send, emit, trace, started, finish, suggestHandoff, suggestObjective, markInterrupted, setUsage, effectUnknown, state, turnId };
 }
 
 module.exports = { wantsGovernedTools, resolveTurnIdentity, ensureConversationId, createTurnStream, TURN_ID_RE };

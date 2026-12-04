@@ -22,6 +22,7 @@ import { requireAuth } from '../middleware/auth.js';
 import { safeCompare } from '../utils/crypto.js';
 import { getDb } from '../db/index.js';
 import { generateId } from '../utils/crypto.js';
+import { notifyMcpTokenRevoked } from '../lib/mcpTokenCacheNotify.js';
 
 // ============================================================================
 // Internal auth middleware (mirrors identity.js:26-35 exactly)
@@ -67,8 +68,11 @@ router.use(requireAuth);
  * POST /api/auth/tokens/mcp
  * Issue a new MCP token for the authenticated user.
  */
+// MCP-07 expiry (owner decision 3a, 2026-11-09): a user-minted token lives 90 days unless the minter asks for less.
+export const MCP_TOKEN_MAX_DAYS = 90;
+
 router.post('/', (req, res) => {
-    const { label } = req.body || {};
+    const { label, expires_in_days: expiresInDays } = req.body || {};
 
     // Validate org context.
     // authenticate() sets req.org when payload.org_id is present and the membership
@@ -94,25 +98,34 @@ router.post('/', (req, res) => {
         return res.status(400).json({ error: 'label_too_long', message: 'label must be 128 characters or fewer' });
     }
 
+    let days = MCP_TOKEN_MAX_DAYS;
+    if (expiresInDays !== undefined && expiresInDays !== null) {
+        if (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > MCP_TOKEN_MAX_DAYS) {
+            return res.status(400).json({ error: 'bad_expiry', message: `expires_in_days must be a whole number from 1 to ${MCP_TOKEN_MAX_DAYS}` });
+        }
+        days = expiresInDays;
+    }
+
     const id = generateId();
     const rawToken = generateMcpToken();
     const token_hash = sha256hex(rawToken);
 
     const db = req.db || getDb();
     db.prepare(`
-        INSERT INTO mcp_tokens (id, user_id, org_id, token_hash, label, created_at)
-        VALUES (?, ?, ?, ?, ?, datetime('now'))
-    `).run(id, req.user.id, orgId, token_hash, trimmedLabel);
+        INSERT INTO mcp_tokens (id, user_id, org_id, token_hash, label, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now', ?))
+    `).run(id, req.user.id, orgId, token_hash, trimmedLabel, `+${days} days`);
 
     // Fetch created_at from DB so the value is consistent
-    const row = db.prepare(`SELECT created_at FROM mcp_tokens WHERE id = ?`).get(id);
+    const row = db.prepare(`SELECT created_at, expires_at FROM mcp_tokens WHERE id = ?`).get(id);
 
     // Return the raw token exactly once — never stored, never retrievable again
     return res.status(201).json({
         id,
         token: rawToken,
         label: trimmedLabel,
-        created_at: row ? row.created_at : null
+        created_at: row ? row.created_at : null,
+        expires_at: row ? row.expires_at : null
     });
 });
 
@@ -123,7 +136,7 @@ router.post('/', (req, res) => {
 router.get('/', (req, res) => {
     const db = req.db || getDb();
     const tokens = db.prepare(`
-        SELECT id, label, created_at, last_used_at, revoked_at
+        SELECT id, label, created_at, last_used_at, revoked_at, expires_at
         FROM mcp_tokens
         WHERE user_id = ?
         ORDER BY created_at DESC
@@ -160,12 +173,21 @@ router.delete('/:id', (req, res) => {
     if (result.changes === 0) {
         return res.status(404).json({ error: 'not_found_or_already_revoked' });
     }
+    // MCP-07: the collector caches a valid token for 60 s; make the revoke take effect now. Fire and forget.
+    notifyMcpTokenRevoked(req.params.id).catch(() => {});
     return res.status(204).send();
 });
 
 // ============================================================================
 // Internal router (service-key auth — for collector)
 // ============================================================================
+
+// The org's recorded owner counts as a member even with no membership row (older orgs and fixtures have none).
+// An explicit membership row always wins: an owner whose row says left/removed/suspended is not a member.
+function isOrgOwner(db, orgId, userId) {
+    const org = db.prepare(`SELECT owner_user_id FROM orgs WHERE id = ?`).get(orgId);
+    return Boolean(org && org.owner_user_id && org.owner_user_id === userId);
+}
 
 export const internalRouter = Router();
 internalRouter.use(requireInternalAuth);
@@ -185,7 +207,8 @@ internalRouter.post('/validate', (req, res) => {
     const hash = sha256hex(token);
     const db = req.db || getDb();
     const row = db.prepare(`
-        SELECT id, user_id, org_id, label, agent_id, created_at, last_used_at, revoked_at
+        SELECT id, user_id, org_id, label, agent_id, created_at, last_used_at, revoked_at, expires_at,
+               (expires_at IS NOT NULL AND expires_at <= datetime('now')) AS is_expired
         FROM mcp_tokens
         WHERE token_hash = ?
     `).get(hash);
@@ -196,6 +219,21 @@ internalRouter.post('/validate', (req, res) => {
 
     if (row.revoked_at != null) {
         return res.status(200).json({ valid: false, reason: 'revoked' });
+    }
+    if (row.is_expired) {
+        return res.status(200).json({ valid: false, reason: 'expired' });
+    }
+
+    // MCP-07 (FND_01M6V4Q4PX374N2SGA477X4EZY): a token acts as its user in its org, so it is only as good as
+    // that user and that membership. A suspended or deleted user, or one who left / was removed from the org,
+    // must not keep working through a token minted earlier.
+    const user = db.prepare(`SELECT status, deleted_at FROM users WHERE id = ?`).get(row.user_id);
+    if (!user || user.deleted_at != null || (user.status !== 'active' && user.status !== 'pending_verification')) {
+        return res.status(200).json({ valid: false, reason: 'user_inactive' });
+    }
+    const member = db.prepare(`SELECT status, role FROM org_memberships WHERE org_id = ? AND user_id = ?`).get(row.org_id, row.user_id);
+    if (member ? member.status !== 'active' : !isOrgOwner(db, row.org_id, row.user_id)) {
+        return res.status(200).json({ valid: false, reason: 'not_member' });
     }
 
     // Best-effort usage timestamp — swallow errors to never break validation
@@ -214,7 +252,12 @@ internalRouter.post('/validate', (req, res) => {
         // P2: token-bound agent identity (admin agent-identity mint). Null
         // for ordinary user tokens; the collector prefers this over any
         // request-body agent_id when present.
-        agent_id: row.agent_id ?? null
+        agent_id: row.agent_id ?? null,
+        // MCP-07 3a: null = minted before expiry existed (no expiry).
+        expires_at: row.expires_at ?? null,
+        // MCP-02 2a: the caller's org role (the membership row, or 'owner' for the recorded owner with no row), so
+        // the collector caps a viewer's or runner's token to read tools (services/collector/lib/roleToolCap.js).
+        role: member ? String(member.role || '').toLowerCase() || null : 'owner'
     });
 });
 

@@ -4,6 +4,7 @@
  * quox notification channels list|set
  */
 
+import { InvalidArgumentError } from 'commander';
 import { formatOutput, formatDetail } from '../core/output.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 
@@ -44,12 +45,20 @@ export function registerNotificationCommands(program, ctx) {
     .requiredOption('--type <type>', 'Channel type (email|slack|telegram|...)')
     .option('--enable', 'Enable channel')
     .option('--disable', 'Disable channel')
+    // --enabled takes the Yes/No `channels list` prints, so a proof journey's teardown can restore what it captured.
+    .option('--enabled <yes|no>', 'Set enabled from yes or no (the value channels list shows)', (v) => {
+      const t = String(v).trim().toLowerCase();
+      if (t === 'yes' || t === 'true') return true;
+      if (t === 'no' || t === 'false') return false;
+      throw new InvalidArgumentError('use yes or no');
+    })
     .option('--destination <dest>', 'Channel destination (email, webhook URL, chat ID)')
     .action(async (opts) => {
       auth.requireAuth();
       const body = {};
       if (opts.enable) body.enabled = true;
       if (opts.disable) body.enabled = false;
+      if (typeof opts.enabled === 'boolean') body.enabled = opts.enabled;
       if (opts.destination) body.config = { destination: opts.destination };
       const data = await client.put(resolveEndpoint('users.me.notification-channels.update', { type: opts.type }).path, { service: resolveEndpoint('users.me.notification-channels.update', { type: opts.type }).service, body });
       formatDetail(data, { format: program.opts().output, title: 'Channel Updated' });

@@ -96,8 +96,7 @@ function bumpStreak(userId, orgId) {
  * Get scope paths for a user's team memberships in an org.
  * Returns all scope paths the user belongs to (for visibility filtering).
  */
-function getUserScopePaths(orgId, userId) {
-    const db = getDb();
+function getUserScopePaths(orgId, userId, db = getDb()) {
 
     // Find teams the user belongs to
     const memberships = db.prepare(`
@@ -129,10 +128,9 @@ function getUserScopePaths(orgId, userId) {
  * A user at /org/X/div/A/dept/B/team/C can see scopes that are
  * ancestors or descendants of their position.
  */
-function getVisibleScopeIds(orgId, userScopes) {
+function getVisibleScopeIds(orgId, userScopes, db = getDb()) {
     if (userScopes.length === 0) return [];
 
-    const db = getDb();
     const visibleIds = new Set();
 
     for (const scope of userScopes) {
@@ -204,10 +202,10 @@ function buildVisibilityPredicate({ orgId, userId, isAdmin, visibleScopeIds }) {
 }
 
 /** Convenience: resolve the visible-scope-id set for a non-admin user. */
-function resolveVisibleScopeIds(orgId, userId, isAdmin) {
+function resolveVisibleScopeIds(orgId, userId, isAdmin, db = getDb()) {
     if (isAdmin) return [];
-    const userScopes = getUserScopePaths(orgId, userId);
-    return getVisibleScopeIds(orgId, userScopes);
+    const userScopes = getUserScopePaths(orgId, userId, db);
+    return getVisibleScopeIds(orgId, userScopes, db);
 }
 
 /**
@@ -291,85 +289,92 @@ function validateOrder(rawOrder) {
 router.get('/orgs/:orgId/actions', requireAuth, requireOrgMembership, async (req, res) => {
     try {
         const { orgId } = req.params;
-        const userId = req.user.id;
-        const role = req.orgMembership.role;
-        const { status, scope_id, assigned_to, source, include_archived } = req.query;
-        const { limit, offset, page } = getPagination(req.query, 20, 100);
-
-        const db = getDb();
-        const isAdmin = role === 'owner' || role === 'admin';
-        const visibleScopeIds = resolveVisibleScopeIds(orgId, userId, isAdmin);
-        const predicate = buildVisibilityPredicate({ orgId, userId, isAdmin, visibleScopeIds });
-
-        let conditions = [predicate.sql];
-        let params = [...predicate.params];
-
-        // Status filter
-        if (status && status !== 'all') {
-            if (VALID_STATUSES.includes(status)) {
-                conditions.push('ai.status = ?');
-                params.push(status);
-            }
-        }
-
-        // Scope filter
-        if (scope_id) {
-            // Include the scope and its children (path prefix match)
-            const targetScope = db.prepare('SELECT path FROM scopes WHERE id = ? AND org_id = ?').get(scope_id, orgId);
-            if (targetScope) {
-                conditions.push('(ai.scope_id = ? OR ai.scope_id IN (SELECT id FROM scopes WHERE org_id = ? AND path LIKE ?))');
-                params.push(scope_id, orgId, targetScope.path + '/%');
-            } else {
-                conditions.push('ai.scope_id = ?');
-                params.push(scope_id);
-            }
-        }
-
-        // Assigned to filter
-        if (assigned_to === 'me') {
-            conditions.push('ai.assigned_to = ?');
-            params.push(userId);
-        }
-
-        // Source filter
-        if (source && VALID_SOURCES.includes(source)) {
-            conditions.push('ai.source = ?');
-            params.push(source);
-        }
-
-        // Archive filter
-        if (include_archived !== 'true') {
-            conditions.push('ai.archived_at IS NULL');
-        }
-
-        const where = conditions.join(' AND ');
-
-        // Count total
-        const countRow = db.prepare(`SELECT COUNT(*) as total FROM action_items ai WHERE ${where}`).get(...params);
-        const total = countRow.total;
-
-        // Fetch items with scope name
-        const items = db.prepare(`
-            SELECT ai.*, s.name_cache AS scope_name, s.path AS scope_path
-            FROM action_items ai
-            LEFT JOIN scopes s ON s.id = ai.scope_id AND s.org_id = ai.org_id
-            WHERE ${where}
-            ORDER BY ai.created_at DESC, ai.id DESC
-            LIMIT ? OFFSET ?
-        `).all(...params, limit, offset);
-
-        // Parse JSON fields
-        const mapped = items.map(item => ({
-            ...item,
-            tags: safeJsonParse(item.tags, []),
-        }));
-
-        res.json(formatPaginatedResponse(mapped, total, { limit, offset, page }));
+        res.json(listActionItemsForUser({ orgId, userId: req.user.id, role: req.orgMembership.role, query: req.query }));
     } catch (error) {
         console.error('[Actions] Error listing actions:', error);
         res.status(500).json({ error: 'Failed to list action items' });
     }
 });
+
+/**
+ * The list GET /orgs/:orgId/actions returns for one user. Shared with the service-key
+ * GET /api/internal/orgs/:orgId/users/:userId/actions (AQ-9H LADON-P3) so the two can
+ * never drift: same visibility predicate, filters, pagination and item shape. The caller
+ * must already have proved (orgId, userId) is an active membership with this role.
+ */
+export function listActionItemsForUser({ orgId, userId, role, query = {}, db = getDb() }) {
+    const { status, scope_id, assigned_to, source, include_archived } = query;
+    const { limit, offset, page } = getPagination(query, 20, 100);
+
+    const isAdmin = role === 'owner' || role === 'admin';
+    const visibleScopeIds = resolveVisibleScopeIds(orgId, userId, isAdmin, db);
+    const predicate = buildVisibilityPredicate({ orgId, userId, isAdmin, visibleScopeIds });
+
+    let conditions = [predicate.sql];
+    let params = [...predicate.params];
+
+    // Status filter
+    if (status && status !== 'all') {
+        if (VALID_STATUSES.includes(status)) {
+            conditions.push('ai.status = ?');
+            params.push(status);
+        }
+    }
+
+    // Scope filter
+    if (scope_id) {
+        // Include the scope and its children (path prefix match)
+        const targetScope = db.prepare('SELECT path FROM scopes WHERE id = ? AND org_id = ?').get(scope_id, orgId);
+        if (targetScope) {
+            conditions.push('(ai.scope_id = ? OR ai.scope_id IN (SELECT id FROM scopes WHERE org_id = ? AND path LIKE ?))');
+            params.push(scope_id, orgId, targetScope.path + '/%');
+        } else {
+            conditions.push('ai.scope_id = ?');
+            params.push(scope_id);
+        }
+    }
+
+    // Assigned to filter
+    if (assigned_to === 'me') {
+        conditions.push('ai.assigned_to = ?');
+        params.push(userId);
+    }
+
+    // Source filter
+    if (source && VALID_SOURCES.includes(source)) {
+        conditions.push('ai.source = ?');
+        params.push(source);
+    }
+
+    // Archive filter
+    if (include_archived !== 'true') {
+        conditions.push('ai.archived_at IS NULL');
+    }
+
+    const where = conditions.join(' AND ');
+
+    // Count total
+    const countRow = db.prepare(`SELECT COUNT(*) as total FROM action_items ai WHERE ${where}`).get(...params);
+    const total = countRow.total;
+
+    // Fetch items with scope name
+    const items = db.prepare(`
+        SELECT ai.*, s.name_cache AS scope_name, s.path AS scope_path
+        FROM action_items ai
+        LEFT JOIN scopes s ON s.id = ai.scope_id AND s.org_id = ai.org_id
+        WHERE ${where}
+        ORDER BY ai.created_at DESC, ai.id DESC
+        LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    // Parse JSON fields
+    const mapped = items.map(item => ({
+        ...item,
+        tags: safeJsonParse(item.tags, []),
+    }));
+
+    return formatPaginatedResponse(mapped, total, { limit, offset, page });
+}
 
 /**
  * POST /orgs/:orgId/actions

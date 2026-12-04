@@ -59,10 +59,38 @@ export const quoxseo = {
     path: ({ query = '' }) => `/api/v1/quoxseo/trends${query}`,
     tags: ['live-safe'],
   },
+  // GSC-HISTORY: the daily Search Console series (up to 16 months),
+  // aggregated by day|week|month server-side. Read-only.
+  'quoxseo.history': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ query = '' }) => `/api/v1/quoxseo/history${query}`,
+    tags: ['live-safe'],
+  },
+  'quoxseo.queries.rows': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ query = '' }) => `/api/v1/quoxseo/queries/rows${query}`,
+    tags: ['live-safe'],
+  },
   'quoxseo.inspection': {
     method: 'GET',
     service: 'collector',
     path: ({ query = '' }) => `/api/v1/quoxseo/inspection${query}`,
+    tags: ['live-safe'],
+  },
+  // QUOXPROPOSALS P3: the latest crawl's issues and the open Action Queue, read
+  // only; `quox proposals from-seo` promotes one into a remediation proposal.
+  'quoxseo.issues': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ query = '' }) => `/api/v1/quoxseo/issues${query}`,
+    tags: ['live-safe'],
+  },
+  'quoxseo.queue': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ query = '' }) => `/api/v1/quoxseo/action-queue${query}`,
     tags: ['live-safe'],
   },
   // quox#583: the org's registered properties, and the one governed write.

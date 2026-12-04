@@ -18,6 +18,14 @@
  * Every value is checked as an http(s) URL; a malformed env or legacy value is
  * reported, never used. Never throws. Fetchers must use resolveAlertmanagerTarget
  * (async), which also runs an ORG value through lib/monitoringEgressPolicy.js.
+ *
+ * FND_01M6M9GA5AF135ZPF1R5THSX43 (VULCAN): layers 2-4 describe the INSTANCE
+ * OPERATOR's own monitoring. resolveAlertmanagerTarget serves them ONLY to the
+ * operator org (instance_config fleet.operator_org_id via lib/fleetOperatorOrg.js,
+ * the predicate lib/operatorOnlyTools.js uses). Any other org without its own
+ * setting gets MONITORING_NOT_CONFIGURED_FOR_ORG; undeterminable fails closed.
+ * Prometheus has no org setting, so resolvePrometheusTarget is operator-only.
+ * This file is the one boundary every Alertmanager/Prometheus reader goes through.
  */
 
 'use strict';
@@ -29,6 +37,26 @@ const { isHttpUrl } = require('./platformCapabilities.js');
 const ALERTMANAGER_SETTING_KEY = 'ALERTMANAGER_URL';
 const ALERTMANAGER_NOT_CONFIGURED =
   'Alertmanager is not configured: set it with quox settings set ALERTMANAGER_URL <url>';
+const MONITORING_NOT_CONFIGURED_FOR_ORG =
+  'Monitoring is not configured for this organisation: set its Alertmanager with quox settings set ALERTMANAGER_URL <url>. The instance operator\'s monitoring is never shared with other organisations.';
+
+/**
+ * True only when orgId is the instance operator org. Reuses the
+ * fleet.operator_org_id predicate (lib/fleetOperatorOrg.js). No org, unset
+ * operator, auth down or any error: false (fail closed).
+ * @param {string|null|undefined} orgId
+ * @param {{ resolveOperatorOrg?: () => Promise<string|null|undefined> }} [deps]
+ */
+async function isMonitoringOperatorOrg(orgId, deps = {}) {
+  if (!orgId) return false;
+  try {
+    const resolve = deps.resolveOperatorOrg || require('./fleetOperatorOrg.js').resolveFleetOperatorOrgId;
+    const op = await resolve();
+    return typeof op === 'string' && op !== '' && op === orgId;
+  } catch {
+    return false;
+  }
+}
 
 function monitoringConfigPath() {
   return path.join(
@@ -108,6 +136,11 @@ function resolveAlertmanagerUrl(orgId, deps = {}) {
  */
 async function resolveAlertmanagerTarget(orgId, deps = {}) {
   const r = resolveAlertmanagerUrl(orgId, deps);
+  // Nothing usable configured anywhere: nothing to leak, keep the plain message.
+  if (r.source !== 'setting' && r.url && !(await isMonitoringOperatorOrg(orgId, deps))) {
+    // Instance setting, env and legacy config are the operator's: never served to another org.
+    return { url: '', source: 'unset', notConfiguredForOrg: true, error: MONITORING_NOT_CONFIGURED_FOR_ORG };
+  }
   if (r.source !== 'setting' || !r.url) return r;
   try {
     await require('./monitoringEgressPolicy.js').assertOrgMonitoringUrlSafe(r.url, { resolver: deps.resolver });
@@ -122,8 +155,53 @@ async function resolveAlertmanagerTarget(orgId, deps = {}) {
   }
 }
 
+/**
+ * The instance Prometheus (env PROMETHEUS_URL / legacy monitoring-config.json,
+ * read by the caller's own readUrl) for the operator org only.
+ * @param {string|null|undefined} orgId
+ * @param {{ readUrl: () => string, resolveOperatorOrg?: Function }} deps
+ * @returns {Promise<{ url: string, error?: string }>}
+ */
+async function resolvePrometheusTarget(orgId, deps = {}) {
+  let url = '';
+  try { url = (deps.readUrl && deps.readUrl()) || ''; } catch { url = ''; }
+  if (!url) return { url: '' }; // nothing configured: nothing to leak
+  if (!(await isMonitoringOperatorOrg(orgId, deps))) {
+    return { url: '', notConfiguredForOrg: true, error: MONITORING_NOT_CONFIGURED_FOR_ORG };
+  }
+  return { url };
+}
+
+const MONITORING_PROXY_READ_METHODS = new Set(['GET', 'HEAD']);
+
+/**
+ * Access decision for /api/v1/monitoring/proxy/:service/* (FND_01M6M9GA5AF135ZPF1R5THSX43).
+ * The proxy is read-only for every service (GET/HEAD; nothing in the product
+ * writes through it, and it never forwarded a request body). Every service it
+ * serves from the INSTANCE monitoring config (monitoring-config.json, env,
+ * grafana url: alertmanager, prometheus, grafana, uptime-kuma, any key) is the
+ * operator org's alone. The one exception is 'proxmox' for a non-operator org,
+ * which may proceed on its OWN org vault credential only (instance: false: the
+ * caller must not read the instance file or env defaults). Fails closed.
+ * @param {{ service: string, method: string, orgId: string|null|undefined }} opts
+ * @param {{ resolveOperatorOrg?: Function }} [deps]
+ * @returns {Promise<{ allow: true, instance: boolean } | { allow: false, status: number, body: object }>}
+ */
+async function monitoringProxyAccess({ service, method, orgId } = {}, deps = {}) {
+  if (!MONITORING_PROXY_READ_METHODS.has(String(method || '').toUpperCase())) {
+    return { allow: false, status: 405, body: { success: false, error: 'method_not_allowed', detail: 'the monitoring proxy is read-only' } };
+  }
+  if (await isMonitoringOperatorOrg(orgId, deps)) return { allow: true, instance: true };
+  if (service === 'proxmox' && orgId) return { allow: true, instance: false };
+  return { allow: false, status: 404, body: { success: false, error: 'not_configured_for_org', detail: MONITORING_NOT_CONFIGURED_FOR_ORG } };
+}
+
 module.exports = {
   resolveAlertmanagerTarget,
+  resolvePrometheusTarget,
+  isMonitoringOperatorOrg,
+  monitoringProxyAccess,
+  MONITORING_NOT_CONFIGURED_FOR_ORG,
   ALERTMANAGER_SETTING_KEY,
   ALERTMANAGER_NOT_CONFIGURED,
   resolveAlertmanagerUrl,

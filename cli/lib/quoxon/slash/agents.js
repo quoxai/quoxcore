@@ -27,6 +27,16 @@ export function parseAgentsArgs(arg) {
   return { mode: 'card', name: t.join(' ') };
 }
 
+/**
+ * /attach (and its alias /agent) given an /agents list or tools form: route it to /agents so those forms keep working.
+ * Only an explicit list or tools form moves; a bare /attach and an agent name stay with /attach.
+ */
+export function attachRoutesToAgents(arg) {
+  if (!String(arg || '').trim()) return false;
+  const m = parseAgentsArgs(arg).mode;
+  return m === 'list' || m === 'tools';
+}
+
 /** Agents matching the filter text (id, name or role), filter case-insensitive. */
 export function filterAgents(list, filter) {
   const q = String(filter || '').trim().toLowerCase();
@@ -101,11 +111,14 @@ export const LOOSE_SAFE = new Set(['help', 'status', 'context', 'cost', 'agents'
 export function looseCommand(cmd, restArg) {
   const words = String(restArg || '').trim().split(/\s+/).filter(Boolean);
   for (let i = 0; i < words.length; i++) {
+    if (words[i].replace(/^\//, '').length < 2 && !words[i].startsWith('/')) continue; // a bare "r" in prose is not the /r alias
     const e = findEntry(words[i].replace(/^\//, ''));
     if (!e || e.kind !== 'command' || e.status !== 'active') continue;
+    // A bare prose word matches a command by its name only; an alias ("session" for /sessions) needs its slash.
+    if (!words[i].startsWith('/') && e.id !== words[i].toLowerCase()) continue;
     const rest = words.slice(i + 1).join(' ');
     if (LOOSE_SAFE.has(e.id)) return { run: `/${e.id}${rest ? ` ${rest}` : ''}`, name: `/${e.id}` };
-    return { suggest: `/${e.id}${rest ? ` ${rest}` : ''}` };
+    return { suggest: `/${e.id}` }; // a command NAME only, never the user's message text
   }
   if (words.length && !suggestCommands(cmd).length) return { ask: `${String(cmd).replace(/^\//, '')} ${words.join(' ')}` };
   return null;

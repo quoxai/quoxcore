@@ -26,7 +26,7 @@ const { getAgenda, getChanges } = require('./calendarq/agenda.js');
 const { getOverlay, buildWindowCoverageStatement, listSchedulesSummary } = require('./calendarq/layers.js');
 const { detectClashes } = require('./calendarq/clash.js');
 const { computeWindow, todayInTz } = require('./calendarq/syncWorker.js');
-const { createProposal, describeNotify, describeConflicts } = require('./calendarq/proposals.js');
+const { createProposal, describeNotify, describeConflicts, findOperationByProposalId } = require('./calendarq/proposals.js');
 const { executeCreateEvent } = require('./calendarq/execute.js');
 const { reconcileOperation } = require('./calendarq/reconcile.js');
 const { withApprovalGate } = require('./approvalGate.js');
@@ -104,7 +104,9 @@ const CALENDARQ_TOOLS = {
     execute: async (input, ctx) => {
       try {
         const orgId = requireOrg(ctx);
-        const layers = store.listLayers(orgId);
+        // AQ-1C: provider layers only for connections this person owns or reads.
+        const readable = new Set(ownership.accessFor(ctx, { mail: false }).connectionIds);
+        const layers = store.listLayers(orgId).filter((l) => l.kind !== 'provider' || readable.has(l.sourceRef) || !store.getConnection(orgId, l.sourceRef));
         auditDep(ctx)({ type: 'action', intent: 'quox.calendar.read', corr: orgId, payload: { tool: 'calendar_layers_list', count: layers.length } });
         return { success: true, layers };
       } catch (e) {
@@ -130,7 +132,9 @@ const CALENDARQ_TOOLS = {
         const orgId = requireOrg(ctx);
         // quox#830: resolve the connection gracefully instead of erroring raw.
         // No connections at all -> a grounded empty answer, never a failed tool.
-        const connections = store.listConnections(orgId);
+        // AQ-1C: only the calendars this person owns or reads, never the whole org's.
+        const readable = new Set(ownership.accessFor(ctx, { mail: false }).connectionIds);
+        const connections = store.listConnections(orgId).filter((c) => readable.has(c.id));
         if (connections.length === 0) {
           auditDep(ctx)({
             type: 'action', intent: 'quox.calendar.read', corr: 'none',
@@ -140,15 +144,39 @@ const CALENDARQ_TOOLS = {
             success: true, connected: false,
             coverage: { state: 'unavailable', reason: 'no_provider_connected' },
             occurrences: [],
-            guidance: 'No provider calendar is connected to this org yet, so there is no agenda to read. Internal Quox layers are readable via calendar_overlay or calendar_layers_list. A provider is connected from the dashboard: Office > Calendar-Q > Connections.',
+            guidance: 'No provider calendar you can read is connected yet, so there is no agenda to read (a calendar someone else connected is shared only by its owner). Internal Quox layers are readable via calendar_overlay or calendar_layers_list. A provider is connected from the dashboard: Office > Calendar-Q > Connections.',
           };
         }
         if (!connectionId) {
           if (connections.length > 1) {
-            return { success: false, error: `multiple connections exist; pass connectionId (one of: ${connections.map((c) => c.id).join(', ')})` };
+            // Several connections and none named: read them all and say which
+            // calendars were read, rather than erroring (proof agenda_honest).
+            const lids = Array.isArray(layerIds) ? layerIds : null;
+            const reads = connections.map((c) => ({ c, agenda: getAgenda(orgId, { connectionId: c.id, layerIds: lids }) }));
+            const states = reads.map((r) => r.agenda.coverage.state);
+            const worst = ['disconnected', 'unavailable', 'partial', 'stale'].find((s) => states.includes(s));
+            const state = worst || (states.includes('complete') ? 'complete' : 'empty');
+            const names = reads.map((r) => r.c.resourceLabel || r.c.accountLabel || r.c.id);
+            const merged = reads.flatMap((r) => r.agenda.occurrences.map((o) => ({ ...o, connectionId: r.c.id })));
+            auditDep(ctx)({
+              type: 'action', intent: 'quox.calendar.read', corr: orgId,
+              payload: { tool: 'calendar_agenda', state, count: merged.length, connections: connections.length },
+            });
+            return {
+              success: true,
+              coverage: {
+                state,
+                perConnection: reads.map((r) => ({ connectionId: r.c.id, label: r.c.resourceLabel || r.c.accountLabel || r.c.id, ...r.agenda.coverage })),
+              },
+              calendarsRead: names,
+              note: `Read ${connections.length} calendars: ${names.join(', ')}. Coverage state is the weakest across them; quote it back.`,
+              occurrences: contactIdentity.enrichOccurrences(orgId, merged),
+            };
           }
           connectionId = connections[0].id;
         }
+        // AQ-1C: a named connection outside the readable set answers like a missing one.
+        if (!readable.has(String(connectionId))) return { success: false, error: 'connection not found' };
         const agenda = getAgenda(orgId, { connectionId, layerIds: Array.isArray(layerIds) ? layerIds : null });
         auditDep(ctx)({
           type: 'action', intent: 'quox.calendar.read', corr: connectionId,
@@ -238,7 +266,7 @@ const CALENDARQ_TOOLS = {
 
   calendar_overlay: {
     name: 'calendar_overlay',
-    description: "The merged, layer-tagged occurrence feed across every connected calendar layer (provider calendars, your own internal events, team schedules, workflow cron triggers), with a per-layer coverage state. Returns at most 100 occurrences (human events first, then machine firings) plus occurrenceCount, occurrenceCountsByLayer and truncated: report the totals honestly when truncated. Quote each layer's coverage.state back rather than assuming every layer is fresh. Read-only, free.",
+    description: "For a plain 'what is on my calendar' ask (today, tomorrow, this week) call calendar_agenda FIRST: it states whether any provider calendar is connected. Use this overlay only when the person asks for the merged / every-layer view, or for the automated schedules, or after calendar_agenda. The merged, layer-tagged occurrence feed across every connected calendar layer (provider calendars, your own internal events, team schedules, workflow cron triggers), with a per-layer coverage state. Returns at most 100 occurrences (human events first, then machine firings) plus occurrenceCount, occurrenceCountsByLayer and truncated: report the totals honestly when truncated. Quote each layer's coverage.state back rather than assuming every layer is fresh. Read-only, free.",
     input_schema: {
       type: 'object',
       properties: {
@@ -252,7 +280,7 @@ const CALENDARQ_TOOLS = {
       try {
         const orgId = requireOrg(ctx);
         const { timezone, windowStartLocalDate, windowEndLocalDateExclusive } = resolveWindow(input);
-        const overlay = await getOverlay(orgId, { userId: ctx.userId || null, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl: ctx.fetchImpl });
+        const overlay = await getOverlay(orgId, { userId: ctx.userId || null, connectionIds: ownership.accessFor(ctx, { mail: false }).connectionIds, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl: ctx.fetchImpl });
         auditDep(ctx)({ type: 'action', intent: 'quox.calendar.read', corr: orgId, payload: { tool: 'calendar_overlay', layerCount: overlay.layers.length, occurrenceCount: overlay.occurrences.length } });
         const capped = capOverlayOccurrences(overlay);
         return { success: true, ...overlay, ...capped, occurrences: contactIdentity.enrichOccurrences(orgId, capped.occurrences) };
@@ -278,7 +306,7 @@ const CALENDARQ_TOOLS = {
       try {
         const orgId = requireOrg(ctx);
         const { timezone, windowStartLocalDate, windowEndLocalDateExclusive } = resolveWindow(input);
-        const overlay = await getOverlay(orgId, { userId: ctx.userId || null, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl: ctx.fetchImpl });
+        const overlay = await getOverlay(orgId, { userId: ctx.userId || null, connectionIds: ownership.accessFor(ctx, { mail: false }).connectionIds, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl: ctx.fetchImpl });
         const windowCoverageStatement = buildWindowCoverageStatement(overlay.layers);
         const clashes = detectClashes(orgId, { occurrences: overlay.occurrences, layers: overlay.layers, windowCoverageStatement });
         auditDep(ctx)({ type: 'action', intent: 'quox.calendar.read', corr: orgId, payload: { tool: 'calendar_clashes', count: clashes.length } });
@@ -352,7 +380,9 @@ const CALENDARQ_TOOLS = {
         return {
           success: true,
           proposal: result.proposal,
-          summary: `Proposed "${result.proposal.title}" on connection ${result.proposal.connectionId}. ${describeNotify(result.proposal)} ${describeConflicts(result.overlaps)} Nothing has been created yet — call calendar_event_create with proposalId "${result.proposal.proposalId}" to request it, which will require human approval.`,
+          // SEER 2026-11-16: an epoch-only expiry was mis-read into a wrong time; give it as a time.
+          expiresAtIso: new Date(result.proposal.expiresAt).toISOString(),
+          summary: `Proposed "${result.proposal.title}" on connection ${result.proposal.connectionId}. ${describeNotify(result.proposal)} ${describeConflicts(result.overlaps)} Nothing has been created yet — call calendar_event_create with proposalId "${result.proposal.proposalId}" to request it, which will require human approval. It expires at ${new Date(result.proposal.expiresAt).toISOString()}.`,
         };
       } catch (e) {
         return { success: false, error: e.message };
@@ -378,6 +408,8 @@ const CALENDARQ_TOOLS = {
     execute: async (input, ctx) => {
       const { proposalId } = input || {};
       if (!proposalId) return { success: false, error: 'proposalId is required' };
+      // The owner check (toolOwnershipRefusal) runs inside the shared gate, before any card or resume (QUOXON
+      // 2026-11-20): the gate is reached first, and a reader or a missing proposal is still refused with no card.
       return withApprovalGate('calendar_event_create', input, async () => {
         try {
           const orgId = requireOrg(ctx);
@@ -385,7 +417,7 @@ const CALENDARQ_TOOLS = {
         } catch (e) {
           return { success: false, error: e.message };
         }
-      }, ctx || {});
+      }, ctx || {}, { preCardRefusal: () => toolOwnershipRefusal('calendar_event_create', input, ctx) });
     },
   },
 
@@ -428,7 +460,7 @@ const CALENDARQ_TOOLS = {
       if (!occurrenceKey) return { success: false, error: 'occurrenceKey is required' };
       try {
         const orgId = requireOrg(ctx);
-        const prep = getPrep(orgId, { occurrenceKey, nowMs: Date.now() });
+        const prep = getPrep(orgId, { occurrenceKey, nowMs: Date.now(), access: ownership.lazyAccessFor(ctx) });
         auditDep(ctx)({ type: 'action', intent: 'quox.calendar.prep', corr: occurrenceKey, payload: { tool: 'calendar_prep', referenceCount: prep.references.length } });
         return { success: true, prep };
       } catch (e) {
@@ -457,6 +489,7 @@ const CALENDARQ_TOOLS = {
         const resolvedWorkday = (input && input.workday) || todayInTz(Date.now(), timezone);
         const { brief, upcomingPrep, created } = await buildBriefInput(orgId, {
           workday: resolvedWorkday, timezone, nowMs: Date.now(), fetchImpl: ctx.fetchImpl, force: Boolean(input && input.force),
+          access: ownership.lazyAccessFor(ctx),
         });
         auditDep(ctx)({ type: 'action', intent: 'quox.calendar.read', corr: resolvedWorkday, payload: { tool: 'calendar_brief_input', created, upcomingCount: brief.upcoming.length } });
         return { success: true, brief, upcomingPrep, created };
@@ -508,6 +541,82 @@ const CALENDARQ_TOOLS = {
     },
   },
 };
+
+// --- AQ-1C connection ownership (LADON Phase 1c) -----------------------------------------
+//
+// Every tool runs behind one gate BEFORE its own code: a tool input naming the person is
+// refused (the person is ctx.userId or the trusted invocation, never input), and a calendar
+// the input addresses (connectionId, or the connection behind a sinceGenerationId, opId or
+// proposalId) must be one this person owns or reads, else the same "not found" a missing one
+// gets. The tools that span calendars (layers, agenda without a connectionId, overlay,
+// clashes, prep, brief input) pass the readable set down themselves (above).
+const ownership = require('./connectionOwnership.js');
+
+// calendar_agenda checks a named connection itself, AFTER its graceful "nothing connected"
+// answer (quox#830), so the gate leaves its connectionId alone.
+const SELF_CHECKED_CONNECTION_TOOLS = new Set(['calendar_agenda']);
+// The tools that change a calendar (hCreateProposal is ownerWrite; a create is the proposal's effect).
+const OWNER_WRITE_TOOLS = new Set(['calendar_event_propose', 'calendar_event_create']);
+
+function toolOwnershipRefusal(toolName, input, ctx) {
+  if (ownership.namesPrincipal(input)) {
+    return { success: false, error: ownership.PRINCIPAL_ERROR, detail: ownership.PRINCIPAL_MESSAGE };
+  }
+  if (!ctx || !ctx.orgId || !input || typeof input !== 'object') return null; // the tool's own org check answers
+  const { sinceGenerationId, opId, proposalId } = input;
+  const connectionId = SELF_CHECKED_CONNECTION_TOOLS.has(toolName) ? null : input.connectionId;
+  const has = (v) => v != null && v !== '';
+  if (![connectionId, sinceGenerationId, opId, proposalId].some(has) && !OWNER_WRITE_TOOLS.has(toolName)) return null;
+  const readable = new Set(ownership.accessFor(ctx, { mail: false }).connectionIds);
+  if (has(connectionId) && !readable.has(String(connectionId)) && store.getConnection(ctx.orgId, String(connectionId))) return { success: false, error: 'connection not found' };
+  if (has(sinceGenerationId)) {
+    const gen = store.getGeneration(ctx.orgId, String(sinceGenerationId));
+    if (gen && !readable.has(String(gen.connectionId))) return { success: false, error: 'sinceGenerationId not found' };
+  }
+  if (has(opId)) {
+    const op = store.getOperationByOpId(ctx.orgId, String(opId));
+    if (op && !readable.has(String(op.proposal && op.proposal.connectionId))) return { success: false, error: 'operation_not_found' };
+  }
+  if (has(proposalId)) {
+    const op = findOperationByProposalId(ctx.orgId, String(proposalId));
+    if (op && !readable.has(String(op.proposal && op.proposal.connectionId))) return { success: false, error: 'proposal not found' };
+  }
+  // Same rule as the routes' ownerWrite (VULCAN 1c review): a tool that changes a calendar needs its OWNER; a shared
+  // reader may read it but not propose on it or request a create from the owner's proposal.
+  if (OWNER_WRITE_TOOLS.has(toolName)) {
+    // The calendar that would change: for a proposalId it is ALWAYS the proposal's connection (the create executes
+    // from the proposal alone), and a connectionId naming another calendar is refused, never used as the target.
+    let target = null;
+    if (has(proposalId)) {
+      const op = findOperationByProposalId(ctx.orgId, String(proposalId));
+      if (!op || !op.proposal) return { success: false, error: 'proposal not found' };
+      target = String(op.proposal.connectionId);
+      if (has(input.connectionId) && String(input.connectionId) !== target) {
+        return { success: false, error: 'owner_required', detail: 'connectionId does not match the proposal' };
+      }
+    } else if (has(input.connectionId)) {
+      target = String(input.connectionId);
+    }
+    // Fail closed: no calendar resolved, or one that is not the caller's own, is refused.
+    const conn = target ? store.getConnection(ctx.orgId, target) : null;
+    if (!conn) return { success: false, error: 'connection not found' };
+    if (ownership.ownerOf(conn) !== ownership.accessFor(ctx, { mail: false, calendar: false }).principal) {
+      return { success: false, error: 'owner_required', detail: 'only the calendar owner can change it; a shared reader can read it but not change it' };
+    }
+  }
+  return null;
+}
+
+const GATE_FIRST_TOOLS = new Set(['calendar_event_create']);
+for (const [toolName, tool] of Object.entries(CALENDARQ_TOOLS)) {
+  const inner = tool.execute;
+  tool.execute = async (input, ctx) => {
+    // calendar_event_create runs this same check as the gate's pre-card refusal (above), so the gate comes first.
+    const refused = GATE_FIRST_TOOLS.has(toolName) ? null : toolOwnershipRefusal(toolName, input, ctx);
+    if (refused) return refused;
+    return inner(input, ctx);
+  };
+}
 
 module.exports = {
   CALENDARQ_TOOLS,

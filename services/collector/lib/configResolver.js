@@ -187,8 +187,14 @@ function _setCacheTtlMsForTest(ms) {
   _cache.clear();
 }
 
+/** DS-010: true when the settings db can be read at all (false => callers must treat a resolved default as "unknown"). */
+function isStoreAvailable() {
+  return !!_openDb();
+}
+
 module.exports = {
   INSTANCE_SCOPE_ORG_ID,
+  isStoreAvailable,
   getSetting,
   getInstanceSetting,
   _resolve,

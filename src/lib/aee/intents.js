@@ -267,6 +267,8 @@ export const TASK_INTENTS = {
   OBJECTIVE_COMPLETED: 'quox.task.objective.completed',
   /** Objective failed */
   OBJECTIVE_FAILED: 'quox.task.objective.failed',
+  /** Objective archived by a person (soft: hidden from default views, never deleted) */
+  OBJECTIVE_ARCHIVED: 'quox.task.objective.archived',
   /** Individual task started */
   TASK_STARTED: 'quox.task.task.started',
   /** Individual task completed */
@@ -735,6 +737,7 @@ export const INTENT_METADATA = {
   [TASK_INTENTS.OBJECTIVE_PAUSED]: { label: 'Objective Paused', type: 'event', icon: '⏸️', requiresReply: false },
   [TASK_INTENTS.OBJECTIVE_COMPLETED]: { label: 'Objective Completed', type: 'event', icon: '✅', requiresReply: false },
   [TASK_INTENTS.OBJECTIVE_FAILED]: { label: 'Objective Failed', type: 'error', icon: '❌', requiresReply: false },
+  [TASK_INTENTS.OBJECTIVE_ARCHIVED]: { label: 'Objective Archived', type: 'event', icon: '🗄️', requiresReply: false },
   [TASK_INTENTS.TASK_STARTED]: { label: 'Task Started', type: 'event', icon: '⚙️', requiresReply: false },
   [TASK_INTENTS.TASK_COMPLETED]: { label: 'Task Completed', type: 'event', icon: '✅', requiresReply: false },
   [TASK_INTENTS.TASK_FAILED]: { label: 'Task Failed', type: 'error', icon: '❌', requiresReply: false },

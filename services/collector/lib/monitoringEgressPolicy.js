@@ -32,68 +32,16 @@
 const net = require('net');
 const dns = require('dns').promises;
 
-const DENIED_HOSTNAMES = new Set([
-  'localhost',
-  'host.docker.internal', 'gateway.docker.internal', 'metadata.google.internal', 'metadata',
-  // Quox compose service names (docker-compose*.yml)
-  'dashboard', 'auth', 'files', 'collector', 'tasks', 'repobrain', 'orchestrator', 'memory',
-  'quoxbrain', 'qlarity', 'quoxplan', 'quoxsignal', 'quoxseo', 'qdrant', 'postgres',
-  'quoxflow', 'powers-host', 'screencap', 'synapse', 'matrix', 'redis',
-]);
-
-function ipv4Denied(ip) {
-  const p = ip.split('.').map(Number);
-  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = p;
-  if (a === 0) return true;               // 0/8 unspecified
-  if (a === 127) return true;             // loopback
-  if (a === 169 && b === 254) return true; // link-local incl. 169.254.169.254 metadata
-  if (a >= 224) return true;              // multicast + reserved + broadcast
-  return false;
-}
-
-function mappedV4(lower) {
-  if (lower.includes('.')) {
-    const v4 = lower.slice(lower.lastIndexOf(':') + 1);
-    return net.isIP(v4) === 4 ? v4 : null;
+// The deny list lives ONCE in services/shared/proxmoxOrgEgress.cjs (HYPERION-NEXT P12, FND_01M84BENW7502ADPTHA2A33C5G):
+// the org Proxmox egress policy in both collector and auth uses the same list. Behaviour here is unchanged.
+function loadShared() {
+  const errors = [];
+  for (const p of ['../../shared/proxmoxOrgEgress.cjs', '../services-shared/proxmoxOrgEgress.cjs']) {
+    try { return require(p); } catch (e) { if (e && e.code === 'MODULE_NOT_FOUND') errors.push(p); else throw e; }
   }
-  const m = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (m) {
-    const hi = parseInt(m[1], 16);
-    const lo = parseInt(m[2], 16);
-    return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-  }
-  return null;
+  throw new Error(`monitoringEgressPolicy: shared module not found (tried ${errors.join(', ')})`);
 }
-
-function ipv6Denied(ip) {
-  const lower = ip.toLowerCase();
-  const v4 = mappedV4(lower);
-  if (v4) return ipv4Denied(v4);
-  if (lower === '::1' || lower === '::') return true;
-  if (/^fe[89ab]/.test(lower)) return true; // fe80::/10 link-local
-  if (lower.startsWith('ff')) return true;  // multicast
-  return false;
-}
-
-function isDeniedIp(ip) {
-  const fam = net.isIP(ip);
-  if (fam === 4) return ipv4Denied(ip);
-  if (fam === 6) return ipv6Denied(ip);
-  return true;
-}
-
-function hostOf(u) {
-  // URL keeps IPv6 literals bracketed; strip for net.isIP.
-  return u.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-}
-
-function isDeniedHostname(host) {
-  if (DENIED_HOSTNAMES.has(host)) return true;
-  if (host.endsWith('.localhost')) return true;
-  if (host.startsWith('quox-')) return true; // quox-* container / compose-project names
-  return false;
-}
+const { isDeniedIp, isDeniedHostname, mappedV4, hostOf } = loadShared();
 
 /**
  * Synchronous literal check (set time and the first step of use time).
@@ -136,4 +84,6 @@ async function assertOrgMonitoringUrlSafe(rawUrl, deps = {}) {
   return { ips };
 }
 
-module.exports = { orgMonitoringUrlRefusal, assertOrgMonitoringUrlSafe, isDeniedIp };
+// HYPERION-NEXT P12 (FND_01M84ACSM41ZHF4WM97ZFN3ENW): lib/proxmoxEgressPolicy.js reuses the same deny list
+// (isDeniedIp, isDeniedHostname, mappedV4, hostOf). Exported only; the Alertmanager behaviour is unchanged.
+module.exports = { orgMonitoringUrlRefusal, assertOrgMonitoringUrlSafe, isDeniedIp, isDeniedHostname, mappedV4, hostOf };

@@ -435,6 +435,38 @@ export function execResultFailed(data) {
   return negative(data.success) || negative(data.ok);
 }
 
+/**
+ * A governed tool that was held for a human returns { success:false, pending:true, approvalId }. That is not a
+ * failure: the approval is filed and waiting. Returns the approval id, or null when the result is not pending.
+ */
+export function execResultPending(data) {
+  if (!data || typeof data !== 'object') return null;
+  const src = data.pending === true ? data : (data.result && typeof data.result === 'object' && data.result.pending === true ? data.result : null);
+  if (!src) return null;
+  return src.approvalId || src.approval_id || (src._approval && src._approval.id) || 'unknown';
+}
+
+/**
+ * A governed tool held by the policy layer answers HTTP 403 with {pending:true, approvalId}: the approval IS filed.
+ * Returns that body when an API error carries one (so the caller renders awaiting approval), else null.
+ */
+export function pendingBodyOfError(err) {
+  const body = err && err.body && typeof err.body === 'object' ? err.body : null;
+  return body && execResultPending(body) ? body : null;
+}
+
+/**
+ * Is this 401/403 really about the attach token? 401 is an unauthenticated bearer. A 403 counts only when the server
+ * says so (attach/lease/token in its code or message); any other 403 is the server's own refusal and is shown verbatim.
+ */
+export function isAttachTokenError(err) {
+  const status = err && err.status;
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  const text = [err && err.code, err && err.body && err.body.error, err && err.body && err.body.error_code, err && err.message].filter(Boolean).join(' ');
+  return /attach|lease|token/i.test(text);
+}
+
 /** The first human-readable error string a failed tool result carries, or a default. */
 function execResultError(data) {
   return (data && (data.error || data.error_code || data.reason || data.message)) || 'tool reported failure';
@@ -863,7 +895,13 @@ export function registerAgentAttachCommands(agent, ctx, program) {
     .option('--no-keep', 'do not spawn the background lease keeper (heartbeats the lease every 5m until this Claude session exits)')
     .option('--no-prime', 'do not append the Brain primer (relevant brain passages) to ATTACHED.md')
     .option('--no-adopt', 'do not print the adoption block to stdout (for scripts; the default prints it so a session run via ! adopts the identity without a second step)')
+    .option('--request <id>', "attach on a person's attach request (the id slot wait shows); the authority is the person who asked")
+    .option('--takeover', 'take over an active lease held elsewhere (the same as --force; with --request, only when the person asked for a take-over)')
     .action(async (agentId, options) => {
+      // QUOXIDENTITY AS-13 (VULCAN): the request id goes to the lease mint, which verifies and consumes it once.
+      if (options.request !== undefined && !/^slotmsg_[0-9a-f]{24}$/.test(String(options.request))) {
+        throw new QuoxError(`"${options.request}" is not an attach request id (slotmsg_ and 24 hex characters, as slot wait shows it). Nothing was done.`, 2);
+      }
       auth.requireAuth();
       // quox#567 (CLI half): resolve a display name (e.g. VULCAN) to its
       // registry id (forge) before any lease/kit call. Never send the
@@ -879,10 +917,15 @@ export function registerAgentAttachCommands(agent, ctx, program) {
           body: {
             session_label: attachLabel,
             ttl_seconds: options.ttl,
-            takeover: options.force === true,
+            takeover: options.force === true || options.takeover === true,
+            ...(options.request !== undefined ? { request_id: String(options.request) } : {}),
           },
         });
       } catch (err) {
+        const reqErr = err instanceof QuoxApiError && options.request !== undefined ? (err.body?.error || err.code) : null;
+        if (reqErr && (/^attach_request_/.test(reqErr) || reqErr === 'request_author_not_authorized' || reqErr === 'invalid_request_id' || reqErr === 'takeover_not_requested')) {
+          throw new QuoxError(`attach request ${options.request} was refused (${reqErr}); nothing was attached. Ask the person to send a new one.`, 1);
+        }
         if (err instanceof QuoxApiError && err.status === 409
           && (err.body?.error === 'splinter_cap' || err.code === 'splinter_cap')) {
           const max = err.body?.max ?? err.detail?.max ?? '?';
@@ -1291,6 +1334,21 @@ export function registerAgentAttachCommands(agent, ctx, program) {
     });
 
   agent
+    .command('attaches')
+    .description('List every live agent attach in the org (agent, splinter, session, lease, heartbeat, expiry)')
+    .action(async () => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('agent-attach.list');
+      const data = await client.get(ep.path, { service: ep.service });
+      const rows = Array.isArray(data?.attaches) ? data.attaches : [];
+      if (program.opts().output === 'json') return formatDetail(data, { format: 'json' });
+      if (!rows.length) return printInfo('No live agent attaches in this org.');
+      for (const a of rows) {
+        printInfo(`${a.agent_id} ${a.splinter || 'S1'} · ${a.session_label || '(no label)'} · lease ${a.lease_id} · heartbeat ${fmtAge(a.last_heartbeat_at)} · expires ${a.expires_at || '?'}`);
+      }
+    });
+
+  agent
     .command('attach-heartbeat')
     .description("Heartbeat this session's attach lease, rotating the stored token if one is issued")
     .argument('<agentId>', 'registry agent id')
@@ -1343,13 +1401,17 @@ export function registerAgentAttachCommands(agent, ctx, program) {
         });
       } catch (err) {
         const status = err instanceof QuoxApiError ? err.status : 'network error';
-        if (err instanceof QuoxApiError && (err.status === 401 || err.status === 403)) {
+        const held = err instanceof QuoxApiError ? pendingBodyOfError(err) : null;
+        if (held) {
+          data = held; // the policy layer filed an approval: that is a result, not an error
+        } else if (err instanceof QuoxApiError && isAttachTokenError(err)) {
           throw new Error(
             `POST ${ep.path} failed (${status}): the attach token for "${agentId}" is no longer valid `
             + `(expired or revoked lease). Re-attach with \`quox agent attach ${agentId}\`.`
           );
+        } else {
+          throw new Error(`POST ${ep.path} failed (${status}): ${err.message}`);
         }
-        throw new Error(`POST ${ep.path} failed (${status}): ${err.message}`);
       }
 
       // finding (autonomous loop): the glyph must reflect the TOOL result, not
@@ -1358,14 +1420,17 @@ export function registerAgentAttachCommands(agent, ctx, program) {
       // agent read failures as passes ([error-body-is-not-data] at the CLI
       // surface). Set a non-zero exit code too so a scripted / feedback-loop
       // caller can't mistake it for a pass.
-      const toolOk = !execResultFailed(data);
+      const pendingId = execResultPending(data);
+      const toolOk = pendingId ? true : !execResultFailed(data);
       // Skip the announce line under --json/-o json: a scripted caller parses
       // stdout as a single JSON document, and the glyph line would break that.
       if (program.opts().output !== 'json') {
-        printEvent(line('quox', `exec ${options.tool}`, {
-          result: toolOk ? agentId : `${agentId} · ${execResultError(data)}`,
-          status: toolOk ? 'ok' : 'fail',
-        }));
+        printEvent(line('quox', `exec ${options.tool}`, pendingId
+          ? { result: `${agentId} · awaiting approval ${pendingId}`, status: 'busy' }
+          : {
+            result: toolOk ? agentId : `${agentId} · ${execResultError(data)}`,
+            status: toolOk ? 'ok' : 'fail',
+          }));
       }
       formatDetail(data, { format: program.opts().output, title: `Tool result: ${options.tool}` });
       if (!toolOk) process.exitCode = 1;

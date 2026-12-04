@@ -94,6 +94,35 @@ function clockOf(ts, tz = 'Europe/London') {
   } catch { return new Date(ts).toISOString(); }
 }
 
+// A store timestamp ("2026-11-12 10:00:00", UTC when it carries no zone) or epoch ms, to epoch ms (NaN when unusable).
+function parseTs(v) {
+  if (v == null || v === '') return NaN;
+  if (typeof v === 'number') return v;
+  const t = String(v);
+  if (/^\d+$/.test(t)) return Number(t);
+  return Date.parse(t.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(t) ? '' : 'Z'));
+}
+
+// "12 Nov" in the zone given (UTC when none or unknown), with the year only when it is not the current year there.
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DAY_FORMATS = new Map();
+function dayWords(ts, now, tz) {
+  const parts = (ms, zone) => {
+    let f = DAY_FORMATS.get(zone);
+    if (!f) {
+      f = new Intl.DateTimeFormat('en-GB', { timeZone: zone, year: 'numeric', month: 'numeric', day: 'numeric' });
+      if (DAY_FORMATS.size < 50) DAY_FORMATS.set(zone, f);
+    }
+    const o = {};
+    for (const p of f.formatToParts(new Date(ms))) o[p.type] = Number(p.value);
+    return o;
+  };
+  let a; let b;
+  try { a = parts(ts, tz || 'UTC'); b = parts(now, tz || 'UTC'); } catch { try { a = parts(ts, 'UTC'); b = parts(now, 'UTC'); } catch { return ''; } }
+  if (!a.day || !a.month || !a.year) return '';
+  return `${a.day} ${MONTHS[a.month - 1]}${a.year !== b.year ? ` ${a.year}` : ''}`;
+}
+
 function listWords(xs, joiner = 'and') {
   const a = (Array.isArray(xs) ? xs : String(xs == null ? '' : xs).split(',')).map((x) => String(x).trim()).filter(Boolean);
   return a.length <= 1 ? a.join('') : `${a.slice(0, -1).join(', ')} ${joiner} ${a[a.length - 1]}`;
@@ -326,7 +355,10 @@ const DERIVE = {
     const raw = a.name || a.id || '';
     // Workflow runs carry their name in the run id: VR_wf-<name>-<8 char id>_<ms>.
     const wf = String(s.subject).match(/^run:VR_wf-(.+)-[A-Z0-9]{8}_\d+$/);
-    const agent_name = wf ? `The ${wf[1].replace(/-/g, ' ')} workflow`
+    // A workflow id (wf-<ms>-<rand>) is not a name: use the carried human name, else the id in brackets.
+    const wfIsId = wf && /^wf-\d+-[a-z0-9]+$/i.test(wf[1]);
+    const agent_name = wfIsId ? (st.workflow_name ? `The "${st.workflow_name}" workflow` : `The workflow [${wf[1]}]`)
+      : wf ? `The ${wf[1].replace(/-/g, ' ')} workflow`
       : (!raw || raw === 'unknown' || raw === 'an agent' ? 'An agent' : (assistantName(raw) || raw.charAt(0).toUpperCase() + raw.slice(1)));
     const run_error = clip(st.run_error, 160) || '';
     const plainMap = { 'quox.flow.failed': 'the workflow failed' };
@@ -365,7 +397,25 @@ const DERIVE = {
   security(s, st) {
     const category = clip(st.category || st.finding_category || st.finding_type || st.type, 60);
     const sev = String(st.severity || '').toLowerCase();
-    return { category, category_why: category ? `It was flagged as ${/^[aeiou]/i.test(category) ? 'an' : 'a'} ${category} issue${sev ? ` (${sev} severity)` : ''}.` : '', severity: String(st.severity || '').toLowerCase(), headline: clip(st.title || s.summary, 100) || s.subject, who: clip(st.source, 60), why: clip(st.why, 200), label: clip(st.title || s.summary, 60) };
+    // SITREP-FINDINGS: fix evidence words. The age is computed at render time, never stored in summary.
+    const fix = {};
+    if (st.fix_state === 'landed' || st.fix_state === 'deployed') {
+      fix.fix_words = st.fix_state === 'deployed' ? 'fix deployed on dev' : 'fix landed on main';
+      fix.fix_title = clip(st.finding_title || st.title || s.summary, 100) || s.subject;
+      fix.fix_short = String(st.fix_commit || '').slice(0, 9);
+      const vAt = st.last_verified_at ? Date.parse(String(st.last_verified_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(st.last_verified_at)) ? '' : 'Z')) : NaN;
+      fix.verified_words = Number.isFinite(vAt) ? `last verified ${dur(Math.max(0, (st.__now || Date.now()) - vAt))} ago` : 'never verified since the fix';
+      fix.issue_words = st.issue_ref ? `${st.issue_ref}${st.issue_state ? ` is ${st.issue_state}` : ''}` : 'no linked issue';
+    }
+    // AQ-9H: an open finding says how long it has been open ("open since 12 Nov"), from the store's created_at
+    // (state.opened_at). Rendered at render time in the person's zone; absent when no open time is known.
+    const open = {};
+    const oAt = parseTs(st.opened_at);
+    if (Number.isFinite(oAt) && !['resolved', 'refuted', 'closed', 'fixed', 'ok'].includes(String(st.status || s.status || '').toLowerCase())) {
+      const day = dayWords(oAt, st.__now || Date.now(), st.__tz);
+      if (day) { open.open_since_words = `open since ${day}`; open.open_since_note = `(open since ${day})`; }
+    }
+    return { ...fix, ...open, category, category_why: category ? `It was flagged as ${/^[aeiou]/i.test(category) ? 'an' : 'a'} ${category} issue${sev ? ` (${sev} severity)` : ''}.` : '', severity: String(st.severity || '').toLowerCase(), headline: clip(st.title || s.summary, 100) || s.subject, who: clip(st.source, 60), why: clip(st.why, 200), label: clip(st.title || s.summary, 60) };
   },
 };
 
@@ -465,7 +515,7 @@ function buildItem(s, opts = {}) {
     subject: s.subject, ref: s.subject, code: String(s.subject).replace(/^[^:]*:/, ''), status: s.status, summary: s.summary || '',
     feed: s.feed || '', ledger: s.ledger, waited_ms: waited, since, now, tz, host: st.host || '',
   };
-  const stWithNow = { ...st, __now: now, __since: since };
+  const stWithNow = { ...st, __now: now, __since: since, __tz: tz };
   if (def && DERIVE[def.derive]) Object.assign(ctx, DERIVE[def.derive](s, stWithNow, def));
   if (def && def.ok_statuses) ctx.is_ok = def.ok_statuses.map((x) => x.toLowerCase()).includes(String(s.status).toLowerCase()) ? 'true' : 'false';
   else if (def && def.attention_statuses) ctx.is_ok = def.attention_statuses.map((x) => x.toLowerCase()).includes(String(s.status).toLowerCase()) ? 'false' : 'true';

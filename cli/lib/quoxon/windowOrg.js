@@ -97,7 +97,17 @@ export function createWindowOrg({ auth, baseClient, now = () => Date.now() }) {
  */
 export function createWindowClient({ config, auth, createClient }) {
   const windowOrg = createWindowOrg({ auth, baseClient: createClient(config, auth) });
-  return { client: createClient(config, windowOrg.auth), auth: windowOrg.auth, windowOrg };
+  // A client on the SAME user's token for another org, without moving this window (cached; each has its own overlay).
+  const scoped = new Map();
+  const clientForOrg = async (orgId) => {
+    if (scoped.has(orgId)) return scoped.get(orgId);
+    let cl;
+    if (orgId === (() => { try { return auth.getOrgId(); } catch { return null; } })()) cl = createClient(config, auth);
+    else { const sub = createWindowOrg({ auth, baseClient: createClient(config, auth) }); await sub.switchTo(orgId); cl = createClient(config, sub.auth); }
+    scoped.set(orgId, cl);
+    return cl;
+  };
+  return { client: createClient(config, windowOrg.auth), auth: windowOrg.auth, windowOrg, clientForOrg };
 }
 
 /**

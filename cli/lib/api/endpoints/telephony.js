@@ -25,6 +25,18 @@ export const telephony = {
     path: ({ number }) => `/api/v1/telephony/numbers/${encodeURIComponent(number)}`,
     tags: ['live-write'],
   },
+  'telephony.calls.fixtures.seed': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/telephony/calls/fixtures`,
+    tags: ['live-write'],
+  },
+  'telephony.calls.fixtures.remove': {
+    method: 'DELETE',
+    service: 'collector',
+    path: ({ seed }) => `/api/v1/telephony/calls/fixtures/${encodeURIComponent(seed)}`,
+    tags: ['live-write'],
+  },
   'telephony.identities.list': {
     method: 'GET',
     service: 'collector',

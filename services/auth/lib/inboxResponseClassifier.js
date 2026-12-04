@@ -41,7 +41,10 @@ export function isDenyAction(action) {
 // detail view resolution control); accept/grant variants are included for
 // custom action sets and the CLI. Keep this as the ONLY approve list; call
 // isApproveAction() rather than re-hardcoding these literals.
-const APPROVE_ACTIONS = new Set(['approve', 'approved', 'accept', 'accepted', 'grant', 'granted']);
+// confirm/confirmed: the collector's held-tool resume (lib/toolResume.js) executes on them,
+// so they must be approve verbs here or the respond route skips step-up for them
+// (VULCAN FND_01M78RYNACC8H6D1FVSW5AAHKH).
+const APPROVE_ACTIONS = new Set(['approve', 'approved', 'accept', 'accepted', 'grant', 'granted', 'confirm', 'confirmed']);
 
 /**
  * @param {string} action - raw action string from the request body

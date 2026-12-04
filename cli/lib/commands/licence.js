@@ -109,9 +109,21 @@ export function registerLicenceCommands(program, ctx, { owner = VENDOR_OWNER } =
     .description('List a plugin band holders; --release-dead frees non-live holders (dry run unless --yes)')
     .argument('<pluginId>', 'plugin id, e.g. notesq')
     .option('--release-dead', 'release holders that are not live orgs (deleted orgs, user: ids)')
+    .option('--release <orgId>', 'release a LIVE org seat (its install of the plugin is disabled); dry run unless --yes')
+    .option('--to <orgId>', 'with --release: hand the freed seat to this org in the same call')
     .option('--yes', 'actually release (otherwise dry run)')
     .action(async (pluginId, opts) => {
       auth.requireAuth();
+      if (opts.to && !opts.release) {
+        const e = new Error('--to only works together with --release <orgId>');
+        e.exitCode = 2;
+        throw e;
+      }
+      if (opts.release && opts.releaseDead) {
+        const e = new Error('use either --release or --release-dead, not both');
+        e.exitCode = 2;
+        throw e;
+      }
       const lep = resolveEndpoint('setup.licensing.seats.list', { pluginId });
       const list = await client.get(lep.path, { service: lep.service });
       let rel = null;
@@ -119,7 +131,15 @@ export function registerLicenceCommands(program, ctx, { owner = VENDOR_OWNER } =
         const rep = resolveEndpoint('setup.licensing.seats.releaseDead', { pluginId });
         rel = await client.post(rep.path, { service: rep.service, body: { dry_run: !opts.yes } });
       }
-      if (json()) { console.log(JSON.stringify({ ...list, release: rel }, null, 2)); return; }
+      let live = null;
+      if (opts.release) {
+        const rp = resolveEndpoint('setup.licensing.seats.release', { pluginId });
+        live = await client.post(rp.path, {
+          service: rp.service,
+          body: { org_id: opts.release, ...(opts.to ? { to_org_id: opts.to } : {}), dry_run: !opts.yes },
+        });
+      }
+      if (json()) { console.log(JSON.stringify({ ...list, release: rel, live_release: live }, null, 2)); return; }
       printInfo(`${pluginId}: ${list.holders.length} holder(s), cap ${list.allowance ?? '(no band)'}`);
       formatOutput({
         columns: ['id', 'name', 'status'],
@@ -131,6 +151,24 @@ export function registerLicenceCommands(program, ctx, { owner = VENDOR_OWNER } =
           printInfo(`DRY RUN: would release ${rel.dead.length} non-live holder(s): ${rel.dead.map((d) => d.id).join(', ') || '(none)'}. Re-run with --yes to release.`);
         } else {
           printSuccess(`Released ${rel.released.length} non-live holder(s): ${rel.released.join(', ') || '(none)'}`);
+        }
+      }
+      if (live) {
+        const who = `${live.org_name || live.org_id} (${live.org_id})`;
+        const loses = live.will_disable_install
+          ? `its install of ${pluginId} goes disabled and the plugin stops working there`
+          : `it loses access to ${pluginId} (no enabled install to disable)`;
+        if (live.dry_run) {
+          printInfo(`DRY RUN: would release the ${pluginId} seat held by ${who}: ${loses}.`);
+          if (live.would_assign_to) printInfo(`DRY RUN: the freed seat would go to ${live.would_assign_to}.`);
+          else printInfo(`Seats are first-come: add --to <orgId> to hand the freed seat to a specific org, otherwise the first org to use ${pluginId} takes it.`);
+          printInfo(`Re-run with --yes to release.`);
+        } else if (live.released) {
+          printSuccess(`Released the ${pluginId} seat held by ${who}: ${loses}.`);
+          if (live.assigned_to) printSuccess(`Seat now held by ${live.assigned_to}.`);
+          else if (opts.to) printWarning(`The seat was freed but ${opts.to} could not take it (see the band with: quox licence seats ${pluginId}).`);
+        } else {
+          printWarning(`Nothing released: ${who} no longer holds a ${pluginId} seat.`);
         }
       }
     });

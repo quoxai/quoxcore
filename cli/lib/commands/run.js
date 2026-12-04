@@ -39,7 +39,8 @@ export function registerRunCommands(program, ctx) {
         let items = data.data || data.items || (Array.isArray(data) ? data : []);
         // an older engine that ignores the filter must still never show another workflow's runs
         if (options.workflow) items = items.filter((it) => (it.workflowId ?? it.workflow_id) === options.workflow);
-        rows = items.map((item) => ({ ...item, source: 'engine' }));
+        // quoxflow rows are camelCase (workflowName, startedAt, completedAt); the table reads snake_case columns.
+        rows = items.map((item) => ({ ...item, workflow_name: item.workflow_name ?? item.workflowName, started_at: item.started_at ?? item.startedAt, finished_at: item.finished_at ?? item.completedAt ?? item.finishedAt, source: 'engine' }));
         source = 'engine';
       } catch (err) {
         printWarning(`Engine (quoxflow) execution list failed, falling back to the auth-service store: ${err.message}`);
@@ -90,7 +91,24 @@ export function registerRunCommands(program, ctx) {
         }
       }
 
-      formatDetail({ ...data, source }, { format: program.opts().output });
+      // RUNS: surface WHICH step failed and the retry hint at the top level, so a failed
+      // run no longer reads as a bare "fetch failed" with no step.
+      const detail = { ...data, source };
+      const d = data.error && typeof data.error.details === 'object' && data.error.details ? data.error.details : null;
+      if (data.status === 'failed' && d && d.nodeId) {
+        detail.failedStep = d.nodeName && d.nodeName !== d.nodeId ? `${d.nodeName} (${d.nodeId})` : String(d.nodeId);
+      }
+      if (data.status === 'failed' && data.error && data.error.message) {
+        // formatDetail truncates long nested values; show the full code + network detail here.
+        detail.failure = `${data.error.code || 'ERROR'}: ${data.error.message}`;
+      }
+      if (data.metadata && data.metadata.retryable) {
+        detail.retry = data.metadata.retryExecutionId
+          ? `auto-retried as ${data.metadata.retryExecutionId}`
+          : `retryable: ${data.metadata.retryHint || `quox run create --workflow ${data.workflowId}`}`;
+      }
+
+      formatDetail(detail, { format: program.opts().output, full: true });
     });
 
   run

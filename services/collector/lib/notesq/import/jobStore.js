@@ -48,7 +48,20 @@ function createImportJobStore(getDb) {
     }
   }
 
-  return { save, load };
+  /** QORTEX 2026-11-14: ids of THIS org+user's persisted jobs starting with a hex prefix (short-id lookup). */
+  function findByPrefix(prefix, { orgId, userId }) {
+    const d = db();
+    if (!d) return [];
+    try {
+      return d.prepare('SELECT id, created_at FROM notesq_import_jobs WHERE org_id = ? AND user_id IS ? AND id LIKE ? ORDER BY created_at DESC LIMIT 10')
+        .all(orgId, userId || null, `${prefix}%`).map((r) => ({ id: r.id, createdAt: r.created_at }));
+    } catch (e) {
+      console.error('[notesq-import] job prefix lookup failed:', e?.message);
+      return [];
+    }
+  }
+
+  return { save, load, findByPrefix };
 }
 
 module.exports = { createImportJobStore };

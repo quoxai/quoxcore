@@ -58,6 +58,8 @@ export function loadBundledAssistantsRoster(dir = DEFAULT_ASSISTANTS_DIR) {
           id: raw.id,
           name: raw.identity?.name || null,
           shortName: raw.identity?.shortName || null,
+          // AGENT-TAXONOMY: present only when the file declares one.
+          ...(raw.family ? { family: raw.family } : {}),
         });
       }
     } catch {

@@ -209,4 +209,5 @@ function main() {
   process.exit(0)
 }
 
-main()
+// Run only when executed directly, so the patterns can be imported (scripts/build-response-contract-corpus.mjs).
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()

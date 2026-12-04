@@ -32,7 +32,7 @@
 const { parseCookieHeader } = require('../utils/httpAuth.js');
 
 const AUTH_URL_DEFAULT = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
-const BRAIN_URL_DEFAULT = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const { brainUrl } = require('./brainAddress.js');
 const SERVICE_KEY_DEFAULT = process.env.INTERNAL_SERVICE_KEY || '';
 
 const ORG_TIMEOUT_MS = 5000;
@@ -99,7 +99,7 @@ async function resolveCallerOrgIds(req, { authServiceUrl = AUTH_URL_DEFAULT, fet
  * fabricated zero.
  */
 async function fetchOrgBrainStatus(orgId, {
-  brainServiceUrl = BRAIN_URL_DEFAULT,
+  brainServiceUrl = brainUrl(),
   serviceKey = SERVICE_KEY_DEFAULT,
   userId,
   fetchFn,
@@ -156,7 +156,7 @@ async function fetchOrgBrainStatus(orgId, {
  */
 function createGetOverviewHandler({
   authServiceUrl = AUTH_URL_DEFAULT,
-  brainServiceUrl = BRAIN_URL_DEFAULT,
+  brainServiceUrl = brainUrl(),
   serviceKey = SERVICE_KEY_DEFAULT,
   resolveOrgIdsFn = resolveCallerOrgIds,
   fetchStatusFn = fetchOrgBrainStatus,

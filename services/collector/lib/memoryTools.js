@@ -39,13 +39,13 @@ const memoryToolDefinitions = [
   },
   {
     name: "memory_search",
-    description: "Search past memories for relevant context. Use before answering questions that might benefit from historical knowledge, especially about infrastructure, past decisions, or user preferences.",
+    description: "Search past memories for relevant context. Use before answering questions that might benefit from historical knowledge, especially about infrastructure, past decisions, or user preferences. Also searches the knowledge graph: people, companies and other entities on file come back as entities (use it for \"do we have X on file\").",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
-          description: "What to search for. Use natural language or keywords."
+          description: "What to search for. Use natural language or keywords. Leave empty (or \"*\") to list the most recent memories plus total, the real count of all saved memories (e.g. 'show my memories', 'how many memories do I have')."
         },
         type_filter: {
           type: "string",
@@ -66,7 +66,7 @@ const memoryToolDefinitions = [
           description: "Set to 'agent' to search only this agent's own namespace of memories (adds an agent_id filter). Default searches without an agent filter."
         }
       },
-      required: ["query"]
+      required: []
     }
   },
   {

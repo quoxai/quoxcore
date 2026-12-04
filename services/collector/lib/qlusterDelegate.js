@@ -465,11 +465,15 @@ function createResumeHandler(deps = {}) {
     const approver = params.approver || null;
     const action = String(params.action || '').toLowerCase();
 
-    // 2) DENY — the human declined. No replay; finalize denied_hitl with comment.
-    if (action === 'deny' || action === 'denied' || action === 'reject') {
+    // 2) DENY unless the human explicitly approved. Only an approve verb replays (auth
+    //    asks for step-up only on approve verbs); any other verb, a typo or none
+    //    finalizes denied_hitl without replay (VULCAN FND_01M78RYP7VDB7NK762ZS1WXH7C).
+    const APPROVE_VERBS = new Set(['approve', 'approved', 'accept', 'accepted', 'grant', 'granted', 'confirm', 'confirmed']);
+    if (!APPROVE_VERBS.has(action.trim())) {
+      const isExplicitDeny = ['deny', 'denied', 'dismissed', 'reject', 'rejected'].includes(action.trim());
       const reason = (typeof params.reason === 'string' && params.reason)
         || (typeof params.comment === 'string' && params.comment)
-        || 'denied_by_approver';
+        || (isExplicitDeny ? 'denied_by_approver' : `not_executed: non-approve action '${action || 'none'}'`);
       store.finalize(corr, { status: 'denied_hitl', reason });
       safeAudit({
         type: 'event',
@@ -624,7 +628,7 @@ async function lookupInboxResolution({ fetchImpl, authBaseUrl, serviceKey, orgId
   const ac = (typeof AbortController === 'function') ? new AbortController() : null;
   const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
   try {
-    const url = `${authBaseUrl}/api/internal/orgs/${encodeURIComponent(orgId)}/inbox/items?status=resolved&limit=200`;
+    const url = `${authBaseUrl}/api/internal/orgs/${encodeURIComponent(orgId)}/inbox/items?status=resolved&limit=200&scope=service`;
     const r = await fetchImpl(url, {
       headers: { ...(serviceKey ? { 'x-service-key': serviceKey } : {}) },
       ...(ac ? { signal: ac.signal } : {}),

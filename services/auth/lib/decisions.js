@@ -13,7 +13,13 @@ export const WARN_BEFORE_EXPIRY_MS = 15 * 60 * 1000;
 const KEY_RE = /^[a-z0-9]{1,8}$/i;
 const clip = (v, n) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 
+export const HIGH_RISK_NOT_BY_PHONE = 'a high-risk card is answered at the desk, not by phone';
 export const HIGH_RISK_NEEDS_JUSTIFY = 'High-risk asks need --justify "<2-3 plain lines the owner can judge>"';
+
+// AQ-9H LADON-P3 (VULCAN T2c FIND 1): the purpose stamps a decision card may carry, exact match only. A consumer that
+// acts on an answered card (the Ladon brief-settings watcher) requires its own stamp, so an unrelated card never counts.
+// LADON-P7: 'ladon.rhythm.settings' is the rhythm-settings watcher's (the scheduled daily close and weekly review).
+export const DECISION_KINDS = Object.freeze(['ladon.brief.settings', 'ladon.rhythm.settings']);
 
 /** Validate a create body. Returns { ok:true, payload, title, why, dueAt } or { ok:false, error }. */
 export function buildDecision(body = {}, { now = Date.now() } = {}) {
@@ -47,8 +53,13 @@ export function buildDecision(body = {}, { now = Date.now() } = {}) {
   // QUOXON 2026-10-17 (owner: "u need to give me justification in future"): a high-risk ask must say, in plain words,
   // why it is safe; without it the card can only default to No.
   if (body.high_risk === true && !clip(body.justification, 1000)) return { ok: false, error: HIGH_RISK_NEEDS_JUSTIFY };
+  // QUOX-VOICE-OUTBOUND P6 S2 (`quox ask --call`): ring the owner's phone if the card sits unanswered. Boolean only.
+  // A high-risk card needs the step-up PIN at the desk, and the phone path refuses it, so the two never go together.
+  if (body.call_me !== undefined && body.call_me !== null && typeof body.call_me !== 'boolean') return { ok: false, error: 'call_me must be true or false' };
+  if (body.call_me === true && body.high_risk === true) return { ok: false, error: HIGH_RISK_NOT_BY_PHONE };
   const payload = {
     type: 'decision',
+    kind: typeof body.kind === 'string' && DECISION_KINDS.includes(body.kind) ? body.kind : null,
     session,
     profile: clip(body.profile, 60) || null,
     agent: clip(body.agent, 60) || null,
@@ -62,6 +73,8 @@ export function buildDecision(body = {}, { now = Date.now() } = {}) {
     expires_at: dueAt,
     high_risk: body.high_risk === true,
     yn: options.length === 2 && has('y') && has('n'),
+    // Only present when asked for, so a card without --call keeps exactly the payload it had before.
+    ...(body.call_me === true ? { call_me: true } : {}),
   };
   return { ok: true, payload, title, why, dueAt };
 }
@@ -96,6 +109,8 @@ export function decisionView(row, now = Date.now()) {
   let state = 'pending';
   if (row.status === 'expired') state = 'expired';
   else if (row.status === 'cancelled') state = 'cancelled';
+  else if (row.status === 'withdrawn') state = 'withdrawn';
+  else if (row.status === 'returned') state = 'returned'; // READ-COLD: handed back as unclear; never answered, never denied
   else if (!active) state = r?.action === 'deny' ? 'denied' : 'answered';
   const due = row.due_at ? Date.parse(row.due_at) : null;
   return {

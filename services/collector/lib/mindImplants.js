@@ -112,7 +112,7 @@ async function fetchMemoryStats(fetchFn, memoryUrl, headers) {
   }
 }
 
-const BRAIN_URL_DEFAULT = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const { brainUrl: resolveBrainUrl } = require('./brainAddress.js');
 
 // Proof qortex/brain-note-count: Qortex's live numbers come from quoxbrain
 // /brain/status (counts only), read as the asking user when there is one so the
@@ -143,7 +143,7 @@ async function fetchQortexStats(fetchFn, brainUrl, headers, userId) {
   }
 }
 
-async function fetchStats(fetchFn, tasksUrl, headers, implantId, memoryUrl = MEMORY_URL_DEFAULT, brainUrl = BRAIN_URL_DEFAULT, userId = null) {
+async function fetchStats(fetchFn, tasksUrl, headers, implantId, memoryUrl = MEMORY_URL_DEFAULT, brainUrl = resolveBrainUrl(), userId = null) {
   if (implantId === 'quox-memory') return fetchMemoryStats(fetchFn, memoryUrl, headers);
   if (implantId === 'quox-brain2') return fetchQortexStats(fetchFn, brainUrl, headers, userId);
   const path = STATS_PATH[implantId];

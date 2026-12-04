@@ -26,6 +26,7 @@ import { ExecutionContext } from '../core/execution.js';
 import { Envelope, Intents } from '../core/envelope.js';
 import { captureToolArgs, captureToolResult } from './lib/tool-envelope.js';
 import { combineAbortSignals } from './lib/abort-utils.js';
+import { collectorFetch, collectorUnreachableFailure, resolveCollectorRetry, type CollectorRetryOptions } from './lib/collector-client.js';
 import type { EvidenceStore } from '../evidence/types.js';
 
 interface ToolCallConfig {
@@ -39,6 +40,22 @@ interface ToolCallExecutorOptions {
   evidenceStore?: EvidenceStore;
   inlineMaxBytes?: number;
   binaryMaxBytes?: number;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
+}
+
+const TOOL_ERROR_MAX = 1000;
+
+/** The words a failed tool result carries (error string, error.message, message), bounded. */
+function toolErrorText(r: Record<string, unknown>): string {
+  const e = r.error;
+  let text = '';
+  if (typeof e === 'string' && e.trim()) text = e;
+  else if (e && typeof e === 'object' && typeof (e as { message?: unknown }).message === 'string') text = (e as { message: string }).message;
+  else if (typeof r.message === 'string' && r.message.trim()) text = r.message;
+  if (!text) return 'the tool reported failure with no error text';
+  text = text.trim();
+  return text.length > TOOL_ERROR_MAX ? `${text.slice(0, TOOL_ERROR_MAX - 1)}…` : text;
 }
 
 export class ToolCallExecutor implements NodeExecutor {
@@ -49,6 +66,7 @@ export class ToolCallExecutor implements NodeExecutor {
   private evidenceStore?: EvidenceStore;
   private inlineMaxBytes?: number;
   private binaryMaxBytes?: number;
+  private retryOpts: CollectorRetryOptions;
 
   constructor(options?: ToolCallExecutorOptions) {
     this.collectorUrl = options?.collectorUrl || process.env.COLLECTOR_URL || 'http://collector:9848';
@@ -56,6 +74,7 @@ export class ToolCallExecutor implements NodeExecutor {
     this.evidenceStore = options?.evidenceStore;
     this.inlineMaxBytes = options?.inlineMaxBytes;
     this.binaryMaxBytes = options?.binaryMaxBytes;
+    this.retryOpts = resolveCollectorRetry(options?.retry);
   }
 
   /** AEE-FULL-P2: post-construction wiring for the singleton export (server.ts). */
@@ -117,7 +136,7 @@ export class ToolCallExecutor implements NodeExecutor {
 
     try {
       const url = `${this.collectorUrl}/api/internal/tools/execute`;
-      const response = await fetch(url, {
+      const response = await collectorFetch(url, () => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -127,9 +146,11 @@ export class ToolCallExecutor implements NodeExecutor {
           tool: toolName,
           input: toolInput,
           agent_id: 'quoxflow',
+          // quox#1507: the run's org, as agent:invoke sends it; org-scoped tools (slot_say) need it.
+          ...(context.orgId ? { org_id: context.orgId } : {}),
         }),
         signal: combineAbortSignals(AbortSignal.timeout(30000), context.cancellationSignal), // 30s timeout + cancellation
-      });
+      }), { retry: this.retryOpts, signal: context.cancellationSignal });
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -220,6 +241,27 @@ export class ToolCallExecutor implements NodeExecutor {
       );
       emitted.push(completedEnvelope);
 
+      // quox#1507: a tool that answers success:false fails the step WITH its own words, or the
+      // pipeline reports "failed without error details" and the real cause (a refusal) is lost.
+      if (!isBinary && resultObj.success === false) {
+        const errorMsg = `${toolName} failed: ${toolErrorText(resultObj)}`;
+        emitted.push(factory.event('quox.flow.tool.failed', context.correlationId, {
+          nodeId: node.id,
+          nodeName: node.name ?? node.id,
+          nodeType: 'action:tool',
+          tool: toolName,
+          error_code: 'TOOL_FAILED',
+          error_message: errorMsg,
+        }));
+        return {
+          success: false,
+          output: rawResult,
+          error: { code: 'TOOL_FAILED', message: errorMsg },
+          envelopes: emitted,
+          metadata: { cost_usd_micro: costUsdMicro },
+        };
+      }
+
       // Emit NODE.COMPLETED for the node lifecycle layer
       const nodeCompletedEnvelope = factory.event(
         Intents.NODE.COMPLETED,
@@ -243,7 +285,9 @@ export class ToolCallExecutor implements NodeExecutor {
         metadata: { cost_usd_micro: costUsdMicro },
       };
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
+      const unreachable = collectorUnreachableFailure(err);
+      const errorMsg = unreachable ? unreachable.message : err instanceof Error ? err.message : String(err);
+      const failCode = unreachable ? 'COLLECTOR_UNREACHABLE' : 'TOOL_CALL_FAILED';
 
       const failedEnvelope = factory.event(
         'quox.flow.tool.failed',
@@ -253,7 +297,8 @@ export class ToolCallExecutor implements NodeExecutor {
           nodeName: node.name ?? node.id,
           nodeType: 'action:tool',
           tool: toolName,
-          error_code: 'TOOL_CALL_FAILED',
+          ...unreachable?.details,
+          error_code: failCode,
           error_message: errorMsg,
         }
       );
@@ -263,8 +308,9 @@ export class ToolCallExecutor implements NodeExecutor {
         success: false,
         output: null,
         error: {
-          code: 'TOOL_CALL_FAILED',
+          code: failCode,
           message: errorMsg,
+          ...(unreachable ? { details: unreachable.details } : {}),
         },
         envelopes: emitted,
       };

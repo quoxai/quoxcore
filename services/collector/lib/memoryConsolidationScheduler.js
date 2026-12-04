@@ -38,6 +38,7 @@
  */
 
 const configResolver = require('./configResolver.js')
+const { runAttributed } = require('./jobs/defaultRunner.js')
 
 const MEMORY_URL = `http://${process.env.MEMORY_HOST || 'memory'}:${process.env.MEMORY_PORT || '3103'}`
 const AUTH_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`
@@ -316,7 +317,7 @@ function startMemoryConsolidationScheduler({
       let failed = 0
       for (let i = 0; i < ids.length; i += effectiveOrgConcurrency) {
         const batch = ids.slice(i, i + effectiveOrgConcurrency)
-        const batchResults = await Promise.all(batch.map(orgId => runFn({ orgId })))
+        const batchResults = await Promise.all(batch.map(orgId => runAttributed('memory-consolidation', () => runFn({ orgId }), { org: orgId })))
         for (const r of batchResults) {
           if (r && r.error) failed += 1
           else succeeded += 1

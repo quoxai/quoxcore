@@ -21,6 +21,39 @@ export const fit = (s, n) => {
   return g.length > n ? g.slice(0, Math.max(0, n - 1)).join('') + '…' : g.join('');
 };
 
+/**
+ * Wrap a string to `width` display chars, never clipping: breaks at spaces, indents each continuation by `hang`
+ * spaces beyond the line's own leading indent, and hard-splits a token longer than the line (an id stays whole
+ * across rows, no ellipsis). -> string[]
+ */
+export function wrapHang(text, width, hang = 4) {
+  const src = String(text ?? '');
+  const lead = (src.match(/^ */) || [''])[0];
+  const words = src.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [src];
+  const w = Math.max(8, width);
+  const lines = [];
+  let cur = lead;
+  let curHas = false;
+  const pad = () => lead + ' '.repeat(hang);
+  const push = () => { lines.push(cur); cur = pad(); curHas = false; };
+  for (let word of words) {
+    while (len(cur) + (curHas ? 1 : 0) + len(word) > w) {
+      if (curHas) { push(); continue; }
+      const room = Math.max(1, w - len(cur));
+      const g = [...word];
+      if (g.length <= room) break;
+      cur += g.slice(0, room).join('');
+      word = g.slice(room).join('');
+      push();
+    }
+    cur += (curHas ? ' ' : '') + word;
+    curHas = true;
+  }
+  if (curHas) lines.push(cur);
+  return lines;
+}
+
 /** Clip a row of segments to n chars total; later segments shrink first, the last one gets the ellipsis. */
 export function fitRow(row, n) {
   const out = [];

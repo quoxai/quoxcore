@@ -24,6 +24,7 @@
 
 import { ulid } from '../utils/helpers.js';
 import { getInstanceSetting } from '../lib/configResolver.js';
+import { isProposalSubjectItem } from '../lib/proposalSubject.js';
 
 const POLL_INTERVAL_MS_DEFAULT = parseInt(process.env.HITL_SLA_POLL_INTERVAL_MS || '60000', 10); // 1 minute
 const ALLOW_AUTO_APPROVE = process.env.HITL_SLA_ALLOW_AUTO_APPROVE === 'true';
@@ -74,7 +75,7 @@ export function processDueStages(db, opts = {}) {
     let due;
     try {
         due = db.prepare(`
-            SELECT es.*, ii.org_id, ii.status AS item_status, ii.deleted_at, ii.title
+            SELECT es.*, ii.org_id, ii.status AS item_status, ii.deleted_at, ii.title, ii.kind AS item_kind, ii.payload_json AS item_payload_json
             FROM escalation_stages es
             JOIN inbox_items ii ON ii.id = es.inbox_item_id
             WHERE es.triggered_at IS NULL
@@ -95,6 +96,19 @@ export function processDueStages(db, opts = {}) {
         // Retire the stage so it stops being examined on every tick.
         if (stage.deleted_at || !ACTIONABLE_STATUSES.includes(stage.item_status)) {
             summary.skipped++;
+            try { _stampTriggered(db, stage.id); } catch { /* best-effort retire */ }
+            continue;
+        }
+
+        // QUOXPROPOSALS P1: a timer never decides a proposal-subject card (it is decided on its
+        // proposal only). The card stays pending; the stage is retired (stamped) because the block is
+        // permanent, so it is not re-examined on every tick.
+        if ((stage.action === 'auto_approve' || stage.action === 'auto_deny')
+            && isProposalSubjectItem({ kind: stage.item_kind, payload_json: stage.item_payload_json })) {
+            summary.blocked++;
+            if (!summary.blockedReasons.includes('proposal_subject')) summary.blockedReasons.push('proposal_subject');
+            console.warn('[HITL-SLA] BLOCKED %s on item %s (stage %d): the card mirrors a proposal, which is decided on the proposal only.',
+                stage.action, stage.inbox_item_id, stage.stage_num);
             try { _stampTriggered(db, stage.id); } catch { /* best-effort retire */ }
             continue;
         }

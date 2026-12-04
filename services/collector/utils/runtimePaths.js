@@ -69,7 +69,22 @@ function resolveQuoxCliEntryPath() {
   );
 }
 
-function resolveServiceUrl(explicitUrl, containerDefault, localDefault) {
+// DEVFLEET CX-2 (WORKER2 2026-10-19): optional 4th arg makes a caller registry-aware without touching existing
+// 3-arg callers. Precedence: an explicit per-call override wins over everything (it is never silently overridden by
+// the registry); then the server-roles registry for `role` (so an operator can point a service off-box); then the
+// ambient env value; then the container/local default. 3-arg callers keep their exact old behaviour.
+function resolveServiceUrl(explicitUrl, containerDefault, localDefault, opts) {
+  if (opts) {
+    if (opts.override != null && opts.override !== '') return opts.override;
+    if (opts.role) {
+      try {
+        const url = require('../lib/serverRolesStore.js').getRoleUrl(opts.role);
+        if (url) return url;
+      } catch (e) { // module load failure only; log once, then fall through to env/default
+        if (!resolveServiceUrl._warnedRegistry) { try { console.warn(`[serverRoles] registry unavailable (${e && e.message}); using env for "${opts.role}"`); } catch {} resolveServiceUrl._warnedRegistry = true; }
+      }
+    }
+  }
   if (explicitUrl) return explicitUrl;
   return isContainerRuntime() ? containerDefault : localDefault;
 }

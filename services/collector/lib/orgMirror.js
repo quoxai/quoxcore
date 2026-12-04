@@ -5,13 +5,15 @@
  * execution_intelligence mirror_index action all read it, so CommanderQ, /mirror and the dashboard
  * Mirror tab see the same org-scoped object.
  */
-const { buildMirror, createMirrorCache, mirrorSummary } = require('./mirrorBuilder.js');
+const { buildMirror, createMirrorCache, mirrorSummary, STALE_AFTER_MS } = require('./mirrorBuilder.js');
 
 const TTL_MS = 30000;
 let _cache = null;
+let _now = () => Date.now();
 
 function configure(deps, { ttlMs = TTL_MS, now } = {}) {
-  _cache = createMirrorCache({ build: (orgId) => buildMirror({ orgId, deps, now: now ? now() : Date.now() }), ttlMs, ...(now ? { now } : {}) });
+  _now = now || (() => Date.now());
+  _cache = createMirrorCache({ build: (orgId) => buildMirror({ orgId, deps, now: _now() }), ttlMs, ...(now ? { now } : {}) });
   return _cache;
 }
 
@@ -24,18 +26,21 @@ async function get(orgId) {
 }
 
 /**
- * The compact block for a turn. Uses the cached build when there is one (a stale one refreshes in the
- * background); otherwise waits up to waitMs for a first build, so a turn is never held long. '' = none.
+ * The compact block for a turn. A cached build younger than STALE_AFTER_MS is used as is. An older one
+ * (peek serves a build of ANY age: on 2026-11-07 a 06:00 read reached a 10:53 turn as current) or none
+ * waits up to waitMs for a fresh build; if that does not land, the old read is served labelled STALE.
+ * The block always carries its age, so a turn is never held long and never handed an unlabelled old read.
  */
 async function summaryFor(orgId, { waitMs = 2500 } = {}) {
   if (!_cache || !orgId) return '';
   const hit = _cache.peek(orgId);
-  if (hit) return mirrorSummary(hit.mirror);
+  if (hit && hit.age_ms <= STALE_AFTER_MS) return mirrorSummary(hit.mirror, { now: _now() });
   let t;
   const timeout = new Promise((resolve) => { t = setTimeout(() => resolve(null), waitMs); if (t.unref) t.unref(); });
   try {
-    const r = await Promise.race([_cache.get(orgId), timeout]);
-    return r ? mirrorSummary(r.mirror) : '';
+    const r = await Promise.race([_cache.get(orgId).catch(() => null), timeout]);
+    const use = r || hit;
+    return use ? mirrorSummary(use.mirror, { now: _now() }) : '';
   } finally { clearTimeout(t); }
 }
 

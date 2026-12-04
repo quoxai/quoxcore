@@ -13,6 +13,7 @@
 'use strict';
 
 const fsg = require('./fleetStandingGrants.js');
+const { requireGovernanceStepUp } = require('./governanceStepUp.js');
 
 function userOrg(req) {
   return (req.user && (req.user.org_id || req.user.orgId)) || null;
@@ -31,6 +32,8 @@ function registerFleetStandingGrantRoutes(app, { auth, requireHumanAdmin, resolv
 
   app.post('/api/v1/approvals/grants', auth(), (req, res) => {
     if (!requireHumanAdmin(req, res, 'Only a human org admin can create a standing grant')) return undefined;
+    // VULCAN: a standing grant pre-authorises ssh_exec for days, so the login alone is not enough.
+    if (!requireGovernanceStepUp(req, res, 'Creating a standing grant')) return undefined;
     const orgId = userOrg(req);
     if (!orgId) return res.status(400).json({ error: 'org_required' });
     const v = fsg.validateGrant(req.body || {});

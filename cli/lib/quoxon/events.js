@@ -11,14 +11,20 @@
  *   turn     : null | { id, status: running|interrupting, startedAt, stage, activity }
  */
 
+import { eventLine } from '../core/announce.js';
+import { isDestructive, isDestructiveTool, destructiveObject } from './destructive.js';
+import { heldReason } from './bulkRisk.js';
+import { approvalSentence } from './approvalSentence.js';
 import { dividerStep } from './dividerAocl.js';
 import { approvalFacts } from './approvalFacts.js';
+import { planLines } from './planSteps.js';
 import { isConsentError, consentErrorText } from './consent.js';
 import { splitSettled } from './markdownSettle.js'; // not markdown.js: that loads React + Ink (QUOXON-LATENCY)
 import { nextActivity, actionActivity } from './activity.js';
 import { normUsage, turnTokens, fmtTokens, fmtCost } from './indicator.js';
 import { isLayerTrace, normaliseSummary, summaryFromTraces, verdictNote } from './aocl.js';
 import { toolResultText } from './toolError.js';
+import { stripForeignAnsi } from './foreignText.js';
 
 export const TOOL_STATUSES = ['ok', 'failed', 'denied', 'effect_unknown'];
 export const APPROVAL_ARM_MS = 300;
@@ -44,6 +50,7 @@ export const initialState = (over = {}) => ({
   background: 0,
   notify: { approvals: null, error: null },
   seenInbox: {},    // inbox item ids already shown as a card (event or poll), so a poll never re-raises one
+  mine: [],         // approvals the signed-in person raised: the server refuses their own yes, so never a y/n card (/withdraw takes one back)
   autoDrain: false,
   seq: 0,
   ...over
@@ -78,6 +85,15 @@ export function textGate(st, ev) {
 
 const tms = (v) => { const t = typeof v === 'number' ? v : Date.parse(v); return Number.isFinite(t) ? t : null; };
 
+/** A machine source key (`devsuite_pack_install:<host>:<pack>:<ver>`) is never shown as a requester: it names a human-readable origin instead. */
+const SOURCE_KEY = /^[A-Za-z][\w.-]*(:[^:\s]+){2,}$/;
+const SOURCE_NAMES = [[/^devsuite_/i, 'DevSuite (skill-pack sync)']];
+export function humanRequester(v) {
+  const t = String(v ?? '').trim(); if (!t || !SOURCE_KEY.test(t)) return t || null;
+  const hit = SOURCE_NAMES.find(([re]) => re.test(t)); if (hit) return hit[1];
+  const head = t.split(':')[0].replace(/[_-]+/g, ' ').trim();
+  return head ? head.charAt(0).toUpperCase() + head.slice(1) : 'plugin or workflow';
+}
 const short = (v, n = 120) => { const t = typeof v === 'string' ? v : (v == null ? '' : JSON.stringify(v)); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
 const argText = (a) => a && typeof a === 'object' && !Array.isArray(a) && (a.argv || a.command) ? argText(a.argv ?? a.command) : Array.isArray(a) ? a.join(' ') : (a && typeof a === 'object' ? Object.entries(a).filter(([, v]) => v != null && typeof v !== 'object').slice(0, 4).map(([k, v]) => `${k}=${v}`).join(' ') : (a == null ? '' : String(a)));
 
@@ -95,7 +111,7 @@ export function describeInboxItem(it) {
   const argv = m.argv ?? m.args ?? c.argv ?? c.args ?? p.argv ?? p.args ?? m.command ?? c.command ?? p.command ?? null;
   const cmd = short([m.leaf || c.leaf || p.leaf, argText(argv)].filter(Boolean).join(' ').trim() || null);
   const target = w.target || m.target || c.target || p.target || cmd || w.target_none || c.target_org || c.org_name || p.org_name || c.org_id || p.org_id || null;
-  const by = ob.agent || ob.agent_id || ob.session_name || ob.session || c.requested_by?.agent_label || c.source_label || p.source || it?.source || null;
+  const by = humanRequester(ob.agent || ob.agent_id || ob.session_name || ob.session || c.requested_by?.agent_label || c.source_label || p.source || it?.source || null);
   const what = w.summary ? String(w.summary) : (it?.title ? short(String(it.title), 160) : null);
   return { tool, target: target ? short(target, 200) : null, title: what, by: by ? String(by) : null, at: it?.created_at ?? it?.createdAt ?? null };
 }
@@ -105,6 +121,19 @@ export function describeInboxItem(it) {
  * Qualifies when created after `since` (the turn start, else app start), or raised on behalf of this
  * user, or in this conversation. The inbox list is already scoped to the signed-in user and org.
  */
+/** The contact-consent proposal on an inbox item (proposeOptin.js), or null. It has no executor: the TUI records the grant. */
+export function consentOf(it) {
+  const p = it?.payload || {};
+  if (p.kind_detail !== 'contactability_optin' || !p.recipient || !p.channel) return null;
+  return { recipient: String(p.recipient), channel: String(p.channel), proposed: p.proposed && typeof p.proposed === 'object' ? p.proposed : {} };
+}
+
+/** QUOXON (owner 2026-11-16): the signed-in person raised this inbox item (its created_by). The server refuses their own yes. */
+export const raisedByMe = (it, userId) => Boolean(userId && it?.created_by && String(it.created_by) === String(userId));
+/** The server's self-approval refusal (services/auth/lib/stepUp.js: 403 self_approval_refused). */
+export const isSelfApprovalRefused = (e) => Boolean(e && e.status === 403 && (e.body?.error === 'self_approval_refused' || e.code === 'self_approval_refused'));
+export const SELF_RAISED_LINE = 'You raised this one, so someone else has to approve it. Type /withdraw to withdraw it.';
+
 export function cardFromInboxItem(it, { since = 0, userId = null, conversationId = null, now = 0 } = {}) {
   if (!it || !it.id) return null;
   if (it.payload?.type === 'decision') return null; // quox ask: answered with /answer N key from /approvals, never a y/n key card
@@ -124,11 +153,17 @@ export function cardFromInboxItem(it, { since = 0, userId = null, conversationId
   const tool = d.tool || String(it.title || it.id);
   return {
     callId: `inbox:${it.id}`, inboxItemId: it.id, approvalId,
+    consent: consentOf(it), // a contact-consent proposal: approving records nothing until the person gives the lawful basis
     tool, target: d.target, what: d.title, askedBy: d.by, askedAt: d.at, scope: null, risk: c.risk || null,
-    url: it.dashboard_url || null, shownAt: now, undescribable: !d.tool && !d.target,
+    url: it.dashboard_url || null, shownAt: now, undescribable: !d.tool && !d.target && !it._plan,
+    plan: it._plan ? { lines: planLines(it._plan.steps), loaded: it._plan.loaded !== false, orgId: it._plan.orgId || null, orgName: it._plan.orgName || null } : null, // the plan's steps + the item's own org
+    destructive: isDestructive(it) ? destructiveObject(it) : null, // typed-name confirm before a y approves it
+    disruptive: [it, it.payload, c, m, it.payload?.what].some(o => o && o.disruptive === true), // server-marked: never batched
+    held: heldReason(it), // a risky ask is never part of a batch card
     facts: approvalFacts(it), // APPROVAL-WWWH: the exact command, hosts, chain, reason, time and read-only class
     // only an item that names THIS conversation is ours; anything else came from another session and must not take the keyboard
     foreign: !here,
+    selfRaised: raisedByMe(it, userId), // yours: shown as waiting on someone else, never y/n
     origin: String(ob.agent || ob.agent_id || ob.session_name || ob.session || (ob.conversation_id ? `conversation ${String(ob.conversation_id).slice(0, 8)}` : approvalSourceLabel(it))),
     privileged: isPrivileged({ tool, risk: c.risk, flag: c.privileged === true || c.elevated === true || it.payload?.privileged === true, title: it.title })
   };
@@ -137,7 +172,7 @@ export function cardFromInboxItem(it, { since = 0, userId = null, conversationId
 /** Where an inbox approval came from: its source label, else the payload source, else its type. */
 export function approvalSourceLabel(it) {
   const c = it?.payload?.approval_context || {};
-  return String(c.source_label || it?.payload?.source || it?.source || (c.requested_by && c.requested_by.agent_label) || it?.payload?.type || 'plugin or workflow');
+  return humanRequester(c.source_label || it?.payload?.source || it?.source || (c.requested_by && c.requested_by.agent_label) || it?.payload?.type || 'plugin or workflow');
 }
 
 /**
@@ -160,6 +195,18 @@ export function groupApprovals(items, { conversationId = null, cardIds = [] } = 
   }
   return Object.entries(g).filter(([, v]) => v.length).map(([group, v]) => ({ group, items: v }));
 }
+
+/**
+ * QLOOP-LIVE: which approval card the keyboard goes to first. Cards about a loop THIS window is watching lead, then the rest of
+ * this conversation, then other sessions' items (stable inside each rank). The loop id appears in the card's target / description.
+ */
+export function orderApprovals(cards, mineIds = []) {
+  const ids = (mineIds || []).filter(Boolean).map(String);
+  const rank = (c) => (ids.length && ids.some((id) => [c.target, c.what, c.facts?.where].some((t) => t != null && String(t).includes(id))) ? 0 : c.foreign ? 2 : 1);
+  return cards.map((c, i) => ({ c, i, r: rank(c) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.c);
+}
+/** Cards raised by other sessions (the "other sessions: N" tail). */
+export const otherSessionsCount = (cards) => (cards || []).filter((c) => c.foreign).length;
 
 /** Privileged/elevated grants (hat switches and anything the server marks privileged or elevated) need an explicit confirm. */
 export function isPrivileged({ tool = '', risk = null, flag = false, title = '' } = {}) {
@@ -193,8 +240,11 @@ function withTools(sum, turn) {
   const t = turn?.toolsOffer;
   return t && t.offered != null ? { ...sum, toolsOffered: t.offered, toolsTotal: t.total, toolsList: t.list } : sum;
 }
+// QUOXON (owner 2026-11-12): a notice can carry a colour-painted QuoxGlyph line (a queued gripe filed in a real TTY);
+// the render drops ESC and leaves `38;2;...m` fragments. Every note shows the clean text, colour applied the Ink way.
 function note(s, text, tone = 'dim') {
-  return { ...s, history: [...s.history, { id: nid(), kind: 'note', text, tone }] };
+  const t = typeof text === 'string' ? stripForeignAnsi(text) : text;
+  return { ...s, history: [...s.history, { id: nid(), kind: 'note', text: t, tone }] };
 }
 
 function addBlock(s, b) { return flush({ ...s, blocks: [...s.blocks, { id: nid(), ...b }] }); }
@@ -230,7 +280,7 @@ export function delegateInfo(ev) {
   if (ev.tool !== 'delegate_to_agent') return {};
   const id = ev.agent_id || (String(ev.summary || '').match(/\bagent_id=(\S+)/) || [])[1] || null;
   if (!id) return {};
-  return { agentId: id, agentName: ev.agent_name || id, ...(ev.task_gist ? { taskGist: ev.task_gist } : {}) };
+  return { agentId: id, agentName: ev.agent_name || id, ...(ev.task_gist ? { taskGist: ev.task_gist } : {}), ...(ev.dragon === true ? { dragon: true } : {}) };
 }
 
 function upsertTool(s, ev, patch) {
@@ -258,12 +308,15 @@ function finishRunning(s, status, detail) {
 }
 
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+// quox#1301: a count that is not a whole number (an object, a string) prints nothing rather than "[object Object]1 tools".
+const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0);
 
 /** One grey closing line from facts only (durations, counts, receipt ids). */
 export function summarizeTurn(s, status, now) {
   const t = s.turn;
   const secs = t && now != null && t.startedAt != null ? Math.max(0, Math.round((now - t.startedAt) / 1000)) : null;
-  const finished = t?.finishedTools || 0;
+  const finished = count(t?.finishedTools);
+  const tools = count(t?.tools), approvals = count(t?.approvals);
   const unknown = s.blocks.filter(b => b.kind === 'tool' && (b.status === 'running' || b.status === 'effect_unknown')).length;
   if (status === 'unconfirmed') return 'Ended without confirmation from the server';
   const head = status === 'interrupted' ? 'Interrupted' : status === 'failed' ? 'Failed' : 'Thought';
@@ -276,10 +329,10 @@ export function summarizeTurn(s, status, now) {
   const cost = t?.usage?.costSource || t?.viaCli ? null : fmtCost(t?.usage?.cost ?? normUsage(null, t?.doneCost).cost);
   if (cost) parts.push(cost);
   if (status === 'interrupted' || status === 'failed') {
-    if (t?.tools) parts.push(`${plural(finished, 'tool')} finished`);
+    if (tools) parts.push(`${plural(finished, 'tool')} finished`);
     if (unknown) parts.push(`${unknown} effect unknown`);
-  } else if (t?.tools) parts.push(plural(t.tools, 'tool'));
-  if (t?.approvals) parts.push(plural(t.approvals, 'approval'));
+  } else if (tools) parts.push(plural(tools, 'tool'));
+  if (approvals) parts.push(plural(approvals, 'approval'));
   const r = t?.receipts || [];
   if (r.length === 1) parts.push(`receipt ward:${r[0]}`);
   else if (r.length > 1) parts.push(`${r.length} receipts, last ward:${r[r.length - 1]}`);
@@ -319,12 +372,23 @@ function reduceInner(s, a) {
       return { ...s, history: [...s.history, { id: nid(), kind: 'user', text: a.text, queued: !!a.queued, ...(a.echo ? { echo: true } : {}) }] };
     case 'turn.begin':
       return { ...s, lastTurnId: a.turnId, turn: { id: a.turnId, status: 'running', startedAt: a.now, stage: null, activity: null, tools: 0, finishedTools: 0, approvals: 0, receipts: [], chars: 0, usage: null }, blocks: [], autoDrain: false };
-    case 'note':
-      return note(s, a.text, a.tone);
+    case 'note': {
+      const n = note(s, a.text, a.tone);
+      if (!a.key) return n;
+      const h = n.history.slice(); h[h.length - 1] = { ...h[h.length - 1], key: a.key }; // a keyed note can be re-said in place (note.retext)
+      return { ...n, history: h };
+    }
+    case 'note.retext': { // QUOXON: a live line re-said from the waiting tally (the restart "Still waiting for you" line)
+      let hit = false;
+      const text = typeof a.text === 'string' ? stripForeignAnsi(a.text) : a.text;
+      const history = s.history.map(it => { if (it.kind !== 'note' || !a.key || it.key !== a.key || (it.text === text && it.tone === (a.tone || it.tone))) return it; hit = true; return { ...it, text, tone: a.tone || it.tone }; });
+      return hit ? { ...s, history } : s;
+    }
     // ASK-SETTLE (owner 2026-10-17): an open ask is a live card; settling it removes the card and leaves one line.
     case 'ask.open': { // the same ask shown again (after a chat about it) replaces its card, never a second one
-      const asks = (s.asks || []).filter(x => x.text !== a.text);
-      return { ...s, asks: [...asks, { id: a.id, text: a.text, at: a.at ?? null }] };
+      const text = typeof a.text === 'string' ? stripForeignAnsi(a.text) : a.text; // same rule as notes
+      const asks = (s.asks || []).filter(x => x.text !== text);
+      return { ...s, asks: [...asks, { id: a.id, text, at: a.at ?? null, ...(a.answering ? { answering: stripForeignAnsi(String(a.answering)) } : {}) }] }; // answering: the ONE-PROMPT header, drawn on the card
     }
     case 'ask.settle': {
       const asks = s.asks || [];
@@ -341,10 +405,30 @@ function reduceInner(s, a) {
       });
       return hit ? { ...s, history } : s;
     }
+    case 'slotmsg.waiting': { // QUOXON RUN-REQUEST queue: the open run card says who waits behind it
+      let hit = false;
+      const history = s.history.map(it => {
+        if (it.kind !== 'slotmsg' || !it.line?.run || it.line.run.askId !== a.askId || it.line.run.settled) return it;
+        hit = true;
+        return { ...it, line: { ...it.line, run: { ...it.line.run, waiting: Array.isArray(a.waiting) ? a.waiting : [] } } };
+      });
+      return hit ? { ...s, history } : s;
+    }
+    case 'slotmsg.expand': { // QUOXON RUN-REQUEST: ? shows (or folds) the open run card's whole why
+      let hit = false;
+      const history = s.history.map(it => {
+        if (it.kind !== 'slotmsg' || !it.line?.run || it.line.run.askId !== a.askId || it.line.run.settled) return it;
+        hit = true;
+        return { ...it, line: { ...it.line, run: { ...it.line.run, full: Boolean(a.full) } } };
+      });
+      return hit ? { ...s, history } : s;
+    }
     case 'bang.out': // QUOXON-FW8: command output, shown as is (not note-painted); the transcript records only the action name
       return { ...s, history: [...s.history, { id: nid(), kind: 'bang', text: a.text }] };
     case 'slotmsg': // QUOXON-MESH: a slot chat line (slotChat.js slotLine), incoming or sent
       return { ...s, history: [...s.history, { id: nid(), kind: 'slotmsg', line: a.line }] };
+    case 'loopcard': // QLOOP-LIVE: a live loop card; the card object is mutated in place by loopCards.js
+      return { ...s, history: [...s.history, { id: nid(), kind: 'loopcard', card: a.card }] };
     case 'tip': // a "did you know" tip (tips.js); text + the command to try
       return { ...s, history: [...s.history, { id: nid(), kind: 'tip', text: a.text, cmd: a.cmd }] };
     case 'bcard': // QUOXON-BROADCAST: the sender's framed delivery card (slash/broadcast.js broadcastCard), pure data
@@ -360,7 +444,9 @@ function reduceInner(s, a) {
     case 'help':
       return { ...s, history: [...s.history, { id: nid(), kind: 'help', model: a.model }] };
     case 'object': // inline object view (objects/): pure data, rebuilt at render width
-      return { ...s, history: [...s.history, { id: nid(), kind: 'object', obj: a.obj }] };
+      return { ...s, notify: scopeNotify(s.notify, a.obj, a.now), history: [...s.history, { id: nid(), kind: 'object', obj: a.obj }] };
+    case 'notify.scope': // a live away digest read by the approvals poll: refreshes the bar's other-open / unseen counts, no card
+      return { ...s, notify: scopeNotify(s.notify, { type: 'away', data: a.data }, a.now) };
     case 'error':
       return flush(addBlock(s, { kind: 'error', text: a.text }), false);
     case 'verbose':
@@ -375,11 +461,11 @@ function reduceInner(s, a) {
       return { ...s, ctx: { ...s.ctx, ...a.ctx } };
     case 'resume': { // QUOXON J2: open an existing conversation; its saved turns become the visible history
       const items = [];
-      for (const t of a.turns || []) {
+      for (const t of a.shown ? [] : a.turns || []) { // shown: already on screen (a restart's replayed snapshot)
         if (t.role === 'user') items.push({ id: nid(), kind: 'user', text: String(t.content ?? ''), queued: false });
         else if (t.role === 'assistant') items.push({ id: nid(), kind: 'text', text: String(t.content ?? '') });
       }
-      const n = items.filter((x) => x.kind === 'user').length;
+      const n = (a.shown ? (a.turns || []) : items).filter((x) => x.kind === 'user' || x.role === 'user').length;
       const s2 = { ...s, ctx: { ...s.ctx, conversationId: a.conversationId }, history: [...s.history, ...items] };
       return note(s2, `Resumed conversation ${a.conversationId} (${n} earlier turn${n === 1 ? '' : 's'}). New messages continue it.`);
     }
@@ -418,11 +504,17 @@ function reduceInner(s, a) {
       const card = cardFromInboxItem(a.item, { since: s.turn?.startedAt ?? a.since ?? 0, userId: a.userId, conversationId: s.ctx.conversationId, now: a.now || 0 });
       if (card && card.approvalId) { // an event card raised without an inbox id learns it from the poll (else y answers a null id: 404)
         const j = s.approvals.findIndex(x => !x.inboxItemId && x.approvalId === card.approvalId);
-        if (j >= 0) { const approvals = s.approvals.slice(); approvals[j] = { ...approvals[j], inboxItemId: card.inboxItemId, url: approvals[j].url || card.url, facts: approvals[j].facts || card.facts }; return { ...s, approvals, seenInbox: { ...s.seenInbox, [card.inboxItemId]: true } }; }
+        if (j >= 0) { const approvals = s.approvals.slice(); approvals[j] = { ...approvals[j], inboxItemId: card.inboxItemId, url: approvals[j].url || card.url, facts: approvals[j].facts || card.facts, destructive: approvals[j].destructive || card.destructive }; return { ...s, approvals, seenInbox: { ...s.seenInbox, [card.inboxItemId]: true } }; }
       }
       if (card && card.approvalId) { // an event stub that could not be described learns its description from the inbox item
         const j = s.approvals.findIndex(x => x.undescribable && (x.inboxItemId === card.inboxItemId || x.approvalId === card.approvalId));
-        if (j >= 0 && !card.undescribable) { const approvals = s.approvals.slice(); approvals[j] = { ...approvals[j], tool: card.tool, target: card.target, what: card.what, askedBy: card.askedBy, askedAt: card.askedAt, facts: card.facts, undescribable: false }; return { ...s, approvals }; }
+        if (j >= 0 && !card.undescribable) { const approvals = s.approvals.slice(); approvals[j] = { ...approvals[j], tool: card.tool, target: card.target, what: card.what, askedBy: card.askedBy, askedAt: card.askedAt, facts: card.facts, destructive: approvals[j].destructive || card.destructive, undescribable: false }; return { ...s, approvals }; }
+      }
+      if (card && card.selfRaised) { // yours: the server refuses your own yes, so it is never an approvable card
+        const hit = x => x.inboxItemId === card.inboxItemId;
+        if ((s.mine || []).some(hit)) return s;
+        const n = { ...s, mine: [...(s.mine || []), card], approvals: s.approvals.filter(x => !hit(x)), waiting: s.waiting.filter(x => !hit(x)), seenInbox: { ...s.seenInbox, [card.inboxItemId]: true } };
+        return note(n, `"${card.what || card.tool}": ${SELF_RAISED_LINE}`, 'dim');
       }
       if (!card || s.seenInbox[card.inboxItemId] || s.approvals.some(x => x.inboxItemId === card.inboxItemId || (card.approvalId && x.approvalId === card.approvalId))) return s;
       if (card.foreign) { // another conversation's card: a compact notice, never the focused card
@@ -437,14 +529,35 @@ function reduceInner(s, a) {
       const n = { ...s, inbox: (s.inbox || []).filter(x => x.id !== a.inboxItemId), approvals: s.approvals.filter(x => !hit(x)), waiting: s.waiting.filter(x => !hit(x)), seenInbox: a.inboxItemId ? { ...s.seenInbox, [a.inboxItemId]: true } : s.seenInbox };
       return had ? note(n, 'approval already handled', 'accent') : n;
     }
+    case 'approval.self': { // the server refused this person's own yes (self_approval_refused): retire the card here, one line, no re-prompt
+      const hit = x => x.callId === a.callId || (a.inboxItemId && x.inboxItemId === a.inboxItemId);
+      const card = s.approvals.find(hit) || s.waiting.find(hit) || { callId: a.callId, inboxItemId: a.inboxItemId || null, what: a.what || null };
+      const known = (s.mine || []).some(x => (a.inboxItemId && x.inboxItemId === a.inboxItemId) || x.callId === a.callId);
+      const n = { ...s, approvals: s.approvals.filter(x => !hit(x)), waiting: s.waiting.filter(x => !hit(x)), mine: known ? (s.mine || []) : [...(s.mine || []), { ...card, selfRaised: true }], seenInbox: a.inboxItemId ? { ...s.seenInbox, [a.inboxItemId]: true } : s.seenInbox };
+      return known ? n : note(n, SELF_RAISED_LINE, 'warn');
+    }
+    case 'approval.withdrawn': // /withdraw: the requester took it back
+      return { ...s, mine: (s.mine || []).filter(x => x.inboxItemId !== a.inboxItemId), approvals: s.approvals.filter(x => x.inboxItemId !== a.inboxItemId), waiting: s.waiting.filter(x => x.inboxItemId !== a.inboxItemId) };
+    case 'approval.reopen': { // quox#1494: a "NOT recorded" card still open in the inbox comes back to be answered again, freshly shown
+      const c = { ...a.card, shownAt: a.now || 0, displayedAt: undefined };
+      const hit = x => x.callId === c.callId || (c.inboxItemId && x.inboxItemId === c.inboxItemId);
+      if (s.approvals.some(hit) || s.waiting.some(hit)) return s;
+      return c.foreign ? { ...s, waiting: [...s.waiting, c] } : { ...s, approvals: [...s.approvals, c] };
+    }
     case 'approval.dismiss':
       return { ...s, approvals: s.approvals.filter(x => x.callId !== a.callId) };
     case 'approval.sent': { // the human answered from this terminal
       const rest = { ...s, inbox: (s.inbox || []).filter(x => x.id !== a.inboxItemId), seenInbox: a.inboxItemId ? { ...s.seenInbox, [a.inboxItemId]: true } : s.seenInbox, approvals: s.approvals.filter(x => x.callId !== a.callId && !(a.inboxItemId && x.inboxItemId === a.inboxItemId)), waiting: s.waiting.filter(x => x.callId !== a.callId && x.inboxItemId !== a.callId) };
+      if (a.notRecorded) return note(rest, a.notRecorded, 'warn'); // the server answered 2xx but did not record the yes
+      if (a.consent && a.action === 'approve') return note(rest, `approved, but no consent is recorded yet: ${a.consent.recipient} via ${a.consent.channel} needs the lawful basis. Type it now (one line), or n to leave it unrecorded.`, 'warn');
       if (a.batch) return rest; // /approve N prints its own one-line summary
       if (a.quiet && a.action === 'approve') return rest;
-      if (a.action !== 'approve') return note(rest, `denied: ${a.tool || 'approval'}${a.target ? ` on ${a.target}` : ''}`, 'warn');
-      if (a.foreign) return note(rest, `✔ Approved ${a.tool || 'approval'}${a.target ? ` on ${a.target}` : ''}; the plugin or agent will act on it (its outcome is not tracked here)`, 'ok');
+      if (a.action !== 'approve') return note(rest, approvalSentence(a, false), 'warn');
+      if (a.foreign && a.approvalId) { // tracked: the poll adds one follow-up line with the outcome
+        const run = { callId: a.callId, approvalId: a.approvalId, tool: a.tool, target: a.target };
+        return note({ ...rest, running: [...rest.running.filter(x => x.callId !== a.callId), run] }, approvalSentence(a, true), 'ok');
+      }
+      if (a.foreign) return note(rest, approvalSentence(a, true), 'ok');
       if (a.tool === 'hat.switch') { // applied server-side by the inbox approve; nothing to wait for
         const to = String(a.target || '').split('\u2192').pop().replace(/\(privileged\)/, '').trim() || 'the new hat';
         return note(rest, `Hat switched to ${to}. Ask again and I'll carry on.`, 'ok');
@@ -458,8 +571,11 @@ function reduceInner(s, a) {
       const n = { ...s, running: s.running.filter(x => x.callId !== a.callId) };
       const what = run ? `${run.tool || 'approval'}${run.target ? ` on ${run.target}` : ''}` : 'approval';
       if (a.outcome === 'done') return note(n, `result: ${what}: ${a.text || 'completed'}`, 'ok');
-      if (a.outcome === 'failed') return note(n, `failed: ${what}: ${a.text || 'error'}`, 'warn');
+      if (a.outcome === 'failed') return note(n, `${Number.isInteger(a.exit) && a.exit >= 1 ? `ran, exit ${a.exit}` : 'failed'}: ${what}: ${a.text || 'error'}`, 'warn');
       if (a.outcome === 'denied') return note(n, `denied: ${what}`, 'warn');
+      // fp 9154b4d77606: the tool could not confirm the outcome (e.g. brain_save on a timeout): never say failed.
+      if (a.outcome === 'unconfirmed') return note(n, `unconfirmed: ${what}: ${a.text || 'the tool could not confirm the outcome'}. It may or may not have been applied: check before retrying. Check: quox approvals result ${run && run.approvalId ? run.approvalId : '(no id)'}`, 'warn');
+      if (a.outcome === 'unrecorded') return note(n, `not run: ${what}. Your yes was saved in your inbox but never reached the tool runner: the server still shows the approval pending, with nobody recorded as deciding. Nothing ran. Ask the agent again for a fresh approval. Check: quox approvals result ${run && run.approvalId ? run.approvalId : '(no id)'}`, 'warn');
       // FW4: never silent and never a guess. Say what is unknown and where the authoritative answer is.
       const check = run && run.approvalId ? `quox approvals result ${run.approvalId} (or /approvals)` : '/approvals (no approval id was returned, so it cannot be tracked from here)';
       return note(n, `result not known yet: ${what}; approved, but the server has not said whether it ran. It may still be running or may have run. Check: ${check}`, 'warn');
@@ -478,6 +594,18 @@ function reduceInner(s, a) {
 }
 
 /** The first card is armed from the moment it is actually SHOWN, not from when it was received. */
+/** An away/sitrep card that lists older items or a source it cannot see: the approvals bar must not say all-clear next to it.
+ *  The counts are stamped (scopeAt) so the bar can expire a stale snapshot (waiting.js SCOPE_TTL_MS); a body without a
+ *  blind list is not a digest (an error body is not data) and leaves the earlier counts standing. */
+function scopeNotify(n, obj, now) {
+  const d = obj?.data;
+  if (!d || (obj.type !== 'away' && obj.type !== 'sitrep')) return n;
+  if (!Array.isArray(d.blind) && !d.standing && !Array.isArray(d.needs)) return n;
+  const outstanding = obj.type === 'away' ? (d.standing?.count || 0) : (d.needs || []).length;
+  const blind = Array.isArray(d.blind) ? d.blind.length : 0;
+  return { ...n, outstanding, blind, scopeAt: typeof now === 'number' && now > 0 ? now : Date.now() };
+}
+
 export function reduce(s, a) {
   let n = reduceInner(s, a);
   // TUI-DIVIDER: the bottom-rule AOCL strip, moved only by real turn events (dividerAocl.js).
@@ -485,6 +613,9 @@ export function reduce(s, a) {
     const dv = dividerStep(s.divider ?? null, a, a.now || 0);
     if (dv !== (n.divider ?? null)) n = { ...n, divider: dv };
   }
+  // A turn that ends WITHOUT a turn.finished event (stopped.local, turn.deferred, a /clear cancel) must not leave the
+  // strip open: endedAt stayed null, dividerLive stayed true, and the dot train + scrambled label looped on a dead turn.
+  if (n.divider && n.divider.endedAt == null && !n.turn) n = { ...n, divider: null };
   // The honest activity word: only real events move it (see activity.js).
   if (n.turn) {
     const act = a.type === 'event' ? nextActivity(s.turn?.act, a.ev, a.now || 0, { hasText: Boolean(n.turn.chars) })
@@ -558,6 +689,7 @@ function reduceEvent(s, ev, now) {
       let withTool = upsertTool(s, ev, {
         status, resultSummary: toolResultText(ev.result_summary, s.verbose), rawSummary: ev.result_summary, durationMs: ev.duration_ms,
         envelopeId: ev.envelope_id, receipt: ev.receipt || null,
+        ...(ev.card && typeof ev.card === 'object' && Array.isArray(ev.card.rows) ? { card: ev.card } : {}), // HITL-INBOX-BAR: a list answer's rows (toolCards.js)
         ...(Number.isFinite(ev.tools_used) ? { toolsUsed: ev.tools_used } : {})
       });
       if (first && withTool.turn) withTool = { ...withTool, turn: { ...withTool.turn, finishedTools: withTool.turn.finishedTools + 1 } };
@@ -572,7 +704,8 @@ function reduceEvent(s, ev, now) {
         target: ev.target, scope: ev.scope, risk: ev.risk, url: ev.dashboard_url, shownAt: now,
         undescribable: ev.describable === false || !ev.target,
         turnId: s.turn?.id ?? ev.turn_id ?? null, // the turn this card arrived in (a stream event is always this conversation)
-        privileged: isPrivileged({ tool: ev.tool, risk: ev.risk, flag: ev.privileged === true || ev.elevated === true })
+        privileged: isPrivileged({ tool: ev.tool, risk: ev.risk, flag: ev.privileged === true || ev.elevated === true }),
+        destructive: ev.destructive === true || ev.irreversible === true || isDestructiveTool(ev.tool) ? (() => { const v = String(ev.object_name || ev.target || ev.inbox_item_id || ev.tool || 'item').slice(0, 80); return { label: v, name: v }; })() : null
       };
       if (s.approvals.some(x => x.callId === card.callId)) return s;
       const dup = s.approvals.findIndex(x => (card.inboxItemId && x.inboxItemId === card.inboxItemId) || (card.approvalId && x.approvalId === card.approvalId));
@@ -589,6 +722,13 @@ function reduceEvent(s, ev, now) {
       const card = s.approvals.find(x => x.callId === ev.call_id);
       const n = { ...s, approvals: s.approvals.filter(x => x.callId !== ev.call_id) };
       return card || ev.decision ? note(n, `${ev.decision === 'approved' ? '✔ approved by you' : `approval ${ev.decision || 'resolved'}`}${card ? `: ${card.tool} on ${card.target}` : ''}`, ev.decision === 'approved' ? 'ok' : 'warn') : n;
+    }
+    // QUOX-ANNOUNCE A2: a Quox effect of this turn (memory saved, approval held, delegation ...), one line, same renderer as the CLI verbs.
+    case 'quox_event': {
+      const text = eventLine(ev);
+      if (!text) return s;
+      if (ev.status === 'fail') return addBlock(s, { kind: 'error', text });
+      return addBlock(s, { kind: 'note', text, tone: ev.status === 'ok' ? 'ok' : ev.status === 'busy' ? 'accent' : 'warn' });
     }
     case 'steer.accepted': {
       const i = s.steering.findIndex(x => x.text === ev.text);
@@ -674,4 +814,12 @@ export function approvalWhat(it) {
   const more = it?.summary || it?.description || it?.detail || '';
   if ((!t || /^approval (?:required|needed)\b/i.test(t)) && more) t = String(more).trim();
   return t || String(it?.id || 'approval');
+}
+
+/** The approval.result outcome for a GET /api/v1/approvals/:id/result body that has executed. A stored result marked
+ *  outcome_unknown (a timeout, or a tool that could not confirm, fp 9154b4d77606) is 'unconfirmed', never 'failed'. */
+export function approvalResultOutcome(r) {
+  if (!r || r.status !== 'error') return 'done';
+  const rr = r.result && typeof r.result === 'object' ? r.result : null;
+  return rr && rr.outcome_unknown === true ? 'unconfirmed' : 'failed';
 }

@@ -2,29 +2,30 @@
  * LocalInferenceSettings — Settings panel for managing local inference sources
  *
  * Allows users to add, test, and manage connections to self-hosted LLM
- * inference servers (Ollama, vLLM, llama.cpp, NVIDIA NIM).
+ * inference servers (Ollama, LM Studio, vLLM).
+ *
+ * QLLAMA-P1c: a source is a QuoxVault credential (type ollama | lmstudio |
+ * vllm) in the caller's org, so it survives restarts and its token is held
+ * encrypted. Every call goes through authFetch (session cookie + CSRF).
  *
  * Part of the Local Inference plugin (beta).
  */
 
 import { useState, useEffect, useCallback } from 'react';
 import { registerDynamicProvider, unregisterDynamicProvider } from '../../config/modelCatalog';
+import { useAuth } from '../../contexts/AuthContext';
 
 const COLLECTOR_BASE = window.location.origin;
 
+// The vault credential types a host can be (services/auth/config/integrationTypeRegistry.js).
 const BACKEND_OPTIONS = [
-    { value: 'auto', label: 'Auto-detect' },
     { value: 'ollama', label: 'Ollama' },
-    { value: 'vllm', label: 'vLLM' },
-    { value: 'llamacpp', label: 'llama.cpp' },
-    { value: 'nim', label: 'NVIDIA NIM' }
+    { value: 'lmstudio', label: 'LM Studio' },
+    { value: 'vllm', label: 'vLLM' }
 ];
 
-function generateSourceId() {
-    return 'src_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-}
-
 export default function LocalInferenceSettings({ onNotification }) {
+    const { authFetch } = useAuth();
     const [sources, setSources] = useState([]);
     const [loading, setLoading] = useState(true);
     const [showAddForm, setShowAddForm] = useState(false);
@@ -34,9 +35,8 @@ export default function LocalInferenceSettings({ onNotification }) {
     // Form state
     const [formName, setFormName] = useState('');
     const [formUrl, setFormUrl] = useState('');
-    const [formBackend, setFormBackend] = useState('auto');
+    const [formBackend, setFormBackend] = useState('ollama');
     const [formToken, setFormToken] = useState('');
-    const [formResidency, setFormResidency] = useState('local');
 
     const notify = useCallback((msg, type = 'info') => {
         onNotification?.({ message: msg, type });
@@ -69,7 +69,7 @@ export default function LocalInferenceSettings({ onNotification }) {
     // Load sources from collector
     const loadSources = useCallback(async () => {
         try {
-            const res = await fetch(`${COLLECTOR_BASE}/api/v1/local-inference/sources`);
+            const res = await authFetch(`${COLLECTOR_BASE}/api/v1/local-inference/sources`);
             if (res.ok) {
                 const data = await res.json();
                 const sourceList = data.sources || [];
@@ -81,7 +81,7 @@ export default function LocalInferenceSettings({ onNotification }) {
         } finally {
             setLoading(false);
         }
-    }, [syncToCatalog]);
+    }, [authFetch, syncToCatalog]);
 
     useEffect(() => { loadSources(); }, [loadSources]);
 
@@ -91,7 +91,7 @@ export default function LocalInferenceSettings({ onNotification }) {
         setTesting(true);
         setTestResult(null);
         try {
-            const res = await fetch(`${COLLECTOR_BASE}/api/v1/local-inference/test`, {
+            const res = await authFetch(`${COLLECTOR_BASE}/api/v1/local-inference/test`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ baseUrl: formUrl, backendType: formBackend, authToken: formToken || null })
@@ -111,27 +111,33 @@ export default function LocalInferenceSettings({ onNotification }) {
             notify('Name and URL are required', 'error');
             return;
         }
+        const post = (confirmPrivateOrigin) => authFetch(`${COLLECTOR_BASE}/api/v1/local-inference/sources`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name: formName,
+                baseUrl: formUrl,
+                engine: formBackend,
+                authToken: formBackend === 'vllm' ? (formToken || null) : null,
+                defaultChatModel: testResult?.models?.[0]?.id || null,
+                ...(confirmPrivateOrigin ? { confirmPrivateOrigin } : {})
+            })
+        });
         try {
-            const res = await fetch(`${COLLECTOR_BASE}/api/v1/local-inference/sources`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    id: generateSourceId(),
-                    name: formName,
-                    baseUrl: formUrl,
-                    backendType: testResult?.backendType || formBackend,
-                    authToken: formToken || null,
-                    dataResidencyTag: formResidency,
-                    defaultChatModel: testResult?.models?.[0]?.id || null
-                })
-            });
+            let res = await post(null);
+            let err = res.ok ? null : await res.json().catch(() => ({}));
+            // The vault asks a human org admin to confirm a host on a private address.
+            if (err?.confirmable && err.origin
+                && window.confirm(`Connect to ${err.origin}? It is on your private network.`)) {
+                res = await post(err.origin);
+                err = res.ok ? null : await res.json().catch(() => ({}));
+            }
             if (res.ok) {
                 notify(`Source "${formName}" added`, 'success');
                 resetForm();
                 loadSources();
             } else {
-                const err = await res.json();
-                notify(err.error || 'Failed to add source', 'error');
+                notify(err?.message || err?.error || 'Failed to add source', 'error');
             }
         } catch (err) {
             notify('Failed to add source: ' + err.message, 'error');
@@ -141,7 +147,7 @@ export default function LocalInferenceSettings({ onNotification }) {
     // Delete source
     const handleDelete = async (id, name) => {
         try {
-            const res = await fetch(`${COLLECTOR_BASE}/api/v1/local-inference/sources/${id}`, { method: 'DELETE' });
+            const res = await authFetch(`${COLLECTOR_BASE}/api/v1/local-inference/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
             if (res.ok) {
                 notify(`Source "${name}" removed`, 'info');
                 loadSources();
@@ -155,9 +161,8 @@ export default function LocalInferenceSettings({ onNotification }) {
         setShowAddForm(false);
         setFormName('');
         setFormUrl('');
-        setFormBackend('auto');
+        setFormBackend('ollama');
         setFormToken('');
-        setFormResidency('local');
         setTestResult(null);
     };
 
@@ -175,7 +180,7 @@ export default function LocalInferenceSettings({ onNotification }) {
                     }}>BETA</span>
                 </div>
                 <p style={{ margin: 0, fontSize: 14, color: 'var(--text-secondary, #a1a1aa)', lineHeight: 1.5 }}>
-                    Connect to self-hosted LLM servers running on your own hardware. Supports Ollama, vLLM, llama.cpp, and NVIDIA NIM.
+                    Connect to self-hosted LLM servers running on your own hardware. Supports Ollama, LM Studio, and vLLM. Hosts are stored in your org's vault.
                     All features are free during the public beta.
                 </p>
             </div>
@@ -210,7 +215,7 @@ export default function LocalInferenceSettings({ onNotification }) {
                                         {source.name}
                                     </div>
                                     <div style={{ fontSize: 12, color: 'var(--text-secondary, #a1a1aa)' }}>
-                                        {source.baseUrl} | {source.backendType} | {source.dataResidencyTag || 'local'}
+                                        {source.base_url} | {source.engine}
                                     </div>
                                 </div>
                             </div>
@@ -286,25 +291,17 @@ export default function LocalInferenceSettings({ onNotification }) {
                             </select>
                         </div>
 
-                        {/* Auth token */}
-                        <div>
-                            <label style={labelStyle}>Auth Token (optional)</label>
-                            <input
-                                type="password" value={formToken} onChange={e => setFormToken(e.target.value)}
-                                placeholder="Bearer token if server requires auth"
-                                style={inputStyle}
-                            />
-                        </div>
-
-                        {/* Data residency */}
-                        <div>
-                            <label style={labelStyle}>Data Residency Tag</label>
-                            <input
-                                type="text" value={formResidency} onChange={e => setFormResidency(e.target.value)}
-                                placeholder="e.g. local, on-prem, EU-west"
-                                style={inputStyle}
-                            />
-                        </div>
+                        {/* Auth token: only vLLM has a secret field in the vault */}
+                        {formBackend === 'vllm' && (
+                            <div>
+                                <label style={labelStyle}>API key (optional, if started with --api-key)</label>
+                                <input
+                                    type="password" value={formToken} onChange={e => setFormToken(e.target.value)}
+                                    placeholder="Stored encrypted in the vault"
+                                    style={inputStyle}
+                                />
+                            </div>
+                        )}
 
                         {/* Test connection */}
                         <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
@@ -380,9 +377,8 @@ export default function LocalInferenceSettings({ onNotification }) {
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary, #a1a1aa)', lineHeight: 1.6 }}>
                     <strong style={{ color: 'var(--text-primary, #f5f5f5)' }}>Ollama</strong> (port 11434) — Easiest setup, best for workstations<br />
-                    <strong style={{ color: 'var(--text-primary, #f5f5f5)' }}>vLLM</strong> (port 8000) — High performance, best for multi-user<br />
-                    <strong style={{ color: 'var(--text-primary, #f5f5f5)' }}>llama.cpp</strong> (port 8080) — Lightweight, good for experiments<br />
-                    <strong style={{ color: 'var(--text-primary, #f5f5f5)' }}>NVIDIA NIM</strong> (port 8000) — Enterprise microservice
+                    <strong style={{ color: 'var(--text-primary, #f5f5f5)' }}>LM Studio</strong> (port 1234) — Desktop app with a local server<br />
+                    <strong style={{ color: 'var(--text-primary, #f5f5f5)' }}>vLLM</strong> (port 8000) — High performance, best for multi-user
                 </div>
             </div>
         </div>

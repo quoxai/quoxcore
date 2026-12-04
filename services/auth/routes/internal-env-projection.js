@@ -3,7 +3,7 @@
  * page, plus the instance-admin check the collector uses to gate that page.
  *
  *   GET /api/internal/env-projection            auth's own projection
- *   GET /api/internal/instance-admin/:userId    { isAdmin }
+ *   GET /api/internal/instance-admin/:userId    { isAdmin, role }
  *
  * Auth: X-Service-Key (INTERNAL_SERVICE_KEY) only, timing-safe, fails CLOSED
  * when the key is not configured. Values are filtered by the shared allowlist
@@ -50,8 +50,8 @@ router.get('/env-projection', (req, res) => {
 
 router.get('/instance-admin/:userId', (req, res) => {
     try {
-        const { isAdmin } = checkInstanceAdmin(String(req.params.userId || ''));
-        return res.json({ isAdmin: Boolean(isAdmin) });
+        const { isAdmin, role } = checkInstanceAdmin(String(req.params.userId || ""));
+        return res.json({ isAdmin: Boolean(isAdmin), role: role || null });
     } catch {
         return res.status(500).json({ error: 'instance_admin_check_failed' });
     }

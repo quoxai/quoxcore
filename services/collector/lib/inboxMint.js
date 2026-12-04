@@ -50,7 +50,11 @@ async function mintInboxItem(fields, deps = {}) {
   try {
     const res = await fetchImpl(`${authBaseUrl}/api/internal/orgs/${encodeURIComponent(orgId)}/inbox`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-service-key': serviceKey },
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: auth keeps a card's grant binding (grant_scope,
+      // checkpoint_type, host_id) only when the collector names itself, and the collector does so
+      // ONLY for the paths that derive a binding from the card (deps.grantBinding): approval-gate
+      // and pack-install cards. Every other mint stays anonymous and has those keys stripped.
+      headers: { 'Content-Type': 'application/json', 'x-service-key': serviceKey, ...(deps.grantBinding === true ? { 'x-service-name': 'collector' } : {}) },
       body: JSON.stringify({
         title,
         body_md: bodyMd,

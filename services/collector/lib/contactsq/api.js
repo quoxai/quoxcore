@@ -40,6 +40,7 @@ const history = require('./history.js');
 const orgLink = require('./orgLink.js');
 const reportsMod = require('./reports.js');
 const { createOutcomeRecorder } = require('./wisdom.js');
+const { createScheduledSends } = require('./scheduledSends.js');
 
 const REQUIRED = ['requireAuth', 'resolveOrgId', 'audit', 'deriveActorType', 'isHumanAdmin'];
 const KINDS = ['person', 'organisation'];
@@ -80,16 +81,29 @@ function validStringList(v, { max, itemMax, allowed }) {
 const isStr = (v, max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 const optStr = (v, max) => v === undefined || v === null || (typeof v === 'string' && v.length <= max);
 
+const IDENTIFIER_HINTS = {
+  'invalid phone number': 'That is not a valid phone number. Give it with the country code, e.g. +44 20 7946 0958.',
+  'invalid email': 'That is not a valid email address.',
+  'social value must be network:handle': 'A social identifier is network:handle, e.g. linkedin:jane-doe.',
+  'invalid social handle': 'That social handle is not valid for its network.',
+  'invalid url': 'That is not a valid http(s) URL.',
+};
+
 function normOrErr(channel, value, region) {
   try {
     return { norm: normalizeIdentifier(channel, value, { region }) };
   } catch (e) {
-    if (e instanceof NormalizeError) return { error: err(400, e.code) };
+    if (e instanceof NormalizeError) {
+      // Say which value failed and how to fix it; a bare 'invalid_value' left callers guessing (CONTACTS-Q 2026-11-17).
+      const out = err(400, e.code);
+      out.json.hint = IDENTIFIER_HINTS[e.message] || `${channel}: ${e.message}`;
+      return { error: out };
+    }
     throw e;
   }
 }
 
-function createContactsqService({ audit, readEnvelopes, deliverReport, recordOutcome, sync: syncDeps }) {
+function createContactsqService({ audit, readEnvelopes, deliverReport, deliverNotice, recordOutcome, sync: syncDeps }) {
   const emitEvidence = createEmitter(audit);
   // QuoxMind outcomes ride the SAME evidence events (one hook, no second path). Fail-soft, codes and counts only.
   const outcomes = createOutcomeRecorder(recordOutcome ? { record: recordOutcome } : {});
@@ -171,11 +185,14 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
   });
 
   const listContacts = wrap((ctx, q) => {
-    if (q.status !== undefined && !STATUSES.includes(q.status)) return err(400, 'invalid_status');
+    if (q.status !== undefined && q.status !== 'all' && !STATUSES.includes(q.status)) return err(400, 'invalid_status');
     if (q.relationship !== undefined && !policy.RELATIONSHIPS.includes(q.relationship)) return err(400, 'invalid_relationship');
-    const rows = store.listContacts(ctx.orgId, { q: typeof q.q === 'string' ? q.q : undefined, status: q.status, relationship: q.relationship, limit: q.limit });
+    if (q.org !== undefined && (typeof q.org !== 'string' || !/^ct_[a-z0-9_]{1,64}$/.test(q.org))) return err(400, 'invalid_org');
+    const filter = { q: typeof q.q === 'string' ? q.q : undefined, status: q.status, relationship: q.relationship, org: q.org };
+    const rows = store.listContacts(ctx.orgId, { ...filter, limit: q.limit, offset: q.offset });
     emit('quox.contacts.find', ctx, { outcome: 'ok', count: rows.length });
-    return { status: 200, json: { contacts: rows.map((r) => p6mod.revealCard(ctx, toCard(ctx.orgId, r), r)) } };
+    // total + offset let a caller page through the whole book ("list my contacts" is complete, not a capped sample)
+    return { status: 200, json: { contacts: rows.map((r) => p6mod.revealCard(ctx, toCard(ctx.orgId, r), r)), total: store.countListedContacts(ctx.orgId, filter), offset: Math.max(parseInt(q.offset, 10) || 0, 0) } };
   });
 
   const getContact = wrap((ctx, { id, projection }) => {
@@ -407,10 +424,32 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
     }
     const ok = !out || out.success !== false;
     store.getDb().prepare("UPDATE contact_lease_uses SET outcome = ? WHERE org_id = ? AND lease_id = ?").run(ok ? 'sent' : 'failed', ctx.orgId, lease.id);
-    emit('quox.contacts.send', ctx, { contact_id: lease.contact_id, channel: b.channel, lease_id: lease.id, outcome: ok ? 'sent' : 'failed' });
+    // A failed delivery always says WHY: a stable code and a plain-English reason (never a number or address).
+    const reasonCode = ok ? null : (out && typeof out.reason_code === 'string' && /^[a-z0-9_.:-]{1,48}$/.test(out.reason_code) ? out.reason_code : 'delivery_failed');
+    const reasonText = ok ? null : (out && typeof out.reason === 'string' && out.reason ? out.reason.slice(0, 400) : 'delivery failed and the provider gave no detail');
+    emit('quox.contacts.send', ctx, { contact_id: lease.contact_id, channel: b.channel, lease_id: lease.id, outcome: ok ? 'sent' : 'failed', ...(ok ? {} : { reason: reasonCode }) });
     const row = store.getContactRow(ctx.orgId, lease.contact_id);
-    return { status: 200, json: { lease_id: lease.id, status: ok ? 'sent' : 'failed', ...(ok ? {} : { error: 'delivery_failed' }), contact: toCard(ctx.orgId, row) } };
+    return { status: 200, json: { lease_id: lease.id, status: ok ? 'sent' : 'failed', ...(ok ? {} : { error: 'delivery_failed', reason_code: reasonCode, reason: reasonText }), contact: toCard(ctx.orgId, row) } };
   });
+
+  // ---- Scheduled sends (send_at): approval taken now, durable server-side delivery at the time ----
+  const scheduled = createScheduledSends({ emit, sendLease, notify: deliverNotice || reportsMod.defaultDeliver });
+  const scheduleSend = wrap((ctx, b) => scheduled.schedule(ctx, b));
+  const listScheduledSends = wrap((ctx, q) => (ctx.actor === 'service' ? err(403, 'human_required') : scheduled.list(ctx, q)));
+  const cancelScheduledSend = wrap((ctx, { id }) => (ctx.actor !== 'human' ? err(403, 'human_required') : scheduled.cancel(ctx, id)));
+  /** HUMAN direct send (`quox contacts send`): a human acting directly is the authorization. send_at present = scheduled. */
+  const humanSend = wrap(async (ctx, b) => {
+    if (ctx.actor !== 'human') return err(403, 'human_required');
+    if (!isStr(b.contact_id, 128)) return err(400, 'invalid_contact_id');
+    if (!['sms', 'email'].includes(b.channel)) return err(400, 'invalid_channel');
+    if (!isStr(b.message, 1600)) return err(400, 'invalid_message');
+    if (!optStr(b.title, 200)) return err(400, 'invalid_title');
+    if (b.send_at !== undefined && b.send_at !== null) return scheduled.schedule(ctx, { ...b, approvalId: null });
+    if (!scheduled.hasDeliver()) return err(503, 'send_unavailable');
+    const deliver = scheduled.buildDeliver({ ctx, contact_id: b.contact_id, channel: b.channel, title: b.title, message: b.message, corr: null });
+    return sendLease(ctx, { contact_id: b.contact_id, channel: b.channel, purpose: b.purpose, reason: typeof b.reason === 'string' && b.reason ? b.reason : 'direct send by a signed-in user', grantId: null, deliver });
+  });
+  const sendTick = (opts) => scheduled.tick(opts);
 
   // ---- P2: contact profile, consents, policy, objections, stats ------------
   const UPDATE_FIELDS = ['display_name', 'name', 'display_name_override', 'relationship_primary', 'relationships', 'lifecycle_stage', 'tags', 'flags', 'jurisdiction',
@@ -585,9 +624,26 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
       subjectId: subject.id, purpose, channel: chosen ? chosen.channel : null,
       result: { decision: overall.decision, reasons: overall.reasons, pack: policy.PACK },
     });
+    // Quiet hours gate an AGENT's voice/SMS only, so a person and an agent asking at the same moment can
+    // get different answers from this one function. Say whom we answered for, and tell a person which
+    // channels an agent would need approval for right now (same evaluate(), agent subject, not recorded).
+    const forAgent = subject.type === 'agent';
+    const quietForAgents = forAgent ? undefined : sorted.filter((channel) =>
+      policy.evaluate(ctx.orgId, contact, { purpose, channel, subject: { type: 'agent', id: subject.id } }).reasons.includes('quiet_hours'));
+    // The reverse for an agent asking on a person's behalf: what that person would get (same evaluate(), not recorded),
+    // so "best channel to reach them" can be answered for the person who will do the reaching (second-day 2026-11-15).
+    let forPerson;
+    if (forAgent && ctx.userId) {
+      const pe = sorted.map((channel) => policy.evaluate(ctx.orgId, contact, { purpose, channel, subject: { type: 'user', id: String(ctx.userId) } }));
+      const pi = pe.findIndex((r) => r.decision === 'allow');
+      forPerson = pi >= 0 ? { channel: sorted[pi], decision: 'allow' } : { channel: null, decision: (pe.find((r) => r.decision === 'approval_required') || pe[0]).decision };
+    }
     return { status: 200, json: {
       channel: chosen ? chosen.channel : null, decision: overall.decision, reasons: overall.reasons,
       alternatives: evals.filter((e) => e !== chosen),
+      evaluated_for: forAgent ? 'agent' : 'user',
+      ...(quietForAgents ? { quiet_hours_for_agents: quietForAgents } : {}),
+      ...(forPerson ? { for_person: forPerson } : {}),
     } };
   });
 
@@ -792,6 +848,7 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
 
   // ---- P4: GDPR operations (erasure, DSAR, retention, Article 14 clocks, Article 30) ----
   const retention = createRetention({ emit });
+  const erasureFollowups = erasure.createErasureFollowups({ emit });
   const needAdmin = (ctx) => (ctx.actor !== 'human' || !ctx.isAdmin ? err(403, 'admin_required') : null);
 
   /** Erase a contact. HUMAN org admin only, never an agent or service. */
@@ -812,7 +869,8 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
     if (denied) return denied;
     const c = erasure.getCertificate(ctx.orgId, id);
     if (!c) return err(404, 'not_found');
-    return { status: 200, json: { certificate: c.certificate, verified: c.verified } };
+    // The signed certificate is never rewritten; a later follow-up outcome rides beside it.
+    return { status: 200, json: { certificate: c.certificate, verified: c.verified, followups: erasure.listFollowups(ctx.orgId, id) } };
   });
 
   /** Art. 15 bundle: the whole record, decrypted, plus the lease and lease-use ledger. Human admin only. */
@@ -864,6 +922,8 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
   });
   /** Scheduler entry (server-side only, no HTTP route). */
   const retentionTick = (opts) => retention.tick(opts);
+  /** Scheduler entry: finish erasure propagation that could not run at erase time (server-side only, no HTTP route). */
+  const erasureFollowupTick = (opts) => erasureFollowups.tick(opts);
   /** Scheduler entry for the recurring compliance report (server-side only, async, no HTTP route). */
   const reportTick = (opts) => reports.tick(opts);
 
@@ -1012,6 +1072,12 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
       candidates_to_review: db.prepare(`SELECT COUNT(*) AS n FROM contacts WHERE org_id = ?${kf} AND status = 'candidate'`).get(...args).n,
       generated_at: new Date().toISOString(),
     };
+    // by_status also lists archived and merged contacts, which total leaves out: name them so the figures reconcile.
+    out.outside_total = Object.fromEntries(Object.entries(out.by_status).filter(([k]) => k === 'archived' || k === 'merged'));
+    const outside = Object.entries(out.outside_total).map(([k, n]) => `${n} ${k}`);
+    const inTotal = Object.keys(out.by_status).filter((k) => !(k in out.outside_total));
+    const counted = `total counts ${inTotal.length ? inTotal.join(' and ') : 'no'} contacts`;
+    out.total_note = outside.length ? `${counted}; by_status also lists ${outside.join(' and ')}, which are not in the total` : counted;
     emit('quox.contacts.count', ctx, { count: out.total, outcome: 'ok' });
     return { status: 200, json: out };
   });
@@ -1020,7 +1086,8 @@ function createContactsqService({ audit, readEnvelopes, deliverReport, recordOut
   const aware = createContactsqAware({ store, compliance, merge, listSources: (orgId) => p7._sync.listSources(orgId), retentionStatus: (orgId) => retention.status(orgId) });
   const awareTick = () => aware.tick();
 
-  return { ...p6, ...p5, ...p7, brief, count, awareTick, handoff, handoffs, eraseContact, getCertificate, dsar, getCompliance, noticeSent, processingRecord, retentionStatus, retentionRun, retentionTick, reportTick, listReports,
+  return { ...p6, ...p5, ...p7, brief, count, awareTick, handoff, handoffs, eraseContact, getCertificate, dsar, getCompliance, noticeSent, processingRecord, retentionStatus, retentionRun, retentionTick, erasureFollowupTick, reportTick, listReports,
+    scheduleSend, listScheduledSends, cancelScheduledSend, humanSend, sendTick, scheduledSends: scheduled,
     search, mintLease, redeemLease, revokeLease, listLeases, dialQueue, listGrants, createGrant, revokeGrant, queueDial, sendLease, setFocus, getFocus,
     createContact, listContacts, getContact, addIdentifier, archive, resolve, addSuppression, checkSuppression, getSettings, putSettings,
     updateContact, listConsents, addConsent, policyCheck, listPolicyDecisions, stats, bestChannel, recordObjection, rewrap,
@@ -1032,7 +1099,7 @@ function registerContactsqRoutes(app, deps) {
     if (!deps || typeof deps[k] !== 'function') throw new Error(`registerContactsqRoutes requires deps.${k}`);
   }
   const { requireAuth, resolveOrgId, deriveActorType, isHumanAdmin, audit } = deps;
-  const svc = deps.service || createContactsqService({ audit, readEnvelopes: deps.readEnvelopes, deliverReport: deps.deliverReport, recordOutcome: deps.recordOutcome, sync: deps.sync });
+  const svc = deps.service || createContactsqService({ audit, readEnvelopes: deps.readEnvelopes, deliverReport: deps.deliverReport, deliverNotice: deps.deliverNotice, recordOutcome: deps.recordOutcome, sync: deps.sync });
 
   const ctxOf = (req) => {
     const orgId = resolveOrgId(req);
@@ -1067,6 +1134,9 @@ function registerContactsqRoutes(app, deps) {
   app.get(`${B}/contacts/:id/handoffs`, requireAuth, h(svc.handoffs, (r) => ({ id: r.params.id, limit: r.query.limit })));
   // Same service fn as the contacts_handoff tool (one boundary): agents and humans may leave a note; the general touchpoint route stays human only.
   app.post(`${B}/contacts/:id/handoffs`, requireAuth, h(async (ctx, i) => { const out = await svc.handoff(ctx, i); return out.status === 200 ? { ...out, status: 201 } : out; }, (r) => ({ contact_id: r.params.id, note: (r.body || {}).note })));
+  app.post(`${B}/sends`, requireAuth, h(svc.humanSend, (r) => r.body || {}));
+  app.get(`${B}/sends/scheduled`, requireAuth, h(svc.listScheduledSends, (r) => r.query || {}));
+  app.post(`${B}/sends/scheduled/:id/cancel`, requireAuth, h(svc.cancelScheduledSend, (r) => ({ id: r.params.id })));
   app.get(`${B}/brief`, requireAuth, h(svc.brief, () => ({})));
   // Same service fn as the contacts_best_channel tool (one boundary): the CLI ground truth for which channel may be used.
   app.get(`${B}/contacts/:id/best-channel`, requireAuth, h(svc.bestChannel, (r) => ({ contact_id: r.params.id, purpose: r.query.purpose })));

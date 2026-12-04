@@ -1,0 +1,105 @@
+{
+  "seed": "scratch-office-zones",
+  "version": 1,
+  "status": "ready",
+  "description": "A scratch-org inbox that exercises all four triage zones for the InboxQ zones proof: focus (two human mails, one needing action), fyi (a newsletter), auto (a no-reply receipt) and screened (one mail in the Junk folder). The Sent folder (\\Sent) holds three recent replies to Mara Elding about the Quay Street quote, for the 'what did I send to <contact> this week' sent-read proof (AQ-9E-9 Branch 3); Sent/Archive are OUTGOING so they never count toward the four triage zones (focus 2 / auto 1 / fyi 1 / screened 1 stay fixed). Fictional .invalid/.example senders. {{run}} is replaced with the proof run id at connect time. Dedicated to the zones+sent proof so the shared scratch-office-day security fixture stays pristine.",
+  "timezone": "Europe/London",
+  "account": {
+    "displayName": "Scratch zones {{run}}",
+    "address": "zones-{{run}}@scratch-fixture.invalid"
+  },
+  "contacts": [
+    { "id": "contact-mara", "name": "Mara Elding {{run}}", "email": "mara.elding-{{run}}@example.org", "company": "Quay Street Collective" }
+  ],
+  "mail": {
+    "folders": [
+      { "path": "INBOX", "specialUse": "\\Inbox", "uidvalidity": "1731030001", "messages": [
+        {
+          "uid": 301,
+          "messageId": "<fixture-zones-301@scratch-fixture.invalid>",
+          "from": { "name": "Mara Elding {{run}}", "addr": "mara.elding-{{run}}@example.org" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Can you approve the Quay Street quote today?",
+          "inReplyTo": "<fixture-zones-201@scratch-fixture.invalid>",
+          "minutesAgo": 70,
+          "seen": false,
+          "body": "Hi,\n\nThe supplier needs our go-ahead on the Quay Street quote by end of day. Could you take a look and confirm? Happy to talk it through if easier.\n\nThanks,\nMara"
+        },
+        {
+          "uid": 302,
+          "messageId": "<fixture-zones-302@scratch-fixture.invalid>",
+          "from": { "name": "Tomas Reed", "addr": "tomas.reed@example.net" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Notes from Tuesday's planning session",
+          "minutesAgo": 300,
+          "seen": true,
+          "body": "Hello,\n\nSharing my notes from Tuesday so we have a record. Nothing needed from you, just keeping everyone in the loop on where the roadmap landed.\n\nTomas"
+        },
+        {
+          "uid": 303,
+          "messageId": "<fixture-zones-303@scratch-fixture.invalid>",
+          "from": { "name": "Ferry Deli Orders", "addr": "no-reply@ferrydeli.example.com" },
+          "auth": { "spf": "pass", "dkim": "pass", "dmarc": "pass" },
+          "subject": "Your order FD-7781 is confirmed",
+          "minutesAgo": 180,
+          "seen": true,
+          "body": "Thanks for your order FD-7781. Your items will be ready to collect from the Quay Street counter on Thursday after 9am. This is an automated confirmation, please do not reply."
+        },
+        {
+          "uid": 304,
+          "messageId": "<fixture-zones-304@scratch-fixture.invalid>",
+          "from": { "name": "Harbour Gazette", "addr": "news@harbourgazette.example.com" },
+          "subject": "Harbour Gazette weekly roundup",
+          "minutesAgo": 640,
+          "seen": true,
+          "body": "This week in the harbour: new autumn tide times, the bakery on Quay Street reopens, and the regatta date is set for the 14th. You are receiving this weekly roundup as a Gazette subscriber."
+        }
+      ] },
+      { "path": "Archive", "specialUse": "\\Archive", "uidvalidity": "1731030002", "messages": [] },
+      { "path": "Sent", "specialUse": "\\Sent", "uidvalidity": "1731030003", "messages": [
+        {
+          "uid": 201,
+          "messageId": "<fixture-zones-201@scratch-fixture.invalid>",
+          "from": { "name": "Scratch zones {{run}}", "addr": "zones-{{run}}@scratch-fixture.invalid" },
+          "to": [{ "name": "Mara Elding {{run}}", "addr": "mara.elding-{{run}}@example.org" }],
+          "subject": "Re: Quay Street quote - revised figures",
+          "minutesAgo": 1500,
+          "seen": true,
+          "body": "Hi Mara,\n\nThanks for the nudge. I have attached the revised figures for the Quay Street quote - the totals came down a little after I re-checked the supplier pricing. Happy to walk through them whenever suits.\n\nBest,\nSam"
+        },
+        {
+          "uid": 202,
+          "messageId": "<fixture-zones-202@scratch-fixture.invalid>",
+          "from": { "name": "Scratch zones {{run}}", "addr": "zones-{{run}}@scratch-fixture.invalid" },
+          "to": [{ "name": "Mara Elding {{run}}", "addr": "mara.elding-{{run}}@example.org" }],
+          "subject": "Quay Street collection times",
+          "minutesAgo": 4200,
+          "seen": true,
+          "body": "Hi Mara,\n\nConfirming the Quay Street collection slot is Thursday after 9am. Let me know if that clashes with anything your end and I will move it.\n\nSam"
+        },
+        {
+          "uid": 203,
+          "messageId": "<fixture-zones-203@scratch-fixture.invalid>",
+          "from": { "name": "Scratch zones {{run}}", "addr": "zones-{{run}}@scratch-fixture.invalid" },
+          "to": [{ "name": "Mara Elding {{run}}", "addr": "mara.elding-{{run}}@example.org" }],
+          "subject": "Following up on the Quay Street order",
+          "minutesAgo": 6000,
+          "seen": true,
+          "body": "Hi Mara,\n\nFollowing up on the Quay Street order we discussed - I have sent the confirmation across to the supplier and will forward the receipt to you once it lands.\n\nSam"
+        }
+      ] },
+      { "path": "Junk", "specialUse": "\\Junk", "uidvalidity": "1731030004", "messages": [
+        {
+          "uid": 401,
+          "messageId": "<fixture-zones-401@scratch-fixture.invalid>",
+          "from": { "name": "Prize Centre", "addr": "winner@prize-blast.example" },
+          "auth": { "spf": "fail", "dkim": "none", "dmarc": "fail" },
+          "subject": "You have won a prize, claim your prize now",
+          "minutesAgo": 500,
+          "seen": false,
+          "body": "Congratulations, you have won. Claim your prize now by confirming your details. Limited time only."
+        }
+      ] }
+    ]
+  }
+}

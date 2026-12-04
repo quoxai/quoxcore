@@ -11,6 +11,13 @@ export const chat = {
     path: () => `/chat/claude`,
     tags: ['live-write'],
   },
+  // CHAT-TIMEOUTS: poll an async chat turn (POST /chat/claude with Prefer: respond-async) by id.
+  'chat.turn.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ id }) => `/chat/turns/${encodeURIComponent(id)}`,
+    tags: ['live-safe'],
+  },
   'chat.status.list': {
     method: 'GET',
     service: 'collector',

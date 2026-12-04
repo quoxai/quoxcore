@@ -14,6 +14,20 @@ export function isServerDown(e) {
   return /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|UND_ERR_SOCKET/.test(String(code)) || /Could not connect to|fetch failed|ECONNREFUSED/i.test(msg);
 }
 
+/**
+ * Owner 2026-11-07: a resend of the SAME turn_id that the server says it already holds (409 turn_id_reused, or
+ * turn_in_use while it still runs; also the in-stream error the registry race sends). The first send reached the
+ * server before the socket dropped, so the right move is to attach to that turn, never to show a bare failure.
+ */
+export function isTurnIdTaken(e) {
+  if (!e) return false;
+  const words = `${e.code || ''} ${e.body?.error || ''} ${typeof e.error === 'string' ? e.error : ''} ${e.message || ''}`;
+  if (e.type === 'error') return /turn_id_reused|this turn_id already ran|this turn_id is already running/i.test(words);
+  return Number(e.status) === 409 && /turn_id_reused|turn_in_use|turn_id already ran|already running/i.test(words);
+}
+/** The text shown when the held turn cannot be shown either: the message is restored, and the owner told it may have run. */
+export const HELD_NOT_SHOWN = 'The server already received this message before the connection dropped, but could not show what happened to it. Your message is back in the composer; it may have run, so check /resume before sending it again.';
+
 /** gh #1157: resume during a collector restart. Connection-class failures (refused, fetch failed, hang up, 502/503/504) are worth retrying; 401/404 are answers. */
 export function isResumeRetryable(e) {
   if (!e) return false;

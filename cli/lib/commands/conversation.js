@@ -79,18 +79,32 @@ export function registerConversationCommands(program, ctx) {
 
   conv
     .command('search')
-    .description('Search conversations')
+    .description('Search your chat conversations and the imported archive; --archive searches the archive only')
     .requiredOption('--query <q>', 'Search query')
     .option('--limit <n>', 'Max results', '10')
+    .option('--archive', 'search only the imported conversation archive')
     .action(async (opts) => {
       auth.requireAuth();
+      const rows = [];
+      // QORTEX 2026-11-12: list reads chat conversations (#1016), so search reads them too; a term that
+      // titles a listed conversation must find it. The archive is still searched alongside.
+      if (!opts.archive) {
+        const ep = resolveEndpoint('conversations.chat.search');
+        const data = await client.get(ep.path, { service: ep.service, query: { q: opts.query, limit: opts.limit } });
+        for (const r of (data && data.results) || []) {
+          rows.push({ id: r.id, title: (r.title || 'Untitled').slice(0, 50), source: 'chat', score: `${r.matches ?? 0} hits`, snippet: r.snippet || '' });
+        }
+      }
       const query = { query: opts.query, limit: opts.limit };
       const data = await client.get(resolveEndpoint('conversations.search.list').path, { service: resolveEndpoint('conversations.search.list').service, query });
-      const results = data.results || data || [];
+      const results = (data && (data.results || (Array.isArray(data) ? data : null))) || [];
+      for (const r of results) {
+        rows.push({ id: r.id, title: (r.title || 'Untitled').slice(0, 50), source: 'archive', score: r.score != null ? r.score.toFixed(2) : '-', snippet: '' });
+      }
       formatOutput({
-        columns: ['id', 'title', 'score'],
-        headers: ['ID', 'Title', 'Score'],
-        rows: results.map(r => ({ id: r.id, title: (r.title || 'Untitled').slice(0, 50), score: r.score != null ? r.score.toFixed(2) : '-' })),
+        columns: ['id', 'title', 'source', 'score'],
+        headers: ['ID', 'Title', 'Source', 'Score'],
+        rows: rows.slice(0, Number(opts.limit) || 10),
       }, { format: program.opts().output });
     });
 

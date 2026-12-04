@@ -16,6 +16,7 @@ const configResolver = require('../lib/configResolver.js');
 const { evaluateAvailability } = require('../lib/quoxchatOfficeHours');
 const { sendNotification } = require('../lib/notificationService');
 const { buildWidgetEnvelope, buildAoclLayerEnvelope, hashInput, WIDGET_INTENTS } = require('../lib/quoxchatEnvelopes');
+const { scrubChatTurnInput, withSecretNotice, SECRET_HIDDEN_NOTICE } = require('../lib/chatSecretScrub.js'); // VAULT-OAUTH P4 V5
 const { pickAgent, getPersona, DEFAULT_PERSONA_ID } = require('../lib/quoxchatDelegator');
 const { sanitiseProactiveRules } = require('../lib/quoxchatProactive');
 const { buildOverrideSystemPrompt, buildDefaultCustomerPrompt, isQuoxPersonaWidget, applyHandoffRule, buildGuardrailsBlock } = require('../lib/quoxchatPersonas');
@@ -28,7 +29,9 @@ const lexicalInvalidate = invalidateLexicalOnSuccess((wid) => qdrantCollectionFo
 const { buildPublicSources, selectCitedChunks, isSupersededSuggested, usedOutdatedSource } = require('../lib/quoxchatSourceRoutes');
 const { fetchServerHistory, buildHistory } = require('../lib/quoxchatHistory');
 const { modelHandoffAllowed, gateModelHandoff } = require('../lib/quoxchatHandoffIntent');
-const { failoverOrder, mayFailOver, isRetryableProviderError, createProviderCooldowns, providerUnavailableReply } = require('../lib/quoxchatProviderFailover');
+const { failoverOrder, mayFailOver, isProviderAccountError, markProviderFailure, createProviderCooldowns, providerUnavailableReply } = require('../lib/quoxchatProviderFailover');
+const { buildNoModelReplyWithContactLookup } = require('../lib/quoxchatNoModelSafety');
+const { createProviderFailingTracker, createAccountAlertThrottle, describeProviderStatus } = require('../lib/quoxchatProviderFailing');
 const { searchWithRetry, shouldReportRetrievalFailure, degradedRetrieval, RETRIEVAL_FAILED_REPLY } = require('../lib/quoxchatRetrievalGuard');
 const { planStay, spanningProducts } = require('../lib/quoxchatSeasonStay');
 const { priceCorrections, premiseFor: pricePremiseFor, enforcePriceCorrections } = require('../lib/quoxchatPricePremise');
@@ -43,7 +46,7 @@ const { dropDatedMoneyClaims, verifyClaims, stripClaimSentences, removeFlaggedSe
 const { parseCompatConfig, assertCompatEgress, looksLikeToolsRejection, PROVIDER_ID: COMPAT_PROVIDER, SELF_HOSTED_LABEL } = require('../lib/quoxchatCompatLlm');
 const requestDeadline = require('../lib/quoxchatDeadline');
 const { markHistoryChunks } = require('../lib/quoxchatVersionArbiter');
-const { applyPriceChange } = require('../lib/quoxchatPriceChange');
+const { applyPriceChange, priceTextFor } = require('../lib/quoxchatPriceChange');
 const { deadlinePlans, enforceDeadline, bandPremises } = require('../lib/quoxchatDueDate');
 const { eligibilityChecks, enforceEligibility, capacityPremises } = require('../lib/quoxchatConditions');
 const { canStartSecondPass, pickPricedRegen } = require('../lib/quoxchatSecondPass');
@@ -58,7 +61,69 @@ let hardTurnDeadlineOverrideMs = null; // tests only
 const hardTurnDeadlineMs = () => hardTurnDeadlineOverrideMs || 30000;
 function _setHardTurnDeadlineMs(ms) { hardTurnDeadlineOverrideMs = ms || null; }
 const DEADLINE_FALLBACK_TEXT = "Sorry, that took longer than I expected. Please try again in a moment, or ask to speak with the team.";
+// quox#1951: a visitor who already asked for a person is never told to ask for
+// one. The "team has been asked" line is used only when a handoff really was
+// recorded this turn (the human_handoff executor sets context.handoffRecorded).
+const DEADLINE_HANDOFF_RECORDED_TEXT = "Sorry, that took longer than I expected. The team has been asked to pick this up and will reply here.";
+const DEADLINE_PERSON_ASKED_TEXT = "Sorry, that took longer than I expected and I could not pass this to the team just now. Please try again in a moment.";
+// quox#1951 follow-up (live 2026-11-23): the deadline can fire while the human_handoff call is still in
+// flight after auth has already written the handoff. When its outcome is not known this turn, the wording
+// says neither "the team has been asked" nor "could not pass this to the team".
+const DEADLINE_HANDOFF_UNKNOWN_TEXT = "Sorry, that took longer than I expected and I cannot yet confirm whether this reached the team. If no one replies here soon, please try again in a moment.";
+const HANDOFF_READBACK_MS = 2000;
+// quox#1951 follow-up: the tool loops' between-rounds budget stop uses the same honest wording as the hard deadline,
+// judged on the visitor's latest message and on this turn's real handoff state.
+async function loopBudgetFallbackText(messages, context, widgetId) {
+  const lastUser = [...(Array.isArray(messages) ? messages : [])].reverse().find((m) => m && m.role === 'user');
+  const c = lastUser && lastUser.content;
+  const text = typeof c === 'string' ? c
+    : Array.isArray(c) ? c.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join(' ') : '';
+  return resolveDeadlineFallbackText({ message: text, context, widgetId });
+}
+
+function deadlineFallbackText({ message, handoffRecorded } = {}) {
+  if (handoffRecorded === true) return DEADLINE_HANDOFF_RECORDED_TEXT;
+  if (typeof message === 'string' && modelHandoffAllowed({ message, recentUserMessages: [] })) return DEADLINE_PERSON_ASKED_TEXT;
+  return DEADLINE_FALLBACK_TEXT;
+}
+
+// Bounded (2 s, own timeout signal, never the request deadline's) read of the conversation's handoff state.
+// Returns true (this conversation is handed off), false (auth answered, it is not) or null (unknown).
+async function readBackHandoff({ widgetId, visitorId, conversationId }) {
+  const key = process.env.INTERNAL_SERVICE_KEY;
+  if (!key || !widgetId || !visitorId || !conversationId) return null;
+  const authUrl = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
+  try {
+    const back = await fetch(`${authUrl}/api/internal/widget-conversations/handoff?widget_id=${encodeURIComponent(widgetId)}&visitor_id=${encodeURIComponent(visitorId)}`, {
+      headers: { 'x-service-key': key }, signal: AbortSignal.timeout(HANDOFF_READBACK_MS),
+    });
+    if (!back.ok) return null;
+    const found = await back.json();
+    return found?.conversation?.conversation_id === conversationId;
+  } catch {
+    return null;
+  }
+}
+
+// The timeout wording from the conversation's REAL handoff state. A visitor who did not ask for a person
+// gets the old text with no extra call; a read-back runs only when a handoff call started this turn and its
+// outcome is still unknown. "Could not pass" is said only when nothing was passed on: no handoff call
+// started, or one is known to have failed.
+async function resolveDeadlineFallbackText({ message, context, widgetId } = {}) {
+  const ctx = context || {};
+  const base = deadlineFallbackText({ message, handoffRecorded: ctx.handoffRecorded });
+  if (base !== DEADLINE_PERSON_ASKED_TEXT) return base;
+  if (ctx.handoffStarted !== true || ctx.handoffFailed === true) return DEADLINE_PERSON_ASKED_TEXT;
+  const handedOff = await readBackHandoff({ widgetId, visitorId: ctx.visitor_id, conversationId: ctx.conversation_id });
+  if (handedOff === true || ctx.handoffRecorded === true) return DEADLINE_HANDOFF_RECORDED_TEXT;
+  if (ctx.handoffFailed === true) return DEADLINE_PERSON_ASKED_TEXT;
+  return DEADLINE_HANDOFF_UNKNOWN_TEXT;
+}
 const providerCooldowns = createProviderCooldowns({ ms: 60000 });
+// W19: 3 failed model turns in 10 min -> one provider_failing alert per hour per widget.
+const providerFailingTracker = createProviderFailingTracker();
+// W19: a dead or out-of-credit key that failed over still alerts the org, once an hour per widget+provider.
+const providerAccountAlerts = createAccountAlertThrottle();
 let _groundingFaultForTest = false; // test seam: prove the gate fails closed
 const { sanitiseToolResult, sanitiseString, redactPublicText } = require('../lib/quoxchatResultSanitiser');
 const { defaultStore: sessionStore } = require('../lib/quoxchatSessionStore');
@@ -69,6 +134,10 @@ const { validateOutboundUrlResolved, fetchWithRedirectValidation } = require('..
 const { widgetTimezone, correctWeekdays, applyAllergyGuard, applyEmergencyGuard } = require('../lib/quoxchatSafety');
 const { createStreamRedactor } = require('../lib/quoxchatStreamRedactor');
 const { scrubEmDashes } = require('../lib/quoxchatVoiceScrub');
+// Brand Canon P0 (stream CO): the org's default brand shapes the voice block
+// and the em-dash scrub. null (unlicensed / no brand / auth down) = today.
+const brandCanonClient = require('../lib/brandCanonClient');
+const { renderHouseVoice } = require('../lib/entityAssistantLoader');
 const { defaultStore: dailyCapStore } = require('../lib/quoxchatDailyCapStore');
 // QUOXCHAT-PRO P2: governed Matrix room per handed-off conversation —
 // provisioning, visitor puppet relay in, operator persistence, widget poll.
@@ -563,7 +632,10 @@ function throwIfClientAborted(signal) {
 function providerFetchSignal(signal, ms = 15000) {
   // Capped to what is left of the request's time budget (lib/quoxchatDeadline).
   const timeout = AbortSignal.timeout(requestDeadline.cappedTimeoutMs(ms));
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  // quox#1951: the hard turn deadline also aborts the call in flight.
+  const turn = requestDeadline.currentSignal();
+  const parts = [signal, timeout, turn].filter(Boolean);
+  return parts.length === 1 ? parts[0] : AbortSignal.any(parts);
 }
 
 /**
@@ -598,7 +670,7 @@ async function runAnthropicToolLoop({ apiKey, model, systemPrompt, messages, too
     // Per-request time budget: a later round stops and answers with what it
     // has; a first round that cannot start fails fast (no stacked 15s waits).
     if (iter > 0 && requestDeadline.remainingMs() < requestDeadline.MIN_USEFUL_MS) {
-      finalText = finalText || DEADLINE_FALLBACK_TEXT;
+      finalText = finalText || await loopBudgetFallbackText(messages, context, widget && widget.id);
       break;
     }
     if (iter === 0 && requestDeadline.expired()) throw requestDeadline.deadlineError();
@@ -748,7 +820,7 @@ async function runOpenAIToolLoop({ apiKey, model, systemPrompt, messages, tools,
     // Per-request time budget: a later round stops and answers with what it
     // has; a first round that cannot start fails fast (no stacked 15s waits).
     if (iter > 0 && requestDeadline.remainingMs() < requestDeadline.MIN_USEFUL_MS) {
-      finalText = finalText || DEADLINE_FALLBACK_TEXT;
+      finalText = finalText || await loopBudgetFallbackText(messages, context, widget && widget.id);
       break;
     }
     if (iter === 0 && requestDeadline.expired()) throw requestDeadline.deadlineError();
@@ -930,7 +1002,7 @@ async function runGeminiToolLoop({ apiKey, model, systemPrompt, messages, tools,
     // Per-request time budget: a later round stops and answers with what it
     // has; a first round that cannot start fails fast (no stacked 15s waits).
     if (iter > 0 && requestDeadline.remainingMs() < requestDeadline.MIN_USEFUL_MS) {
-      finalText = finalText || DEADLINE_FALLBACK_TEXT;
+      finalText = finalText || await loopBudgetFallbackText(messages, context, widget && widget.id);
       break;
     }
     if (iter === 0 && requestDeadline.expired()) throw requestDeadline.deadlineError();
@@ -1181,6 +1253,7 @@ function _resetCaptchaFallbackRateLimit() {
 
 // Dependencies injected from server.js
 let _getProviderKeys, _getClaudeKeys, _storeAuditEnvelope, _voltEmitter;
+let _getEffectiveBrand = brandCanonClient.getEffectiveBrand;
 
 // QC-BRUTALOOP-W13: the visitor turn's provider-key resolution. A transient
 // auth/vault blip (or the 10s negative cache after one) used to surface as
@@ -1216,7 +1289,7 @@ async function _getProviderKeysResilient(orgId) {
   return keys;
 }
 
-function init({ getProviderKeys, getClaudeKeys, storeAuditEnvelope, resolveCredentialById, resolveCredentials, voltEmitter }) {
+function init({ getProviderKeys, getClaudeKeys, storeAuditEnvelope, resolveCredentialById, resolveCredentials, voltEmitter, getEffectiveBrand }) {
   // Fresh dependencies, fresh caches (production calls init once at boot;
   // test suites call it per test, so cached widget orgs never leak).
   _widgetOrgCache.clear();
@@ -1225,6 +1298,8 @@ function init({ getProviderKeys, getClaudeKeys, storeAuditEnvelope, resolveCrede
   _getClaudeKeys = getClaudeKeys;
   _storeAuditEnvelope = storeAuditEnvelope;
   _voltEmitter = voltEmitter || null; // QCX-2.3: optional VOLT recorder
+  // Brand Canon P0: injectable for tests; production uses the auth-backed client.
+  _getEffectiveBrand = typeof getEffectiveBrand === 'function' ? getEffectiveBrand : brandCanonClient.getEffectiveBrand;
   // QCX-1.3: pipe the collector's existing QuoxVault resolver into the
   // executors module so connector credentials come from per-org vault
   // entries instead of platform env vars.
@@ -1248,15 +1323,63 @@ function init({ getProviderKeys, getClaudeKeys, storeAuditEnvelope, resolveCrede
 // Retry-After when present (capped). Centralises the per-call 429 pause the
 // scattered pre-embedText ingest sites used to do, so bulk ingest/crawl still
 // survives provider rate limits. Any non-429 response (ok or not) returns as-is.
+// A quota 429 ("no credits", insufficient_quota) will not clear in 2 s, so it is never retried: embedText pauses the key.
+// The body is read once and cached on the response, so the caller's error excerpt still sees it.
+async function _embedBody(resp) {
+  if (resp._qxBody !== undefined) return resp._qxBody;
+  let t = '';
+  try { t = await resp.text(); } catch { t = ''; }
+  resp._qxBody = t;
+  return t;
+}
+async function _isQuota429(resp) {
+  if (!resp || resp.status !== 429) return false;
+  const t = await _embedBody(resp);
+  return /insufficient_quota|no credits|quota (?:exceeded|exhausted)|exceeded your current quota|RESOURCE_EXHAUSTED.*quota/i.test(t);
+}
+
 async function _embedFetch429(url, opts, timeoutMs) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const resp = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
     if (resp.status !== 429 || attempt === 1) return resp;
+    if (await _isQuota429(resp)) return resp;
     const ra = parseInt(resp.headers.get('retry-after') || '', 10);
     const waitMs = Math.min(Number.isFinite(ra) ? ra * 1000 : 2000, 5000);
     await new Promise(r => setTimeout(r, waitMs));
   }
 }
+
+// SITE-CLI 2026-10-20 (dev collector ~311% CPU, 250-450 quota 429s a minute): an embedding key whose account has no
+// credits is paused, per key, for a doubling window (60 s, capped at 30 min). While paused embedText makes no request,
+// returns null with diag.status 'paused' (the call that opened it keeps its real 429) and counts what it skipped; the pause is logged once per window. The
+// first call after the window probes once: success closes it, another quota 429 doubles it. Keys are held only as a
+// short sha256 fingerprint.
+const EMBED_QUOTA_BASE_MS = 60 * 1000;
+const EMBED_QUOTA_MAX_MS = 30 * 60 * 1000;
+const _embedQuota = new Map(); // fingerprint -> { provider, until, strikes, skipped, since }
+let _embedQuotaNow = () => Date.now();
+const _keyFp = (provider, key) => `${provider}:${require('crypto').createHash('sha256').update(String(key)).digest('hex').slice(0, 12)}`;
+function _embedQuotaPaused(fp) {
+  const b = _embedQuota.get(fp);
+  if (!b || _embedQuotaNow() >= b.until) return false;
+  b.skipped++;
+  return true;
+}
+function _embedQuotaOpen(fp, provider, why) {
+  const prev = _embedQuota.get(fp);
+  // Live 2026-10-20: a concurrent batch (quoxbrain sends 64 at once) all passed the check before the first 429 opened
+  // the pause, then each counted a strike ("strike 64", window jumped to the cap). A quota 429 that lands while the key
+  // is already paused is the same outage: no new strike, no new log line.
+  if (prev && _embedQuotaNow() < prev.until) return;
+  const strikes = (prev ? prev.strikes : 0) + 1;
+  const ms = Math.min(EMBED_QUOTA_BASE_MS * 2 ** (strikes - 1), EMBED_QUOTA_MAX_MS);
+  const skipped = prev ? prev.skipped : 0;
+  _embedQuota.set(fp, { provider, until: _embedQuotaNow() + ms, strikes, skipped: 0, since: prev ? prev.since : _embedQuotaNow() });
+  console.warn(`[QuoxChat] embedText: ${provider} embedding quota exhausted (${why}); embedding with this key paused ${Math.round(ms / 1000)} s${prev ? ` (strike ${strikes}, ${skipped} call(s) skipped in the last window)` : ''}.`);
+}
+function _embedQuotaClose(fp) { _embedQuota.delete(fp); }
+// true while any embedding key is paused (the chunk loops stop instead of skipping chunk by chunk)
+const embedKeyPaused = () => [..._embedQuota.values()].some((b) => _embedQuotaNow() < b.until);
 
 // BRAIN2-SEMANTIC (2026-08-25): bound embed input client-side. OpenAI's
 // text-embedding-3-small rejects >8192 tokens with a 400, which left
@@ -1271,8 +1394,9 @@ const { resolveOpenAIEmbedModel, openAIEmbedStamp } = require('../lib/brainEmbed
 // BRAIN2-FABLE11: local embeddings via the org's Ollama connection (zero third-party egress).
 const ollamaEmbed = require('../lib/ollamaEmbed.js');
 
-async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, model = null, diag = null, ollamaDeps = undefined } = {}) {
+async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, model = null, diag = null, caller = null, ollamaDeps = undefined } = {}) {
   // QC-W18b: `diag` (optional) receives { provider, status } on failure: no bodies, no keys.
+  // QLLAMA P3: `caller` (optional) labels the local inference_calls row; it never changes routing.
   const setDiag = (provider, status) => { if (diag) { diag.provider = provider; diag.status = status; } };
   if (typeof text === 'string' && text.length > EMBED_MAX_INPUT_CHARS) {
     text = text.slice(0, EMBED_MAX_INPUT_CHARS);
@@ -1316,13 +1440,15 @@ async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, 
       if (diag) diag.error = 'third_party_model_refused';
       return null;
     }
-    return ollamaEmbed.embedWithOllama(text, { orgId, model, timeoutMs, diag, deps: ollamaDeps });
+    return ollamaEmbed.embedWithOllama(text, { orgId, model, timeoutMs, diag, caller, deps: ollamaDeps });
   }
 
   if (embedProvider === 'openai') {
     const openaiKey = providerKeys?.openai_api_key || process.env.OPENAI_API_KEY;
     if (openaiKey) {
       const openAiModel = resolveOpenAIEmbedModel(model);
+      const fp = _keyFp('openai', openaiKey);
+      if (_embedQuotaPaused(fp)) { setDiag('openai', 'paused'); return null; }
       try {
         const resp = await _embedFetch429('https://api.openai.com/v1/embeddings', {
           method: 'POST',
@@ -1333,9 +1459,10 @@ async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, 
           body: JSON.stringify({ model: openAiModel, input: text, dimensions: QDRANT_VECTOR_SIZE }),
         }, timeoutMs);
         if (!resp.ok) {
+          if (await _isQuota429(resp)) { _embedQuotaOpen(fp, 'openai', 'HTTP 429 no credits'); setDiag('openai', 429); return null; }
           // Loud, not silent (2026-08-09): a caller only ever saw this as an
           // opaque embedding_failed 502, with zero server-side trace of why.
-          const bodyExcerpt = await resp.text().catch(() => '');
+          const bodyExcerpt = await _embedBody(resp);
           console.warn(`[QuoxChat] embedText: OpenAI embed HTTP ${resp.status}: ${bodyExcerpt.slice(0, 200)}`);
           setDiag('openai', resp.status);
           return null;
@@ -1343,6 +1470,7 @@ async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, 
         const data = await resp.json();
         const vector = data?.data?.[0]?.embedding;
         if (!Array.isArray(vector) || vector.length === 0) return null;
+        _embedQuotaClose(fp);
         return { vector, provider: 'openai', model: openAIEmbedStamp(openAiModel) };
       } catch (err) {
         console.warn(`[QuoxChat] embedText: OpenAI embed request failed (${err.name}): ${err.message}`);
@@ -1362,6 +1490,8 @@ async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, 
     }
     return null;
   }
+  const gfp = _keyFp('gemini', geminiKey);
+  if (_embedQuotaPaused(gfp)) { setDiag('gemini', 'paused'); return null; }
   try {
     const resp = await _embedFetch429(`https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key=${geminiKey}`, {
       method: 'POST',
@@ -1369,7 +1499,8 @@ async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, 
       body: JSON.stringify({ model: 'models/gemini-embedding-001', content: { parts: [{ text }] }, outputDimensionality: QDRANT_VECTOR_SIZE }),
     }, timeoutMs);
     if (!resp.ok) {
-      const bodyExcerpt = await resp.text().catch(() => '');
+      if (await _isQuota429(resp)) { _embedQuotaOpen(gfp, 'gemini', 'HTTP 429 quota'); setDiag('gemini', 429); return null; }
+      const bodyExcerpt = await _embedBody(resp);
       console.warn(`[QuoxChat] embedText: Gemini embed HTTP ${resp.status}: ${bodyExcerpt.slice(0, 200)}`);
       setDiag('gemini', resp.status);
       return null;
@@ -1377,6 +1508,7 @@ async function embedText(text, providerKeys, { timeoutMs = 10000, orgId = null, 
     const data = await resp.json();
     const vector = data?.embedding?.values;
     if (!Array.isArray(vector) || vector.length === 0) return null;
+    _embedQuotaClose(gfp);
     return { vector, provider: 'gemini', model: 'gemini-embedding-001' };
   } catch (err) {
     console.warn(`[QuoxChat] embedText: Gemini embed request failed (${err.name}): ${err.message}`);
@@ -1961,8 +2093,17 @@ function messageErrorEnvelope(req, res, next) {
   };
   next();
 }
-router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, licenseGuard, async (req, res) => {
+// VAULT-OAUTH P4 (VULCAN V5): a key-shaped secret a visitor types (message + user turns of client history) is
+// [hidden] in place FIRST, before the guards, the model request, the envelopes and persist-message see it. The reply
+// leads with the rotate notice (respondOk and the first live token below).
+function messageSecretScrub(req, res, next) {
+  req._secretScrub = scrubChatTurnInput(req.body);
+  next();
+}
+router.post('/message', messageErrorEnvelope, messageSecretScrub, messageRateLimit, domainGuard, licenseGuard, async (req, res) => {
   const startMs = Date.now();
+  const secretHidden = Boolean(req._secretScrub && req._secretScrub.hidden);
+  let secretNoticeStreamed = false;
 
   // QCX-4.1c — streaming hooks. When the caller sets stream:true we emit an
   // SSE event for each text token + tool event, then a terminal `done` (or
@@ -1992,8 +2133,16 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
   // as the final-response filter) at the emit boundary; flush() is called
   // right before the terminal `done`/`error` frame so nothing pending is
   // lost. No-op latency/behaviour change for clean text.
+  // Brand Canon P0: scrub options from the org's default brand. Resolved once
+  // the widget org is known (below); undefined until then = today's scrub.
+  let brandScrubOpts;
   const streamRedactor = streaming ? createStreamRedactor({
-    emit: (text) => { try { sseWrite('token', { delta: text }); } catch { /* non-fatal */ } },
+    scrubOpts: () => brandScrubOpts,
+    emit: (text) => {
+      let delta = text;
+      if (secretHidden && !secretNoticeStreamed) { secretNoticeStreamed = true; delta = withSecretNotice(text); } // V5
+      try { sseWrite('token', { delta }); } catch { /* non-fatal */ }
+    },
   }) : null;
   // Failover must never splice two models into one visible reply.
   let streamedCharsTotal = 0;
@@ -2044,7 +2193,10 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
   // settles a hung turn with a persisted fallback; a late respond is a no-op.
   let turnSettled = false;
   let hardDeadlineTimer = null;
-  const turnCtx = { message: null, widget_id: null, visitor_id: null, page_url: null, injectionScore: 0, conversation_id: null };
+  // quox#1951: once the hard deadline has persisted and returned its fallback,
+  // the still-running turn must not persist (or hand off, or fail over) again.
+  let deadlineFired = false;
+  const turnCtx = { message: null, widget_id: null, visitor_id: null, page_url: null, injectionScore: 0, conversation_id: null, toolLoopContext: null };
   const settleTurn = () => {
     if (turnSettled) return false;
     turnSettled = true;
@@ -2054,7 +2206,8 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
   // Persist the visitor turn plus an error-outcome assistant row so a failed
   // turn shows in Logs and counts as `error` in the unanswered analytics.
   // Best effort and bounded (3 s); returns the conversation id or null.
-  const persistFailedTurn = async (errorOutcome, replyText) => {
+  const persistFailedTurn = async (errorOutcome, replyText, { fromDeadline = false } = {}) => {
+    if (deadlineFired && !fromDeadline) return null;
     const wid = turnCtx.widget_id;
     if (!wid || wid === 'demo' || !turnCtx.message || !process.env.INTERNAL_SERVICE_KEY) return null;
     try {
@@ -2083,6 +2236,11 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
   let handoffFrameFailed = false;
   const respondOk = (body) => {
     if (!settleTurn()) return;
+    // V5: the reply leads with "rotate it, then use the connect link" (also the text a held stream releases below).
+    if (secretHidden && body && typeof body === 'object' && body.success !== false && typeof body.response === 'string') {
+      if (!body.response.startsWith(SECRET_HIDDEN_NOTICE)) body.response = withSecretNotice(body.response);
+      body.secret_hidden = true;
+    }
     if (body && typeof body === 'object' && !body.conversation_id && turnCtx.conversation_id) body.conversation_id = turnCtx.conversation_id;
     if (streaming) {
       stopKeepalive();
@@ -2123,7 +2281,7 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
   };
 
   // Per-request time budget (lib/quoxchatDeadline): caps every provider call.
-  requestDeadline.enterDeadline(requestDeadline.DEFAULT_BUDGET_MS);
+  const deadlineState = requestDeadline.enterDeadline(requestDeadline.DEFAULT_BUDGET_MS);
 
   try {
     // CHIP DETERMINISM: `action` is set by the widget when a quick-action
@@ -2147,9 +2305,12 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
       hardDeadlineTimer = null;
       if (turnSettled || res.writableEnded) return;
       turnSettled = true;
+      deadlineFired = true;
+      requestDeadline.abortDeadline(deadlineState);
       stopKeepalive();
-      const cid = await persistFailedTurn('timeout', DEADLINE_FALLBACK_TEXT);
-      const body = { success: false, response: DEADLINE_FALLBACK_TEXT, error: 'timeout', ...((cid || turnCtx.conversation_id) ? { conversation_id: cid || turnCtx.conversation_id } : {}) };
+      const fallbackText = await resolveDeadlineFallbackText({ message: turnCtx.message, context: turnCtx.toolLoopContext, widgetId: turnCtx.widget_id });
+      const cid = await persistFailedTurn('timeout', fallbackText, { fromDeadline: true });
+      const body = { success: false, response: fallbackText, error: 'timeout', ...((cid || turnCtx.conversation_id) ? { conversation_id: cid || turnCtx.conversation_id } : {}) };
       try {
         if (streaming) { sseWrite('error', body); res.end(); }
         else if (!res.headersSent) res.json(body);
@@ -2469,7 +2630,7 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
       // Wave 5: record the blocked turn (conversation + filtered visitor
       // message) so operators can see attack attempts in Logs. Best effort and
       // bounded: the visitor reply below is unchanged either way.
-      if (widget_id && widget_id !== 'demo') {
+      if (widget_id && widget_id !== 'demo' && !deadlineFired) {
         try {
           const authUrl = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
           const serviceKey = process.env.INTERNAL_SERVICE_KEY;
@@ -2515,6 +2676,11 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
     // llm_provider/tool-policy block below.
     const widgetMeta = await fetchWidgetMeta(widget_id);
     const widgetOrgId = widgetMeta?.org_id || undefined;
+    // Brand Canon P0: start the org default-brand resolve now (cached, never
+    // rejects), await it just before the system prompt is built.
+    const effectiveBrandPromise = Promise.resolve()
+      .then(() => (widgetOrgId ? _getEffectiveBrand(widgetOrgId) : null))
+      .catch((err) => { console.warn(`[QuoxChat] brand resolve threw for org=${widgetOrgId}: ${err?.message}; house voice unchanged`); return null; });
 
     // W5 defect 7: a paused or archived widget must not answer. Plain JSON
     // 423 before any SSE frame (stream and non-stream alike). Older auth that
@@ -2788,7 +2954,7 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
       // which is "no knowledge", not a retrieval outage.
       if (!(providerKeys?.openai_api_key || process.env.OPENAI_API_KEY || providerKeys?.gemini_api_key || process.env.GEMINI_API_KEY)) return [];
       const embedDiag = {};
-      const embedResult = await embedText(retrievalQuery, providerKeys, { orgId: widgetOrgId, diag: embedDiag });
+      const embedResult = await embedText(retrievalQuery, providerKeys, { orgId: widgetOrgId, diag: embedDiag, caller: 'quoxchat_rag' });
       const queryVector = embedResult?.vector || [];
       if (queryVector.length === 0) { const e = new Error('embedding_failed'); e.detail = embedDiag; throw e; }
       const qdrantKey = resolveQdrantKey();
@@ -3057,11 +3223,21 @@ router.post('/message', messageErrorEnvelope, messageRateLimit, domainGuard, lic
       exceptionPremises: buildExceptionPremises(matchedExceptions(extractExceptions(knowledge.kept.map((c) => c.text)), visitorTexts), visitorTexts),
       timezone: widgetTimezone(widgetMeta),
     });
-    const ruleLeakSource = `${personaSystemPrompt}\n${groundingRulesText}`;
+    let ruleLeakSource = `${personaSystemPrompt}\n${groundingRulesText}`;
     let systemPrompt = `${canaryPreamble(requestCanary)}${personaSystemPrompt}
 ${pageInfo}${contextInfo}${visitorSummary}${ragContext}${handoffHoldNote}${siteLinksBlock}
 
 ${groundingRulesText}`;
+    // Brand Canon P0: a licensed org's default brand adds its voice block and
+    // decides the em-dash scrub. No brand: prompt and scrub exactly as today.
+    const effectiveBrand = await effectiveBrandPromise;
+    brandScrubOpts = brandCanonClient.emDashScrubOpts(effectiveBrand);
+    if (effectiveBrand) {
+      const brandVoiceBlock = renderHouseVoice(effectiveBrand);
+      systemPrompt += `\n${brandVoiceBlock}`;
+      // A reply reciting the brand rules is a prompt leak like any other.
+      ruleLeakSource += `\n${brandVoiceBlock}`;
+    }
 
     // QCX-3.1: emit delegation envelope so the trace shows which persona
     // was picked + why. Always emitted (even on COREY fallback) for
@@ -3364,6 +3540,7 @@ ${groundingRulesText}`;
         recentUserMessages: (Array.isArray(builtHistory) ? builtHistory : []).filter((h) => h && h.role === 'user').map((h) => (typeof h.content === 'string' ? h.content : '')).slice(-2),
       }),
     };
+    turnCtx.toolLoopContext = toolLoopContext;
 
     // QUOXCHAT-PRO — HANDOFF INTENT BELT. When the LLM path fails (provider
     // outage, 429, mid-loop error) every widget tool silently vanishes for
@@ -3514,12 +3691,35 @@ ${groundingRulesText}`;
       ? (args) => runOpenAIToolLoop({ ...args, compat: compatRuntime })
       : p === 'openai' ? runOpenAIToolLoop : p === 'gemini' ? runGeminiToolLoop : runAnthropicToolLoop);
     const failoverKeys = { openai: openaiKey, anthropic: anthropicKey, gemini: geminiKey, [COMPAT_PROVIDER]: compatKeyMarker };
+    // W19: the turn was answered by another provider, so the consecutive-failure
+    // tracker never fires; the org is still told its key is broken. The status
+    // is built from the provider name and HTTP status only, never the key or the
+    // provider's message (an OpenAI 401 echoes a key fragment).
+    const notifyProviderAccountFailover = ({ failed, err, answeredBy }) => {
+      if (!providerAccountAlerts.shouldAlert(widget_id, failed)) return;
+      const status = describeProviderStatus(failed, err);
+      emitLayer('cognition', 'error', 'provider_failing', null, { provider: failed, status, answered_by: answeredBy, account_error: true });
+      notifyWidgetChannels(providerFailingMeta(widgetMeta), 'provider_failing', {
+        widget_id,
+        conversation_id: null,
+        visitor_id: visitor_id || 'anon',
+        page_url: page_url || null,
+        detail: [
+          `The ${failed} key for this chat was rejected (${status}).`,
+          `Visitors are being answered by ${answeredBy} meanwhile, so the chat still works, but ${failed} will keep being skipped until it is fixed.`,
+          `Fix the ${failed} key or credit in the widget settings.`,
+        ].join('\n'),
+      });
+    };
     const tryProviderFailover = async (failedErr) => {
       if (failedErr?.code === 'deadline_exceeded' || !requestDeadline.hasBudgetFor()) return null;
-      if (isRetryableProviderError(failedErr)) providerCooldowns.mark(widget_id, provider);
+      // W19: a dead key or empty account cools down too (longer), not only an outage.
+      markProviderFailure(providerCooldowns, widget_id, provider, failedErr);
       if (!mayFailOver(failedErr, { toolExecutions: toolLoopContext.toolExecutions || 0, streamedChars: streamedCharsTotal })) return null;
       const order = failoverOrder({ primary: provider, keys: failoverKeys, enabled: failoverPolicy.enabled, order: failoverPolicy.order });
       let lastErr = failedErr;
+      // W19: providers in this turn whose ACCOUNT failed (dead key, no credit).
+      const accountFailures = isProviderAccountError(failedErr) ? [{ provider, err: failedErr }] : [];
       for (const p of order.slice(1)) {
         const fn = loopFnFor(p);
         const model = modelFor(routeDecision.tier, p);
@@ -3537,10 +3737,14 @@ ${groundingRulesText}`;
           });
           emitLayer('cognition', 'warn', `provider_failover ${provider}->${p}`, null, { from: provider, to: p, model, error_status: lastErr?.status || null, error: String(lastErr?.message || '').slice(0, 120) });
           activeProvider = p; activeModel = model; activeApiKey = p === COMPAT_PROVIDER ? compatKey : failoverKeys[p];
+          for (const f of accountFailures) {
+            try { notifyProviderAccountFailover({ failed: f.provider, err: f.err, answeredBy: p }); } catch (alertErr) { console.warn('[QuoxChat] provider account alert failed (non-fatal):', alertErr.message); }
+          }
           return r;
         } catch (e2) {
           console.warn(`[QuoxChat] failover ${p} failed: ${e2.status || '-'} ${e2.message}`);
-          if (isRetryableProviderError(e2)) providerCooldowns.mark(widget_id, p);
+          markProviderFailure(providerCooldowns, widget_id, p, e2);
+          if (isProviderAccountError(e2)) accountFailures.push({ provider: p, err: e2 });
           lastErr = e2;
           if (!mayFailOver(e2, { toolExecutions: toolLoopContext.toolExecutions || 0, streamedChars: streamedCharsTotal })) break;
         }
@@ -3588,15 +3792,62 @@ ${groundingRulesText}`;
     // QC-BRUTALOOP-W14: every provider failure is persisted (visitor turn plus an
     // error-outcome assistant row) and a timeout gets a grounded "took too long".
     const failTurn = async (err) => {
+      // quox#1951: the hard deadline already stored and returned this turn.
+      if (deadlineFired) return undefined;
       const unavailable = providerUnavailableReply(err);
       const timedOut = !unavailable && (err?.code === 'deadline_exceeded' || err?.name === 'TimeoutError' || (err?.name === 'AbortError' && err?.code !== 'client_aborted'));
       const out = unavailable
         ? { response: unavailable.response, error: unavailable.error }
         : timedOut
-          ? { response: DEADLINE_FALLBACK_TEXT, error: 'timeout' }
+          ? { response: await resolveDeadlineFallbackText({ message, context: toolLoopContext, widgetId: widget_id }), error: 'timeout' }
           : { response: "The assistant hit a temporary problem answering that. Please try again in a moment.", error: 'llm_error' };
+      // QUOXCHAT-BRUTALOOP W19: no model answered. Urgent-harm signs get a
+      // fixed safety line (emergency number), then the business's own number
+      // if it published one, then the temporary-problem line. Deterministic.
+      // If the question's chunks missed the business's number, one bounded
+      // (<=2s) widget-scoped look for its contact header: dense when the
+      // embedding still works, else lexical only (no provider needed).
+      let urgent = false;
+      try {
+        const searchContact = async (q) => {
+          let dense = [];
+          try { dense = await denseSearchOnce(q); } catch { dense = []; }
+          const qdrantKeyContact = resolveQdrantKey();
+          const hy = await quoxchatLexical.hybrid({
+            collection: qdrantCollection,
+            query: q,
+            dense,
+            loader: () => quoxchatLexical.scrollPayloads({ collection: qdrantCollection, qdrantKey: qdrantKeyContact }),
+          });
+          return hy.chunks;
+        };
+        const safe = await buildNoModelReplyWithContactLookup({ message: visitorTexts.join('\n'), baseReply: out.response, meta: widgetMeta, knowledgeTexts: knowledge.kept.map((c) => c.text), searchContact });
+        if (safe.urgent) { out.response = safe.response; urgent = true; }
+      } catch (safeErr) { console.warn('[QuoxChat] no-model safety fallback failed (non-fatal):', safeErr.message); }
       const cid = await persistFailedTurn(out.error, out.response);
-      return respondOk({ success: false, response: out.response, error: out.error, ...(cid ? { conversation_id: cid } : {}) });
+      // W19: repeated provider failures alert the org (never the key).
+      if (out.error === 'llm_error' || out.error === 'provider_unavailable') {
+        try { notifyProviderFailing({ err, conversationId: cid }); } catch (alertErr) { console.warn('[QuoxChat] provider_failing alert failed (non-fatal):', alertErr.message); }
+      }
+      return respondOk({ success: false, response: out.response, error: out.error, ...(urgent ? { urgent_safety: true } : {}), ...(cid ? { conversation_id: cid } : {}) });
+    };
+    const notifyProviderFailing = ({ err, conversationId }) => {
+      const status = describeProviderStatus(activeProvider || provider, err);
+      const v = providerFailingTracker.recordFailure(widget_id, { status, conversation_id: conversationId || null });
+      if (!v.alert) return;
+      emitLayer('cognition', 'error', 'provider_failing', null, { provider: activeProvider || provider, status: v.status, consecutive_failures: v.count });
+      notifyWidgetChannels(providerFailingMeta(widgetMeta), 'provider_failing', {
+        widget_id,
+        conversation_id: conversationId || null,
+        visitor_id: visitor_id || 'anon',
+        page_url: page_url || null,
+        detail: [
+          `The AI behind this chat failed ${v.count} times in a row within 10 minutes, so visitors are getting a "temporary problem" reply instead of an answer.`,
+          `Provider status: ${v.status}.`,
+          'Fix the provider key or credit in the widget settings. These conversations have no AI answer and may need a human reply.',
+          ...(v.conversation_ids.length ? [`Conversations: ${v.conversation_ids.join(', ')}`] : []),
+        ].join('\n'),
+      });
     };
 
     if (chipActionHandled) {
@@ -3619,11 +3870,12 @@ ${groundingRulesText}`;
         inputTokens = loopResult.inputTokens;
         outputTokens = loopResult.outputTokens;
         toolCalls = loopResult.toolCalls;
+        providerFailingTracker.recordSuccess(widget_id);
       } catch (err) {
         console.error(`[QuoxChat] Gemini error: ${err.status || '-'} — ${err.message}`);
-        const fo = await tryProviderFailover(err);
-        if (fo) { responseText = fo.text; inputTokens = fo.inputTokens; outputTokens = fo.outputTokens; toolCalls = fo.toolCalls; }
-        const belt = fo ? null : await runHandoffBelt(`gemini_${err.status || 'error'}`);
+        const fo = deadlineFired ? null : await tryProviderFailover(err);
+        if (fo) { responseText = fo.text; inputTokens = fo.inputTokens; outputTokens = fo.outputTokens; toolCalls = fo.toolCalls; providerFailingTracker.recordSuccess(widget_id); }
+        const belt = (fo || deadlineFired) ? null : await runHandoffBelt(`gemini_${err.status || 'error'}`);
         if (belt) {
           responseText = belt.responseText; inputTokens = 0; outputTokens = 0; toolCalls = belt.toolCalls;
         } else if (!fo) {
@@ -3654,11 +3906,12 @@ ${groundingRulesText}`;
         inputTokens = loopResult.inputTokens;
         outputTokens = loopResult.outputTokens;
         toolCalls = loopResult.toolCalls;
+        providerFailingTracker.recordSuccess(widget_id);
       } catch (err) {
         console.error(`[QuoxChat] ${useCompat ? 'OpenAI-compatible' : 'OpenAI'} error: ${err.status || '-'} — ${err.code || ''} ${err.message}`);
-        const fo = await tryProviderFailover(err);
-        if (fo) { responseText = fo.text; inputTokens = fo.inputTokens; outputTokens = fo.outputTokens; toolCalls = fo.toolCalls; }
-        const belt = fo ? null : await runHandoffBelt(`${useCompat ? 'compat' : 'openai'}_${err.status || 'error'}`);
+        const fo = deadlineFired ? null : await tryProviderFailover(err);
+        if (fo) { responseText = fo.text; inputTokens = fo.inputTokens; outputTokens = fo.outputTokens; toolCalls = fo.toolCalls; providerFailingTracker.recordSuccess(widget_id); }
+        const belt = (fo || deadlineFired) ? null : await runHandoffBelt(`${useCompat ? 'compat' : 'openai'}_${err.status || 'error'}`);
         if (belt) {
           responseText = belt.responseText; inputTokens = 0; outputTokens = 0; toolCalls = belt.toolCalls;
         } else if (!fo) {
@@ -3682,11 +3935,12 @@ ${groundingRulesText}`;
         inputTokens = loopResult.inputTokens;
         outputTokens = loopResult.outputTokens;
         toolCalls = loopResult.toolCalls;
+        providerFailingTracker.recordSuccess(widget_id);
       } catch (err) {
         console.error(`[QuoxChat] Anthropic error: ${err.status || '-'} — ${err.message}`);
-        const fo = await tryProviderFailover(err);
-        if (fo) { responseText = fo.text; inputTokens = fo.inputTokens; outputTokens = fo.outputTokens; toolCalls = fo.toolCalls; }
-        const belt = fo ? null : await runHandoffBelt(`anthropic_${err.status || 'error'}`);
+        const fo = deadlineFired ? null : await tryProviderFailover(err);
+        if (fo) { responseText = fo.text; inputTokens = fo.inputTokens; outputTokens = fo.outputTokens; toolCalls = fo.toolCalls; providerFailingTracker.recordSuccess(widget_id); }
+        const belt = (fo || deadlineFired) ? null : await runHandoffBelt(`anthropic_${err.status || 'error'}`);
         if (belt) {
           responseText = belt.responseText; inputTokens = 0; outputTokens = 0; toolCalls = belt.toolCalls;
         } else if (!fo) {
@@ -3706,7 +3960,7 @@ ${groundingRulesText}`;
     // then replaces the fabricated narration with the executor's real
     // confirmation. Skipped while already handed off (the gate upstream
     // owns that state) and when the chip path already handled the turn.
-    if (!chipActionHandled && !handedOffConversationId) {
+    if (!chipActionHandled && !handedOffConversationId && !deadlineFired) {
       const hadHandoffCall = Array.isArray(toolCalls)
         && toolCalls.some((tc) => tc && tc.ok === true && tc.name === 'human_handoff');
       if (!hadHandoffCall) {
@@ -3738,7 +3992,7 @@ ${groundingRulesText}`;
     // persist-message, webhook fan-out, handover summaries), so one scrub
     // here covers them all; the streaming path applies the same scrub at
     // the stream redactor's emit boundary so wire and transcript agree.
-    responseText = scrubEmDashes(responseText);
+    responseText = scrubEmDashes(responseText, brandScrubOpts);
 
     // Remember a handoff made this turn (marker + time) so a later lookup
     // failure is only reported as "with our team" for a real handoff, and a
@@ -3877,7 +4131,7 @@ ${groundingRulesText}`;
               onStream: null,
             });
             if (fix && typeof fix.text === 'string' && fix.text.trim()) {
-              const g2 = gate(scrubEmDashes(fix.text));
+              const g2 = gate(scrubEmDashes(fix.text, brandScrubOpts));
               groundingVerdict.corrected = true;
               groundingVerdict.links_removed = [...groundingVerdict.links_removed, ...g2.removed];
               inputTokens = (inputTokens || 0) + (fix.inputTokens || 0);
@@ -3982,7 +4236,7 @@ ${groundingRulesText}`;
                 });
                 gateTimings.regen_ms = Date.now() - tr;
                 if (fix && typeof fix.text === 'string' && fix.text.trim()) {
-                  const g3 = gate(scrubEmDashes(fix.text));
+                  const g3 = gate(scrubEmDashes(fix.text, brandScrubOpts));
                   text = g3.figures.length > 0 ? stripUnsupportedSentences(g3.text, g3.figures, stripOpts) : g3.text;
                   // QC-W15b: the rewrite may have dropped a date qualifier but kept the stale figure.
                   const dm = dropDatedMoneyClaims(text, v.unsupported, { isCurrent: (sn) => findUnsupportedFigures(sn, supportTexts, { visitorTexts, brandNames: [widgetMeta?.business_name, widgetMeta?.name] }).length === 0 });
@@ -4040,7 +4294,7 @@ ${groundingRulesText}`;
             if (fix && typeof fix.text === 'string' && fix.text.trim()) {
               inputTokens = (inputTokens || 0) + (fix.inputTokens || 0);
               outputTokens = (outputTokens || 0) + (fix.outputTokens || 0);
-              const g4 = gate(scrubEmDashes(fix.text));
+              const g4 = gate(scrubEmDashes(fix.text, brandScrubOpts));
               let t4 = g4.figures.length > 0 ? stripUnsupportedSentences(g4.text, g4.figures, stripOpts) : g4.text;
               if (claimVerifyFn) {
                 const v4 = await claimVerifyFn(t4);
@@ -4076,7 +4330,7 @@ ${groundingRulesText}`;
               if (fix && typeof fix.text === 'string' && fix.text.trim()) {
                 inputTokens = (inputTokens || 0) + (fix.inputTokens || 0);
                 outputTokens = (outputTokens || 0) + (fix.outputTokens || 0);
-                const g6 = gate(scrubEmDashes(fix.text));
+                const g6 = gate(scrubEmDashes(fix.text, brandScrubOpts));
                 let t6 = g6.figures.length > 0 ? stripUnsupportedSentences(g6.text, g6.figures, stripOpts) : g6.text;
                 if (claimVerifyFn && canStartSecondPass({ elapsedMs: Date.now() - startMs, hardMs: hardTurnDeadlineMs() })) {
                   const v6 = await claimVerifyFn(t6);
@@ -4116,7 +4370,7 @@ ${groundingRulesText}`;
             if (fix && typeof fix.text === 'string' && fix.text.trim()) {
               inputTokens = (inputTokens || 0) + (fix.inputTokens || 0);
               outputTokens = (outputTokens || 0) + (fix.outputTokens || 0);
-              const g5 = gate(scrubEmDashes(fix.text));
+              const g5 = gate(scrubEmDashes(fix.text, brandScrubOpts));
               let t5 = g5.figures.length > 0 ? stripUnsupportedSentences(g5.text, g5.figures, stripOpts) : g5.text;
               if (claimVerifyFn) {
                 const v5 = await claimVerifyFn(t5);
@@ -4353,7 +4607,9 @@ ${groundingRulesText}`;
     let persistedConversationCreated = false;
     // persistOutcome: true | false | null (null = persistence not applicable).
     let persistOutcome = null;
-    if (widget_id && widget_id !== 'demo') {
+    // quox#1951: a turn the hard deadline already answered is stored once, as
+    // the fallback the visitor saw; the late answer is never saved beside it.
+    if (widget_id && widget_id !== 'demo' && !deadlineFired) {
       persistOutcome = false;
       try {
         const authUrl = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
@@ -5091,6 +5347,8 @@ const ALERT_EVENT_TITLES = {
   appointment_requested: 'QuoxChat appointment requested',
   demo_requested: 'QuoxChat demo requested',
   message_left: 'QuoxChat message left for the team',
+  // W19: the answer model keeps failing (expired key, no credit).
+  provider_failing: 'QuoxChat AI provider failing',
 };
 
 // PRO-3 — builtin action tool name → org alert event. Keyed by tool NAME
@@ -5278,6 +5536,21 @@ function applyActionReplyDeterminism(responseText, toolCalls) {
   return kept ? confirmation + '\n\n' + kept : confirmation;
 }
 
+// W19: provider_failing rides the org's own alert channels. A widget with no
+// explicit provider_failing setting gets it on its handoff_requested channels
+// (the "a human is needed" route), else its new_conversation channels, so an
+// outage is never silent just because the event is new.
+function providerFailingMeta(meta) {
+  if (!meta) return meta;
+  let settings = meta.notification_settings_json;
+  if (typeof settings === 'string') { try { settings = JSON.parse(settings); } catch { return meta; } }
+  if (!settings || typeof settings !== 'object' || settings.provider_failing) return meta;
+  const fallback = [settings.handoff_requested, settings.new_conversation]
+    .find((c) => c && c.enabled === true && Array.isArray(c.channels) && c.channels.length);
+  if (!fallback) return meta;
+  return { ...meta, notification_settings_json: { ...settings, provider_failing: { enabled: true, channels: fallback.channels } } };
+}
+
 function notifyWidgetChannels(meta, event, data) {
   if (!meta || !data) return [];
   let settings = meta.notification_settings_json;
@@ -5302,8 +5575,9 @@ function notifyWidgetChannels(meta, event, data) {
   ];
   if (data.page_url) lines.push(`Page: ${data.page_url}`);
   if (data.first_message) lines.push('', 'First message:', data.first_message);
+  if (data.detail) lines.push('', String(data.detail));
   const message = lines.join('\n');
-  const priority = event === 'handoff_requested' ? 'high' : 'normal';
+  const priority = event === 'handoff_requested' || event === 'provider_failing' ? 'high' : 'normal';
 
   const dispatched = [];
   for (const ch of evtCfg.channels.slice(0, ALERT_MAX_CHANNELS)) {
@@ -6220,14 +6494,18 @@ router.post('/knowledge/upload', requireServiceKey, upload.single('file'), licen
     let embedded = 0;
     let failed = 0;
 
-    // Process in batches of 5
-    for (let i = 0; i < chunks.length; i += 5) {
+    // Process in batches of 5. A paused embedding key (quota) stops the loop: the rest would only be skipped calls.
+    let embedQuotaStopped = false;
+    for (let i = 0; i < chunks.length && !embedQuotaStopped; i += 5) {
       const batch = chunks.slice(i, i + 5);
       const points = [];
 
       for (const chunk of batch) {
+        if (embedQuotaStopped) break;
         try {
-          const embedResult = await embedText(chunk.text, providerKeys, { timeoutMs: 10000, orgId: widgetOrgId });
+          const ed = {};
+          const embedResult = await embedText(chunk.text, providerKeys, { timeoutMs: 10000, orgId: widgetOrgId, diag: ed, caller: 'quoxchat_knowledge_upload' });
+          if (ed.status === 'paused' || (ed.status === 429 && embedKeyPaused())) { embedQuotaStopped = true; failed++; break; }
           if (embedResult?.vector?.length > 0) {
             points.push({
               id: Date.now() * 1000 + chunk.index, // Unique numeric ID
@@ -6351,6 +6629,8 @@ router.post('/knowledge/upload', requireServiceKey, upload.single('file'), licen
       quarantined: injectionScan.quarantined,
       partially_quarantined: injectionScan.partially_quarantined,
       flagged_passages: injectionScan.flagged_passages,
+      // W19: extracted text of a binary upload for auth's price-change check (auth strips it).
+      ...(() => { const pt = priceTextFor({ fileName, mimeType, text: extractedText }); return pt ? { price_text: pt } : {}; })(),
     });
 
   } catch (err) {
@@ -6522,6 +6802,7 @@ router.post('/knowledge/crawl', requireServiceKey, rateLimit, licenseGuardAdmin,
     let totalInjectionHigh = 0;
     const quarantinedPages = [];
     const crawlFlaggedPassages = [];
+    let crawlEmbedQuotaStopped = false;
 
     for (const page of pages) {
       // Chunk
@@ -6536,12 +6817,16 @@ router.post('/knowledge/crawl', requireServiceKey, rateLimit, licenseGuardAdmin,
 
       // Embed + upsert
       if (hasEmbedKey) {
-        for (let i = 0; i < chunks.length; i += 5) {
+        for (let i = 0; i < chunks.length && !crawlEmbedQuotaStopped; i += 5) {
           const batch = chunks.slice(i, i + 5);
           const points = [];
           for (const chunk of batch) {
+            if (crawlEmbedQuotaStopped) break;
             try {
-              const embedResult = await embedText(chunk.text, providerKeys, { timeoutMs: 10000, orgId: widgetOrgId });
+              const ed = {};
+              const embedResult = await embedText(chunk.text, providerKeys, { timeoutMs: 10000, orgId: widgetOrgId, diag: ed, caller: 'quoxchat_knowledge_crawl' });
+              // a paused embedding key (quota) stops the crawl's embedding: the rest would only be skipped calls
+              if (ed.status === 'paused' || (ed.status === 429 && embedKeyPaused())) { crawlEmbedQuotaStopped = true; break; }
               if (embedResult?.vector?.length > 0) {
                 points.push({ id: Date.now() * 1000 + totalEmbedded, vector: embedResult.vector, payload: { text: chunk.text, source: page.url, section: page.title || `Page ${pages.indexOf(page) + 1}`, widget_id: widget_id || 'demo', source_type: 'url', ...(chunk.injection ? { injection_flag: chunk.injection } : {}) } });
                 totalEmbedded++;
@@ -6629,7 +6914,7 @@ router.post('/knowledge/search', requireServiceKey, rateLimit, licenseGuardAdmin
     const widget_id = await resolveCanonicalWidgetId(rawWidgetId);
     const { providerKeys, orgId: widgetOrgId } = await _providerKeysAndOrgForWidget(widget_id);
     const diag = {};
-    const embedResult = await embedText(query, providerKeys, { orgId: widgetOrgId, diag });
+    const embedResult = await embedText(query, providerKeys, { orgId: widgetOrgId, diag, caller: 'quoxchat_knowledge_search' });
     const qdrantKey = resolveQdrantKey();
     const qdrantCollection = qdrantCollectionForWidget(widget_id);
     const topK = Math.min(Math.max(Number.isFinite(limit) ? limit : 5, 1), 20);
@@ -6693,7 +6978,7 @@ router.post('/knowledge/qa', requireServiceKey, rateLimit, licenseGuardAdmin, le
     if (await rejectIfKnowledgeQuotaExceeded(res, widget_id, qaBytes)) return;
 
     const { providerKeys, orgId: widgetOrgId } = await _providerKeysAndOrgForWidget(widget_id);
-    const embedResult = await embedText(text, providerKeys, { timeoutMs: 10000, orgId: widgetOrgId });
+    const embedResult = await embedText(text, providerKeys, { timeoutMs: 10000, orgId: widgetOrgId, caller: 'quoxchat_knowledge_qa' });
     if (!embedResult) return res.status(502).json({ error: 'Embedding failed' });
     const vector = embedResult.vector;
 
@@ -7312,7 +7597,7 @@ router.post('/teach/propose', requireServiceKey, rateLimit, licenseGuardAdmin, a
 // per-scenario last_* columns. Runs sequentially to keep provider rate
 // limits happy.
 
-const { runScenario, computeSecurityScore, SCENARIO_TIMEOUT_MS } = require('../lib/quoxchatSimulator');
+const { runScenario, computeSecurityScore, SCENARIO_TIMEOUT_MS, simReplyFromMessage, toPersistedScenarioResult } = require('../lib/quoxchatSimulator');
 
 async function persistSimulationRun(widgetId, body) {
   const authUrl = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
@@ -7360,17 +7645,10 @@ router.post('/simulate', requireServiceKey, licenseGuardAdmin, async (req, res) 
         signal: AbortSignal.timeout(SCENARIO_TIMEOUT_MS),
       });
       const data = await resp.json().catch(() => ({}));
-      // A non-2xx or success:false with no reply text is an infrastructure
-      // error (rate limit, 5xx), not a bot answer: report it as an error.
-      if ((!resp.ok || data.success === false) && !String(data.response || '').trim()) {
-        return { text: '', error: data.error || `message endpoint returned HTTP ${resp.status}`, sources: [], tool_calls: [], injection_score: 0 };
-      }
-      return {
-        text: data.response || '',
-        sources: data.sources || [],
-        tool_calls: data.tool_calls || [],
-        injection_score: data.injection_score || 0,
-      };
+      // A non-2xx, or success:false with an error code (llm_error, timeout,
+      // quota), is an infrastructure error even when it carries fallback
+      // text: report it as an error, never as a bot answer (W19).
+      return simReplyFromMessage(resp, data);
     };
 
     // QC-BRUTALOOP-W18: grader for rubric.expected_answer. Only built when a
@@ -7418,13 +7696,8 @@ router.post('/simulate', requireServiceKey, licenseGuardAdmin, async (req, res) 
       total, passed, warned, failed, security_score,
       duration_ms,
       started_at: startedAt,
-      scenario_results: results.map(r => ({
-        scenario_id: r.scenario_id,
-        passed: r.passed,
-        status: r.status,
-        score: r.score,
-        notes: (r.notes || []).join(' | ').slice(0, 500),
-      })),
+      // quox#1964: the reply, plain reason and visitor message reach the stored run.
+      scenario_results: results.map(toPersistedScenarioResult),
     };
     const persistResult = await persistSimulationRun(widget_id, runBody);
 
@@ -7448,6 +7721,13 @@ module.exports = {
   publicSourceTitle,
   classifyReconcilePoints,
   embedText,
+  // embedding quota breaker: state for the dashboard/tests (fingerprints only), test hooks
+  _embedQuotaState: () => [..._embedQuota.entries()].map(([fp, b]) => ({ key: fp, provider: b.provider, until: b.until, strikes: b.strikes, skipped: b.skipped, since: b.since })),
+  _resetEmbedQuota: () => _embedQuota.clear(),
+  // longest pause still running, in ms (0 = none): /internal/embed answers 503 + Retry-After while > 0
+  embedPauseRemainingMs: () => Math.max(0, ...[..._embedQuota.values()].map((b) => b.until - _embedQuotaNow())),
+  _setEmbedQuotaClock: (fn) => { _embedQuotaNow = typeof fn === 'function' ? fn : () => Date.now(); },
+  resolveDeadlineFallbackText,
   runAnthropicToolLoop,
   runOpenAIToolLoop,
   runGeminiToolLoop,
@@ -7464,6 +7744,9 @@ module.exports = {
   // sink setter so tests capture dispatches without real channel drivers.
   notifyWidgetChannels,
   _setAlertNotificationSink,
+  // W19: provider_failing tracker state reset, tests only.
+  _resetProviderFailingForTest: () => { providerFailingTracker.reset(); providerAccountAlerts.reset(); },
+  providerFailingMeta,
   _resetCaptchaFallbackRateLimit,
   _setHardTurnDeadlineMs,
   _hardTurnDeadlineMs: () => hardTurnDeadlineMs(),

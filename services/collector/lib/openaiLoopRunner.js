@@ -40,7 +40,7 @@
  * than forking a second implementation. A test injects its own modelClient.
  */
 
-const { buildInternalServiceHeaders } = require('./internalServiceHeaders.js');
+const { buildScopedServiceHeaders } = require('./internalServiceHeaders.js');
 const { buildGovernedToolCtx, dispatchGovernedToolCall } = require('./governedToolDispatch.js');
 const { serializeToolResultForModel } = require('./openaiInvokeDispatcher.js');
 const { toOpenAIChatTools, flattenOpenAIMessageContent, buildOpenAIChatCompletionBody } = require('./openaiRequest.js');
@@ -131,7 +131,7 @@ async function resolveOpenAIKey(orgId, {
 } = {}) {
   const resp = await fetchFn(`${authBaseUrl}/api/setup/internal/resolve`, {
     method: 'POST',
-    headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+    headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ org_id: orgId || 'default', providers: ['openai'], channels: [] }),
     signal: AbortSignal.timeout(5000),
   });

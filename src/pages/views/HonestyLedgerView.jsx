@@ -16,7 +16,7 @@
  * Route: /honesty
  */
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAuth } from '../../contexts/AuthContext'
 import { HonestyLeaderboardTab } from '../../components/agents/HonestyLeaderboardTab'
 import GovernancePageLayout from '../../components/compliance/GovernancePageLayout'
@@ -49,6 +49,9 @@ const GUARDS = [
     beta: true,
   },
 ]
+
+// How many times the roster re-asks while the collector reports the leaderboard as computing.
+const LEADERBOARD_MAX_POLLS = 12
 
 const WINDOWS = [
   { id: '24h', label: '24h' },
@@ -146,9 +149,11 @@ export default function HonestyLedgerView() {
   const [corrections, setCorrections] = useState([])
   const [correctionsLoading, setCorrectionsLoading] = useState(false)
   const [correctionsError, setCorrectionsError] = useState(null)
+  const [correctionsComputing, setCorrectionsComputing] = useState(false)
 
   const [agents, setAgents] = useState([])
   const [agentsLoading, setAgentsLoading] = useState(false)
+  const [agentsComputing, setAgentsComputing] = useState(false)
   const [selectedAgentId, setSelectedAgentId] = useState(null)
 
   // Flag-state chip
@@ -162,33 +167,62 @@ export default function HonestyLedgerView() {
   }, [authFetch])
 
   // Recent corrections feed
-  const loadCorrections = useCallback(() => {
+  // A 202 { status: 'computing' } means the feed is still being built, never "no corrections".
+  const correctionsTimer = useRef(null)
+  const loadCorrections = useCallback((attempt = 0) => {
+    if (correctionsTimer.current) { clearTimeout(correctionsTimer.current); correctionsTimer.current = null }
     setCorrectionsLoading(true)
     setCorrectionsError(null)
     authFetch(`/collector/api/v1/agh-chain/corrections?window=${correctionsWindow}&limit=25`)
       .then(r => r.json())
-      .then(d => setCorrections(d.corrections || []))
+      .then(d => {
+        if (d && (d.status === 'computing' || d.status === 'busy')) {
+          setCorrectionsComputing(true)
+          if (attempt + 1 < LEADERBOARD_MAX_POLLS) {
+            correctionsTimer.current = setTimeout(() => loadCorrections(attempt + 1), d.retry_after_ms || 5000)
+          }
+          return
+        }
+        setCorrectionsComputing(false)
+        setCorrections(d.corrections || [])
+      })
       .catch(e => setCorrectionsError(String(e?.message || e)))
       .finally(() => setCorrectionsLoading(false))
   }, [authFetch, correctionsWindow])
 
-  useEffect(() => { loadCorrections() }, [loadCorrections])
+  useEffect(() => {
+    loadCorrections()
+    return () => { if (correctionsTimer.current) clearTimeout(correctionsTimer.current) }
+  }, [loadCorrections])
 
-  // Per-agent leaderboard roster
+  // Per-agent leaderboard roster. The collector builds it in the background: a 202
+  // { status: 'computing' } means "not ready yet", never "no agents", so poll a few times.
   useEffect(() => {
     let cancelled = false
-    setAgentsLoading(true)
-    authFetch('/collector/api/v1/agh-chain/leaderboard?window=7d')
-      .then(r => r.json())
-      .then(d => {
-        if (cancelled) return
-        const list = d.agents || []
-        setAgents(list)
-        setSelectedAgentId(prev => prev || (list.length > 0 ? list[0].agent_id : null))
-      })
-      .catch(() => {})
-      .finally(() => { if (!cancelled) setAgentsLoading(false) })
-    return () => { cancelled = true }
+    let timer = null
+    let attempts = 0
+    const load = () => {
+      setAgentsLoading(true)
+      authFetch('/collector/api/v1/agh-chain/leaderboard?window=7d')
+        .then(r => r.json())
+        .then(d => {
+          if (cancelled) return
+          if (d && (d.status === 'computing' || d.status === 'busy')) {
+            setAgentsComputing(true)
+            attempts += 1
+            if (attempts < LEADERBOARD_MAX_POLLS) timer = setTimeout(load, d.retry_after_ms || 5000)
+            return
+          }
+          setAgentsComputing(false)
+          const list = d.agents || []
+          setAgents(list)
+          setSelectedAgentId(prev => prev || (list.length > 0 ? list[0].agent_id : null))
+        })
+        .catch(() => {})
+        .finally(() => { if (!cancelled) setAgentsLoading(false) })
+    }
+    load()
+    return () => { cancelled = true; if (timer) clearTimeout(timer) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authFetch])
 
@@ -242,7 +276,7 @@ export default function HonestyLedgerView() {
                   {w.label}
                 </button>
               ))}
-              <GlassButton size="sm" onClick={loadCorrections}>Refresh</GlassButton>
+              <GlassButton size="sm" onClick={() => loadCorrections()}>Refresh</GlassButton>
             </div>
           </div>
 
@@ -254,7 +288,13 @@ export default function HonestyLedgerView() {
             </GlassPanel>
           )}
 
-          {correctionsLoading ? (
+          {correctionsComputing && !correctionsLoading ? (
+            <GlassPanel style={{ padding: 24, textAlign: 'center' }}>
+              <span style={{ fontFamily: M, fontSize: 12, color: '#fff' }}>
+                Computing the corrections feed, try again shortly.
+              </span>
+            </GlassPanel>
+          ) : correctionsLoading ? (
             <GlassPanel style={{ padding: 24, textAlign: 'center' }}>
               <span style={{ fontFamily: M, fontSize: 11, color: COLORS.dimText }}>Loading corrections…</span>
             </GlassPanel>
@@ -288,7 +328,13 @@ export default function HonestyLedgerView() {
             )}
           </div>
 
-          {agentsLoading ? (
+          {agentsComputing ? (
+            <GlassPanel style={{ padding: 24, textAlign: 'center' }}>
+              <span style={{ fontFamily: M, fontSize: 12, color: '#fff' }}>
+                Computing the leaderboard, try again shortly.
+              </span>
+            </GlassPanel>
+          ) : agentsLoading ? (
             <GlassPanel style={{ padding: 24, textAlign: 'center' }}>
               <span style={{ fontFamily: M, fontSize: 11, color: COLORS.dimText }}>Loading leaderboard…</span>
             </GlassPanel>

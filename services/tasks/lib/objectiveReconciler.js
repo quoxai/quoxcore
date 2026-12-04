@@ -31,6 +31,8 @@ import { emitProgress } from './progress.js'
 import { pollExecutionStatus } from './quoxflowBridge.js'
 import { lockObjective, unlockObjective, transitionObjective } from './stateMachine.js'
 import { getInstanceNumber, startAdaptiveInterval } from './configResolver.js'
+import { notifyObjectiveFinished } from './objectiveNotify.js'
+import { objectiveNeedsStaging, afterStageSettled, filePlanApprovalCheckpoint } from './dagGates.js'
 
 const QUOXFLOW_URL = process.env.QUOXFLOW_URL || 'http://quoxflow:3200'
 
@@ -120,6 +122,7 @@ function markOrphaned(objective, origin, detail) {
 
   console.warn(`[Reconciler] ${note} (objective=${objective.id})`)
   emitProgress(objective.id, { type: 'objective_failed', message: note, reconciled: true, origin })
+  notifyObjectiveFinished(objective.id).catch(() => {})
 
   return { action: 'orphaned', reason: detail }
 }
@@ -140,6 +143,25 @@ export async function reconcileRunningObjective(objective, options = {}) {
   const { origin = 'reaper', quoxflowUrl, pollOptions = {} } = options
   const db = getDatabase()
 
+  // QLOOP semantics: a loop WAITING between turns (cadence) has no QuoxFlow execution by design; its next turn
+  // time is durable in loop_state, so the runner picks it up instead of the loop being orphaned by the restart.
+  if (objective.execution_mode === 'loop' && objective.loop_state) {
+    let waiting = false
+    // LOOP-DURABLE: a loop that was MID-TURN is resumed too (resumeLoopObjective judges whether that is safe, and fails it
+    // as an infrastructure interruption when it is not), instead of being orphaned as "service restart".
+    try { const ph = JSON.parse(objective.loop_state).phase; waiting = ph === 'waiting' || ph === 'running' } catch { waiting = false }
+    if (waiting) {
+      try {
+        const resume = options.resumeLoopFn || (await import('./loopDispatch.js')).resumeLoopObjective
+        const r = await resume(objective, options.loopOptions || {})
+        if (r && r.success) return { action: 'loop_resumed' }
+        return markOrphaned(objective, origin, `loop could not be resumed: ${(r && r.error) || 'unknown'}`)
+      } catch (err) {
+        return markOrphaned(objective, origin, `loop resume failed: ${err.message}`)
+      }
+    }
+  }
+
   if (!objective.quoxflow_execution_id) {
     return markOrphaned(objective, origin, 'no QuoxFlow execution id recorded')
   }
@@ -149,8 +171,12 @@ export async function reconcileRunningObjective(objective, options = {}) {
     return markOrphaned(objective, origin, `QuoxFlow execution ${objective.quoxflow_execution_id} unreachable or unknown`)
   }
 
-  const tasks = db.prepare('SELECT id FROM tasks WHERE objective_id = ? ORDER BY sequence_num ASC').all(objective.id)
-  const taskIds = tasks.map(t => t.id)
+  const allTasks = db.prepare('SELECT * FROM tasks WHERE objective_id = ? ORDER BY sequence_num ASC').all(objective.id)
+  // OBJECTIVES (2026-10-25): a gated objective runs in stages; only the tasks
+  // of the in-flight stage are 'running'. Re-polling all of them would mark
+  // the not-yet-run remainder skipped.
+  const staged = objectiveNeedsStaging(objective, allTasks) || allTasks.some(t => t.status === 'running')
+  const taskIds = (staged ? allTasks.filter(t => t.status === 'running') : allTasks).map(t => t.id)
 
   if (exec.status === 'running') {
     console.log(`[Reconciler] Re-attaching poller for objective ${objective.id} (execution ${objective.quoxflow_execution_id} still running)`)
@@ -168,6 +194,7 @@ export async function reconcileRunningObjective(objective, options = {}) {
       console.error(`[Reconciler] Re-attached poll error for ${objective.id}:`, err.message)
     })
     trackPoll(objective.id, pollPromise)
+    if (staged) pollPromise.then(() => afterStageSettled(objective.id)).catch(err => console.error(`[Reconciler] Stage follow-up error for ${objective.id}:`, err.message))
     return { action: 'reattached' }
   }
 
@@ -184,6 +211,7 @@ export async function reconcileRunningObjective(objective, options = {}) {
       orgId: objective.org_id,
       quoxflowUrl,
     })
+    if (staged) await afterStageSettled(objective.id).catch(err => console.error(`[Reconciler] Stage follow-up error for ${objective.id}:`, err.message))
     return { action: 'synced' }
   }
 
@@ -287,6 +315,19 @@ export async function runReaperScan(options = {}) {
     try {
       const note = `Objective has been awaiting plan approval since ${objective.created_at} (over ${Math.round(staleDecomposedMs / 60000)}m) — human approval required, not auto-approved`
       console.warn(`[Reaper] ${note} (objective=${objective.id})`)
+      // OBJECTIVES (2026-10-25): a plan nobody was told about must not sit
+      // silently. Backfill the approval card (idempotent) for older plans.
+      await filePlanApprovalCheckpoint(objective.id).catch(err => console.warn(`[Reaper] plan card backfill failed for ${objective.id}: ${err.message}`))
+      // A plan that still has a step with no agent after the stale bound can
+      // never run: fail it with the named reason instead of stalling.
+      const unassigned = db.prepare("SELECT title FROM tasks WHERE objective_id = ? AND (agent_id IS NULL OR TRIM(agent_id) = '') AND kind != 'human'").all(objective.id)
+      if (unassigned.length > 0) {
+        const error = `Plan abandoned after ${Math.round(staleDecomposedMs / 60000)}m: ${unassigned.map(t => `step "${t.title}"`).join(', ')} never got an agent assigned`
+        db.prepare("UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ? WHERE id = ?").run(error.slice(0, 2000), objective.id)
+        emitProgress(objective.id, { type: 'objective_failed', message: error })
+        summary.flaggedStaleDecomposed.push({ objectiveId: objective.id, action: 'failed_unassigned' })
+        continue
+      }
       emitProgress(objective.id, {
         type: 'objective_stale_decomposed',
         message: note,

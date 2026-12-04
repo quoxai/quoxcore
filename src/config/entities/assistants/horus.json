@@ -10,6 +10,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "monitoring",
   "identity": {
     "name": "HORUS",
     "shortName": "H",

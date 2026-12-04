@@ -162,6 +162,8 @@ export interface PipelineResult {
   pauseState?: PauseState;
   /** AEE-FULL Gap 4: True when execution was cancelled */
   cancelled?: boolean;
+  /** RUNS: number of nodes that started executing in this run (never null on terminal results). */
+  nodeCount?: number;
 }
 
 /**
@@ -347,12 +349,12 @@ export class ControlPipeline {
       }
 
       // R5.med: helper to release reservation before early-exit error results.
-      const releaseAndBuildError = async (code: string, message: string, envs: Envelope[]) => {
+      const releaseAndBuildError = async (code: string, message: string, envs: Envelope[], details?: unknown) => {
         if (budgetReservationId && budgetStore?.releaseReservation) {
           await budgetStore.releaseReservation(budgetReservationId).catch(() => {});
           budgetReservationId = undefined;
         }
-        return this.buildErrorResult(context, code, message, envs, startTime);
+        return this.buildErrorResult(context, code, message, envs, startTime, details);
       };
 
       // 1. Ingress Layer - Normalize and validate input
@@ -445,7 +447,8 @@ export class ControlPipeline {
         return await releaseAndBuildError(
           executeResult.error?.code ?? 'EXECUTION_FAILED',
           executeResult.error?.message ?? 'Workflow execution failed',
-          allEnvelopes
+          allEnvelopes,
+          executeResult.error?.details
         );
       }
 
@@ -472,7 +475,7 @@ export class ControlPipeline {
 
       // Publish completion event to EventBus (enables event-driven triggers)
       if (this.eventBus) {
-        this.eventBus.publish(completeEnv).catch(err => {
+        this.eventBus.publish(completeEnv, context.orgId).catch(err => {
           log.error('EventBus publish error', { error: err instanceof Error ? err.message : String(err) });
         });
       }
@@ -495,6 +498,7 @@ export class ControlPipeline {
         correlationId: context.correlationId,
         envelopes: allEnvelopes,
         duration: Date.now() - startTime,
+        nodeCount: context.nodeExecutions.size,
       };
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -509,7 +513,7 @@ export class ControlPipeline {
 
       // Publish failure event to EventBus
       if (this.eventBus) {
-        this.eventBus.publish(failEnv).catch(() => {});
+        this.eventBus.publish(failEnv, context.orgId).catch(() => {});
       }
 
       // AEE-FULL P0.B: envelopes already streamed per-emission; no end-of-run appendBatch needed.
@@ -547,7 +551,7 @@ export class ControlPipeline {
   ): Promise<{
     success: boolean;
     output: unknown;
-    error?: { code: string; message: string };
+    error?: { code: string; message: string; details?: unknown };
     envelopes: Envelope[];
     paused?: boolean;
     pauseState?: PauseState;
@@ -806,10 +810,16 @@ export class ControlPipeline {
 
         // Check workflow error behavior
         if (workflow.settings?.errorBehavior !== 'continue') {
+          // RUNS: name the failing step so `quox run get` can show it.
+          const baseErr = result.error ?? { code: 'NODE_FAILED', message: `Node ${nodeId} failed without error details` };
+          const baseDetails = baseErr.details && typeof baseErr.details === 'object' ? baseErr.details as Record<string, unknown> : {};
           return {
             success: false,
             output: null,
-            error: result.error ?? { code: 'NODE_FAILED', message: `Node ${nodeId} failed without error details` },
+            error: {
+              ...baseErr,
+              details: { ...baseDetails, nodeId, nodeName: node.name ?? nodeId, nodeType: node.type },
+            },
             envelopes,
           };
         }
@@ -1003,7 +1013,11 @@ export class ControlPipeline {
     workflow: Workflow,
     pauseState: PauseState,
     decision: { approved: boolean; approver: string; reason?: string; requestChanges?: boolean; data?: Record<string, unknown> },
-    runContext: { executionId?: string; orgId?: string; actor?: RunActor; cancellationSignal?: AbortSignal; cancellationActorProvider?: () => string | undefined } = {}
+    runContext: {
+      executionId?: string; orgId?: string; actor?: RunActor; cancellationSignal?: AbortSignal; cancellationActorProvider?: () => string | undefined;
+      /** QUOXPROPOSALS-P1: variables set on the resumed context (variables.proposal for a proposal gate). */
+      variables?: Record<string, unknown>;
+    } = {}
   ): Promise<PipelineResult> {
     const startTime = Date.now();
     // quoxflow#14: a resumed run gets the same abort path as a fresh one (ExecutionService.cancel()).
@@ -1014,6 +1028,9 @@ export class ControlPipeline {
       cancellationSignal: runContext.cancellationSignal,
       cancellationActorProvider: runContext.cancellationActorProvider,
     });
+    for (const [name, value] of Object.entries(runContext.variables ?? {})) {
+      context.setVariable(name, value);
+    }
     const allEnvelopes: Envelope[] = [];
 
     // AEE-FULL P0.B (orchestrator follow-up): bind per-envelope flush hook
@@ -1295,7 +1312,7 @@ export class ControlPipeline {
 
     // Publish resume completion to EventBus
     if (this.eventBus) {
-      this.eventBus.publish(completeEnv).catch(() => {});
+      this.eventBus.publish(completeEnv, context.orgId).catch(() => {});
     }
 
     return {
@@ -1313,14 +1330,15 @@ export class ControlPipeline {
     code: string,
     message: string,
     envelopes: Envelope[],
-    startTime: number
+    startTime: number,
+    details?: unknown
   ): Promise<PipelineResult> {
     const failEnv = context.fail({ code, message });
     envelopes.push(failEnv);
 
     // Publish failure event to EventBus
     if (this.eventBus) {
-      this.eventBus.publish(failEnv).catch(() => {});
+      this.eventBus.publish(failEnv, context.orgId).catch(() => {});
     }
 
     // R5.high-3: Await envelope persistence so audit trail is durable before returning.
@@ -1344,11 +1362,12 @@ export class ControlPipeline {
     return {
       success: false,
       output: null,
-      error: { code, message },
+      error: details !== undefined ? { code, message, details } : { code, message },
       executionId: context.id,
       correlationId: context.correlationId,
       envelopes,
       duration: Date.now() - startTime,
+      nodeCount: context.nodeExecutions.size,
     };
   }
 

@@ -75,7 +75,12 @@ async function syncOrg(orgId, deps = {}) {
   try {
     if (journal.isReady()) {
       journal.applySnapshot({ org_id: orgId, feed: 'hitl', prefix: 'approval:', ts: now, as_of: now, surface: 'collector', events: data.approvals.map(eventFor) });
-      if (_failing.delete(orgId)) {
+      // The journal, not only this process, says whether a failure is open: a collector restart clears _failing,
+      // and without this the first good sync after it never resolved the failure (live 2026-11-21, scratch).
+      const wasFailing = _failing.delete(orgId) || (() => {
+        try { const s = journal.getSubject(orgId, FAIL_SUBJECT); return !!(s && s.resolved_at == null && s.status === 'failing'); } catch { return false; }
+      })();
+      if (wasFailing) {
         // #968: carry a RECOVERY summary. Without it the retract row kept the previous FAILING
         // summary, so the situation's systems.last.L0 read "The approvals list could not be read ...
         // ago" long after it recovered and chat reported a resolved failure as current.

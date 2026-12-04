@@ -22,8 +22,9 @@
  * on itself (same instance the test's `TOOL_DEFS` import uses).
  */
 
-const RealImapFlow = require('imapflow').ImapFlow;
-const realSimpleParser = require('mailparser').simpleParser;
+// Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
+const realImapFlow = () => require('imapflow').ImapFlow;
+const realSimpleParser = () => require('mailparser').simpleParser;
 
 /**
  * Connect to a mailbox over IMAP and return the most recent (or unseen)
@@ -37,18 +38,22 @@ const realSimpleParser = require('mailparser').simpleParser;
  * @param {string} [opts.folder] - mailbox/folder to open (default INBOX)
  * @param {number} [opts.limit] - max messages to return (default 10)
  * @param {boolean} [opts.unseenOnly] - only return unread messages
+ * @param {string} [opts.from] - only messages whose From contains this (IMAP SEARCH FROM)
+ * @param {string} [opts.subject] - only messages whose Subject contains this (IMAP SEARCH SUBJECT)
  * @param {Function} [opts.ImapFlow] - ImapFlow class override (testing)
  * @param {Function} [opts.simpleParser] - simpleParser fn override (testing)
+ * @param {object} [opts.tls] - ImapFlow tls options (a pinned cert from InboxQ, quox#1504)
  * @returns {Promise<{folder: string, count: number, messages: object[]}>}
  */
 async function readMailbox({
-  host, port, user, pass, folder = 'INBOX', limit = 10, unseenOnly = false,
-  ImapFlow = RealImapFlow, simpleParser = realSimpleParser,
+  host, port, user, pass, folder = 'INBOX', limit = 10, unseenOnly = false, from: fromFilter, subject: subjectFilter,
+  ImapFlow = realImapFlow(), simpleParser = realSimpleParser(), tls,
 }) {
   const client = new ImapFlow({
     host,
     port: Number(port) || 993,
     secure: true,
+    ...(tls ? { tls } : {}),
     auth: { user, pass },
     logger: false,
     socketTimeout: 15000,
@@ -62,9 +67,14 @@ async function readMailbox({
     const fetchOptions = { envelope: true, source: true, uid: true };
     let iterable = [];
 
-    if (unseenOnly) {
-      // Search for unseen UIDs, then fetch the most recent `limit` of them.
-      const uids = await client.search({ seen: false }, { uid: true });
+    // QUOXON mail read-one: a sender/subject filter (or unseen) is an IMAP SEARCH; the newest
+    // `limit` matching UIDs are fetched. No match returns no messages, never unfiltered mail.
+    const criteria = {};
+    if (unseenOnly) criteria.seen = false;
+    if (fromFilter) criteria.from = fromFilter;
+    if (subjectFilter) criteria.subject = subjectFilter;
+    if (Object.keys(criteria).length) {
+      const uids = await client.search(criteria, { uid: true });
       const targetUids = (uids || []).slice(-limit);
       if (targetUids.length > 0) {
         iterable = client.fetch(targetUids.join(','), fetchOptions, { uid: true });

@@ -4,13 +4,18 @@
  * quox vault <subcommand> [options]
  */
 
+import { withStepUp } from '../core/stepUpPrompt.js';
+import { QuoxUserError } from '../core/errors.js';
 import chalk from 'chalk';
 import Table from 'cli-table3';
 import ora from 'ora';
 import { formatOutput, formatDetail, printSuccess, printWarning, printInfo } from '../core/output.js';
 import { events, printEvent, line as glyphLine } from '../core/quoxglyph.js';
+import { announce, announceOnFail } from '../core/announce.js';
 import { resolveOrgId } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { registerVaultConnectCommands } from './vaultConnect.js';
+import { registerVaultOauthAppCommands } from './vaultOauthApp.js';
 
 /**
  * Read a credential's declared repository scope (quoxai/quox#481).
@@ -114,6 +119,46 @@ export async function loadSuppliedCredentials(options) {
   return out;
 }
 
+// ── Lease flags (BROWSERQ, CLI parity for FND_01M7P1YVFN5GRG9A5C7W70YNNT) ──
+//
+// The auth integrations API takes lease_required, lease_max_duration_minutes
+// and lease_max_uses on create and update, but the CLI could not send them,
+// so a lease-required credential could only be made in the dashboard. The
+// API only applies the two limits when lease_required is true in the same
+// request (on update it ignores them entirely otherwise), so a limit given
+// without --lease-required is refused here rather than silently dropped.
+
+function parseLeasePositiveInt(flag, raw) {
+  const s = String(raw).trim();
+  if (!/^[0-9]+$/.test(s) || Number(s) < 1 || !Number.isSafeInteger(Number(s))) {
+    throw new Error(`${flag} must be a positive integer (got "${raw}").`);
+  }
+  return Number(s);
+}
+
+/**
+ * Turn the lease flags into the API body fields. Returns {} when no lease
+ * flag was given, so callers can spread it unconditionally.
+ */
+export function buildLeaseFields(options) {
+  const out = {};
+  const required = options.leaseRequired;
+  const hasMinutes = options.leaseMaxMinutes !== undefined;
+  const hasUses = options.leaseMaxUses !== undefined;
+  for (const [given, flag] of [[hasMinutes, '--lease-max-minutes'], [hasUses, '--lease-max-uses']]) {
+    if (given && required !== true) {
+      throw new Error(
+        `${flag} only applies to a lease-required credential: add --lease-required `
+        + '(the API ignores lease limits without it).'
+      );
+    }
+  }
+  if (required !== undefined) out.lease_required = required === true;
+  if (hasMinutes) out.lease_max_duration_minutes = parseLeasePositiveInt('--lease-max-minutes', options.leaseMaxMinutes);
+  if (hasUses) out.lease_max_uses = parseLeasePositiveInt('--lease-max-uses', options.leaseMaxUses);
+  return out;
+}
+
 // ── Shared action factories ───────────────────────────────────────────────
 //
 // VAULT-INTEG P6: `quox integration ...` is a deprecated alias of `quox
@@ -166,20 +211,25 @@ export function makeVaultGetAction({ client, auth }, program) {
     formatDetail(cred, {
       format: program.opts().output,
       title: `Credential: ${cred.label || id}`,
-      fields: ['id', 'integration_type', 'label', 'test_status', 'is_default', 'use_count', 'last_used_at', 'created_at', 'endpoint_url', 'description'],
+      fields: ['id', 'integration_type', 'label', 'test_status', 'is_default', 'use_count', 'last_used_at', 'created_at', 'endpoint_url', 'description',
+        ...['lease_required', 'lease_max_duration_minutes', 'lease_max_uses'].filter((k) => cred[k] !== undefined)],
       labels: {
         id: 'ID', integration_type: 'Type', label: 'Label', test_status: 'Status',
         is_default: 'Default', use_count: 'Uses', last_used_at: 'Last Used',
         created_at: 'Created', endpoint_url: 'Endpoint', description: 'Description',
+        lease_required: 'Lease Required', lease_max_duration_minutes: 'Lease Max Minutes', lease_max_uses: 'Lease Max Uses',
       },
     });
   };
 }
 
 export function makeVaultCreateAction({ client, auth }, program) {
-  return async (options) => {
+  return announceOnFail('vault', (options) => `create credential ${options?.label || ''}`.trim(), async (options) => {
     auth.requireAuth();
     const orgId = resolveOrgId(auth, program);
+
+    // Validate lease flags before any prompt or request.
+    const leaseFields = buildLeaseFields(options);
 
     // Fetch available types
     const typesData = await client.get(resolveEndpoint('vault.types.list', { orgId }).path, { service: resolveEndpoint('vault.types.list', { orgId }).service });
@@ -348,6 +398,7 @@ export function makeVaultCreateAction({ client, auth }, program) {
         is_default: isDefault,
         ...(metadata ? { metadata } : {}),
         ...(options.kind ? { credential_kind: options.kind } : {}),
+        ...leaseFields,
       },
     });
     spinner.succeed('Credential created.');
@@ -397,16 +448,17 @@ export function makeVaultCreateAction({ client, auth }, program) {
       printInfo(`note: not set as default — run "quox vault set-default ${result.id}" to make it the active ${result.integration_type || integrationType} credential`);
     }
 
+    announce('vault', `credential created ${result.label || ''}`.trim(), { result: `${result.id} · ${result.integration_type || integrationType}` });
     formatDetail(result, { format: program.opts().output });
     return result;
-  };
+  });
 }
 
 export function makeVaultUpdateAction({ client, auth }, program) {
   return async (id, options) => {
     auth.requireAuth();
     const orgId = resolveOrgId(auth, program);
-    const body = {};
+    const body = { ...buildLeaseFields(options) };
     if (options.label) body.label = options.label;
     if (options.description) body.description = options.description;
     if (options.kind) body.credential_kind = options.kind;
@@ -424,7 +476,7 @@ export function makeVaultUpdateAction({ client, auth }, program) {
     if (Object.keys(body).length === 0) {
       throw new Error(
         'Specify at least one field to update (--label, --description, --kind, '
-        + '--credentials-file, or --credentials-stdin).'
+        + '--credentials-file, --credentials-stdin or --lease-required).'
       );
     }
 
@@ -533,8 +585,22 @@ export function registerVaultCommands(program, ctx) {
     // set and one they never discover inside a --metadata JSON blob.
     .option('--repos <patterns>', 'repositories this credential covers: comma-separated owner/name, owner/*, or *')
     .option('--kind <kind>', 'credential_kind to record on the credential, if the type distinguishes one')
+    .option('--lease-required', 'agents must hold an approved just-in-time lease to use this credential')
+    .option('--lease-max-minutes <n>', 'longest lease that can be granted, in minutes (needs --lease-required; API default 120)')
+    .option('--lease-max-uses <n>', 'most uses a single lease allows (needs --lease-required)')
     .option('--no-input', 'never prompt; fail with a clear error if a required field is missing')
     .action(makeVaultCreateAction(ctx, program));
+
+  // ── vault connect (VAULT-OAUTH P3) ──────────────────────────────────────────
+  // A one-person link so the secret is typed into Quox in a browser, never the terminal.
+  // Not `quox connect <url>`, which points the CLI at a server.
+
+  registerVaultConnectCommands(vault, ctx, program);
+
+  // ── vault oauth-app (VAULT-OAUTH P6) ────────────────────────────────────────
+  // The org's Google OAuth app for "connect my Gmail / Google Calendar". Secret from stdin only.
+
+  registerVaultOauthAppCommands(vault, ctx, program);
 
   // ── vault update ────────────────────────────────────────────────────────────
 
@@ -550,6 +616,9 @@ export function registerVaultCommands(program, ctx) {
     // shell history.
     .option('--credentials-file <path>', 'JSON object of {field: value} for the credential fields to change (use 0600; supports "env:VAR_NAME" values)')
     .option('--credentials-stdin', 'read that same JSON object from stdin (never touches argv or disk)')
+    .option('--lease-required', 'require an approved just-in-time lease for agents to use this credential')
+    .option('--lease-max-minutes <n>', 'longest lease that can be granted, in minutes (needs --lease-required; API default 120)')
+    .option('--lease-max-uses <n>', 'most uses a single lease allows (needs --lease-required)')
     .action(makeVaultUpdateAction(ctx, program));
 
   // ── vault repos ─────────────────────────────────────────────────────────────
@@ -949,7 +1018,7 @@ export function registerVaultCommands(program, ctx) {
         return;
       }
 
-      console.log(chalk.bold(`Credentials expiring within ${days} days:\n`));
+      if (program.opts().output !== 'json') console.log(chalk.bold(`Credentials expiring within ${days} days:\n`));
 
       formatOutput({
         columns: ['id', 'integration_type', 'label', 'expires_at', 'rotated_at', 'test_status'],
@@ -1305,7 +1374,7 @@ export function registerVaultCommands(program, ctx) {
         throw new Error('--duration must be a positive number of minutes.');
       }
       const ep = resolveEndpoint('vault.leases.approve', { orgId, leaseId });
-      const result = await client.post(ep.path, { service: ep.service, body: { duration_minutes: duration } });
+      const result = await withStepUp((headers) => client.post(ep.path, { service: ep.service, headers, body: { duration_minutes: duration } }), { client, orgId, io: ctx.stepUpIO, what: 'This lease approval' });
       printEvent(events.updated('quox', 'credential lease', leaseId, `approved for ${duration}m`));
       formatDetail(result, { format: program.opts().output });
     });
@@ -1337,6 +1406,79 @@ export function registerVaultCommands(program, ctx) {
       } else {
         printEvent(glyphLine('quox', 'credential lease revoked', { result: leaseId, status: 'ok' }));
       }
+    });
+
+  // ── vault lease-enforcement ────────────────────────────────────────────────
+  //
+  // FND_01M7TZYBYHEN2H8SFWHDV18VD1 (BROWSERQ): the org-level lease switch (off | advisory | enforced).
+  // Strengthening is a plain PUT. WEAKENING is decided server-side: a person gets 403 step_up_required
+  // (withStepUp asks for the PIN, scope 'override', and retries once); an agent, attach lease or
+  // service account gets 403 human_required, which no PIN can satisfy.
+
+  const LEASE_ENFORCEMENT_MODES = ['off', 'advisory', 'enforced'];
+  const LEASE_SOURCE_TEXT = {
+    explicit: 'set explicitly for this org',
+    cutoff: 'implicit: org created after the lease enforcement cutoff',
+    default: 'implicit: org existed before the lease enforcement cutoff',
+  };
+  const leaseEnforcementJson = (options) => options.json || program.opts().output === 'json';
+  const printLeaseEnforcement = (data, options) => {
+    if (leaseEnforcementJson(options)) { console.log(JSON.stringify(data, null, 2)); return; }
+    const mode = data.mode || data.lease_enforcement;
+    formatDetail({
+      mode,
+      source: data.source ? `${data.source} (${LEASE_SOURCE_TEXT[data.source] || data.source})` : 'unknown',
+      options: (data.options || LEASE_ENFORCEMENT_MODES).join(' | '),
+    }, { format: program.opts().output, title: 'Vault lease enforcement' });
+  };
+
+  const leaseEnforcement = vault
+    .command('lease-enforcement')
+    .description('The org-wide vault lease switch: off | advisory | enforced');
+
+  leaseEnforcement
+    .command('show')
+    .description('Show the org\'s effective lease enforcement mode and where it comes from')
+    .option('--json', 'print the server response as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('vault.lease-enforcement.show', { orgId });
+      const data = await client.get(ep.path, { service: ep.service });
+      printLeaseEnforcement(data, options);
+    });
+
+  leaseEnforcement
+    .command('set')
+    .description('Set the org\'s lease enforcement mode (weakening needs a person with a step-up PIN)')
+    .argument('<mode>', 'off | advisory | enforced')
+    .option('--json', 'print the server response as JSON')
+    .action(async (mode, options) => {
+      if (!LEASE_ENFORCEMENT_MODES.includes(mode)) {
+        throw new QuoxUserError(`Unknown lease enforcement mode "${mode}". Use one of: ${LEASE_ENFORCEMENT_MODES.join(', ')}.`, { exitCode: 2, code: 'invalid_mode' });
+      }
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('vault.lease-enforcement.set', { orgId });
+      let data;
+      try {
+        data = await withStepUp(
+          (headers) => client.put(ep.path, { service: ep.service, headers, body: { lease_enforcement: mode } }),
+          { client, orgId, scope: 'override', io: ctx.stepUpIO, what: 'Weakening vault lease enforcement' },
+        );
+      } catch (err) {
+        if (err && err.status === 403 && err.body?.error === 'human_required') {
+          throw new QuoxUserError('Weakening vault lease enforcement needs a person. This login is an agent, attach lease or service identity, so nothing was changed.', {
+            next: 'a person must run `quox vault lease-enforcement set ' + mode + '` from their own login in a terminal; it will ask for their step-up PIN.',
+            exitCode: 4, code: 'human_required', status: 403, body: err.body,
+          });
+        }
+        throw err;
+      }
+      if (!leaseEnforcementJson(options)) {
+        printEvent(events.updated('quox', 'vault lease enforcement', orgId, data?.mode || data?.lease_enforcement || mode));
+      }
+      printLeaseEnforcement(data, options);
     });
 
   // ── vault cross-org ─────────────────────────────────────────────────────────

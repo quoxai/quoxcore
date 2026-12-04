@@ -30,12 +30,25 @@ export const inbox = {
     path: ({ orgId, itemId }) => `/api/orgs/${orgId}/inbox/${itemId}/respond`,
     tags: ['live-write'],
   },
+  'inbox.withdraw': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, itemId }) => `/api/orgs/${orgId}/inbox/${itemId}/withdraw`,
+    tags: ['live-write'],
+  },
   // quox ask: a session files a decision request (one inbox item) and waits for the human's answer.
   'inbox.decision.create': {
     method: 'POST',
     service: 'auth',
     path: ({ orgId }) => `/api/orgs/${orgId}/decisions`,
     tags: ['live-write'],
+  },
+  // READ-COLD: per-session filed / returned-as-unclear tally (quox ask clarity).
+  'inbox.decision.clarity': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId }) => `/api/orgs/${orgId}/decisions/clarity`,
+    tags: ['live-safe'],
   },
   'inbox.decision.get': {
     method: 'GET',

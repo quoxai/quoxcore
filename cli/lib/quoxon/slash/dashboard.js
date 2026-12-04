@@ -10,6 +10,8 @@
  * on the dashboard home instead; nothing breaks.
  */
 import { spawn as nodeSpawn } from 'node:child_process';
+import { isWebPty } from '../webPty.js';
+import { SIGNIN_LINK_WARNING } from '../../core/signinLinkWarning.js';
 
 /** Page name -> real route in src/config/routeRegistry.js (approvals = the HITL /inbox, inbox = InboxQ mail). */
 export const PAGES = {
@@ -40,6 +42,7 @@ export function openerFor(platform = process.platform) {
 
 /** -> { opened: true } | { opened: false, reason: 'ssh' | 'no-opener' | 'failed' }. Never throws, never uses a shell. */
 export function openInBrowser(url, { env = process.env, platform = process.platform, spawn = nodeSpawn } = {}) {
+  if (isWebPty(env)) return Promise.resolve({ opened: false, reason: 'no-opener' }); // QUOXON web PTY: the link is printed, nothing starts on the server
   if (isRemoteSession(env)) return Promise.resolve({ opened: false, reason: 'ssh' });
   const op = openerFor(platform);
   if (!op) return Promise.resolve({ opened: false, reason: 'no-opener' });
@@ -128,7 +131,8 @@ export function dashboardLines(r, { hyperlinks = false } = {}) {
     { text: r.opened ? `Opened ${where} in your browser, already signed in.` : `Sign-in link for ${where}:` },
     ...(hyperlinks ? [{ text: osc8(r.url, `Open ${where} (signed in)`) }] : []),
     { text: r.url },
-    { text: `Valid for ${mins} minutes, works once, tied to your account. Anyone holding it can sign in as you until then.`, tone: 'dim' },
+    { text: SIGNIN_LINK_WARNING, tone: 'warn' }, // OWNER 2026-11-24: right beside the link, every time
+    { text: `Valid for ${mins} minutes, works once, tied to your account.`, tone: 'dim' },
     ...(r.localOnly ? [{ text: 'This address only works on this machine; set the app URL with `quox server config app-url <url>` or in Settings > General > App URL.', tone: 'dim' }] : []),
     ...(r.remote ? [{ text: 'Over SSH, so it was not opened here: open it in a browser on your own machine.', tone: 'dim' }] : []),
     ...(r.openFailed ? [{ text: 'Could not open a browser from here: use the link above.', tone: 'warn' }] : [])

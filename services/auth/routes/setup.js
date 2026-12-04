@@ -33,11 +33,13 @@ import { logAudit, AuditActions } from '../utils/audit.js';
 import { validatePassword } from '../utils/passwordValidation.js';
 import { authLimiter, apiLimiter } from '../middleware/rateLimit.js';
 import { createCredential, getDefaultCredential, getDecryptedCredential, updateCredential } from '../db/integrations.js';
-import { authorizeInternalServiceRequest } from '../utils/internalServiceAuth.js';
+import { authorizeInternalServiceRequest, sendInternalAuthDenied } from '../utils/internalServiceAuth.js';
+import { requireScopedServiceKey, deferToRouteGate, hasScopedServiceKey } from '../utils/scopedServiceKey.js';
 import { authenticate } from '../middleware/authenticate.js';
 import { getSetupReadiness } from '../utils/setupReadiness.js';
 import { writeCredentialReleaseAudit, writeLeaseAccessAudit, writeCredentialUpdateAudit } from '../lib/credentialReleaseAudit.js';
 import { evaluateLeaseGate } from '../lib/leaseGate.js';
+import { getLeaseEnforcementMode } from '../utils/leaseEnforcement.js';
 import { readInstanceConfigBoolean } from '../lib/instanceConfigOverrides.js';
 import { validateUrlScheme } from '../utils/urlValidation.js';
 import {
@@ -97,6 +99,16 @@ function isValidIpv4(ip) {
 }
 
 const router = Router();
+
+// VULCAN #447 slice 1: the credential-resolving routes (/internal/resolve,
+// resolve-destinations, resolve-for-agent, resolve-by-id) take
+// CREDENTIAL_SERVICE_KEY once it is set and then refuse the plain
+// INTERNAL_SERVICE_KEY. While it is unset this gate defers to each route's
+// inline authorizeInternalServiceRequest() check, unchanged.
+const requireCredentialKey = requireScopedServiceKey('credential', deferToRouteGate);
+const credentialScopedAuth = (req) => (hasScopedServiceKey(req, 'credential')
+    ? { authorized: true, reason: 'scoped_service_key' }
+    : authorizeInternalServiceRequest(req));
 
 // Dev user constants
 const DEV_USER_EMAIL = 'dev@quox.local';
@@ -966,20 +978,38 @@ router.get('/config', allowDuringSetupOtherwiseRequireAuth, async (req, res) => 
  * Internal endpoint for collector to get decrypted voice API keys
  * Only accessible from localhost/docker network
  */
+/**
+ * VULCAN FND_01M6PRJKN756GE052ZFAV2HM16 + FND_01M6PRJJMN38RHK74PFJ1PWZ5Z (owner decision 2026-11-10 "d"): the
+ * instance's own provider keys (instance_config + env) are the instance operator's. True only for the operator org
+ * (instance_config fleet.operator_org_id), or when no operator org is configured (a single-tenant install, unchanged).
+ * Unreadable config = false (fail closed).
+ */
+function instanceKeysAllowedFor(orgId) {
+    let op;
+    try {
+        op = (getDb().prepare("SELECT value FROM instance_config WHERE key = 'fleet.operator_org_id'").get() || {}).value;
+    } catch (_) {
+        return false;
+    }
+    if (op === undefined || op === null || op === '') return true;
+    return !!orgId && String(orgId) === String(op);
+}
+
 router.get('/internal/voice-keys', async (req, res) => {
     try {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected voice-keys request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({
-                error: 'forbidden',
-                message: 'Internal endpoint only'
-            });
+            return sendInternalAuthDenied(res, auth);
         }
 
         // Use credentialResolver waterfall: vault → instance_config → env
         const { resolveProviderKey } = await import('../services/credentialResolver.js');
         let orgId = req.query.org_id || 'default';
+        // An explicit org (the collector sends the caller's org) falls back to the instance keys only when it is the
+        // operator org; the no-org internal path keeps the instance behaviour.
+        const voiceFallback = req.query.org_id ? instanceKeysAllowedFor(req.query.org_id) : true;
+        const voiceOpts = { fallbackToInstance: voiceFallback, fallbackToEnv: voiceFallback };
 
         // When no specific org, find the first org that has credentials
         if (orgId === 'default') {
@@ -994,12 +1024,12 @@ router.get('/internal/voice-keys', async (req, res) => {
 
         const result = {};
 
-        const elevenlabs = resolveProviderKey(orgId, 'elevenlabs');
+        const elevenlabs = resolveProviderKey(orgId, 'elevenlabs', voiceOpts);
         if (elevenlabs?.key) {
             result.elevenlabs_api_key = elevenlabs.key;
         }
 
-        const openai = resolveProviderKey(orgId, 'openai');
+        const openai = resolveProviderKey(orgId, 'openai', voiceOpts);
         if (openai?.key) {
             result.openai_api_key = openai.key;
         }
@@ -1024,10 +1054,7 @@ router.get('/internal/claude-keys', (req, res) => {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected claude-keys request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({
-                error: 'forbidden',
-                message: 'Internal endpoint only'
-            });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const db = getDb();
@@ -1086,10 +1113,7 @@ router.get('/internal/smtp-config', async (req, res) => {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected smtp-config request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({
-                error: 'forbidden',
-                message: 'Internal endpoint only'
-            });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const { loadSmtpConfig } = await import('../utils/emailService.js');
@@ -1126,7 +1150,7 @@ router.get('/internal/credential-decrypt/:id', async (req, res) => {
     try {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const { id } = req.params;
@@ -1165,7 +1189,8 @@ router.get('/internal/credential-decrypt/:id', async (req, res) => {
                 label: decrypted.label, agentId: leaseAgentId, outcome: 'lease_denied', reason: leaseGate.reason,
                 callerService: auth?.service || 'internal', via: 'credential-decrypt',
             });
-            return res.status(403).json({ error: 'lease_required', message: 'An active lease is required to access this credential', reason: leaseGate.reason });
+            // BROWSERQ P0-B: name the effective lease mode (metadata only) so the caller's receipt can carry it.
+            return res.status(403).json({ error: 'lease_required', message: 'An active lease is required to access this credential', reason: leaseGate.reason, lease_mode: leaseGate.mode });
         }
         if (leaseGate.advisory) {
             writeLeaseAccessAudit({
@@ -1174,6 +1199,13 @@ router.get('/internal/credential-decrypt/:id', async (req, res) => {
                 callerService: auth?.service || 'internal', via: 'credential-decrypt',
             });
         }
+        // BROWSERQ P0-B: the org's effective lease mode, read only (never changed here). Non-secret.
+        const leaseInfo = {
+            mode: leaseGate.mode || getLeaseEnforcementMode(orgId),
+            lease_required: Boolean(leaseGate.leaseRequired),
+            advisory: Boolean(leaseGate.advisory),
+            lease_id: leaseGate.leaseId || null,
+        };
 
         // getDecryptedCredential() sets credentials: null when decrypt() throws
         // (and leaves the raw ciphertext on the row). The only ciphertext shape
@@ -1233,6 +1265,7 @@ router.get('/internal/credential-decrypt/:id', async (req, res) => {
             label: decrypted.label,
             integration_type: decrypted.integration_type,
             credentials,
+            lease: leaseInfo,
         });
     } catch (err) {
         console.error('[Credential Decrypt] Error:', err);
@@ -1241,13 +1274,18 @@ router.get('/internal/credential-decrypt/:id', async (req, res) => {
 });
 
 // AQ-9B DEBT 2: the credential fields a trusted internal caller may patch
-// into an existing vault credential's encrypted payload. refresh_token only
-// for now — the sole caller is Calendar-Q's OAuth callback write-back
-// (lib/calendarq/api.js's attemptCredentialWriteBack), persisting the
-// refresh token Google handed back during the authorization-code exchange.
+// into an existing vault credential's encrypted payload. refresh_token: the
+// Calendar-Q OAuth callback write-back (lib/calendarq/api.js's
+// attemptCredentialWriteBack), persisting the refresh token Google handed back
+// during the authorization-code exchange.
+// YT-O-2: access_token + expires_at added for the YouTube connector. Google
+// rotates access tokens hourly and the connector must persist the refreshed
+// token plus its expiry (expires_at, epoch ms; metadata merged into the
+// encrypted payload like any other field, not a secret column). The endpoint
+// stays INTERNAL_SERVICE_KEY + org-matched + audited (field names only).
 // An explicit allowlist, not a denylist: anything not named here is 400,
 // never silently merged.
-const PATCHABLE_CREDENTIAL_FIELDS = ['refresh_token'];
+const PATCHABLE_CREDENTIAL_FIELDS = ['refresh_token', 'access_token', 'expires_at'];
 
 /**
  * PATCH /api/setup/internal/credential-fields/:id
@@ -1265,7 +1303,7 @@ router.patch('/internal/credential-fields/:id', async (req, res) => {
     try {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const { id } = req.params;
@@ -1329,10 +1367,7 @@ router.get('/internal/provider-keys', (req, res) => {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected provider-keys request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({
-                error: 'forbidden',
-                message: 'Internal endpoint only'
-            });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const db = getDb();
@@ -1371,26 +1406,35 @@ router.get('/internal/provider-keys', (req, res) => {
  * Body: { org_id, providers: ['anthropic','openai',...], channels: ['slack',...] }
  * Returns: { providers: { anthropic: { key, source }, ... }, channels: { ... } }
  */
-router.post('/internal/resolve', async (req, res) => {
+router.post('/internal/resolve', requireCredentialKey, async (req, res) => {
     try {
-        const auth = authorizeInternalServiceRequest(req);
+        const auth = credentialScopedAuth(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected resolve request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({
-                error: 'forbidden',
-                message: 'Internal endpoint only'
-            });
+            return sendInternalAuthDenied(res, auth);
         }
 
         // #481: repo is an optional SELECTION HINT ("owner/name"). It picks the
         // org credential scoped to that repo instead of the org default. It
         // never widens what the caller can reach: selection stays inside
         // org_id, so this cannot resolve another tenant's credential.
-        const { org_id = 'default', providers = [], channels = [], fallback_to_instance = true, fallback_to_env = true, repo = null } = req.body || {};
+        const { org_id = 'default', providers = [], channels = [], repo = null } = req.body || {};
+        let { fallback_to_instance = true, fallback_to_env = true } = req.body || {};
+        // VULCAN FND_01M6PRJKN756GE052ZFAV2HM16: 'operator_only' (the connector bridge) narrows the instance and env
+        // fallback to the operator org; it never turns on a fallback the caller turned off.
+        const operatorOnly = !!(req.body && req.body.instance_fallback === 'operator_only');
+        const instanceAllowed = operatorOnly ? instanceKeysAllowedFor(org_id) : true;
+        if (operatorOnly && !instanceAllowed) {
+            fallback_to_instance = false;
+            fallback_to_env = false;
+        }
 
         const { resolveProviderKey, resolveClaudeKeys, resolveNotificationCredentials } = await import('../services/credentialResolver.js');
 
         const result = { providers: {}, channels: {} };
+        // VULCAN FND_01M720GPWR99FC3R0HGZ2ZQ4QE: an operator_only caller learns the verdict, so it can gate its OWN
+        // local instance fallbacks (collector env keys) with no extra round trip.
+        if (operatorOnly) result.instance_fallback_allowed = instanceAllowed;
 
         // Resolve AI provider keys
         for (const provider of providers) {
@@ -1421,6 +1465,68 @@ router.post('/internal/resolve', async (req, res) => {
 });
 
 /**
+ * POST /api/setup/internal/resolve-destinations
+ * WATCHQ external-channel wiring. Resolve a USER's own saved notification
+ * destinations (the telegram chat id / discord webhook / sms number they set
+ * in the Settings notification-channels panel), so the collector can route an
+ * InboxQ watch alert to the channel the user chose. This is the per-USER
+ * DESTINATION sibling of /internal/resolve, which resolves per-ORG channel
+ * CREDENTIALS (e.g. the telegram bot token). Both are gated to internal
+ * service callers only; neither is reachable with a user bearer token.
+ *
+ * Body: { user_id, org_id, channels: ['telegram','discord','sms'] }
+ * Returns: { destinations: { <channel>: '<destination>'|null, ... } }
+ * Only an ENABLED channel with a non-empty destination resolves; everything
+ * else is null (the collector then reports that channel 'unconfigured').
+ */
+const WATCH_DESTINATION_RESOLVERS = {
+    telegram: { channelType: 'telegram', key: 'chatId' },
+    discord: { channelType: 'discord', key: 'webhookUrl' },
+    sms: { channelType: 'twilio-sms', key: 'toNumber' },
+};
+
+router.post('/internal/resolve-destinations', requireCredentialKey, async (req, res) => {
+    try {
+        const auth = credentialScopedAuth(req);
+        if (!auth.authorized) {
+            console.warn(`[Security] Rejected resolve-destinations request from: ${auth.clientIp} (${auth.reason})`);
+            return sendInternalAuthDenied(res, auth);
+        }
+
+        const { user_id, org_id = null, channels = [] } = req.body || {};
+        const destinations = {};
+
+        if (user_id && Array.isArray(channels) && channels.length) {
+            const db = getDb();
+            for (const channel of channels) {
+                destinations[channel] = null;
+                const spec = WATCH_DESTINATION_RESOLVERS[channel];
+                if (!spec) continue;
+                // An org-scoped channel wins over the user's global (org_id IS
+                // NULL) one; a null org_id query resolves only the global one.
+                const rows = db.prepare(`
+                    SELECT config_json, enabled, org_id FROM notification_channels
+                    WHERE user_id = ? AND channel_type = ? AND (org_id = ? OR org_id IS NULL)
+                    ORDER BY (org_id IS NULL) ASC
+                `).all(user_id, spec.channelType, org_id);
+                for (const row of rows) {
+                    if (!row.enabled) continue;
+                    let cfg = {};
+                    try { cfg = row.config_json ? JSON.parse(row.config_json) : {}; } catch { cfg = {}; }
+                    const dest = cfg[spec.key];
+                    if (dest && String(dest).trim()) { destinations[channel] = String(dest).trim(); break; }
+                }
+            }
+        }
+
+        res.json({ destinations });
+    } catch (err) {
+        console.error('[ResolveDestinations] Error:', err.message);
+        res.status(500).json({ error: 'internal_error', message: 'Failed to resolve destinations' });
+    }
+});
+
+/**
  * POST /api/setup/internal/resolve-for-agent
  * VAULT-P5.H (F4) — the missing caller for resolveForAgent's 4-level scope
  * chain (agent assignment -> org default -> instance -> env), with the
@@ -1435,11 +1541,11 @@ router.post('/internal/resolve', async (req, res) => {
  * org is in `enforced` mode and the resolved credential requires a lease
  * the agent doesn't hold.
  */
-router.post('/internal/resolve-for-agent', async (req, res) => {
+router.post('/internal/resolve-for-agent', requireCredentialKey, async (req, res) => {
     try {
-        const auth = authorizeInternalServiceRequest(req);
+        const auth = credentialScopedAuth(req);
         if (!auth.authorized) {
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const { org_id, agent_id, tool_type, fallback_to_instance = true, fallback_to_env = true } = req.body || {};
@@ -1496,11 +1602,11 @@ router.post('/internal/resolve-for-agent', async (req, res) => {
  *
  * Returns: { provider, key, label, source: 'vault' } or { error }
  */
-router.post('/internal/resolve-by-id', async (req, res) => {
+router.post('/internal/resolve-by-id', requireCredentialKey, async (req, res) => {
     try {
-        const auth = authorizeInternalServiceRequest(req);
+        const auth = credentialScopedAuth(req);
         if (!auth.authorized) {
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const { credential_id, org_id: orgId } = req.body || {};
@@ -1589,6 +1695,54 @@ router.post('/internal/resolve-by-id', async (req, res) => {
 });
 
 /**
+ * QLLAMA-AWARE: service-side listing of local inference hosts (vault credentials of type
+ * ollama | lmstudio | vllm), for the collector's host watcher, which has no user session.
+ *
+ *   POST /api/setup/internal/inference-hosts     { org_id }  -> { hosts: [{ id, integration_type, label }] }
+ *   POST /api/setup/internal/inference-host-orgs {}          -> { org_ids: [...] }
+ *
+ * Same gate as /internal/resolve-by-id (credential-scoped service key). Metadata ONLY: nothing is
+ * decrypted here, so no endpoint, key preview or credential field leaves this route, and no
+ * credential-release audit is written for a listing. The collector reads each host's address through
+ * the org-verified, audited /internal/resolve-by-id (lib/inferenceHosts.js listForService).
+ * org_id is required: a listing never spans orgs. The org list returns ids only.
+ */
+const INFERENCE_HOST_TYPES = ['ollama', 'lmstudio', 'vllm'];
+
+router.post('/internal/inference-hosts', requireCredentialKey, (req, res) => {
+    try {
+        const auth = credentialScopedAuth(req);
+        if (!auth.authorized) return sendInternalAuthDenied(res, auth);
+        const orgId = req.body && typeof req.body.org_id === 'string' ? req.body.org_id.trim() : '';
+        if (!orgId) return res.status(400).json({ error: 'invalid_request', message: 'org_id is required' });
+        const rows = getDb().prepare(
+            `SELECT id, integration_type, label FROM integration_credentials
+             WHERE org_id = ? AND integration_type IN (${INFERENCE_HOST_TYPES.map(() => '?').join(', ')})
+             ORDER BY created_at ASC, id ASC`
+        ).all(orgId, ...INFERENCE_HOST_TYPES);
+        res.json({ hosts: rows.map((r) => ({ id: r.id, integration_type: r.integration_type, label: r.label || '' })) });
+    } catch (err) {
+        console.error('[inference-hosts] Error:', err.message);
+        res.status(500).json({ error: 'internal_error' });
+    }
+});
+
+router.post('/internal/inference-host-orgs', requireCredentialKey, (req, res) => {
+    try {
+        const auth = credentialScopedAuth(req);
+        if (!auth.authorized) return sendInternalAuthDenied(res, auth);
+        const rows = getDb().prepare(
+            `SELECT DISTINCT org_id FROM integration_credentials
+             WHERE org_id IS NOT NULL AND integration_type IN (${INFERENCE_HOST_TYPES.map(() => '?').join(', ')})`
+        ).all(...INFERENCE_HOST_TYPES);
+        res.json({ org_ids: rows.map((r) => r.org_id) });
+    } catch (err) {
+        console.error('[inference-host-orgs] Error:', err.message);
+        res.status(500).json({ error: 'internal_error' });
+    }
+});
+
+/**
  * POST /api/setup/internal/repobrain-resolve
  * QN Phase 1: resolve the RepoBrain (QuoxNucleus) backend an org's proxy
  * call should be forwarded to. Mirrors resolve-by-id directly above:
@@ -1610,7 +1764,7 @@ router.post('/internal/repobrain-resolve', (req, res) => {
     try {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const { org_id: orgId, connection_id: connectionId } = req.body || {};
@@ -2890,7 +3044,7 @@ router.get('/internal/has-plugin', (req, res) => {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected has-plugin request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
 
         const pluginId = String(req.query.plugin || '').trim();
@@ -3583,6 +3737,92 @@ router.post('/licensing/seats/:pluginId/release-dead', authenticate(), requireIn
     }
 });
 
+/**
+ * POST /setup/licensing/seats/:pluginId/release
+ * Instance admin only (same gate as release-dead). Body:
+ *   { org_id, to_org_id?, dry_run? }  (dry_run defaults TRUE: changes nothing)
+ * Releases a LIVE org's seat. The org's install of the plugin is disabled,
+ * because seats are first-come: an enabled install would just re-claim it.
+ * With to_org_id the freed seat is claimed for that org in the same call
+ * (synchronous, so no other org can slip in between release and claim).
+ * Every validation runs BEFORE any write.
+ */
+router.post('/licensing/seats/:pluginId/release', authenticate(), requireInstanceAdmin('admin'), (req, res) => {
+    try {
+        const { pluginId } = req.params;
+        const body = req.body || {};
+        const orgId = body.org_id;
+        const toOrgId = body.to_org_id || null;
+        if (!PLUGIN_ID_FORMAT.test(pluginId)) {
+            return res.status(400).json({ error: 'validation_error', message: 'invalid plugin id' });
+        }
+        if (typeof orgId !== 'string' || !PLUGIN_ID_FORMAT.test(orgId)) {
+            return res.status(400).json({ error: 'validation_error', message: 'org_id is required' });
+        }
+        if (toOrgId !== null && (typeof toOrgId !== 'string' || !PLUGIN_ID_FORMAT.test(toOrgId))) {
+            return res.status(400).json({ error: 'validation_error', message: 'invalid to_org_id' });
+        }
+        const dryRun = body.dry_run !== false;
+        const db = getDb();
+        const org = db.prepare('SELECT id, name FROM orgs WHERE id = ? AND deleted_at IS NULL').get(orgId);
+        if (!org) return res.status(404).json({ error: 'unknown_org', message: `No live org ${orgId}` });
+        let toOrg = null;
+        if (toOrgId) {
+            toOrg = db.prepare('SELECT id, name FROM orgs WHERE id = ? AND deleted_at IS NULL').get(toOrgId);
+            if (!toOrg) return res.status(404).json({ error: 'unknown_org', message: `No live org ${toOrgId} to receive the seat` });
+        }
+        if (!listBandHolders(db, pluginId).some((h) => h.entry === orgId)) {
+            return res.status(409).json({ error: 'not_a_holder', message: `${orgId} holds no ${pluginId} seat` });
+        }
+        let inst = null;
+        try { inst = db.prepare('SELECT is_enabled FROM plugin_installs WHERE org_id = ? AND plugin_id = ?').get(orgId, pluginId) || null; } catch { /* no plugin_installs table */ }
+        const installEnabled = !!(inst && inst.is_enabled);
+
+        let released = false;
+        let assignedTo = null;
+        if (!dryRun) {
+            released = releaseOrgSlot(db, pluginId, orgId).released;
+            if (released) {
+                if (installEnabled) db.prepare('UPDATE plugin_installs SET is_enabled = 0 WHERE org_id = ? AND plugin_id = ?').run(orgId, pluginId);
+                logAudit({
+                    action: 'licensing.seat.released',
+                    actor: { type: 'user', id: req.user.id },
+                    target: { type: 'org_license_slot', id: `${pluginId}:${orgId}` },
+                    status: 'success',
+                    request: req,
+                    metadata: { plugin_id: pluginId, holder: orgId, reason: 'live_org_release', install_disabled: installEnabled, to_org_id: toOrgId },
+                });
+                clearEntitlementsCache();
+                if (toOrg) {
+                    if (resolvePluginAccess(db, pluginId, toOrg.id).licensed) assignedTo = toOrg.id;
+                    logAudit({
+                        action: 'licensing.seat.assigned',
+                        actor: { type: 'user', id: req.user.id },
+                        target: { type: 'org_license_slot', id: `${pluginId}:${toOrg.id}` },
+                        status: assignedTo ? 'success' : 'failure',
+                        request: req,
+                        metadata: { plugin_id: pluginId, org_id: toOrg.id, from_org_id: orgId },
+                    });
+                }
+            }
+        }
+        res.json({
+            plugin_id: pluginId,
+            org_id: org.id,
+            org_name: org.name,
+            dry_run: dryRun,
+            released,
+            install: inst ? { is_enabled: installEnabled } : null,
+            will_disable_install: installEnabled,
+            would_assign_to: dryRun && toOrg ? toOrg.id : null,
+            assigned_to: assignedTo,
+        });
+    } catch (err) {
+        console.error('POST /licensing/seats/release error:', err);
+        res.status(500).json({ error: 'release_failed', message: 'Failed to release seat' });
+    }
+});
+
 // ============================================================================
 // LICENSE-LAUNCH LL-6b — enforcement posture + break-glass
 //
@@ -3675,7 +3915,7 @@ router.get('/internal/break-glass', (req, res) => {
         const auth = authorizeInternalServiceRequest(req);
         if (!auth.authorized) {
             console.warn(`[Security] Rejected break-glass request from: ${auth.clientIp} (${auth.reason})`);
-            return res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+            return sendInternalAuthDenied(res, auth);
         }
         res.json({ break_glass: listBreakGlass(getDb()) });
     } catch (err) {

@@ -16,7 +16,7 @@
  * call is by definition outward to a provider.
  */
 
-const EFFECT_VERB_RE = /(^|[_.])(add|create|update|delete|remove|move|edit|save|import|deploy|dispatch|execute|activate|deactivate|start|stop|restart|reboot|shutdown|kill|approve|deny|revoke|bind|unbind|assign|halt|post|repost|send|pay|upload|backup|rollback|manage|bundle|revive|generate|grant|reissue|publish|reply|comment|restore|forget|apply)(_|$|\.)/i;
+const EFFECT_VERB_RE = /(^|[_.])(add|create|update|delete|remove|move|edit|save|import|deploy|dispatch|execute|activate|deactivate|start|stop|restart|reboot|shutdown|kill|approve|deny|revoke|bind|unbind|assign|halt|post|repost|send|pay|upload|backup|rollback|manage|bundle|revive|generate|grant|reissue|publish|reply|comment|restore|forget|apply|withdraw)(_|$|\.)/i;
 
 function isEffectVerbName(name) {
   return EFFECT_VERB_RE.test(String(name || ''));

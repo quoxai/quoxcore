@@ -87,9 +87,60 @@ const HOUSE_VOICE = `
 ## House voice (all Quox agents)
 - Never use em dashes or double hyphens in prose. Use commas, periods, parentheses, or a colon instead.
 - Write plain, direct sentences. Avoid stock AI phrasing: no "delve", no "it's not just X, it's Y" framing, no padded three-item lists.
-- Sound like a capable colleague, not a press release.`;
+- Sound like a capable colleague, not a press release.
+- Approvals are the human's decision. Never offer or claim to approve, deny or "push through" a human's approval on their behalf; recommend in words and point them to their own card (y in the TUI card, /approvals, or the inbox).`;
 
-async function getAssistantPrompt(agentId) {
+// Brand Canon P0 (stream CO): the same house-voice block, shaped by an org's
+// resolved brand. Pure. null/undefined = today's HOUSE_VOICE, byte for byte.
+// Brand rules can switch off the dash / delve / not-just-X lines; the
+// approvals line is a SAFETY rule, not a brand rule, so it always stays.
+const HOUSE_VOICE_HEADER = '\n## House voice (all Quox agents)';
+const HOUSE_VOICE_DASH_BOTH = '- Never use em dashes or double hyphens in prose. Use commas, periods, parentheses, or a colon instead.';
+const HOUSE_VOICE_COLLEAGUE = '- Sound like a capable colleague, not a press release.';
+const HOUSE_VOICE_APPROVE = '- Approvals are the human\'s decision. Never offer or claim to approve, deny or "push through" a human\'s approval on their behalf; recommend in words and point them to their own card (y in the TUI card, /approvals, or the inbox).';
+const MAX_BRAND_VOICE_RULES = 20;
+const MAX_BRAND_VOICE_MESSAGE = 240;
+
+function _activeRuleIds(effective) {
+  const ids = new Set();
+  for (const r of (Array.isArray(effective?.rules) ? effective.rules : [])) {
+    if (r && typeof r.id === 'string' && r.enabled !== false) ids.add(r.id);
+  }
+  return ids;
+}
+
+function renderHouseVoice(effective) {
+  if (!effective) return HOUSE_VOICE;
+  const active = _activeRuleIds(effective);
+  const lines = [HOUSE_VOICE_HEADER];
+  const emDash = active.has('default.no-em-dash');
+  const dblHyphen = active.has('default.no-double-hyphen');
+  if (emDash && dblHyphen) lines.push(HOUSE_VOICE_DASH_BOTH);
+  else if (emDash || dblHyphen) {
+    lines.push(`- Never use ${emDash ? 'em dashes' : 'double hyphens'} in prose. Use commas, periods, parentheses, or a colon instead.`);
+  }
+  const phrasing = [];
+  if (active.has('default.no-delve')) phrasing.push('no "delve"');
+  if (active.has('default.not-just-x')) phrasing.push('no "it\'s not just X, it\'s Y" framing');
+  phrasing.push('no padded three-item lists');
+  lines.push(`- Write plain, direct sentences. Avoid stock AI phrasing: ${phrasing.join(', ')}.`);
+  lines.push(HOUSE_VOICE_COLLEAGUE);
+  let n = 0;
+  for (const r of (Array.isArray(effective.rules) ? effective.rules : [])) {
+    if (n >= MAX_BRAND_VOICE_RULES) break;
+    if (!r || r.enabled === false || r.severity !== 'hard') continue;
+    if (r.kind !== 'ban_word' && r.kind !== 'ban_pattern') continue;
+    if (typeof r.id === 'string' && r.id.startsWith('default.')) continue; // fixed lines above cover the defaults
+    const msg = typeof r.message === 'string' ? r.message.replace(/\s+/g, ' ').trim().slice(0, MAX_BRAND_VOICE_MESSAGE) : '';
+    if (!msg) continue;
+    lines.push(`- ${msg}`);
+    n++;
+  }
+  lines.push(HOUSE_VOICE_APPROVE);
+  return lines.join('\n');
+}
+
+async function getAssistantPrompt(agentId, opts) {
   const data = getAssistant(agentId);
   if (!data) return null;
 
@@ -127,7 +178,8 @@ async function getAssistantPrompt(agentId) {
 
   // House voice: applies to every agent on every surface (owner rule 2026-07-19).
   // Bare minimum by design; expand only with owner-identified signals.
-  parts.push(HOUSE_VOICE);
+  // Brand Canon P0: an already-resolved org brand (opts.effectiveBrand) shapes it.
+  parts.push(opts && opts.effectiveBrand ? renderHouseVoice(opts.effectiveBrand) : HOUSE_VOICE);
 
   return parts.join('\n');
 }
@@ -141,7 +193,7 @@ async function getAssistantPrompt(agentId) {
  * approvals) is not restated: it holds whatever the prompt says.
  * @returns {string|null}
  */
-function getAssistantPromptCompact(agentId) {
+function getAssistantPromptCompact(agentId, opts) {
   const data = getAssistant(agentId);
   if (!data) return null;
   const parts = [];
@@ -155,7 +207,7 @@ function getAssistantPromptCompact(agentId) {
   if (Array.isArray(always) && always.length > 0) parts.push(`\nAlways:\n${always.map(r => `- ${r}`).join('\n')}`);
   const never = data.rules?.never;
   if (Array.isArray(never) && never.length > 0) parts.push(`\nNever:\n${never.map(r => `- ${r}`).join('\n')}`);
-  parts.push(HOUSE_VOICE);
+  parts.push(opts && opts.effectiveBrand ? renderHouseVoice(opts.effectiveBrand) : HOUSE_VOICE);
   return parts.join('\n');
 }
 
@@ -173,6 +225,7 @@ module.exports = {
   getAssistantPrompt,
   getAssistantPromptCompact,
   listAssistants,
+  renderHouseVoice,
   HOUSE_VOICE,  // QuoxIdentity custom-attach fix Part A: reused by the collector's
                 // custom (DB) assistant kit fallback (agentAttachKit.js) so a
                 // custom assistant's rendered prompt carries the same house-voice

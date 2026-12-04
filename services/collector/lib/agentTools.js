@@ -10,11 +10,18 @@
 
 const BASTION_URL = process.env.BASTION_URL || '';
 const BASTION_TOKEN = process.env.BASTION_API_TOKEN || '';
-const { hostPath } = require('../utils/runtimePaths.js');
 const { BASTION_UNAVAILABLE_MESSAGE } = require('./bastionUnavailable');
-const { screencapExecute } = require('./screencapExecute');
+const { screencapExecute, withBrowserCallerOrg } = require('./screencapExecute');
 const { decisionBrief } = require('./decisionBrief.js');
 const QUOXFLOW_URL = process.env.QUOXFLOW_URL || 'http://quoxflow:3200';
+// QUOXON (proof vault/chatgen-vault-lease-list): list_approvals reads QuoxFlow's workflow approval store only. Credential
+// lease requests are Approvals inbox items in the auth service (kind approval, payload type credential_lease), so an
+// empty list was read as "no agent has asked". Every result says what it covers and where the rest lives.
+const LIST_APPROVALS_COVERAGE = Object.freeze({
+  covers: 'QuoxFlow workflow approvals only',
+  answer_rule: 'Quote each title word for word, as `quox approvals workflows` shows it, then explain it if that helps. Count only these approvals as waiting: paused runs from list_executions are not approvals.',
+  not_covered: 'Approvals inbox cards (credential lease requests, agent action cards, quox ask decisions) are not in this list: read them with inbox_pending (kind "approval"); credential leases and their status are `quox vault lease list`. An empty list here does not mean nothing is waiting.',
+});
 
 // Native tool executors (Phase 3.2 — replace n8n webhooks with direct execution)
 const { buildCanonicalAction, actionEvidenceCommitment } = require('./canonicalAction.js');
@@ -29,7 +36,7 @@ const { networkCheck } = require('./toolExecutors/network');
 const { systemAdmin } = require('./toolExecutors/system');
 const { securityAudit, sslCertificates } = require('./toolExecutors/security');
 const { metricsQuery, alertsManage } = require('./toolExecutors/monitoring');
-const { withApprovalGate, checkStorePolicies, createApprovalRequest, isSafeUnderPolicyOutage } = require('./approvalGate');
+const { withApprovalGate, checkStorePolicies, createApprovalRequest, isSafeUnderPolicyOutage, destructiveDirectAuthorizes, settingsWriteNeedsCard, browserActWriteNeedsCard } = require('./approvalGate');
 // QUOXTRUST FND_01M3SGFV: strict allowlist validator for model-supplied values that get
 // interpolated into a shell command sent to callBastion (docker_fleet_logs/stats container_id).
 const { isSafeShellArg } = require('./shellSafe.js');
@@ -70,20 +77,103 @@ function _getFleetReadClassifier() {
   for (const p of ['../../shared/fleetReadAllowlist.cjs', '../services-shared/fleetReadAllowlist.cjs']) {
     try {
       const m = require(p);
-      if (m && typeof m.isAllowlistedFleetRead === 'function') { _fleetReadClassifier = m.isAllowlistedFleetRead; return _fleetReadClassifier; }
+      if (m && typeof m.isAllowlistedFleetRead === 'function') {
+        // QUOXON 2026-10-28: also accept a strict read-only SCRIPT (qm/pvesm/vgs/lvs reads, ; and && sequences, display-only pipes)
+        let script = null;
+        try { script = require(p.replace('fleetReadAllowlist', 'fleetReadScript')).isReadOnlyFleetScript; } catch { /* single-command allowlist only */ }
+        _fleetReadClassifier = (c) => m.isAllowlistedFleetRead(c) === true || (typeof script === 'function' && script(c) === true);
+        return _fleetReadClassifier;
+      }
     } catch { /* try next layout */ }
   }
   console.warn('[Tools] fleetReadAllowlist not resolvable — remote_ssh fails CLOSED (all commands gated)');
   _fleetReadClassifier = () => false; // fail closed: nothing is "read-only" → everything gates
   return _fleetReadClassifier;
 }
+// BASTION-JANUS P3: the SAME classifier ssh_exec's gate uses, for the fleet recipe planner (dispatch shape only).
+function isFleetReadCommand(command) { return _getFleetReadClassifier()(command) === true; }
 // QUOXTRUST T9/D4 — the reference monitor: the single shared GOV-4 governance +
 // approval decision, used by BOTH the native and connector dispatch paths so one
 // org policy governs every path (closes finding 5.1). Deps injected to avoid a
 // circular require (they live in approvalGate, imported just above).
 const referenceMonitor = require('./referenceMonitor');
 const { classifyPluginToolEffect } = require('./effectVerbs');
-const GOV_MONITOR_DEPS = { checkStorePolicies, isSafeUnderPolicyOutage, createApprovalRequest };
+// Proof case actions/action-delete: a native destructive tool the human asked for directly runs with no card, recorded
+// as an audit row (intent quox.approval.direct_request, basis "direct human request", the quoted ask). Only the
+// native path injects these; the connector path keeps the #1290 card.
+const chatWorkflowDrafts = require('./chatWorkflowDrafts.js');
+// quox#1540: the real active state and next run of a workflow, taken from QuoxFlow's create/update answer
+// (trigger_state, read from the live scheduler after arming). `state` is the sentence chat reports; it never guesses:
+// with no trigger_state (an older QuoxFlow) the next run is unknown and chat is told to check list_schedules.
+function workflowStateFields(wf, opts = {}) {
+  const ts = wf && typeof wf.trigger_state === 'object' && wf.trigger_state ? wf.trigger_state : null;
+  const active = ts && typeof ts.active === 'boolean' ? ts.active : (typeof wf?.active === 'boolean' ? wf.active : null);
+  if (!ts) {
+    return { active, next_run_at: null, state: `QuoxFlow reports active=${active === null ? 'unknown' : active} but did not report its live schedule, so the next run is unknown: check list_schedules with this workflow_id before saying when (or whether) it fires.` };
+  }
+  const rows = Array.isArray(ts.schedules) ? ts.schedules : [];
+  const schedules = rows.map((r) => ({ node_id: r.node_id, expression: r.expression, timezone: r.timezone, state: r.state, next_run_at: r.next_run_at ?? null }));
+  const next = ts.next_run_at || null;
+  const staleRows = rows.filter((r) => r.saved_expression && r.saved_expression !== r.expression);
+  let state;
+  const wfNodes = Array.isArray(wf?.definition?.nodes) ? wf.definition.nodes : (Array.isArray(wf?.nodes) ? wf.nodes : null);
+  const manualOnly = wfNodes !== null && !wfNodes.some((n) => n && typeof n.type === 'string' && n.type.startsWith('trigger:'));
+  if (active === false && opts.created && manualOnly) {
+    state = 'Created. It has no trigger, so it runs only when started (execute_workflow or the dashboard).';
+  } else if (active === false && opts.created) {
+    // Owner decision 2026-11-05: a plain create is not armed. Say so, and offer the one step that arms it.
+    state = 'Created, inactive (NOT active): its schedule or trigger is not armed and it will not run on its own. Tell the user it was created but is NOT active, and offer to arm it: if they say "turn it on", call activate_workflow with this workflow_id.';
+  } else if (active === false) {
+    state = 'Inactive: its triggers are not registered and it will not run on its own. Call activate_workflow only if the user wants it switched on.';
+  } else if (ts.armed && next) {
+    const sch = rows.find((r) => r.next_run_at === next) || rows[0];
+    state = `Active now: QuoxFlow armed it when it was created, schedule ${sch ? `${sch.expression} (${sch.timezone})` : ''}, next run ${next}. Report it as active and armed (no activate_workflow call is due).`;
+  } else if (ts.armed) {
+    state = 'Active now: its webhook or event trigger is registered. Report it as active and armed (no activate_workflow call is due).';
+  } else if (rows.length === 0 && ts.stale) {
+    state = 'Active flag set, but its schedule trigger is not registered with the live scheduler, so it will not fire on a schedule. Say so; deactivate_workflow then activate_workflow re-registers it.';
+  } else {
+    state = 'Active flag set, with no trigger registered: it runs only when started (execute_workflow or the dashboard).';
+  }
+  if (staleRows.length) {
+    state += ` The running schedule still uses ${staleRows.map((r) => r.expression).join(', ')}, not the saved ${staleRows.map((r) => r.saved_expression).join(', ')}: deactivate_workflow then activate_workflow to arm the new schedule, and say so.`;
+  }
+  return { active, next_run_at: next, schedules, ...(ts.stale ? { stale: true } : {}), state };
+}
+// QUOXON update_workflow gate: has QuoxFlow ever run this workflow (any path: chat, schedule, dashboard)? true/false
+// only on a 2xx with a readable list; anything else throws, and the monitor keeps the card (fail closed).
+async function _quoxflowWorkflowHasRun(orgId, workflowId) {
+  const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
+  const res = await fetch(`${QUOXFLOW_URL}/api/executions?workflowId=${encodeURIComponent(workflowId)}&limit=1`, {
+    method: 'GET',
+    headers: { 'Content-Type': 'application/json', ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}), 'X-Org-ID': orgId },
+  });
+  if (!res.ok) throw new Error(`QuoxFlow executions returned ${res.status}`);
+  const data = await res.json();
+  const rows = data && Array.isArray(data.data) ? data.data : (Array.isArray(data) ? data : null);
+  if (!rows) throw new Error('QuoxFlow executions answer had no list');
+  const total = Number((data && (data.pagination?.total ?? data.meta?.total)) ?? rows.length);
+  return rows.length > 0 || (Number.isFinite(total) && total > 0);
+}
+const GOV_MONITOR_DEPS = {
+  checkStorePolicies, isSafeUnderPolicyOutage, createApprovalRequest,
+  // quox#1748: a policy-held caller-session tool (quox_cli_write) approved in the inbox, retried on the caller's own
+  // turn. Server-side row lookup only; see approvalGate.callerSessionApprovalCandidate.
+  callerSessionApproval: (toolName, input, ctx, holdPolicyId) => require('./approvalGate').callerSessionApprovalCandidate(toolName, input, ctx, holdPolicyId),
+  directDestructiveAuthorizes: destructiveDirectAuthorizes,
+  unheldOwnDraft: (toolName, input, ctx) => chatWorkflowDrafts.isUnheldOwnDraft(toolName, input, ctx, { hasRun: _quoxflowWorkflowHasRun }),
+  recordDirectHumanRequest: (rec) => {
+    if (!_auditEmitter) { console.warn(`[Tools] direct-request audit row not written for ${rec.tool}: audit emitter unwired`); return; }
+    _auditEmitter({
+      type: 'event', from: `agent.${rec.agentId || 'quox'}`, to: 'system.approvals', intent: 'quox.approval.direct_request',
+      corr: rec.conversationId || undefined,
+      payload: {
+        tool_name: rec.tool, basis: rec.basis, ask: String(rec.ask || '').slice(0, 2000),
+        user_id: rec.userId, org_id: rec.orgId, agent_id: rec.agentId, conversation_id: rec.conversationId, effect_id: rec.effectId,
+      },
+    });
+  },
+};
 const configResolver = require('./configResolver.js');
 const { createPendingSkill } = require('./skillCreate.js');
 // QDIS-NEXT Phase 3 — VULCAN code-writing capability. githubProposeFix does the
@@ -176,6 +266,9 @@ function _emitChokeToolEvidence(toolName, toolDef, input, ctx, durationMs, succe
       source: ctx.evidenceSource || 'choke',
       disposition,
       storeAuditEnvelope: _auditEmitter,
+      // BROWSERQ-P2 S7: a browser_* hold or deny (nothing ran) binds its input in the browser block
+      ...((disposition === 'held' || disposition === 'denied') && toolDef && toolDef._returnsReceiptId === true
+        ? { browser: require('./toolRouteReceipts.js').browserReceiptBlock({ tool_name: toolName, toolDef, input, result: null, ctx }) } : {}),
     });
   } catch (err) {
     // Counted, never swallowed: a broken evidence sink must not masquerade as
@@ -218,9 +311,11 @@ const { codebaseQuery } = require('./toolExecutors/codebase');
 // QuoxBrain executor (per-org knowledge brain queries) — QUOXBRAIN P2a
 const { brainSave } = require('./toolExecutors/brainSave');
 const { brainUpdate, brainDelete, brainRelated, brainHistory, brainRestore, brainNeighbours } = require('./toolExecutors/brainNotes');
+const { brainView } = require('./toolExecutors/brainView');
 const { brainGardenApply, validateGardenInput } = require('./toolExecutors/brainGarden');
+const { brainTagsApply, validateTagsInput } = require('./toolExecutors/brainTags');
 const { emitNotes: emitGardenNotes } = require('./notesq/evidence');
-const { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, UNAVAILABLE_MSG: QUOXBRAIN_UNAVAILABLE_MSG } = require('./toolExecutors/quoxbrain');
+const { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainFirst, UNAVAILABLE_MSG: QUOXBRAIN_UNAVAILABLE_MSG } = require('./toolExecutors/quoxbrain');
 
 // ONE-BRAIN Phase A2 (QuoxPlan #493): unified recall — runs memory_search,
 // quoxbrain_search and execution_intelligence search_wisdom concurrently and
@@ -245,6 +340,13 @@ const { actionSystemPrompt } = require('./actionTools');
 // KEEPER tools — auth service wrapper for backup/update endpoints
 const AUTH_BASE_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}/api`;
 
+/** An unreachable update source is a clean finding (ok, update_available null), never a fake answer or a failure. */
+function shapeUpdateCheck(r) {
+  if (r && r.success && r.source_reachable === false) {
+    return { ...r, update_available: null, finding: r.message || 'Cannot reach the update source, so no update check was possible.' };
+  }
+  return r;
+}
 async function keeperAuthFetch(path, method = 'GET', body = null) {
   try {
     const options = {
@@ -308,7 +410,7 @@ async function keeperInternalBackupStatus(orgId) {
 
 // Connector Bridge — Phase 6.4 (dynamic external tool activation)
 const { executeConnectorTool, getAvailableTools: getConnectorTools } = require('./connectors/bridge');
-const { listConnectors } = require('./connectors/registry');
+const { listConnectors, getConnector } = require('./connectors/registry');
 
 // QDIS-NEXT #439: gripe-feed real completion hook (see gripeFeedLog.js header).
 // Test-only override seam — same pattern as __setSshClientForTesting /
@@ -347,6 +449,9 @@ const AGENT_REQUIRES_PLUGIN = {
   // the auth service's governed set. Mirrors requiresPlugin: 'x' in
   // src/config/agentRegistry.js.
   xtwitter: 'x',
+  // Mirrors requiresPlugin: 'linkedin' in src/config/agentRegistry.js (consistency;
+  // the linkedin capabilities are already bridge-gated).
+  linkedin: 'linkedin',
   // INBOXQ-AGENT (P2b, INBOXQ_AGENT_DESIGN.md honest-gap 1): the client-side
   // agentRegistry.js already declares requiresPlugin:'inboxq' for INBOXQ, but
   // that is display-only gating with no server teeth — this is the mirror
@@ -357,6 +462,15 @@ const AGENT_REQUIRES_PLUGIN = {
   // REL424-BROWSER: Browser-Q is paid and governed in the signed catalogue (requiresPlugin:'browser-q' in
   // src/config/agentRegistry.js) but had no server teeth, so an unlicensed org reached the agent and its tools.
   'browser-q': 'browser-q',
+  // QLLAMA P2: QLLAMA is the local-inference plugin's agent (requiresPlugin:'local-inference' in
+  // src/config/agentRegistry.js); this is the server-side mirror executeTool() enforces.
+  qllama: 'local-inference',
+  // CO P2: BRANDO is the brandq plugin's agent (requiresPlugin:'brandq' in src/config/agentRegistry.js); this is the
+  // server-side mirror executeTool() enforces.
+  brando: 'brandq',
+  // CO-P3b: SCRIBE is the contentq plugin's writing agent (requiresPlugin:'contentq' in src/config/agentRegistry.js);
+  // this is the server-side mirror executeTool() enforces.
+  scribe: 'contentq',
 };
 
 // X-PLUGIN phase 9: governed NATIVE TOOLS, actor-independent. The agent gate
@@ -379,8 +493,11 @@ const TOOL_REQUIRES_PLUGIN = {
   // above this map.
   inbox_accounts: 'inboxq',
   inbox_zones: 'inboxq',
+  inbox_sync_status: 'inboxq',
+  inbox_waiting: 'inboxq',
   inbox_folders: 'inboxq',
   inbox_search: 'inboxq',
+  inbox_sync: 'inboxq',
   inbox_get: 'inboxq',
   inbox_proposals: 'inboxq',
   inbox_blocked: 'inboxq',
@@ -389,15 +506,27 @@ const TOOL_REQUIRES_PLUGIN = {
   inbox_propose_rezone: 'inboxq',
   inbox_propose_block: 'inboxq',
   inbox_propose_create_folder: 'inboxq',
+  inbox_propose_draft: 'inboxq',
   inbox_move: 'inboxq',
   inbox_rezone: 'inboxq',
   inbox_block: 'inboxq',
   inbox_create_folder: 'inboxq',
+  inbox_watch_create: 'inboxq',
+  inbox_watch_list: 'inboxq',
+  inbox_watch_set_active: 'inboxq',
+  inbox_watch_delete: 'inboxq',
   // NOTESQ agent: gates the TOOL itself, actor-independent (see inbox_* above).
   notesq_search: 'notesq',
   notesq_list: 'notesq',
   notesq_read: 'notesq',
   notesq_create: 'notesq',
+  // QUOXPROPOSALS P3 rung 2: promoting a QuoxSEO finding reads quox-seo, so the tool carries the route's licence
+  // (POST /api/v1/proposals/from-seo is behind requirePluginEntitlement('quoxseo')).
+  proposals_from_seo: 'quoxseo',
+  // DEV-SERVERS chat (rung 2): the read tools are gated on the dev-servers licence, like the /api/v1/dev-servers routes.
+  dev_servers_list: 'dev-servers', dev_server_doctor: 'dev-servers', dev_skills_status: 'dev-servers', dev_sessions_list: 'dev-servers',
+  // BLOG-DRAFT: a draft is a NotesQ note, so the tool is gated on the same licence.
+  blog_draft_submit: 'notesq',
   notesq_update: 'notesq',
   notesq_tag: 'notesq',
   notesq_history: 'notesq',
@@ -415,6 +544,12 @@ const TOOL_REQUIRES_PLUGIN = {
   calendar_event_get: 'calendar-q',
   calendar_layers_list: 'calendar-q',
   calendar_changes: 'calendar-q',
+  // AQ-9H LADON Phase 6: ladon_prep reads Calendar-Q occurrences and prep, so it holds the same licence its
+  // route (GET /api/v1/ladon/prep, 402) enforces; the tool is never a way round the route.
+  ladon_prep: 'calendar-q',
+  // Phase 6 slice 3: ladon_debrief reads a Calendar-Q occurrence the same way and holds the same licence as its route
+  // (POST /api/v1/ladon/debrief, 402). The note read goes through notesqCall, which enforces the notesq licence itself.
+  ladon_debrief: 'calendar-q',
   // REL424-BROWSER: every Browser-Q-only tool, actor-independent (see inbox_* above). browser_navigate,
   // browser_screenshot and browser_extract are also granted to free agents (sentinel, metrics, beacon), so they are
   // gated only through the browser-q AGENT gate, never here.
@@ -424,6 +559,8 @@ const TOOL_REQUIRES_PLUGIN = {
   browser_select: 'browser-q', browser_find_element: 'browser-q', browser_analyze_forms: 'browser-q',
   browser_pdf: 'browser-q', browser_download: 'browser-q', browser_lighthouse: 'browser-q',
   browser_new_tab: 'browser-q', browser_switch_tab: 'browser-q', browser_list_tabs: 'browser-q',
+  browser_session_list: 'browser-q', browser_session_close: 'browser-q', browser_a11y_snapshot: 'browser-q',
+  browser_verify: 'browser-q', browser_trace_get: 'browser-q', browser_target_describe: 'browser-q',
   browser_login: 'browser-q', browser_save_cookies: 'browser-q', browser_restore_cookies: 'browser-q',
   browser_record_start: 'browser-q', browser_record_stop: 'browser-q', browser_replay: 'browser-q',
   browser_sequence_save: 'browser-q', browser_sequence_list: 'browser-q', browser_sequence_load: 'browser-q',
@@ -434,6 +571,34 @@ const TOOL_REQUIRES_PLUGIN = {
   browser_objective_run: 'browser-q', browser_objective_approve_step: 'browser-q',
   browser_objective_cancel: 'browser-q', browser_objective_list: 'browser-q', browser_objective_get: 'browser-q',
   browser_objective_save_sequence: 'browser-q',
+  // QLLAMA P2: the local model server reads hold the licence their routes enforce
+  // (GET /api/v1/llama/*, requirePluginEntitlement('local-inference')), whoever runs them.
+  llama_hosts: 'local-inference', llama_status: 'local-inference', llama_models: 'local-inference', llama_ps: 'local-inference',
+  // QLLAMA P4: pushed hardware telemetry (read) and the two approval-gated push-token writes.
+  llama_hw: 'local-inference', llama_token_create: 'local-inference', llama_token_revoke: 'local-inference',
+  // QLLAMA P6: the approval-gated model lifecycle writes and the fit read.
+  llama_warm: 'local-inference', llama_unload: 'local-inference', llama_pin: 'local-inference', llama_pull: 'local-inference',
+  llama_rm: 'local-inference', llama_fit: 'local-inference', llama_bench: 'local-inference', llama_benches: 'local-inference',
+  // QLLAMA P5: why a host is slow (read; lib/qllamaReadTools.js).
+  llama_why: 'local-inference',
+  // QLLAMA P4b: the pushed hardware history over the last N minutes, summarised (read; lib/qllamaReadTools.js).
+  llama_watch: 'local-inference',
+  // QLLAMA P3: the flight recorder reads (GET /api/v1/llama/history and /top).
+  llama_history: 'local-inference', llama_top: 'local-inference',
+  // QLLAMA P7: the admission queues per host pool now (GET /api/v1/llama/queue; read).
+  llama_queue: 'local-inference',
+  // CO P2: the brand profile tools hold the licence their routes enforce (auth brand routes and the collector's
+  // POST /api/v1/brand/ingest, all brandq), whoever runs them (lib/brandCanonTools.js).
+  brand_list: 'brandq', brand_show: 'brandq', brand_gaps: 'brandq', brand_check: 'brandq', brand_ingest: 'brandq', brand_record: 'brandq', brand_create: 'brandq',
+  // co-brand-history (2026-12-01): brand_history reads GET .../brands/:brand/history (brandq), like brand_show.
+  brand_history: 'brandq',
+  // CO-P3: HERALD's ContentQ tools hold the licence their collector routes enforce (/api/v1/content/drafts, contentq),
+  // whoever runs them (lib/contentqTools.js). Drafting also needs a brandq brand; the route answers 409 no_brand.
+  content_draft: 'contentq', content_drafts: 'contentq', content_show: 'contentq', content_edit: 'contentq',
+  // CO-P4: the queue tools (lib/contentqQueueTools.js) are contentq whoever runs them.
+  content_queue: 'contentq', content_slots: 'contentq',
+  // CO-P3b: content_brief stores a brief through /api/v1/content/briefs (contentq), whoever runs it (lib/contentqBriefTools.js).
+  content_brief: 'contentq',
 };
 
 /** The plugin entitlement id a native tool requires, or null (common case). */
@@ -484,6 +649,29 @@ async function agentGateVerdict(orgId, pluginId) {
   return require('./licenseGate').licenseVerdict(orgId, pluginId);
 }
 
+/**
+ * VAULT-OAUTH-ROUTING (proof vault/vault-test-brave): the governed agents this org may NOT be offered or delegated to.
+ * A delegation hint named gitq (needs 'github') to an org without that licence, so the hop ran and every tool call was
+ * refused. -> Set of lowercased agent ids whose required licence is not held OR could not be checked (fail closed: an
+ * unavailable or throwing check is not offerable). One verdict per distinct licence; licenseGate caches per org+plugin.
+ */
+async function unlicensedAgentsFor(orgId) {
+  const org = orgId || 'default';
+  const byPlugin = new Map();
+  for (const [agentId, pluginId] of Object.entries(AGENT_REQUIRES_PLUGIN)) {
+    if (!pluginId) continue;
+    if (!byPlugin.has(pluginId)) byPlugin.set(pluginId, []);
+    byPlugin.get(pluginId).push(String(agentId).toLowerCase());
+  }
+  const out = new Set();
+  await Promise.all([...byPlugin.entries()].map(async ([pluginId, agents]) => {
+    let v = { licensed: false, unavailable: false };
+    try { v = await agentGateVerdict(org, pluginId); } catch (_) { v = { licensed: false, unavailable: false }; }
+    if (!v || v.unavailable || !v.licensed) for (const a of agents) out.add(a);
+  }));
+  return out;
+}
+
 // Plain-words refusal (#890): a licence refusal is 'denied', never read as a broken tool.
 function licenceRefusal(what, pluginId) {
   return {
@@ -506,7 +694,7 @@ function licenceUnavailable(pluginId) {
 
 // VAULT-AUDIT P3.D1 — email_read (IMAP mailbox tool)
 const { readMailbox } = require('./toolExecutors/email');
-const { buildInternalServiceHeaders } = require('./internalServiceHeaders.js');
+const { buildInternalServiceHeaders, buildScopedServiceHeaders } = require('./internalServiceHeaders.js');
 
 // Testing seam for email_read — see toolExecutors/email.js header comment
 // for why this lives here (same module instance as TOOL_DEFS) rather than
@@ -523,6 +711,38 @@ function __setSimpleParserForTesting(fn) { _emailSimpleParserOverride = fn; }
 // error (never to use it unassigned). Returns the org's accounts or [].
 let _inboxqAccountsLookupOverride = null;
 function __setInboxqAccountsLookupForTesting(fn) { _inboxqAccountsLookupOverride = fn; }
+// QUOXON-TOOLS 2026-11-05: email_read honours the TLS pin (quox#1504) of an
+// InboxQ mailbox that uses the SAME vault credential, so a pinned self-signed
+// mail server the org already trusts for InboxQ is readable here too. Never a
+// pin from a mailbox on a different credential. Probe seam for tests.
+let _emailTlsProbeOverride = null;
+function __setEmailTlsProbeForTesting(fn) { _emailTlsProbeOverride = fn; }
+// The pin of the InboxQ mailbox on this credential wins; else the pin stored on the credential itself (tls_pin_sha256,
+// the field InboxQ's connect reads), so a self-signed server pinned only in the vault reads too (AQ-9E-15).
+async function emailTlsOptionsFor(orgId, credentialId, host, port, credentialPin = null) {
+  const acct = lookupInboxqAccounts(orgId).find((x) => x && x.credentialId === credentialId && x.tlsPinSha256);
+  const tlsPin = (acct && acct.tlsPinSha256) || credentialPin || null;
+  if (!tlsPin) return undefined;
+  const { tlsOptionsFor } = require('./inboxq/imap.js');
+  return tlsOptionsFor({ host, port: Number(port) || 993, tlsPin, ...(_emailTlsProbeOverride ? { probe: _emailTlsProbeOverride } : {}) });
+}
+
+async function _inboxqMailboxForHuman(ctx, human) {
+  // VULCAN FND_01M6Q5V0Q5C0DYB6EMK8ZAMPPR: the ONE direct-human floor approvalGate's siblings use (same user,
+  // human actor, no delegated hop or aliased specialist, the agent the human is talking to), plus proof the
+  // caller holds the human's turn (turn credential or the user's own JWT), so a service-key body never passes.
+  if (!require('./approvalGate').directHumanFloor(ctx, human, { requireAuthenticatedTurn: true })) return null;
+  try {
+    const v = await agentGateVerdict(ctx.orgId, 'inboxq');
+    if (!v.licensed) return null;
+  } catch { return null; }
+  // AQ-1C: only a mailbox this human owns or reads, never another person's or an unclaimed
+  // one; the single-mailbox rule then applies to that set.
+  const { canRead } = require('./connectionOwnership.js');
+  const live = lookupInboxqAccounts(ctx.orgId).filter((a) => a && a.credentialId && a.pollEnabled !== false && canRead(a, String(ctx.userId)));
+  return live.length === 1 ? live[0] : null;
+}
+
 function lookupInboxqAccounts(orgId) {
   try {
     if (_inboxqAccountsLookupOverride) return _inboxqAccountsLookupOverride(orgId) || [];
@@ -544,7 +764,7 @@ function __setNodemailerForTesting(mod) { _emailNodemailerOverride = mod; }
 // (no dispatch without durable intent).
 const _executionLedger = require('./executionLedger');
 let _executionLedgerDb = null;
-function setExecutionLedger(db) { _executionLedgerDb = db || null; }
+function setExecutionLedger(db) { _executionLedgerDb = db || null; chatWorkflowDrafts.setDatabase(db || null); }
 
 // VAULT-AUDIT P4.B — tls_cert_info (vault tls_cert credential parser)
 const { parseCertificate } = require('./toolExecutors/tls');
@@ -582,12 +802,24 @@ function __setPgClientForTesting(cls) { _pgClientOverride = cls; }
 //     and the resolved credential requires a lease this agent doesn't hold
 //   - null on any transport/auth failure (never throws — callers must treat
 //     null as "could not resolve", not as "no credential configured")
+//   - WAZ-11 opt-in: with options.throwOnUnavailable === true, a timeout/abort
+//     or a 5xx from the vault endpoint THROWS an Error with
+//     code 'credential_store_unavailable' instead of returning null, so a caller
+//     can tell "the store did not answer in time" from "no credential". 404/other
+//     non-ok answers, the 403 leaseBlocked branch and an immediate connection
+//     failure (no auth service at all) are unchanged. Without the option the
+//     behaviour is exactly as above.
+function _credentialStoreUnavailable(agentId, toolType, detail) {
+  const err = new Error(`credential store did not answer for ${agentId}/${toolType}: ${detail}`);
+  err.code = 'credential_store_unavailable';
+  return err;
+}
 async function resolveCredentialForAgent(orgId, agentId, toolType, options = {}) {
   if (!orgId || !agentId || !toolType) return null;
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/setup/internal/resolve-for-agent`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         org_id: orgId,
         agent_id: agentId,
@@ -603,11 +835,14 @@ async function resolveCredentialForAgent(orgId, agentId, toolType, options = {})
     }
     if (!resp.ok) {
       console.warn(`[Vault] resolve-for-agent returned ${resp.status} for ${agentId}/${toolType}`);
+      if (options.throwOnUnavailable === true && resp.status >= 500) throw _credentialStoreUnavailable(agentId, toolType, `HTTP ${resp.status}`);
       return null;
     }
     return await resp.json();
   } catch (err) {
+    if (err && err.code === 'credential_store_unavailable') throw err;
     console.warn(`[Vault] resolve-for-agent failed for ${agentId}/${toolType}:`, err.message);
+    if (options.throwOnUnavailable === true && err && (err.name === 'TimeoutError' || err.name === 'AbortError')) throw _credentialStoreUnavailable(agentId, toolType, err.message);
     return null;
   }
 }
@@ -622,7 +857,7 @@ async function _resolveVaultProviderCredentials(orgId, providers) {
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/setup/internal/resolve`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ org_id: orgId || 'default', providers, channels: [] }),
       signal: AbortSignal.timeout(5000),
     });
@@ -684,13 +919,46 @@ async function resolveHostId(hostId, { fresh = false } = {}) {
 // The Bastion exec budget. 30s by default; an INTERNAL caller (ctx.bastionTimeoutMs, never model input) such as
 // the VM pool may ask for up to 58s, under Bastion's own 60s cap: a guest bootstrap outran 30s on every pool
 // build under load (2026-10-15).
-function bastionTimeoutFor(ctx) {
+//
+// BASTION-HARDEN-P3 (quoxbastion#40): a caller may instead REQUEST a timeout in seconds (ssh_exec
+// timeout_seconds). Bastion now honours a per-request timeout up to its max_command_timeout (15 min) and
+// reports timed_out with the partial output, so a requested timeout is sent to Bastion and the client waits
+// BASTION_EXEC_CLIENT_MARGIN_MS past it: Bastion's own report arrives first, never a blind client abort.
+const BASTION_EXEC_MAX_TIMEOUT_S = 900;
+const BASTION_EXEC_CLIENT_MARGIN_MS = 15000;
+
+// A requested timeout in whole seconds, clamped to the 15 min cap; null when none (or no usable one) was asked.
+function requestedExecTimeoutSeconds(v) {
+  if (v === undefined || v === null || typeof v === 'boolean') return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return Math.min(BASTION_EXEC_MAX_TIMEOUT_S, n);
+}
+
+function bastionTimeoutFor(ctx, requestedSeconds) {
+  const req = requestedExecTimeoutSeconds(requestedSeconds);
+  if (req !== null) return req * 1000 + BASTION_EXEC_CLIENT_MARGIN_MS;
   const v = Number(ctx && ctx.bastionTimeoutMs);
   if (!Number.isFinite(v)) return 30000;
   return Math.min(58000, Math.max(5000, Math.round(v)));
 }
 
-async function callBastion(hostId, command, grant, timeoutMs = 30000) {
+function clientTimeoutResult(err, hostLabel, timeoutMs) {
+  if (!err || !(err.name === 'TimeoutError' || err.name === 'AbortError' || /aborted due to timeout/i.test(err.message || ''))) return null;
+  const secs = Math.round(timeoutMs / 1000);
+  return { success: false, client_timeout: true, host: hostLabel, error: `Timed out after ${secs}s waiting for the result; the command may still be running on ${hostLabel}. Check before re-running.` };
+}
+
+// Approval-gate plumbing (_approvalId, _resumeToken) is for withApprovalGate, never for the effect.
+function stripGatePlumbing(input) {
+  const out = { ...(input || {}) };
+  for (const k of Object.keys(out)) if (k.startsWith('_')) delete out[k];
+  return out;
+}
+
+// bastionTimeoutSec (optional): the exec timeout to ask Bastion for (quoxbastion#40). Absent means the
+// body carries no timeout, exactly as before, and Bastion applies its command_timeout.
+async function callBastion(hostId, command, grant, timeoutMs = 30000, bastionTimeoutSec) {
   if (!BASTION_URL || !BASTION_TOKEN) {
     return { success: false, error: BASTION_UNAVAILABLE_MESSAGE };
   }
@@ -712,7 +980,7 @@ async function callBastion(hostId, command, grant, timeoutMs = 30000) {
         // still fails closed bastion-side).
         ...(grant ? { 'X-Bastion-Approval-Grant': grant } : {})
       },
-      body: JSON.stringify({ targets: [resolvedHost], command }),
+      body: JSON.stringify({ targets: [resolvedHost], command, ...(bastionTimeoutSec ? { timeout: bastionTimeoutSec } : {}) }),
       signal: AbortSignal.timeout(timeoutMs)
     });
 
@@ -730,14 +998,18 @@ async function callBastion(hostId, command, grant, timeoutMs = 30000) {
         exit_code: r.exit_code,
         stdout: r.stdout,
         stderr: r.stderr,
-        error: r.error || (r.exit_code !== 0 ? r.stderr : undefined),
+        error: r.error || (r.exit_code !== 0 ? (require('./execFailureText').describeExecFailure(r) || r.stderr) : undefined),
         host: r.host_id,
-        duration_ms: r.duration_ms
+        duration_ms: r.duration_ms,
+        // quoxbastion#40: Bastion says plainly when it cut the command off; stdout/stderr are then the partial output.
+        ...(r.timed_out ? { timed_out: true } : {})
       };
     }
     return data;
   } catch (err) {
     console.error(`[Tools] Bastion error:`, err.message);
+    const ct = clientTimeoutResult(err, resolvedHost, timeoutMs);
+    if (ct) return ct;
     return { success: false, error: err.message };
   }
 }
@@ -780,7 +1052,7 @@ function normaliseSshExecHosts(list) {
  * ONE Bastion call, targets = the whole approved list, ONE command. Returns a per-host result array.
  * No retry of any host, ever. A target absent from Bastion's response is reported as failed.
  */
-async function callBastionMulti(hostIds, command, grant, timeoutMs = 30000) {
+async function callBastionMulti(hostIds, command, grant, timeoutMs = 30000, bastionTimeoutSec) {
   if (!BASTION_URL || !BASTION_TOKEN) return { success: false, error: BASTION_UNAVAILABLE_MESSAGE };
   const resolved = [...hostIds]; // already-resolved host_ids bound at proposal time; never re-resolved here
   console.log(`[Tools] Bastion multi-exec on ${resolved.length} hosts: ${command.substring(0, 80)}`);
@@ -792,7 +1064,7 @@ async function callBastionMulti(hostIds, command, grant, timeoutMs = 30000) {
         'Authorization': `Bearer ${BASTION_TOKEN}`,
         ...(grant ? { 'X-Bastion-Approval-Grant': grant } : {})
       },
-      body: JSON.stringify({ targets: resolved, command }),
+      body: JSON.stringify({ targets: resolved, command, ...(bastionTimeoutSec ? { timeout: bastionTimeoutSec } : {}) }),
       signal: AbortSignal.timeout(timeoutMs)
     });
     if (!resp.ok) {
@@ -816,7 +1088,8 @@ async function callBastionMulti(hostIds, command, grant, timeoutMs = 30000) {
       return {
         host: t, success: r.exit_code === 0, exit_code: r.exit_code, stdout: r.stdout, stderr: r.stderr,
         ...(r.error || r.exit_code !== 0 ? { error: r.error || r.stderr } : {}),
-        ...(r.duration_ms !== undefined ? { duration_ms: r.duration_ms } : {})
+        ...(r.duration_ms !== undefined ? { duration_ms: r.duration_ms } : {}),
+        ...(r.timed_out ? { timed_out: true } : {})
       };
     });
     const ok = results.filter((x) => x.success).length;
@@ -828,8 +1101,9 @@ async function callBastionMulti(hostIds, command, grant, timeoutMs = 30000) {
 }
 
 // Grant-aware multi-host call: ONE grant whose targets are the full resolved list. Fail closed on mint failure.
+// opts.timeoutSeconds (optional): a requested exec timeout (quoxbastion#40), already validated.
 function makeGrantAwareCallBastionMulti(ctx, baseMulti, mintFn) {
-  return async (hostIds, command) => {
+  return async (hostIds, command, opts) => {
     const targets = [...hostIds]; // resolved + sorted at proposal time
     let grant;
     try {
@@ -838,7 +1112,10 @@ function makeGrantAwareCallBastionMulti(ctx, baseMulti, mintFn) {
       if (err && err.code === 'grant_mint_failed') return { success: false, error: err.message };
       throw err;
     }
-    return baseMulti(targets, command, grant, bastionTimeoutFor(ctx));
+    const reqS = requestedExecTimeoutSeconds(opts && opts.timeoutSeconds);
+    return reqS === null
+      ? baseMulti(targets, command, grant, bastionTimeoutFor(ctx))
+      : baseMulti(targets, command, grant, bastionTimeoutFor(ctx, reqS), reqS);
   };
 }
 
@@ -856,6 +1133,7 @@ async function _runUnderStandingGrant(grant, input, ctx, bse) {
     command: input.command,
     host: input.host,
     ...(typeof input.reason === 'string' && input.reason ? { reason: input.reason } : {}),
+    ...(input.timeout_seconds ? { timeout_seconds: input.timeout_seconds } : {}),
     _standing_grant: grant.grant_id,
   });
   try {
@@ -882,7 +1160,7 @@ async function _runUnderStandingGrant(grant, input, ctx, bse) {
   };
   let result;
   try {
-    result = await makeGrantAwareCallBastion(ctx, callBastion, mintFn)(input.host, input.command);
+    result = await makeGrantAwareCallBastion(ctx, callBastion, mintFn)(input.host, input.command, { timeoutSeconds: input.timeout_seconds });
   } catch (e) {
     result = { success: false, error: e && e.message ? e.message : String(e) };
   }
@@ -891,7 +1169,7 @@ async function _runUnderStandingGrant(grant, input, ctx, bse) {
 }
 
 function makeGrantAwareCallBastion(ctx, baseCallBastion, mintFn) {
-  return async (host, command) => {
+  return async (host, command, opts) => {
     const resolvedHost = await resolveHostId(host);
     let grant;
     try {
@@ -902,8 +1180,34 @@ function makeGrantAwareCallBastion(ctx, baseCallBastion, mintFn) {
       }
       throw err;
     }
-    return baseCallBastion(resolvedHost, command, grant, bastionTimeoutFor(ctx));
+    // opts.timeoutSeconds: a requested exec timeout (quoxbastion#40). Without one the call is unchanged.
+    const reqS = requestedExecTimeoutSeconds(opts && opts.timeoutSeconds);
+    return reqS === null
+      ? baseCallBastion(resolvedHost, command, grant, bastionTimeoutFor(ctx))
+      : baseCallBastion(resolvedHost, command, grant, bastionTimeoutFor(ctx, reqS), reqS);
   };
+}
+
+// VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: grant_scope providers for the native tools that mint a Bastion
+// grant on their approved resume. Each is a pure function of the stored card input and names exactly the
+// command + target(s) that resume sends to the mint (lib/grantScope.js).
+{
+  const { registerGrantScopeProvider, execEntry } = require('./grantScope.js');
+  registerGrantScopeProvider('ssh_exec', (input) => {
+    const targets = Array.isArray(input.hosts) ? input.hosts : (typeof input.host === 'string' && input.host ? [input.host] : null);
+    const e = execEntry(input.command, targets);
+    return e ? [e] : null;
+  });
+  registerGrantScopeProvider('docker_fleet_container_action', (input) => {
+    const built = dockerFleetActionCommand(input);
+    const e = built.error ? null : execEntry(built.cmd, [input.host]);
+    return e ? [e] : null;
+  });
+  registerGrantScopeProvider('proxmox_vm_action', (input) => {
+    const built = require('./toolExecutors/proxmox').proxmoxVmActionCommand(input);
+    const e = built.error ? null : execEntry(built.cmd, [built.node]);
+    return e ? [e] : null;
+  });
 }
 
 /**
@@ -1030,7 +1334,9 @@ async function fetchOrgFlags(ctx) {
 // delegations this process, keyed by target agent, so a repeatedly slow/failing
 // specialist fast-degrades instead of making every delegation wait 90s again.
 const { runWithContract, DelegationBreaker } = require('./delegationContract.js');
-const _delegationBreaker = new DelegationBreaker();
+let _delegationBreaker = new DelegationBreaker();
+// Tests only: a fresh breaker, so one file's breached hops do not trip the next describe's.
+function _resetDelegationBreakerForTest() { if (process.env.NODE_ENV === 'test') _delegationBreaker = new DelegationBreaker(); }
 // COMMANDERQ P7: normalize the caller-supplied task_class so the routing profile
 // aggregates consistently (routing_verdict task_class was hardcoded 'delegation').
 const { normalizeTaskClass } = require('./artifacts/routingProfile.js');
@@ -1190,10 +1496,20 @@ async function getFleetStatusLocal(input = {}) {
     const notHealthy = fleetNotHealthy(hosts);
     const notHealthyCounts = {};
     notHealthy.forEach((h) => { notHealthyCounts[h.status] = (notHealthyCounts[h.status] || 0) + 1; });
+    // proof case fleet/fleet-health-buckets: "how many healthy, degraded, critical?" is the QuoxAgent health summary
+    // (`quox fleet summary`), which the registry inventory above does not carry. Only when the summary returned it.
+    const sh = summary && summary.health;
+    const bucket = (k, alt) => (Number.isFinite(summary[k]) ? summary[k] : (sh && Number.isFinite(sh[alt || k]) ? sh[alt || k] : null));
+    const agentHealth = [bucket('healthy'), bucket('degraded', 'warning'), bucket('critical')].some((v) => v !== null) ? {
+      source: 'QuoxAgent health summary (quox fleet summary): agents that report, not the whole registry',
+      reporting: Number.isFinite(summary.total_agents) ? summary.total_agents : agentList.length,
+      healthy: bucket('healthy'), degraded: bucket('degraded', 'warning'), critical: bucket('critical'),
+    } : null;
     return {
       success: true,
       registry_total: reg.total ?? hosts.length,
       reporting_agents: agentList.length,
+      ...(agentHealth ? { agent_health: agentHealth } : {}),
       by_state: reg.by_state,
       // FLEET-UNHEALTHY: the answer to "which servers are not healthy?": every host that is degraded or unhealthy
       // (agent-reported, or registry health) or not active in the registry (unreachable), each labelled with its source.
@@ -1228,6 +1544,63 @@ async function getFleetRegistryLocal() {
       last_seen: f.last_seen,
     };
   }) };
+}
+
+/**
+ * VULCAN FND_01M6M9G55AAPS5DNBMVFRT906Z: the org-scoped doors to the instance fleet. The Bastion inventory behind
+ * getFleetStatusLocal/getFleetRegistryLocal is the instance OPERATOR's, so every caller-facing read goes through
+ * instanceFleetRefusal (operatorOnlyTools.js, the proof_status predicate): the operator org or an instance admin
+ * reads it; any other org gets an honest empty fleet and the fleet is never fetched; no org or an unconfirmable
+ * check fails closed. ctx.orgId is the authenticated org; a model-supplied input.org_id is never consulted.
+ */
+async function getFleetStatusForCaller(input = {}, ctx = {}) {
+  // HYPERION-NEXT P13 S3: a bound org reads its OWN Bastion (fleetBastion/orgFleet.js); the operator keeps the
+  // instance fleet; anyone else gets the plain no-fleet answer or a failure. Never an instance fallback.
+  const OF = require('./fleetBastion/orgFleet.js');
+  const route = await OF.orgFleetRoute(ctx || {}, { host: input && input.host });
+  if (route.kind === 'bound') return OF.boundFleetStatus(route, input || {});
+  if (route.kind !== 'operator') return route.result;
+  return getFleetStatusLocal(input);
+}
+
+/**
+ * VULCAN (PR #1571 review): the other tool doors to the same instance fleet (docker_fleet_*, spatial_search,
+ * health_scan, guided_tour) go through the same instanceFleetRefusal. null = read the fleet; otherwise the result to
+ * return instead: a failure as-is, or for another org an honest empty (empty() supplies the tool's own empty shape).
+ */
+async function fleetToolRefusal(ctx = {}, empty = () => ({})) {
+  const refusal = await require('./operatorOnlyTools').instanceFleetRefusal(ctx || {});
+  if (!refusal) return null;
+  if (refusal.success === false) return refusal;
+  return { success: true, ...empty(), no_fleet_for_org: true, message: refusal.message };
+}
+
+async function getFleetRegistryForCaller(ctx = {}) {
+  const OF = require('./fleetBastion/orgFleet.js');
+  const route = await OF.orgFleetRoute(ctx || {});
+  if (route.kind === 'bound') return OF.boundFleetRegistry(route); // P13 S3: the org's own Bastion roster
+  if (route.kind !== 'operator') {
+    const refusal = route.result;
+    return refusal.success === false ? refusal : { success: true, hosts: [], no_fleet_for_org: true, message: refusal.message };
+  }
+  return getFleetRegistryLocal();
+}
+
+/**
+ * HYPERION-NEXT P13 S3: the docker_fleet_* READ tools. A bound org reads its own Bastion through Bastion's docker-read
+ * builtin with server-built params only (fleetBastion/orgFleet.js boundDockerRead); the operator runs the instance
+ * read (operatorRead); anyone else gets fleetToolRefusal's answer (empty() is the tool's own empty shape).
+ */
+async function dockerFleetReadForCaller(toolName, input, ctx, empty, operatorRead) {
+  const OF = require('./fleetBastion/orgFleet.js');
+  const route = await OF.orgFleetRoute(ctx || {});
+  if (route.kind === 'bound') return OF.boundDockerRead(route, toolName, input || {});
+  if (route.kind !== 'operator') {
+    const refusal = route.result;
+    if (refusal.success === false) return refusal;
+    return { success: true, ...empty(), no_fleet_for_org: true, message: refusal.message };
+  }
+  return operatorRead();
 }
 
 // ============================================================================
@@ -1543,19 +1916,28 @@ function parseContainerList(raw, host) {
 /**
  * Perform a container lifecycle action.
  */
-async function dockerFleetAction(callBastion, input) {
-  const { host, container_id, action } = input;
+// The exact command dockerFleetAction runs, or { error, detail }. Pure: shared with the approval
+// card's grant_scope (VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4) so the card binds what the resume runs.
+function dockerFleetActionCommand(input) {
+  const { container_id, action } = input || {};
   if (!['start', 'stop', 'restart'].includes(action)) {
-    return { success: false, error: `Invalid action: ${action}` };
+    return { error: `Invalid action: ${action}` };
   }
   // QUOXTRUST FND_..SHGH (shell-injection): action is enum-validated above, but container_id was
   // interpolated raw into the shell command. Validate it too — even though this tool is gated
   // (the human sees the value in the approval card), an approver should never be able to green a
   // value that would break out of the container-id position and run something else.
   if (!isSafeShellArg('container', container_id)) {
-    return { success: false, error: 'invalid_container_id', detail: 'container_id must be a valid docker name/id (injection guard)' };
+    return { error: 'invalid_container_id', detail: 'container_id must be a valid docker name/id (injection guard)' };
   }
-  const result = await callBastion(host, `docker ${action} ${container_id}`);
+  return { cmd: `docker ${action} ${container_id}` };
+}
+
+async function dockerFleetAction(callBastion, input) {
+  const { host, container_id, action } = input;
+  const built = dockerFleetActionCommand(input);
+  if (built.error) return { success: false, error: built.error, ...(built.detail ? { detail: built.detail } : {}) };
+  const result = await callBastion(host, built.cmd);
   return {
     success: result.success !== false,
     host,
@@ -1608,86 +1990,6 @@ function parseComposeStacks(raw, host) {
 }
 
 // ============================================================================
-// ============================================================================
-// Roadmap tool executors (read-only view of STRATEGIC_ROADMAP.json)
-// ============================================================================
-// The roadmap file is the owner's single source of truth, reachable via the
-// collector's ~ mount on the dev host. Agents READ only; mutation is
-// owner-only via roadmap-cli. Fail-soft when the file is absent (e.g. on prod).
-const ROADMAP_PATH = process.env.STRATEGIC_ROADMAP_PATH || hostPath('STRATEGIC_ROADMAP.json');
-
-function readRoadmapFile() {
-  const fs = require('fs');
-  const raw = fs.readFileSync(ROADMAP_PATH, 'utf8');
-  return JSON.parse(raw);
-}
-
-function _compactStream(s) {
-  return {
-    id: s.id,
-    name: s.name,
-    status: s.status,
-    priority: s.priority,
-    tier: s.tier,
-    phases: (s.phases_total != null) ? `${s.phases_done || 0}/${s.phases_total}` : undefined,
-    effort: s.effort,
-    summary: s.summary,
-  };
-}
-
-function roadmapList(input = {}) {
-  let data;
-  try { data = readRoadmapFile(); }
-  catch (err) { return { success: false, available: false, message: 'The live roadmap is not available in this environment.', detail: err.code || err.message }; }
-  const { status, tier, query, include_completed = false, limit = 25 } = input;
-  let streams = Array.isArray(data.streams) ? data.streams.slice() : [];
-  if (include_completed && Array.isArray(data.completed)) streams = streams.concat(data.completed);
-  if (status) streams = streams.filter((s) => (s.status || '').toUpperCase() === String(status).toUpperCase());
-  if (tier) streams = streams.filter((s) => (s.tier || '').toUpperCase().includes(String(tier).toUpperCase()));
-  if (query) {
-    const q = String(query).toLowerCase();
-    streams = streams.filter((s) => [s.id, s.name, s.summary, (s.tags || []).join(' ')].join(' ').toLowerCase().includes(q));
-  }
-  streams.sort((a, b) => (a.priority ?? 1e9) - (b.priority ?? 1e9));
-  const total = streams.length;
-  return {
-    success: true,
-    roadmap_updated: data.updated,
-    total_matched: total,
-    showing: Math.min(total, limit),
-    streams: streams.slice(0, limit).map(_compactStream),
-  };
-}
-
-function roadmapShow(input = {}) {
-  let data;
-  try { data = readRoadmapFile(); }
-  catch (err) { return { success: false, available: false, message: 'The live roadmap is not available in this environment.' }; }
-  const idRaw = String(input.id || '').trim();
-  const all = (data.streams || []).concat(data.completed || []);
-  const byNum = /^\d+$/.test(idRaw) ? Number(idRaw) : null;
-  const s = all.find((x) => x.id && x.id.toUpperCase() === idRaw.toUpperCase())
-    || (byNum != null ? all.find((x) => x.priority === byNum) : null);
-  if (!s) return { success: false, message: `No roadmap stream matched "${idRaw}".` };
-  return { success: true, roadmap_updated: data.updated, stream: s };
-}
-
-function roadmapStats() {
-  let data;
-  try { data = readRoadmapFile(); }
-  catch (err) { return { success: false, available: false, message: 'The live roadmap is not available in this environment.' }; }
-  const streams = data.streams || [];
-  const by = {};
-  for (const s of streams) { const k = s.status || 'UNKNOWN'; by[k] = (by[k] || 0) + 1; }
-  return {
-    success: true,
-    roadmap_updated: data.updated,
-    active_total: streams.length,
-    completed_total: (data.completed || []).length,
-    by_status: by,
-  };
-}
-
 // Tool Definitions (Anthropic tool_use format)
 // ============================================================================
 
@@ -1707,7 +2009,10 @@ async function checkReachAgentExists(agentId, orgId) {
   try { rows = (await parity.listOrgAgents(orgId)) || []; } catch { return null; }
   const orgIds = rows.map((r) => r && r.agentId).filter(Boolean).map(String);
   if (orgIds.some((o) => o.toLowerCase() === id)) return { exists: true, ids: registry };
-  return { exists: false, ids: [...new Set([...registry, ...orgIds])].sort() };
+  // The org's own agents lead the list: the unknown_agent message caps it at 40 names, and a growing registry
+  // (oculus et al.) sorted alphabetically pushed the org's agents (org-helper) off the end.
+  const orgSorted = [...new Set(orgIds)].sort();
+  return { exists: false, ids: [...orgSorted, ...[...new Set(registry)].filter((r) => !orgSorted.includes(r)).sort()] };
 }
 
 // DEVFLEET-READ: view -> existing read tool + required params + how to shape its input.
@@ -1752,6 +2057,9 @@ async function proxmoxReadRoute(input, ctx) {
   if (view === 'vms' && (input.guest === true || input.guest === 'true')) return proxmoxGuestCoverage(input, ctx);
   // DEVFLEET-P15: view=pool + activity:true is the activity book (who holds each pool and lane VM and why).
   if (view === 'pool' && (input.activity === true || input.activity === 'true')) return proxmoxActivityView(input, ctx);
+  // HYPERION-NEXT P9: view=backups + per_vm:true answers "is each VM backed up?" (proxmoxBackups.js).
+  if (view === 'backups' && (input.per_vm === true || input.per_vm === 'true')) return proxmoxBackupsPerVm(input, ctx);
+  if (view === 'storage' && (input.backups === true || input.backups === 'true')) return proxmoxBackupStorageView(input, ctx);
   const has = (k) => input[k] !== undefined && input[k] !== null && input[k] !== '';
   const missing = (spec.required || []).filter((k) => !has(k));
   if (missing.length) {
@@ -2028,6 +2336,75 @@ async function shapeProxmoxBackupsResult(result, input) {
   return out;
 }
 
+// HYPERION-NEXT P9: "is each VM backed up?" One inventory read, then the existing proxmox_backup_status
+// read once per node that hosts a guest (vzdump tasks run on the guest's node), asking for more history
+// than the default 20. The aggregation is pure (proxmoxBackups.js). A node whose read fails or does not
+// parse is passed as a gap, never as an empty history; if no node answers, the failure is returned.
+// 200 is the REST guard's ceiling (proxmoxApi.js tasks limit 1..200); 500 was refused on every node live 2026-11-18.
+const PVE_BACKUP_TASK_LIMIT = 200;
+async function proxmoxBackupsPerVm(input, ctx) {
+  const { parseBackupTasks, aggregateBackups, DEFAULT_STALE_DAYS } = require('./proxmoxBackups.js');
+  let staleDays = DEFAULT_STALE_DAYS;
+  if (pveHas(input.stale_days)) {
+    staleDays = Number(input.stale_days);
+    if (!Number.isFinite(staleDays) || staleDays <= 0 || staleDays > 365) {
+      return { success: false, error: 'invalid_stale_days', view: 'backups', per_vm: true, detail: 'stale_days must be a number of days, 1 to 365' };
+    }
+  }
+  const inv = TOOL_DEFS.proxmox_vm_resources;
+  const bs = TOOL_DEFS.proxmox_backup_status;
+  if (!inv || typeof inv.execute !== 'function' || !bs || typeof bs.execute !== 'function') {
+    return { success: false, error: 'view_unavailable', view: 'backups', per_vm: true, detail: 'proxmox_vm_resources or proxmox_backup_status is not available on this instance' };
+  }
+  const r = await inv.execute({}, ctx);
+  if (!r || r.success !== true) return r || { success: false, error: 'resources_read_failed', view: 'backups', per_vm: true };
+  let rows = r.output;
+  if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { return { success: false, error: 'resources_unreadable', view: 'backups', per_vm: true }; } }
+  if (!Array.isArray(rows)) return { success: false, error: 'resources_unreadable', view: 'backups', per_vm: true };
+  const guests = rows.filter((v) => v && (v.type === 'qemu' || v.type === 'lxc') && Number(v.template) !== 1);
+  const nodes = [...new Set(guests.map((v) => String(v.node || '')).filter((n) => PVE_NODE_RE.test(n)))].sort();
+  const nodeReads = await Promise.all(nodes.map(async (node) => {
+    let res;
+    try { res = await bs.execute({ node, limit: PVE_BACKUP_TASK_LIMIT }, ctx); } catch (e) { return { node, ok: false, error: String((e && e.message) || e) }; }
+    if (!res || res.success !== true) return { node, ok: false, error: String((res && (res.error || res.stderr)) || 'no answer'), raw: res };
+    const parsed = parseBackupTasks(res.output);
+    if (!parsed) return { node, ok: false, error: 'the task list did not parse (not a vzdump task array)' };
+    return { node, ok: true, tasks: parsed.tasks, limit: PVE_BACKUP_TASK_LIMIT };
+  }));
+  // The per-VM truth is the backup volumes on storage (scheduled jobs log one task that names no VM);
+  // task history then only drives the "last run failed" flag. No storage list: task history alone, said so.
+  const storageRead = await readBackupStorages(ctx);
+  const storageReads = storageRead.ok ? storageRead.storages : null;
+  if (!storageReads && nodeReads.length && nodeReads.every((n) => !n.ok)) {
+    const first = nodeReads[0];
+    return { success: false, error: first.error, view: 'backups', per_vm: true, detail: `could not read any node: ${nodeReads.map((n) => n.node).join(', ')}` };
+  }
+  const report = aggregateBackups({ vms: guests, nodeReads: nodeReads.map(({ raw, ...n }) => n), storageReads, staleDays }); // eslint-disable-line no-unused-vars
+  if (!storageReads) report.gaps.unshift(`could not read the storage list (${storageRead.error}); last good backups come from task history only`);
+  return report;
+}
+
+// proxmox_storage (the governed storage read) -> proxmoxBackupVolumes over the storages that hold backups.
+async function readBackupStorages(ctx) {
+  const def = TOOL_DEFS.proxmox_storage;
+  if (!def || typeof def.execute !== 'function') return { ok: false, error: 'proxmox_storage is not available on this instance' };
+  let r;
+  try { r = await def.execute({}, ctx); } catch (e) { return { ok: false, error: String((e && e.message) || e).slice(0, 200) }; }
+  if (!r || r.success !== true || !Array.isArray(r.storages)) return { ok: false, error: String((r && r.error) || 'no storage list').slice(0, 200) };
+  const vols = await require('./toolExecutors/proxmox.js').proxmoxBackupVolumes(callBastion, { storages: r.storages }, { orgId: ctx.orgId });
+  return { ok: true, storages: vols.storages };
+}
+
+// HYPERION-NEXT P9: view=storage + backups:true, the storages that hold backups: usage, near-full (85%),
+// how many backup volumes and VMs each holds, and the ones that could not be read.
+async function proxmoxBackupStorageView(input, ctx) {
+  const sr = await readBackupStorages(ctx);
+  if (!sr.ok) return { success: false, error: sr.error, view: 'storage', backups: true };
+  const { aggregateBackups } = require('./proxmoxBackups.js');
+  const agg = aggregateBackups({ vms: [], nodeReads: [], storageReads: sr.storages });
+  return { success: true, view: 'storage', backups: true, storages: agg.storages, gaps: agg.gaps.filter((g) => /storage/.test(g)) };
+}
+
 // proxmox_vms returns every VM with ten fields each (28.8 KB for 104). Still the full list, as
 // row objects under `vms` (the CLI's listVms reads that key), but compacted to the fields asked for.
 async function shapeProxmoxVmsResult(result, input) {
@@ -2041,7 +2418,7 @@ async function shapeProxmoxVmsResult(result, input) {
     total: vms.length,
     running: vms.filter((v) => v.status === 'running').length,
     stopped: vms.filter((v) => v.status === 'stopped').length,
-    vms: vms.map((v) => ({ vmid: v.vmid, name: v.name, node: v.node, status: v.status, type: v.type || 'qemu', vcpus: v.maxcpu === undefined ? null : v.maxcpu, mem_max_gb: pveR1(num(v.maxmem) / GB), disk_max_gb: pveR1(num(v.maxdisk) / GB), uptime_h: pveR1(num(v.uptime) / 3600) }))
+    vms: vms.map((v) => ({ vmid: v.vmid, name: v.name, node: v.node, status: v.status, type: v.type || 'qemu', vcpus: v.maxcpu === undefined ? null : v.maxcpu, mem_max_gb: pveR1(num(v.maxmem) / GB), disk_max_gb: pveR1(num(v.maxdisk) / GB), uptime_h: pveR1(num(v.uptime) / 3600), ...(Array.isArray(v.tags) && v.tags.length ? { tags: v.tags } : {}) }))
   };
 }
 
@@ -2194,6 +2571,101 @@ function deployTemplates() {
   };
 }
 
+// Evidence fields the CLI (`quox run get`) shows for a run. An absent field is
+// returned as the explicit string 'unknown' (never omitted) so the model cannot
+// infer zero evidence / no trigger from silence.
+// QUOXON (SEER automation journey, wf-1793854076021-p8cz2q): a run "completed" while its notification said
+// "HTTP status {{c1.output.status}}", and chat reported success because the tool only returned the final output.
+// Read what each delivering step actually sent (its own envelopes) and flag any marker left unresolved.
+const DELIVERY_INTENTS = { 'ops.notification.delivered': 'notification', 'ops.human_task.requested': 'human_task' };
+const UNRESOLVED_MARKER_RE = /\{\{[^{}]*\}\}|\$\{[^}]*\}/g;
+/** [{nodeId,nodeName,kind,title,message}] (engine shape) -> { delivered, delivery_ok, warning? } */
+function summariseDelivered(list) {
+  const delivered = (Array.isArray(list) ? list : []).map((d) => ({ node_id: d.nodeId, node_name: d.nodeName, kind: d.kind, title: d.title, message: d.message }));
+  const markers = [];
+  for (const d of delivered) for (const t of [d.title, d.message]) if (typeof t === 'string') markers.push(...(t.match(UNRESOLVED_MARKER_RE) || []));
+  const out = { delivered, delivery_ok: markers.length === 0 };
+  if (markers.length) {
+    out.warning = `The run delivered text with a placeholder that did not resolve: ${[...new Set(markers)].join(', ')}. ` +
+      'Do not tell the user it worked. Fix the reference (an earlier step is ${nodes.<nodeId>.output.<field>}, the previous step is ${input.<field>}) with update_workflow and run it again.';
+  }
+  return out;
+}
+/** Read a run's delivering steps from its own envelopes (get_execution). */
+async function runDeliveredFields(executionId, headers) {
+  if (!executionId) return {};
+  try {
+    const res = await fetch(`${QUOXFLOW_URL}/api/executions/${encodeURIComponent(executionId)}/envelopes`, { method: 'GET', headers });
+    if (!res.ok) return { delivered: 'unknown', delivered_unknown_reason: `QuoxFlow returned ${res.status} for the run's envelopes; what was delivered is not known (unknown is not "nothing")` };
+    const body = await res.json();
+    const envs = (body && body.data && body.data.envelopes) || body.envelopes || [];
+    const list = [];
+    for (const e of Array.isArray(envs) ? envs : []) {
+      const kind = e && DELIVERY_INTENTS[e.intent];
+      if (kind) list.push({ ...(e.payload || {}), kind });
+    }
+    return summariseDelivered(list);
+  } catch (err) {
+    return { delivered: 'unknown', delivered_unknown_reason: `Could not read the run's envelopes: ${err.message}` };
+  }
+}
+function executionEvidenceFields(exec) {
+  const src = { envelope_count: exec.envelopeCount, node_count: exec.nodeCount, triggered_by: exec.triggeredBy };
+  const out = {};
+  const unknown = [];
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined || v === null) { out[k] = 'unknown'; unknown.push(k); } else out[k] = v;
+  }
+  if (unknown.length) {
+    out.unknown_fields = unknown;
+    out.unknown_reason = 'not returned by the QuoxFlow execution record for this run (not recorded); unknown is not zero';
+  }
+  return out;
+}
+
+// quoxseo_verify: a per-org memo (a repeat within one turn reuses the verify) and a one-call summary.
+const QUOXSEO_VERIFY_TTL_MS = 60000;
+const _quoxseoVerifyCache = new Map(); // orgId -> { at, result }; successful verifies only
+function _resetQuoxseoVerifyCache() { _quoxseoVerifyCache.clear(); }
+function summariseQuoxseoVerify(data) {
+  const crawls = Array.isArray(data && data.crawls) ? data.crawls : [];
+  const failed = { statement_hash: [], content_hash: [], root_hash: [] };
+  let failedCount = 0;
+  let latest = null;
+  for (const c of crawls) {
+    if (!c || typeof c !== 'object') continue;
+    let bad = false;
+    for (const k of ['statement_hash', 'content_hash', 'root_hash']) {
+      if (c[`${k}_ok`] === false) { failed[k].push(c.crawl_id); bad = true; }
+    }
+    if (bad) failedCount += 1;
+    if (!latest || Number(c.ward_seq) > Number(latest.ward_seq)) latest = c;
+  }
+  const ok = (c) => c.statement_hash_ok !== false && c.content_hash_ok !== false && c.root_hash_ok !== false;
+  return {
+    verdict: (data && data.chain_status) || (failedCount ? 'BROKEN' : 'UNKNOWN'),
+    crawls_checked: crawls.length,
+    failed_count: failedCount,
+    failed_crawl_ids: failed,
+    latest_crawl: latest ? { crawl_id: latest.crawl_id, ward_seq: latest.ward_seq, ok: ok(latest) } : null,
+  };
+}
+
+/**
+ * VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: is this bearer the collector's per-turn tools token
+ * (lib/turnToken.js, aud quox:tools-execute)? Decodes the payload only, never verifies: the answer
+ * only picks a route, it authenticates nothing (same read as lib/turnBearerStore.js isHoldableBearer).
+ */
+function isTurnToolsToken(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return false;
+  let claims;
+  try { claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')); } catch { return false; }
+  if (!claims || typeof claims !== 'object') return false;
+  const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  return aud.includes(require('./turnToken.js').TURN_TOKEN_AUDIENCE);
+}
+
 const TOOL_DEFS = {
   // BLAST-RADIUS-P2: read-only, no dots in the tool id (storage rule — see
   // llm-tool-name-vs-storage-id). Lets an agent self-check its own governed
@@ -2201,7 +2673,7 @@ const TOOL_DEFS = {
   // resolver + witnessed envelope the GET route and the approval gate use.
   reach_agent: {
     name: 'reach_agent',
-    description: 'Compute the governed blast radius (reach) of an agent before acting: tools, vault credentials, fleet hosts, egress origins, and delegation it may reach. Defaults to the calling agent itself.',
+    description: 'Compute the governed blast radius (reach) of an agent before acting: tools, vault credentials, fleet hosts, egress origins, and delegation it may reach. Defaults to the calling agent itself. Not for whether you may attach as (take on) an agent or whether someone already holds it: that is quox_cli `agent attach-status <agent>`.',
     input_schema: {
       type: 'object',
       properties: {
@@ -2277,6 +2749,12 @@ const TOOL_DEFS = {
         rehearsal_id: {
           type: 'string',
           description: 'Optional: the rehearsal_id from proxmox_rehearse for this exact change; the approval card then shows the rehearsal verdict.'
+        },
+        timeout_seconds: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 900,
+          description: 'Optional: how long the command may run, in seconds (default 60, at most 900; more is cut to 900). Set it for a long or chained change (several qm set steps, a package upgrade) so it is not cut off part way. If it is still cut off, the result has timed_out true and the output so far shows which steps ran.'
         }
       },
       required: ['command']
@@ -2286,6 +2764,15 @@ const TOOL_DEFS = {
       // hostless call (e.g. `quox fleet exec --host` sent as body.host_id) used
       // to be held for a human, approved, then refused at resume with
       // targets [null] and a High incident. Refuse BEFORE any approval exists.
+      // quoxbastion#40: an optional requested timeout, validated BEFORE any approval exists and clamped to
+      // the 15 min cap so the approval binds the value that will really be sent to Bastion.
+      let _timeoutS = null;
+      if (input && input.timeout_seconds !== undefined && input.timeout_seconds !== null) {
+        _timeoutS = requestedExecTimeoutSeconds(input.timeout_seconds);
+        if (_timeoutS === null) {
+          return { success: false, status: 400, _inputInvalid: true, error: `ssh_exec timeout_seconds must be a whole number of seconds, at least 1 (more than ${BASTION_EXEC_MAX_TIMEOUT_S} is cut to ${BASTION_EXEC_MAX_TIMEOUT_S})` };
+        }
+      }
       const _hasHosts = input && input.hosts !== undefined && input.hosts !== null;
       if (_hasHosts && input.host !== undefined && input.host !== null && input.host !== '') {
         return { success: false, status: 400, _inputInvalid: true, error: 'ssh_exec takes EITHER host OR hosts, not both' };
@@ -2342,9 +2829,10 @@ const TOOL_DEFS = {
       const _grantAwareCall = makeGrantAwareCallBastion(ctx, callBastion, _bse.mintGrantForCtx);
       // Multi-host: the closure runs the CANONICAL list computed above (never raw input), one grant, one call.
       const _grantAwareMulti = makeGrantAwareCallBastionMulti(ctx, callBastionMulti, _bse.mintGrantForCtx);
+      const _execOpts = _timeoutS === null ? undefined : { timeoutSeconds: _timeoutS };
       const _runExec = _multi
-        ? async () => await _grantAwareMulti(_multi, input.command)
-        : async () => await _grantAwareCall(input.host, input.command);
+        ? async () => await _grantAwareMulti(_multi, input.command, _execOpts)
+        : async () => await _grantAwareCall(input.host, input.command, _execOpts);
       // Provably read-only command (injection-proof allowlist) runs direct; a read IS a
       // dispatch so we stamp it ourselves. Anything else is held for approval; on the gated
       // path withApprovalGate stamps dispatch. ssh_exec is in AGENT_ALWAYS_PROPOSE_TOOLS so the
@@ -2376,13 +2864,26 @@ const TOOL_DEFS = {
             const _sp = await checkStorePolicies('ssh_exec', { command: input.command, host: _sgHost }, ctx);
             _policyClear = !(_sp && _sp.effect);
           } catch (e) { _policyClear = false; }
-          if (_policyClear) return await _runUnderStandingGrant(_sg, _multi ? { command: input.command, host: _sgHost, ...(typeof input.reason === 'string' && input.reason ? { reason: input.reason } : {}) } : input, ctx, _bse);
+          if (_policyClear) {
+            const _sgInput = _multi
+              ? { command: input.command, host: _sgHost, ...(typeof input.reason === 'string' && input.reason ? { reason: input.reason } : {}) }
+              : { ...input };
+            if (_timeoutS === null) delete _sgInput.timeout_seconds; else _sgInput.timeout_seconds = _timeoutS;
+            return await _runUnderStandingGrant(_sg, _sgInput, ctx, _bse);
+          }
         }
       }
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: a single host is resolved (IP -> fleet id) when the card
+      // is FILED, so the card shows, the grant_scope binds, and the resume mints the same target. The
+      // resume carries the resolved id back in input.host (resolveHostId is the identity on an id).
+      const _gateHost = (!_multi && !input._approvalId) ? await resolveHostId(input.host, { fresh: true }) : input.host;
       const _gateInput = {
         command: input.command,
         // Multi-host: the canonical sorted list is a fingerprinted input field; a single host stays `host`.
-        ...(_multi ? { hosts: _multi, host_names: _hostNames } : { host: input.host }),
+        ...(_multi ? { hosts: _multi, host_names: _hostNames } : { host: _gateHost }),
+        // quoxbastion#40: the requested timeout is part of the fingerprinted input, so the approval binds it.
+        // Absent when not asked, so existing cards and fingerprints are unchanged.
+        ...(_timeoutS !== null ? { timeout_seconds: _timeoutS } : {}),
         // LUCID: the plain-words why rides on the card (appendRequestContext) and is part of the
         // fingerprinted input, so it must be carried through here or the approved resume mismatches.
         ...(typeof input.reason === 'string' && input.reason ? { reason: input.reason } : {}),
@@ -2405,9 +2906,40 @@ const TOOL_DEFS = {
       },
       required: []
     },
-    execute: async (input) => {
-      return await getFleetStatusLocal(input || {});
+    execute: async (input, ctx = {}) => {
+      // VULCAN FND_01M6M9G55AAPS5DNBMVFRT906Z: the instance fleet is the operator org's; other orgs get an honest empty.
+      return await getFleetStatusForCaller(input || {}, ctx);
     }
+  },
+
+  // HYPERION-NEXT P10: bare-metal hardware health from the stored fleet hardware reports. READ ONLY (never touches a host).
+  fleet_hw_read: {
+    name: 'fleet_hw_read',
+    description: 'Bare-metal server HARDWARE health: is any hardware failing? Reads the stored fleet hardware reports (IPMI sensors and event log, fans, power supplies, temperatures, memory modules and ECC errors, CPU machine checks, RAID controller and its cache battery, disks) for every bare-metal host, or one host. One host also returns its live sensor readings (temperatures in C, fan RPMs, fan and PSU redundancy), so \'how hot is it / are its fans ok\' needs no host command. Each problem has a severity (fault = broken now, warn = degrading or a past critical event), a plain meaning, an action and first_seen. Read only: it never touches a host. Say when the report was checked (checked_at); for a fresh check tell the user to run quox fleet hw refresh. For VM slowness use proxmox_vm_doctor instead. WEEKLY VIEW: for \'how is the hardware this week\', \'what got worse on the servers this week / since last week\' pass days (7 for a week): it returns a one-line verdict, a coverage note (when full_week is false say the history only reaches back to coverage.since, never call it a full week), only the hosts with something to say (open, new this week, resolved, got worse) and the deduped open parts list.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string', description: 'Optional. One host (short name) for its full findings. Omit for every bare-metal host.' },
+        days: { type: 'integer', minimum: 1, maximum: 90, description: 'Optional. The weekly view: what changed over the last N days (7 = this week). Covers every host; do not combine with host.' },
+        period: { type: 'string', enum: ['week'], description: "Optional. 'week' is the same as days 7." }
+      },
+      required: []
+    },
+    execute: async (input, ctx = {}) => require('./fleetHw/tool.js').fleetHwRead(input || {}, ctx)
+  },
+
+  // HYPERION-NEXT P10: the hardware parts ("shopping") list. READ ONLY: people add and mark items (the REST refuses agents).
+  fleet_hw_parts: {
+    name: 'fleet_hw_parts',
+    description: 'The bare-metal HARDWARE PARTS (shopping) list: what hardware do I need to buy or replace? Each item has the host, the part, a part number when known, why it is needed, priority (now = a failed part found by a hardware check, soon, later) and status (needed, ordered; include_closed adds fitted and dropped). Failed fans, power supplies, RAID batteries, disks and memory add themselves; fault_cleared means that fault no longer shows but the item stays open until a person marks it. Read only: a person adds or marks items with quox fleet hw parts add / quox fleet hw parts set. For whether hardware is failing now use fleet_hw_read.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        include_closed: { type: 'boolean', description: 'Optional. Also list fitted and dropped items (default: open items only).' }
+      },
+      required: []
+    },
+    execute: async (input, ctx = {}) => require('./fleetHw/tool.js').fleetHwParts(input || {}, ctx)
   },
 
   docker_status: {
@@ -2482,8 +3014,9 @@ const TOOL_DEFS = {
       properties: {},
       required: []
     },
-    execute: async () => {
-      return await dockerFleetScanTool(callBastion);
+    execute: async (input, ctx = {}) => {
+      // VULCAN: operator fleet only; P13 S3: a bound org scans its own Bastion.
+      return await dockerFleetReadForCaller('docker_fleet_scan', input, ctx, () => ({ docker_hosts: [], hosts: [] }), () => dockerFleetScanTool(callBastion));
     }
   },
 
@@ -2498,8 +3031,9 @@ const TOOL_DEFS = {
       },
       required: []
     },
-    execute: async (input) => {
-      return await dockerFleetContainers(callBastion, input);
+    execute: async (input, ctx = {}) => {
+      // VULCAN: operator fleet only; P13 S3: a bound org reads its own Bastion.
+      return await dockerFleetReadForCaller('docker_fleet_containers', input, ctx, () => ({ containers: [], count: 0 }), () => dockerFleetContainers(callBastion, input));
     }
   },
 
@@ -2522,8 +3056,13 @@ const TOOL_DEFS = {
       required: ['host', 'container_id', 'action']
     },
     execute: async (input, ctx) => {
+      // VULCAN: an action on the instance operator's fleet is refused outright for any other org, before an approval
+      // card is minted or Bastion is reached.
+      const fleetRefusal = await require('./operatorOnlyTools').instanceFleetActionRefusal(ctx || {});
+      if (fleetRefusal) return fleetRefusal;
       const toolInput = {
-        host: input.host,
+        // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: host resolved when the card is filed (see ssh_exec).
+        host: input._approvalId ? input.host : await resolveHostId(input.host, { fresh: true }),
         container_id: input.container_id,
         action: input.action,
         ...(input._approvalId ? { _approvalId: input._approvalId } : {}),
@@ -2550,13 +3089,15 @@ const TOOL_DEFS = {
       },
       required: ['host', 'container_id']
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
       // QUOXTRUST FND_01M3SGFV: container_id is interpolated into a shell command sent to the
       // bastion; validate it (docker name/id charset, no shell metachars) and refuse rather
       // than inject. Required field, so empty is also rejected.
       if (!input.container_id || !isSafeShellArg('container', input.container_id)) {
         return { success: false, error: 'invalid_container_id', detail: 'container_id must be a valid docker container name/id (injection guard)' };
       }
+      // VULCAN: operator fleet only; P13 S3: a bound org reads its own Bastion (docker-read builtin, params only).
+      return await dockerFleetReadForCaller('docker_fleet_logs', input, ctx, () => ({ host: input.host, container: input.container_id, logs: [], lineCount: 0 }), async () => {
       const tail = Math.min(parseInt(input.tail) || 100, 500);
       const bl = dockerRead.logs(input.container_id, tail);
       const result = await runSafeRead('docker-read', input.host, bl.params,
@@ -2569,6 +3110,7 @@ const TOOL_DEFS = {
         logs: (result.stdout || '').split('\n').filter(Boolean),
         lineCount: (result.stdout || '').split('\n').filter(Boolean).length
       };
+      });
     }
   },
 
@@ -2583,12 +3125,14 @@ const TOOL_DEFS = {
       },
       required: ['host']
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
       // QUOXTRUST FND_01M3SGFV: container_id (optional here — empty means "all containers")
       // is interpolated into a shell command; validate before use, refuse on violation.
       if (!isSafeShellArg('container', input.container_id)) {
         return { success: false, error: 'invalid_container_id', detail: 'container_id must be a valid docker container name/id (injection guard)' };
       }
+      // VULCAN: operator fleet only; P13 S3: a bound org reads its own Bastion (docker-read builtin, params only).
+      return await dockerFleetReadForCaller('docker_fleet_stats', input, ctx, () => ({ host: input.host, stats: [] }), async () => {
       const target = input.container_id || '';
       const cmd = `docker stats ${target} --no-stream --format "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}|{{.NetIO}}|{{.BlockIO}}"`;
       const bs = dockerRead.stats(input.container_id, '|');
@@ -2605,6 +3149,7 @@ const TOOL_DEFS = {
           return { name, cpu, memUsage, memPerc, netIO, blockIO };
         })
       };
+      });
     }
   },
 
@@ -2618,8 +3163,9 @@ const TOOL_DEFS = {
       },
       required: []
     },
-    execute: async (input) => {
-      return await dockerFleetStacks(callBastion, input);
+    execute: async (input, ctx = {}) => {
+      // VULCAN: operator fleet only; P13 S3: a bound org reads its own Bastion.
+      return await dockerFleetReadForCaller('docker_fleet_stacks', input, ctx, () => ({ stacks: [], count: 0 }), () => dockerFleetStacks(callBastion, input));
     }
   },
 
@@ -2633,7 +3179,9 @@ const TOOL_DEFS = {
       },
       required: ['host']
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
+      // VULCAN: operator fleet only; P13 S3: a bound org reads its own Bastion (docker-read builtin, params only).
+      return await dockerFleetReadForCaller('docker_fleet_system_df', input, ctx, () => ({ host: input.host, usage: [] }), async () => {
       const cmd = `docker system df --format "{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}"`;
       const bd = dockerRead.df('|');
       const result = await runSafeRead('docker-read', input.host, bd.params, () => callBastion(input.host, cmd), { convert: bd.convert });
@@ -2647,6 +3195,7 @@ const TOOL_DEFS = {
           return { type, totalCount, active, size, reclaimable };
         })
       };
+      });
     }
   },
 
@@ -2688,8 +3237,12 @@ const TOOL_DEFS = {
       },
       required: ['operation']
     },
-    execute: async (input) => {
-      return await systemAdmin(callBastion, {
+    // QUOXON 2026-11-05: system_admin is always-propose (approvalGate AGENT_ALWAYS_PROPOSE_TOOLS, QUOXHAT
+    // #657 P-E) but this execute never consulted the gate, so agents ran it with no card (run
+    // ev_mw3zp7q1_5fe6de). Gated here through the shared withApprovalGate, same shape as proxmox_vm_action.
+    execute: async (input, ctx = {}) => {
+      const gateInput = { ...(input || {}) };
+      return await withApprovalGate('system_admin', gateInput, () => systemAdmin(callBastion, {
         host: input.host || 'localhost',
         operation: input.operation,
         filter: input.filter,
@@ -2700,7 +3253,7 @@ const TOOL_DEFS = {
         user: input.user,
         path: input.path,
         priority: input.priority
-      });
+      }), ctx);
     }
   },
 
@@ -2772,7 +3325,7 @@ const TOOL_DEFS = {
       required: []
     },
     execute: async (input, ctx = {}) => {
-      return await proxmoxVms(callBastion, { host: input.node || 'hyp-01' }, { orgId: ctx.orgId });
+      return await proxmoxVms(callBastion, { host: input.node }, { orgId: ctx.orgId });
     }
   },
 
@@ -2795,14 +3348,15 @@ const TOOL_DEFS = {
       required: []
     },
     execute: async (input, ctx = {}) => {
-      return await proxmoxTemplatesList(callBastion, { host: input.node || 'hyp-01' }, { orgId: ctx.orgId });
+      return await proxmoxTemplatesList(callBastion, { host: input.node }, { orgId: ctx.orgId });
     }
   },
 
-  // DEVFLEET-P10: HYPERION's disposable VM pool, server-side. Every host command inside
-  // these tools goes through the governed ssh_exec boundary as agent atlas (standing grant
-  // or HITL), so lease/release add no approval card of their own. configure is a settings
-  // write: always-propose (approvalGate AGENT_ALWAYS_PROPOSE_TOOLS) like other admin writes.
+  // DEVFLEET-P10: HYPERION's disposable VM pool, server-side. lease, release and configure are
+  // always-propose (approvalGate AGENT_ALWAYS_PROPOSE_TOOLS): an agent call files a card through the
+  // shared withApprovalGate. Humans act through the REST routes (requireHumanActor), not these tools.
+  // QUOXON 2026-11-05: lease/release were declared always-propose but their execute never consulted
+  // the gate; now wrapped like configure.
   proxmox_pool_status: {
     name: 'proxmox_pool_status',
     description: 'Show the disposable test-VM pool for this org: settings, counts by state (building, ready, leased, recycling, failed) and every VM with its lessee and lease expiry. Read only.',
@@ -2829,7 +3383,12 @@ const TOOL_DEFS = {
       },
       required: ['lessee', 'ssh_pubkey']
     },
-    execute: async (input, ctx = {}) => require('./toolExecutors/proxmoxPool.js').proxmoxPoolLease(input || {}, ctx)
+    gatedInExecute: true,
+    execute: async (input, ctx = {}) => {
+      const gateInput = { ...(input || {}) };
+      return await withApprovalGate('proxmox_pool_lease', gateInput, async () =>
+        require('./toolExecutors/proxmoxPool.js').proxmoxPoolLease(stripGatePlumbing(input), ctx), ctx);
+    }
   },
 
   proxmox_pool_release: {
@@ -2841,7 +3400,12 @@ const TOOL_DEFS = {
       properties: { vmid: { type: 'integer', description: 'The pool VM id to destroy.' } },
       required: ['vmid']
     },
-    execute: async (input, ctx = {}) => require('./toolExecutors/proxmoxPool.js').proxmoxPoolRelease(input || {}, ctx)
+    gatedInExecute: true,
+    execute: async (input, ctx = {}) => {
+      const gateInput = { ...(input || {}) };
+      return await withApprovalGate('proxmox_pool_release', gateInput, async () =>
+        require('./toolExecutors/proxmoxPool.js').proxmoxPoolRelease(stripGatePlumbing(input), ctx), ctx);
+    }
   },
 
   proxmox_pool_configure: {
@@ -2878,7 +3442,7 @@ const TOOL_DEFS = {
   proxmox_rehearse: {
     name: 'proxmox_rehearse',
     externalEffect: true,
-    description: 'Rehearse a shell command on a disposable, network-isolated TWIN of a VM before proposing it for real: snapshots the target, full-clones the snapshot with every NIC link_down, boots it, runs health checks, runs your command inside it, re-checks, then destroys the twin and the snapshot. One human approval is required: the card lists every host command, and approving grants exactly those commands for 60 minutes. After approval it takes minutes (a full disk copy), returns AT ONCE with { rehearsal_id, state: running } and the run continues in the background: poll proxmox_rehearsal_status for the verdict (pass/fail/error), exit code, failed units before/after, check results and output tail. Attach the rehearsal_id to the follow-up proposal. The target needs the qemu guest agent. Anything outside the approved command list asks again and stops the run.',
+    description: 'Rehearse a shell command on a disposable, network-isolated TWIN of a VM before proposing it for real: snapshots the target, full-clones the snapshot with every NIC link_down, boots it, runs health checks, runs your command inside it, re-checks, then destroys the twin and the snapshot. One human approval is required: the card lists every host command, and approving grants exactly those commands for 60 minutes. After approval it takes minutes (a full disk copy), returns AT ONCE with { rehearsal_id, state: running } and the run continues in the background: poll proxmox_rehearsal_status for the verdict (pass/fail/error, or not_representative when the twin never reproduced the checked service, in which case the command was NOT run), exit code, failed units before/after, check results and output tail. Attach the rehearsal_id to the follow-up proposal. The target needs the qemu guest agent. Anything outside the approved command list asks again and stops the run.',
     input_schema: {
       type: 'object',
       properties: {
@@ -2916,7 +3480,7 @@ const TOOL_DEFS = {
 
   proxmox_rehearsal_status: {
     name: 'proxmox_rehearsal_status',
-    description: 'Read a rehearsal started by proxmox_rehearse: state running or done, and when done the verdict (pass, fail, error), exit code, failed units before/after, check results, output tail and any cleanup problems. Read only; poll every 30 seconds or so.',
+    description: 'Read a rehearsal started by proxmox_rehearse: state running or done, and when done the verdict (pass, fail, error, or not_representative: the twin never passed its baseline checks, so the command was not run and nothing is proven either way), exit code, failed units before/after, check results, output tail and any cleanup problems. Read only; poll every 30 seconds or so.',
     input_schema: {
       type: 'object',
       properties: { rehearsal_id: { type: 'string', description: 'The rehearsal_id returned by proxmox_rehearse (RH_ plus 16 hex characters).' } },
@@ -2963,7 +3527,7 @@ const TOOL_DEFS = {
       required: []
     },
     execute: async (input, ctx = {}) => {
-      return await proxmoxContainers(callBastion, { host: input.node || 'hyp-01' }, { orgId: ctx.orgId });
+      return await proxmoxContainers(callBastion, { host: input.node }, { orgId: ctx.orgId });
     }
   },
 
@@ -2976,7 +3540,7 @@ const TOOL_DEFS = {
       required: []
     },
     execute: async (_input, ctx = {}) => {
-      return await proxmoxCluster(callBastion, { host: 'hyp-01' }, { orgId: ctx.orgId });
+      return await proxmoxCluster(callBastion, {}, { orgId: ctx.orgId });
     }
   },
 
@@ -2994,7 +3558,7 @@ const TOOL_DEFS = {
       required: []
     },
     execute: async (input, ctx = {}) => {
-      return await proxmoxStorage(callBastion, { host: input.node || 'hyp-01' }, { orgId: ctx.orgId });
+      return await proxmoxStorage(callBastion, { host: input.node }, { orgId: ctx.orgId });
     }
   },
 
@@ -3005,7 +3569,7 @@ const TOOL_DEFS = {
     description: 'Proxmox High Availability manager state: quorum, master node, HA-managed guests and their states.',
     input_schema: { type: 'object', properties: {}, required: [] },
     execute: async (_input, ctx = {}) => {
-      return await proxmoxHaStatus(callBastion, { host: 'hyp-01' }, { orgId: ctx.orgId });
+      return await proxmoxHaStatus(callBastion, {}, { orgId: ctx.orgId });
     }
   },
 
@@ -3040,7 +3604,7 @@ const TOOL_DEFS = {
   // payload shapes are unchanged. Writes are NOT here; each keeps its own tool and approval rule.
   proxmox_read: {
     name: 'proxmox_read',
-    description: 'Read-only look at Proxmox. Pick one view: cluster (health, quorum, nodes), ha (High Availability manager, HA-managed guests), vms (the full VM list: total, running, stopped and vms [{vmid,name,node,status,type,vcpus,mem_max_gb,disk_max_gb,uptime_h}], sorted by vmid, no usage figures; optional node; with guest:true instead: QEMU guest-agent coverage of every running VM in ONE read, agent_running/not_running/not_enabled/unknown counts and the gaps list, never check VMs one by one or ssh for this), containers (LXC), storage (datastore usage; add warn_percent to flag full pools), templates (golden-clone catalogue for proxmox_vm_clone), node (CPU/memory/load of one node; needs node), vm (resource usage: with vmid returns that one VM; without vmid returns top_cpu and top_mem, the heaviest running VMs by CPU and by memory, optional node and limit; add guest:true with a vmid for what runs inside it: OS, hostname, IPs, filesystems, from the QEMU guest agent), snapshots (computed: vms_with_snapshots, total_snapshots, oldest (top by age, limit), by_vm (25 rows); with vmid, the snapshots of that VM and their ages), backups (computed: last_24h {ok,failed,running}, failed backup tasks, recent tasks (limit); optional vmid, timeframe like 7d default 7d), resolve (VM or container name to vmid/node/type; needs name), pool (disposable test-VM pool; with activity:true the book of who holds every pool and HYPERION lane VM and why, vmid optional: answer ownership questions from this, never from memory), rehearsal (verdict of a proxmox_rehearse run; needs rehearsal_id), doctor_report (stored proxmox_vm_doctor report; needs report_id). To diagnose a slow or unhealthy VM use proxmox_vm_doctor instead.',
+    description: 'Read-only look at Proxmox. Pick one view: cluster (health, quorum, nodes), ha (High Availability manager, HA-managed guests), vms (the full VM list: total, running, stopped and vms [{vmid,name,node,status,type,vcpus,mem_max_gb,disk_max_gb,uptime_h,tags?}] (tags = the Proxmox tags on that VM, the rack categories, present only when set), sorted by vmid, no usage figures; optional node; with guest:true instead: QEMU guest-agent coverage of every running VM in ONE read, agent_running/not_running/not_enabled/unknown counts and the gaps list, never check VMs one by one or ssh for this), containers (LXC), storage (datastore usage; add warn_percent to flag full pools; with backups:true instead: the storages that hold backups (PBS etc.), each with used_pct, near_full at 85%, backup volumes and VMs covered, and any storage that could not be read), templates (golden-clone catalogue for proxmox_vm_clone), node (CPU/memory/load of one node; needs node), vm (resource usage: with vmid returns that one VM; without vmid returns top_cpu and top_mem, the heaviest running VMs by CPU and by memory, optional node and limit; add guest:true with a vmid for what runs inside it: OS, hostname, IPs, filesystems, from the QEMU guest agent), snapshots (computed: vms_with_snapshots, total_snapshots, oldest (top by age, limit), by_vm (25 rows); with vmid, the snapshots of that VM and their ages), backups (computed: last_24h {ok,failed,running}, failed backup tasks, recent tasks (limit); optional vmid, timeframe like 7d default 7d; with per_vm:true instead: is EACH VM backed up, from the backup volumes on storage (task history only for last-run failures): verdict line, counts healthy/failed/never/stale/unknown, gaps (storages or nodes not read), storages [{storage,used_pct,near_full,volumes,vms}] and vms [{vmid,name,node,state,flags,last_ok,age_days,verified,last_attempt}] worst first; optional stale_days default 7; answer from the verdict and never call a VM unbacked when its state is unknown), resolve (VM or container name to vmid/node/type; needs name), pool (disposable test-VM pool; with activity:true the book of who holds every pool and HYPERION lane VM and why, vmid optional: answer ownership questions from this, never from memory), rehearsal (verdict of a proxmox_rehearse run; needs rehearsal_id), doctor_report (stored proxmox_vm_doctor report; needs report_id). To diagnose a slow or unhealthy VM use proxmox_vm_doctor instead.',
     input_schema: {
       type: 'object',
       properties: {
@@ -3051,6 +3615,9 @@ const TOOL_DEFS = {
         activity: { type: 'boolean', description: 'view=pool: true returns the activity book, who holds each pool and HYPERION lane VM and why (held_by, purpose, since, expires); add vmid for one VM. Use this for any "who has VM X / what is it for" question.' },
         name: { type: 'string', description: 'Exact VM or container name (view=resolve).' },
         timeframe: { type: 'string', description: 'How far back for view=backups, e.g. 7d or 24h (default 7d).' },
+        backups: { type: 'boolean', description: 'view=storage: true lists the storages that hold backups with usage, near_full (85%), backup volume and VM counts.' },
+        per_vm: { type: 'boolean', description: 'view=backups: true returns the per-VM backup report (is each VM backed up, worst first) instead of the task summary.' },
+        stale_days: { type: 'number', description: 'view=backups with per_vm:true: a last good backup older than this many days is stale (default 7, max 365).' },
         type: { type: 'string', enum: ['qemu', 'lxc'], description: 'Guest type, view=vm only.' },
         limit: { type: 'integer', minimum: 1, maximum: 25, description: 'List length, 1-25, default 10: view=vm without vmid (top consumers per ranking), view=snapshots (oldest), view=backups (recent tasks).' },
         warn_percent: { type: 'number', description: 'view=storage: flag pools above this percent used.' },
@@ -3095,7 +3662,8 @@ const TOOL_DEFS = {
     },
     execute: async (input, ctx) => {
       const toolInput = {
-        node: input.node,
+        // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: node resolved when the card is filed (see ssh_exec).
+        node: input._approvalId ? input.node : await resolveHostId(input.node, { fresh: true }),
         vmid: input.vmid,
         action: input.action,
         type: input.type || 'qemu',
@@ -3250,7 +3818,7 @@ const TOOL_DEFS = {
 
   ssl_certificates: {
     name: 'ssl_certificates',
-    description: 'Check SSL certificate expiry dates for configured domains and services.',
+    description: 'Check SSL certificate expiry dates FROM a named fleet host (host is required). To check a public domain with no fleet host (for example "is the cert on quox.ai valid?"), use security_certificate_check with targets instead: it probes from the collector and needs no fleet.',
     input_schema: {
       type: 'object',
       properties: {
@@ -3269,6 +3837,11 @@ const TOOL_DEFS = {
       // VULCAN deploy check 2026-10-17: no borrowed 'gw-01' (one fleet's edge box). No host -> host_required with this
       // fleet's own host ids; the executor's library default is never reached from the tool.
       if (!input || !String(input.host || '').trim()) return await require('./bastionSshExecutor.js')._internal.hostRequiredResult();
+      // TOOL-FAILS: "which certs expire soonest" names no domain and this instance keeps no list of domains to scan.
+      // Say so as an ok-with-finding (a bare failure made the model retry with a new guess each time).
+      if (!String(input.domain || '').trim()) {
+        return { success: true, certificates: [], finding: 'No domain was given and this instance keeps no list of domains to scan, so there is no certificate list. Ask for a domain (for example quox.ai) and call ssl_certificates with it.' };
+      }
       return await sslCertificates(callBastion, { host: input.host, domain: input.domain });
     }
   },
@@ -3359,7 +3932,8 @@ COMMON TRANSLATIONS:
       },
       required: ['query']
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
+      // FND_01M6M9GA5AF135ZPF1R5THSX43: the caller org decides whose Prometheus (operator-only).
       return await metricsQuery({
         type: 'summary',
         host: input.host,
@@ -3367,7 +3941,7 @@ COMMON TRANSLATIONS:
         custom_query: input.query,
         range_query: !!input.range,
         step: input.step,
-      });
+      }, ctx);
     }
   },
 
@@ -3469,25 +4043,41 @@ Actions:
         alert_name: {
           type: 'string',
           description: 'Specific alert name to manage'
+        },
+        duration: {
+          type: 'string',
+          description: 'How long a silence lasts: minutes, hours or days like 10m, 2h or 1d (1 minute to 7 days). Default 2h. Use exactly what the person asked for.'
+        },
+        comment: {
+          type: 'string',
+          description: 'The reason for the silence, as the person gave it (stored on the silence).'
         }
       },
       required: []
     },
     execute: async (input, ctx = {}) => {
       const opMap = { list: 'active', silence: 'silence', history: 'history' };
-      const operation = opMap[input.action] || 'active';
+      // run_mwjut5rl (2026-11-16): only a silence is ever held, and the approved resume replays the held input as stored,
+      // which carries no action. A call bearing an approval id is that replay, so it is a silence; the gate below still
+      // checks the id, token and fingerprint, so an approval id alone authorizes nothing.
+      const operation = opMap[input.action] || (input._approvalId ? 'silence' : 'active');
       const _run = async () => alertsManage({
         operation,
         matchers: input.alert_name ? { alertname: input.alert_name } : undefined,
-        hours: input.hours
+        hours: input.hours,
+        ...(operation === 'silence' && input.duration != null ? { duration: input.duration } : {}),
+        ...(operation === 'silence' && typeof input.comment === 'string' && input.comment.trim() ? { comment: input.comment.trim().slice(0, 500) } : {}),
       }, ctx);
       // QUOXTRUST MF-2: 'list'/'history' are reads and run direct; only
       // 'silence' (the un-mediated standout — suppresses alerting) is gated.
       // alerts_manage is in AGENT_ALWAYS_PROPOSE_TOOLS so the gate holds
       // unconditionally, no GOV-4 store policy required (approvalGate.js).
       if (operation !== 'silence') return await _run();
+      // duration and comment are part of what a person approves, so they are in the gate's fingerprinted input.
       const _gateInput = {
         alert_name: input.alert_name,
+        ...(input.duration != null ? { duration: input.duration } : {}),
+        ...(typeof input.comment === 'string' ? { comment: input.comment } : {}),
         ...(input._approvalId ? { _approvalId: input._approvalId } : {}),
         ...(input._resumeToken ? { _resumeToken: input._resumeToken } : {}),
       };
@@ -3517,16 +4107,26 @@ Actions:
         const { listPolicies } = require('./policyStore.js');
         if (!_govVoltDb) return { success: false, error: 'Policy store not available' };
         const orgId = ctx?.orgId || '__default__';
+        const enabled = input.enabled !== undefined ? input.enabled : true;
         const result = listPolicies(_govVoltDb, {
           org_id: orgId,
           category: input.category || undefined,
-          enabled: input.enabled !== undefined ? input.enabled : true,
+          enabled,
           effect: input.effect || undefined,
           limit: 100,
         });
+        // Proof board 2026-11-05 (receipts-policy-get): the enabled-only default hid a real disabled policy and the
+        // answer said the id did not exist. Say how many the filter left out, so absence is never read as "none".
+        const hidden = enabled === true
+          ? listPolicies(_govVoltDb, { org_id: orgId, category: input.category || undefined, enabled: false, effect: input.effect || undefined, limit: 1 }).total
+          : 0;
         return {
           success: true,
           total: result.total,
+          ...(hidden ? {
+            disabled_not_shown: hidden,
+            note: `Only enabled policies are listed. ${hidden} disabled ${hidden === 1 ? 'policy is' : 'policies are'} not shown: call again with enabled:false to see them before saying a policy does not exist.`,
+          } : {}),
           policies: result.data.map(p => ({
             id: p.id, name: p.name, category: p.category, effect: p.effect,
             enabled: p.enabled, priority: p.priority, reason: p.reason,
@@ -3542,12 +4142,26 @@ Actions:
 
   governance_get_templates: {
     name: 'governance_get_templates',
-    description: 'List available governance policy template packs (SOC2, HIPAA, High-Security, Dev Sandbox). Use to recommend policy packs to the user.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-    execute: async () => {
+    description: 'List available governance policy template packs (SOC2, HIPAA, High-Security, Dev Sandbox). Use to recommend policy packs to the user. Pass template_id to get the individual policies inside one pack (same data as `quox governance template show <id>`).',
+    input_schema: { type: 'object', properties: { template_id: { type: 'string', description: 'Optional pack id (e.g. soc2-starter). When given, returns that pack with every policy it contains.' } }, required: [] },
+    execute: async (input = {}) => {
       try {
         const { getTemplatePacks } = require('./policyTemplates.js');
         const packs = getTemplatePacks();
+        if (input && input.template_id) {
+          const pack = packs.find(p => p.id === input.template_id);
+          if (!pack) return { success: false, error: `Unknown template_id "${input.template_id}". Known: ${packs.map(p => p.id).join(', ')}` };
+          return {
+            success: true,
+            pack: {
+              id: pack.id, name: pack.name, description: pack.description, policyCount: pack.policies.length,
+              policies: pack.policies.map(p => ({
+                name: p.name, category: p.category, priority: p.priority, effect: p.effect, reason: p.reason,
+                framework_mapping: p.framework_mapping, conditions: p.conditions,
+              })),
+            },
+          };
+        }
         return {
           success: true,
           packs: packs.map(p => ({ id: p.id, name: p.name, description: p.description, policyCount: p.policies.length })),
@@ -3619,13 +4233,27 @@ Actions:
             kind: input.kind || 'info',
             priority: input.priority || 'normal',
             assignee_user_id: safeAssignee,
+            // quox#638 visibility: record the requesting user so a non-admin requester can read back what they filed
+            // (on resume ctx.userId is the original requester, not the approver).
+            created_by_user_id: ctx?.userId || null,
             aee_correlation_id: ctx?.session_id || null,
             payload: { source: 'agent', source_agent: ctx?.agentId || 'quox', scope: input.scope || null, scope_id: input.scope_id || null, ...(what ? { what } : {}) }
           })
         });
         const responseText = await res.text();
         console.log(`[Tools] create_inbox_item API response: ${res.status} ${responseText.substring(0, 300)}`);
-        if (!res.ok) return { success: false, error: `Inbox API returned ${res.status}: ${responseText}` };
+        if (!res.ok) {
+          // READ-COLD (owner 2026-11-18): auth refused an unclear question or approval. Hand the agent the gaps in
+          // plain words so it can rewrite and file again; nothing was filed.
+          if (res.status === 422) {
+            let body = null;
+            try { body = JSON.parse(responseText); } catch { body = null; }
+            if (body && body.error === 'read_cold' && Array.isArray(body.gaps)) {
+              return { success: false, read_cold_gaps: body.gaps, error: `Not filed: a person reading this cold could not act on it.\n${body.gaps.map((g) => `- ${g}`).join('\n')}\nRewrite the title and description so they make sense without this conversation, and file again.` };
+            }
+          }
+          return { success: false, error: `Inbox API returned ${res.status}: ${responseText}` };
+        }
         let data;
         try { data = JSON.parse(responseText); } catch { data = {}; }
         // PRESENCE (owner 2026-10-16): the asking agent learns now that the human is away, so it can
@@ -3663,6 +4291,59 @@ Actions:
     },
   },
 
+  // PRESENCE-CHAT (owner 2026-10-19): "who's online / any humans" is PEOPLE from the presence store `quox presence`
+  // reads (same store behind GET /api/v1/presence), not sessions. Org from the turn only; read-only.
+  presence_list: {
+    name: 'presence_list',
+    description: "Who is online? The PEOPLE in this org with presence on record: name, role (owner or member), present or away, since when, and the away note. Use for 'who's online', 'who's here', 'any humans', 'is <name> around', 'is the owner away'. Lead the answer with these people; mention agent or loop sessions only afterwards, and only if asked. This org only. Read-only.",
+    input_schema: { type: 'object', properties: {}, required: [] },
+    execute: async (input, ctx) => {
+      const orgId = ctx?.orgId;
+      if (!orgId) return { success: false, error: 'No organization context: cannot read presence' };
+      const ps = require('./userPresence.js');
+      const st = ps.getDefaultStore();
+      if (!st) return { success: false, error: 'presence store unavailable' };
+      try {
+        const list = st.list({ orgId });
+        const people = list.map((p) => ({
+          name: p.who, role: p.who === 'owner' ? 'owner' : 'member', state: p.away ? 'away' : 'present',
+          since: p.since || null, away_note: p.away ? (p.note || (p.auto ? 'idle' : p.state)) : null,
+        }));
+        const away = list.filter((p) => p.away);
+        return { success: true, people, count: people.length, present: people.length - away.length, away: away.length,
+          notice: ps.slotNotice(away) || 'nobody is marked away',
+          note: people.length ? 'People with presence on record in this org. Anyone not listed has not marked themselves away.' : 'No one has presence on record: nobody has marked themselves away.' };
+      } catch (e) { return { success: false, error: `presence read failed: ${e.message}` }; }
+    },
+  },
+
+  // AWAY MODE slice 1 (owner card 01K7JFEGU7THVMC24W0JK06NN9): "what happened while I was away?" is the away window plus
+  // the grouped morning digest `quox away digest` prints (same lib, same sources). Org from the turn only; read-only.
+  away_digest: {
+    name: 'away_digest',
+    description: "What happened while I was away / overnight / what is waiting for me this morning? Returns the person's away window (until when, the lanes they signed, who set it) and everything that queued for them since it started (or the last 12 hours), grouped: decide (quox ask forks), approve with PIN (approvals, high-risk and loosening asks), run (run requests waiting for a person), FYI (incidents, sessions that went quiet). Lead with decide and approve, one line each, newest first, and name any blind source. Never approve, run or decide anything for them; point to their own card. This org only. Read-only.",
+    input_schema: { type: 'object', properties: { since: { type: 'string', description: 'ISO time to start from (default: the away window start, else 12 hours ago)' } }, required: [] },
+    execute: async (input, ctx) => {
+      const orgId = ctx?.orgId;
+      // VULCAN CHANGES on d621da7f0: read AS the turn's person (ctx.userId; for OCULUS the gate has set it to the attach
+      // holder), never a user from the input. Auth decides org vs own scope from that person's role.
+      const userId = ctx?.userId;
+      if (!orgId) return { success: false, error: 'No organization context: cannot read the away digest' };
+      if (!userId) return { success: false, error: 'No person on this turn: the away digest is read as a person, so it cannot be read' };
+      const am = require('./awayMode.js');
+      const st = am.getDefaultStore();
+      if (!st) return { success: false, error: 'away store unavailable' };
+      try {
+        const t = st.now();
+        const window = st.current({ orgId });
+        const s = am.digestSince({ since: typeof input?.since === 'string' ? input.since.trim() : '', window, now: t });
+        if (!s.ok) return { success: false, error: s.error };
+        const d = await am.buildAwayModeDigest({ orgId, userId: String(userId), sinceMs: s.sinceMs, now: t, window, fetchInbox: am.getDefaultInboxReader(), db: am.getDefaultDb() });
+        return { success: true, ...d, never: am.NEVER_LIST, lanes_enforced: false };
+      } catch (e) { return { success: false, error: `away digest failed: ${e.message}` }; }
+    },
+  },
+
   // QUOXON: core read-only clock (server clock + Intl, no network, no org data). Models
   // guess DST badly ("what time is it in Panama?" on Ollama, 2026-10-12); this answers it.
   time_now: {
@@ -3677,7 +4358,7 @@ Actions:
   // key gated, returns {items}).
   inbox_pending: {
     name: 'inbox_pending',
-    description: 'Read the HITL inbox queue — items awaiting a human decision (approvals, questions, incidents), newest first. A pending decision (quox ask) carries a decision block with every option\'s label: when you recommend one, say it in words with the key in brackets and name the question by its title; never a bare letter. Unlabelled options are flagged: do not invent what they mean. With several pending decisions, take them ONE AT A TIME: one plain sentence of what it does, your recommendation in words, and ask for a yes/no. This is the READ side of triage: see what needs attention, its kind, priority, and age, then act with approve_request / deny_request. Filter by kind (e.g. "approval" for the approval queue) and status (default "open").',
+    description: 'Read the HITL inbox queue — items awaiting a human decision (approvals, questions, incidents), newest first. A pending decision (quox ask) carries a decision block with every option\'s label: when you recommend one, say it in words with the key in brackets and name the question by its title; never a bare letter. Unlabelled options are flagged: do not invent what they mean. With several pending decisions, take them ONE AT A TIME: one plain sentence of what it does, your recommendation in words, and ask for a yes/no. This is the READ side of triage: see what needs attention, its kind, priority, and age, then recommend in words and point the human to their own card (y in the TUI card, /approvals, or the inbox). Never offer to approve or deny it for them. Filter by kind (e.g. "approval" for the approval queue) and status (default "open").',
     input_schema: {
       type: 'object',
       properties: {
@@ -3689,12 +4370,18 @@ Actions:
     },
     execute: async (input, ctx) => {
       const orgId = ctx?.orgId;
+      // VULCAN FND_01M7KFEZE015GK3K19FJMVDJHT: read AS the verified person of the turn (ctx.userId; for OCULUS the
+      // gate has already set it to the attach holder), never a user id from the input. Auth decides the scope from
+      // that person's own membership role (owners/admins see the org, members their own items).
+      const userId = ctx?.userId;
       if (!orgId) return { success: false, error: 'No organization context — cannot read the inbox queue' };
+      if (!userId) return { success: false, error: 'No user identity on this turn: the inbox queue is read as a person, so it cannot be read' };
       const baseUrl = process.env.AUTH_SERVICE_URL || 'http://quox-auth:3101';
       const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
       const rawStatus = typeof input?.status === 'string' ? input.status.trim() : '';
       const status = rawStatus === 'all' ? '' : (rawStatus || 'open');
       const params = new URLSearchParams();
+      params.set('user_id', String(userId));
       if (status) params.set('status', status);
       if (input?.kind) params.set('kind', input.kind);
       // TRIAGE-TOOLS: 100 silently capped a 200 ask (TRIAGE-Q saw 11 of 49 urgent); total/truncated still report the rest.
@@ -3782,7 +4469,7 @@ Actions:
 
   orchestrate_objective: {
     name: 'orchestrate_objective',
-    description: 'Create and optionally start an agentic objective. An objective is a high-level goal that gets decomposed into tasks and executed by specialist agents. If team_id is omitted, the best team is selected automatically based on the objective description.',
+    description: 'Create and optionally start an agentic objective. An objective is a high-level goal that gets decomposed into tasks and executed by specialist agents. If team_id is omitted, the best team is selected automatically based on the objective description. For "keep going until X" / "run it as a loop" use execution_mode "loop" (capability_scope is worked out from the goal when omitted). A loop and a planned objective are NOT interchangeable: if a loop cannot be created, tell the user why and offer the alternative; never quietly fall back to a planned (dag) objective.',
     input_schema: {
       type: 'object',
       properties: {
@@ -3800,9 +4487,14 @@ Actions:
           }
         },
         execution_mode: { type: 'string', enum: ['dag', 'loop'], description: "'dag' (default): planned specialist-task graph. 'loop': reactive QLoop turn loop; requires capability_scope and always needs human pre-start approval." },
+        observe: { type: 'object', description: "Loop only: what the person watching sees while it runs. { every_turns, every_seconds, on: ['tool_error','file_write','approval','stall'], milestones }. Omit it: a chat-made loop gets { every_turns: 1, milestones: true, on: ['tool_error','approval','stall'] }." },
         goal_condition: { type: 'string', description: 'Success criterion for the objective (max 2000 chars). Without one a dag objective finalises after its first batch of tasks.' },
-        capability_scope: { type: 'array', items: { type: 'string' }, description: 'Loop mode only: explicit allowlist of tool names the loop may use (deny-by-default; empty or missing is refused).' },
-        max_iterations: { type: 'number', description: 'Max re-observe rounds (dag) or turns (loop), clamped to 1-20 (default 5).' },
+        capability_scope: { type: 'array', items: { type: 'string' }, description: 'Loop mode only: explicit allowlist of tool names the loop may use (deny-by-default; empty or missing is refused). This is how to limit the tools a loop may use ("only WebFetch" is ["WebFetch"]); never put that in exit_predicate.tool.' },
+        max_iterations: { type: 'number', description: 'Max re-observe rounds (dag) or MODEL TURNS (loop; every tool call is a turn, so "3 checks, a minute apart" needs about 10, not 3). Clamped to 1-20 (default 5).' },
+        until: { type: 'string', description: "Loop only: the done criterion in plain words (e.g. 'all six files exist'). The loop runs turn after turn, same conversation, until the model ends a turn with 'DONE: <evidence>', max_iterations (TURNS) or the time limit stops it. Hitting max_iterations without DONE ends the loop completed_with_errors. A cadence or done_check with no until takes the goal as the criterion." },
+        every_seconds: { type: 'number', description: "Loop only: the RUNNER waits this many seconds (30 to 3600) between turns; the model is never asked to sleep. For 'check X every minute for 5 minutes' pass every_seconds 60 and constraints.max_duration_seconds 300. Use this when the user says 'as a loop'; a bare cadence ask with no loop wording is a schedule." },
+        workspace: { type: 'string', description: "Loop only, optional: a short NAME, never a path (letters, digits, dot, dash, underscore; max 64; e.g. 'L5b'). Every loop already gets its own durable workspace shared by its turns and restarts, so you do NOT need this to make files persist or to write files at a path the user named. Leave it out unless the user wants a LATER loop to work in the same files; then give both loops the same name." },
+        done_check: { type: 'array', items: { type: 'object' }, description: "Loop only, optional. Leave it out unless the user asked for something the runner can verify in the loop's OWN workspace. A list of 1-5 checks, e.g. [{\"kind\":\"file_exists\",\"path\":\"f6\"}] (path relative to the workspace, never absolute), [{\"kind\":\"command_ok\",\"command\":\"test -f f6\"}] (must exit 0 in the workspace; only a command the loop's own capability_scope lets it run) or [{\"kind\":\"mail_arrived\",\"from\":\"Jacob UpCloud\"}] (the runner reads the synced mailbox itself for a mail from that sender since the loop started; use it for 'wait for an email from X', with scope mail_search + send_notification). The runner checks these itself before accepting DONE; when they all pass the loop is done." },
         exit_predicate: {
           type: 'object',
           description: 'Server-evaluated exit check bound to an EXTERNAL observable (not the model transcript). kind=http {url, expect_status?, body_contains?}; kind=tool {tool, input?, expect:{path, equals|contains|exists}}; kind=assert {tool, input?} (passes on success and exit_code 0); kind=llm {} (fuzzy goal judged by the goal evaluator).',
@@ -3811,7 +4503,7 @@ Actions:
             url: { type: 'string' },
             expect_status: { type: 'number' },
             body_contains: { type: 'string' },
-            tool: { type: 'string' },
+            tool: { type: 'string', description: 'kind=tool or kind=assert only: the tool whose result is checked. Not the tools the loop may use (that is capability_scope); an http predicate has no tool.' },
             input: { type: 'object' },
             expect: { type: 'object' }
           },
@@ -3945,6 +4637,120 @@ Actions:
           if (!payload.goal_condition) payload.goal_condition = `Exit predicate satisfied (${p.kind})`;
         }
 
+        // OBJECTIVES-CHAT: so the creator hears back. notify.slot is the slot the caller's window holds (verified by the
+        // server from the turn, never model input) and chat.conversation_id lets the conversation's next turn mention the
+        // finish. Merged beside any exit_predicate set above.
+        {
+          const _slot = (() => { try { return require('./slotTools.js').heldSlotForTurn(ctx); } catch { return null; } })();
+          const _conv = typeof (ctx && (ctx.conversationId || ctx.session_id)) === 'string' ? (ctx.conversationId || ctx.session_id) : '';
+          if (_slot || _conv) {
+            payload.metadata = {
+              ...(payload.metadata || {}),
+              ...(_slot ? { notify: { slot: _slot } } : {}),
+              ...(_conv ? { chat: { conversation_id: _conv } } : {}),
+            };
+          }
+        }
+
+        // QLOOP (2026-10-25): a loop made from chat must be one the engine can run. Work out the capability_scope when chat
+        // left it out, then validate the whole spec BEFORE anything is created or any approval is filed. A failure here is
+        // returned plainly and is never retried as a different kind of objective.
+        const isLoop = input.execution_mode === 'loop';
+        let scopeSource = null;
+        let scopeWhy = null;
+        // Core-local refusal (tasks 403 code core_local_refused / 503 core_local_unavailable): relay the reason and the admin
+        // command verbatim instead of a generic "refused it" (live 2026-10-26: chat answered "I haven't checked").
+        const coreLocalNote = (text) => {
+          try { const b = JSON.parse(text); if (b && /^core_local_/.test(b.code || '')) return `${b.error}${b.hint ? ` ${b.hint}` : ''}`; } catch { /* not json */ }
+          return null;
+        };
+        // LOOPQ-HALT: what approving the start card really needs on THIS instance (was a hardcoded "with their PIN").
+        const approvalRequirement = require('./checkpointApprovalRequirement.js').checkpointApprovalRequirement('before_start', process.env, require('../utils/stepUp.js').orgStepUpSetting(ctx && ctx.orgId));
+        const loopFail = (error) => ({
+          success: false,
+          loop_not_created: true,
+          error: `Loop not created: ${error}`,
+          guidance: 'Tell the user plainly that the loop was not created and why, and offer the alternative (a planned objective, or a schedule if it is fixed-cadence work). Do not quietly create a planned (dag) objective instead.',
+        });
+        // QLOOP runner semantics (2026-10-26): until / every_seconds / workspace / done_check are loop-only and validated up front.
+        const runnerKeys = ['until', 'every_seconds', 'workspace', 'done_check'].filter((k) => input[k] !== undefined && input[k] !== null);
+        if (!isLoop && runnerKeys.length) {
+          return { success: false, error: `${runnerKeys.join(', ')} only applies to a loop (execution_mode "loop"); it was not created. Ask for a loop, or drop the field.` };
+        }
+        if (isLoop) {
+          const loopPlan = require('./loopPlan.js');
+          const runnerErr = loopPlan.validateRunnerFields({ every_seconds: input.every_seconds, workspace: input.workspace, done_check: input.done_check });
+          if (runnerErr) return loopFail(runnerErr);
+          if (input.until !== undefined && input.until !== null && (typeof input.until !== 'string' || !input.until.trim())) return loopFail('until must be a non-empty string: what "done" means');
+          // LOOPQ-HALT determinism: derive from the HUMAN's own words when this conversation has them, so the model
+          // rewording its title/description between attempts cannot move the tool list (live: the same ask gave different
+          // lists, and Bash vanished). Falls back to the model's own goal text when there is no human ask on record.
+          let scopeText = `${input.title || ''} ${input.description || ''} ${input.goal_condition || ''}`;
+          try {
+            const humanAsk = require('./directRequestRegistry.js').askFor(ctx?.conversationId || ctx?.session_id, ctx?.orgId);
+            if (typeof humanAsk === 'string' && humanAsk.trim() && humanAsk.length <= 2000) scopeText = humanAsk;
+          } catch { /* no registry entry: the model's text stands */ }
+          let rs = loopPlan.resolveLoopScope({ text: scopeText, exit_predicate: input.exit_predicate, allowedTools: Array.isArray(ctx?.allowedTools) ? ctx.allowedTools : null, given: payload.capability_scope });
+          scopeWhy = rs.why;
+          // QLOOP mail watch: the human asked to wait for an email, so the runner verifies the arrival itself (done_check) on a
+          // cadence, whatever the model wrote; a model-written done_check or every_seconds still wins.
+          // The human's words first, then whatever the model wrote (a model rewrite, "Watch X for an email from Y", still counts).
+          const modelText = `${input.title || ''}. ${input.description || ''}. ${input.goal_condition || ''}. ${typeof input.until === 'string' ? input.until : ''}`;
+          const mailText = [scopeText, modelText].find((t) => loopPlan.detectMailWatch(t));
+          const mailWatch = mailText ? loopPlan.detectMailWatch(mailText) : null;
+          if (mailWatch) {
+            if (!input.done_check) input = { ...input, done_check: [{ kind: 'mail_arrived', from: mailWatch.also && mailWatch.also.length ? [mailWatch.from, ...mailWatch.also] : mailWatch.from, ...(mailWatch.account ? { account: mailWatch.account } : {}) }] };
+            if (!input.every_seconds) input = { ...input, every_seconds: 60 };
+            // a mail watch is a long wait: the human's stated time, else the longest (72 hours). The model's 600s
+            // default is not a time box anyone asked for.
+            const mailOnlyCheck = Array.isArray(input.done_check) && input.done_check.length > 0 && input.done_check.every((c) => c && c.kind === 'mail_arrived');
+            // only a mail-only done_check may carry the long box; a model-written mixed check keeps the 2 hour loop cap
+            payload.max_duration_ms = Math.min(mailOnlyCheck ? Infinity : 7200, loopPlan.mailWatchSeconds(mailText)) * 1000;
+            if (!rs.scope.includes('mail_search')) { rs = loopPlan.resolveLoopScope({ text: mailText, given: payload.capability_scope }); scopeWhy = rs.why; }
+          }
+          payload.metadata = { ...(payload.metadata || {}), scope_why: rs.why };
+          payload.capability_scope = rs.scope;
+          scopeSource = rs.source;
+          if (!payload.goal_condition) payload.goal_condition = String(input.description || input.title || '').trim().slice(0, 2000);
+          // The engine's cap is MODEL TURNS, and every tool call is one: chat asked for "3 checks" as max_iterations 3, the
+          // loop used its 3 turns on the first fetch attempts and was killed with no result (live 2026-10-25). A loop that
+          // fetches or waits gets at least 10 turns (server clamps to 20); a value chat gave above that is kept.
+          const waits = payload.capability_scope.some((t) => /^Bash\(sleep/.test(t) || t === 'Monitor');
+          const minTurns = waits ? 20 : (payload.capability_scope.includes('WebFetch') ? 10 : 0); // a loop that waits burns turns on the wait itself (live: 10 was spent before check 2)
+          if (minTurns && !(Number(payload.max_iterations) >= minTurns)) payload.max_iterations = minTurns;
+          // Live 2026-10-25: a 3-check loop ended after check 1 (it ran `sleep 60` in the background and ended its turn, which the
+          // engine reads as done). Tell every chat-made loop how a loop finishes.
+          // A loop with a done criterion, a cadence or a done check is RUN turn by turn by the engine (loopTurns.js): the criterion
+          // is the model's own `until`, else the clause after "until / stop when" in the ask, else (cadence / done_check only) the goal.
+          const wantsTurns = (typeof input.until === 'string' && input.until.trim()) || input.every_seconds || input.done_check
+            || loopPlan.actionsInScope(payload.capability_scope).length > 0 // an ACTION is carried out by the runner, which only drives turned loops
+            || loopPlan.deriveUntil(`${input.title || ''} ${input.description || ''} ${input.goal_condition || ''}`);
+          if (wantsTurns) {
+            payload.until = (typeof input.until === 'string' && input.until.trim())
+              || loopPlan.deriveUntil(`${input.title || ''} ${input.description || ''} ${input.goal_condition || ''}`)
+              || payload.goal_condition;
+            if (input.every_seconds) {
+              payload.every_seconds = input.every_seconds;
+              // "every N for M": a turn per tick plus one, bounded by the engine's cap of 20; the time box is what ends it
+              const ticks = Math.ceil((payload.max_duration_ms / 1000) / input.every_seconds) + 1;
+              payload.max_iterations = Math.min(20, Math.max(Number(payload.max_iterations) || 0, ticks));
+            }
+            if (input.workspace) payload.workspace = input.workspace;
+            if (input.done_check) payload.done_check = input.done_check;
+          }
+          if (mailWatch) {
+            // the runner polls until the time box; model turns are only for the start and the notices
+            payload.max_iterations = Math.max(Number(input.max_iterations) || 0, loopPlan.mailWatchTurns(mailWatch));
+            payload.capability_scope = rs.scope;
+          }
+          if (!payload.system_prompt) payload.system_prompt = wantsTurns ? loopPlan.turnedLoopRules(payload.capability_scope, input.every_seconds) : loopPlan.loopRunRules(payload.capability_scope);
+          const v = loopPlan.validateLoopSpec({ capability_scope: payload.capability_scope, goal_condition: payload.goal_condition, exit_predicate: input.exit_predicate });
+          if (!v.ok) return loopFail(v.error);
+        }
+        // QLOOP-LIVE: a loop made from chat is watchable by default (per-turn status, MILESTONE lines, error/approval/stall flags);
+        // a chat-supplied observe wins. The TUI card and `quox loop watch` render exactly what this sets up.
+        if (isLoop) payload.observe = (input.observe && typeof input.observe === 'object' && !Array.isArray(input.observe)) ? input.observe : require('./loopsRoutes.js').CHAT_DEFAULT_OBSERVE;
+
         // Journey story-a (ev_mvc783pe_cdfd57): with auto-approve OFF the human gate must exist when this tool returns,
         // not be raised later and asynchronously. Ask for the pre-start gate: /start files the checkpoint and its approval
         // item synchronously and returns their ids. (A loop objective keeps its own gate rules.)
@@ -3965,6 +4771,8 @@ Actions:
         });
         const createText = await createRes.text();
         if (!createRes.ok) {
+          if (isLoop && coreLocalNote(createText)) return { ...loopFail(coreLocalNote(createText)), guidance: 'Tell the user exactly this reason and the admin command, verbatim. Do not say you have not checked: this is the answer.' };
+          if (isLoop) return loopFail(`the objective service refused it (${createRes.status} ${createText.slice(0, 300)})`);
           return { success: false, error: `Failed to create objective: ${createRes.status} ${createText}` };
         }
 
@@ -4010,7 +4818,8 @@ Actions:
                   checkpoint_id: started.checkpoint_id || null,
                   inbox_item_id: itemId,
                   approval_id: itemId,
-                  message: `Objective "${input.title}" created and held for a human. It has NOT started: approval item ${itemId || '(being raised; it will appear in the Approvals inbox)'} must be approved by a person (with their PIN) before anything runs. Tell the user it is waiting for their approval.`,
+                  message: `Objective "${input.title}" created and held for a human. It has NOT started: approval item ${itemId || '(being raised; it will appear in the Approvals inbox)'} must be approved by a person before anything runs. ${approvalRequirement.text} Tell the user it is waiting for their approval, and state that requirement exactly, no more and no less.`,
+                  approval_requirement: approvalRequirement,
                   links: { mission_control: '/mission-control?tab=objectives' },
                   advisory: null,
                 };
@@ -4018,6 +4827,8 @@ Actions:
             }
             if (!startRes.ok) {
               const startErr = await startRes.text();
+              if (isLoop && coreLocalNote(startErr)) return { ...loopFail(coreLocalNote(startErr)), objective_id: objectiveId, guidance: 'Tell the user exactly this reason and the admin command, verbatim. Do not say you have not checked: this is the answer.' };
+              if (isLoop) return { ...loopFail(`it was created as ${objectiveId} but could not be started (${startRes.status} ${startErr.slice(0, 300)}), so no approval was raised`), objective_id: objectiveId };
               return {
                 success: true,
                 objective_id: objectiveId,
@@ -4029,6 +4840,32 @@ Actions:
                 links: {
                   mission_control: '/mission-control?tab=objectives',
                 },
+                advisory: null,
+              };
+            }
+
+            if (isLoop) {
+              let started = {};
+              try { started = JSON.parse(await startRes.text()); } catch { started = {}; }
+              const itemId = started.inbox_item_id || null;
+              return {
+                success: true,
+                objective_id: objectiveId,
+                title: input.title,
+                execution_mode: 'loop',
+                status: started.status || 'awaiting_approval',
+                started: false,
+                auto_approve: false,
+                capability_scope: payload.capability_scope,
+                scope_source: scopeSource,
+                scope_why: scopeWhy,
+                goal_condition: payload.goal_condition,
+                checkpoint_id: started.checkpoint_id || null,
+                inbox_item_id: itemId,
+                approval_id: itemId,
+                message: `Loop "${input.title}" created and validated. It has NOT started: approval item ${itemId || '(being raised; it will appear in the Approvals inbox)'} must be approved by a person first. ${approvalRequirement.text} The loop may use only: ${payload.capability_scope.join(', ')}.${Array.isArray(scopeWhy) && scopeWhy.length ? ` Why each tool is in or out: ${scopeWhy.map((w) => `${w.tool}: ${w.why}${w.in ? '' : ' (not included)'}`).join('; ')}.` : ''} Tell the user it is waiting for their approval, and state that requirement exactly, no more and no less.`,
+                approval_requirement: approvalRequirement,
+                links: { mission_control: '/mission-control?tab=objectives' },
                 advisory: null,
               };
             }
@@ -4220,7 +5057,7 @@ Actions:
 
   create_workflow: {
     name: 'create_workflow',
-    description: 'Create a new workflow via QuoxFlow. For simple workflows, specify name + trigger (+ schedule for cron). For advanced workflows, provide full nodes and edges arrays. Node types: trigger:webhook, trigger:schedule, trigger:event, notification:deliver, human:task, flow:condition, flow:switch, flow:loop, flow:parallel, flow:merge, call (HTTP), data:transform, data:set, data:aggregate, error:try, error:catch, error:throw, util:wait, util:log, util:subworkflow. To reach a person, add a delivering step: notification:deliver { title, message, priority? } files an item in the user inbox and does not pause; human:task { title, message } asks them and waits for a response; a call step posts to a real endpoint they own. A trigger-only or log-only workflow cannot deliver a reminder or notification (util:log only writes the run log), so for "remind me every Monday" use trigger:schedule -> notification:deliver; a reminder with no delivering step is refused.',
+    description: 'Create a new workflow via QuoxFlow. For simple workflows, specify name + trigger (+ schedule for cron). For advanced workflows, provide full nodes and edges arrays. Node types: trigger:webhook, trigger:schedule, trigger:event, notification:deliver, human:task, flow:condition, flow:switch, flow:loop, flow:parallel, flow:merge, call (a plain HTTP request, no AI: config { url, method: \'GET\' }; its output is { status, statusText, headers, data }, so the next step reads the HTTP status code as input.status; a 4xx/5xx answer fails the step), data:transform, data:set, data:aggregate, error:try, error:catch, error:throw, util:wait, util:log, util:subworkflow. To reach a person, add a delivering step: notification:deliver { title, message, priority? } files an item in the user inbox and does not pause; human:task { title, message } asks them and waits for a response; a call step posts to a real endpoint they own. A trigger-only or log-only workflow cannot deliver a reminder or notification (util:log only writes the run log), so for "remind me every Monday" use trigger:schedule -> notification:deliver; a reminder with no delivering step is refused. If a workflow you created is wrong (missing trigger, wrong step), repair it in place with update_workflow on the same id, not delete_workflow and create_workflow again: delete is held for approval and is only for removing a workflow. To use an earlier step\'s output in a later step\'s text (a notification:deliver or human:task title or message), write ${nodes.<nodeId>.output.<field>}; the step just before is also ${input.<field>}. Example: call step id c1, then notification:deliver message "quox.ai answered ${nodes.c1.output.status}" delivers "quox.ai answered 200". After a test run, check the delivered text holds the real value before saying it worked. A new workflow is NOT armed (owner decision 2026-11-05): its schedule, webhook or event trigger is armed on create only when activate is true. Set activate true ONLY when the user explicitly asked in this turn to schedule it, turn it on, switch it on or arm it (e.g. "make a weekday 8am workflow and turn it on"); a plain "make a weekday 8am workflow" leaves activate out and the workflow is created NOT active. When the result says active false, tell the user it was created but is NOT active and will not run on its own, and offer to arm it: if they say "turn it on", call activate_workflow. The result carries active, next_run_at and state: report those as they are (active or not, when it next runs), never say it needs activating when active is true.',
     input_schema: {
       type: 'object',
       properties: {
@@ -4229,9 +5066,10 @@ Actions:
         trigger: { type: 'string', enum: ['schedule', 'webhook', 'manual', 'event'], description: 'How the workflow is triggered. Auto-generates a trigger node if nodes array is not provided.' },
         schedule: { type: 'string', description: 'Cron expression for schedule triggers (e.g. "0 8 * * *")' },
         event_pattern: { type: 'string', description: 'Event intent pattern for event triggers (e.g. "ops.approval.*")' },
-        nodes: { type: 'array', items: { type: 'object' }, description: 'Full node definitions. Each node: { id, type, name?, config }. If provided with edges, these are sent directly (trigger param ignored).' },
+        nodes: { type: 'array', items: { type: 'object' }, description: 'Full node definitions. Each node: { id, type, name?, config }. If provided with edges, these are sent as given; include the trigger node (e.g. trigger:schedule { expression }). If they hold no trigger node, the trigger param\'s trigger (with its schedule) is added and wired to the first steps, so a scheduled workflow never loses its schedule.' },
         edges: { type: 'array', items: { type: 'object' }, description: 'Edge definitions connecting nodes. Each edge: { source, target, condition? }. Required when providing custom nodes.' },
-        deploy: { type: 'boolean', description: 'Whether to deploy/activate immediately (default: false)' },
+        activate: { type: 'boolean', description: 'Arm the workflow now: register its schedule, webhook or event trigger so it runs on its own. Default: false. Set true ONLY when the user explicitly asked this turn to schedule it, turn it on, switch it on or arm it. A plain "make a workflow" request leaves this out: the workflow is created NOT active, and when the user later says "turn it on" you call activate_workflow.' },
+        deploy: { type: 'boolean', description: 'Older alias of activate (same meaning). Prefer activate.' },
         settings: { type: 'object', description: 'Optional workflow settings: { timezone, errorBehavior, timeout, saveEvidence }' }
       },
       required: ['name', 'trigger']
@@ -4244,6 +5082,25 @@ Actions:
 
         // Generate a unique workflow ID
         const workflowId = input.id || `wf-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+        // QUOXON update_workflow gate: QuoxFlow's POST UPSERTS on an existing same-org id, so a caller-chosen id would
+        // turn create into an unheld whole-graph replace of a workflow it never made. Create only ever creates.
+        if (input.id) {
+          const probe = await fetch(`${quoxflowUrl}/api/workflows/${encodeURIComponent(workflowId)}`, {
+            method: 'GET',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
+              ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
+              ...(ctx?.orgId ? { 'X-Org-ID': ctx.orgId } : {})
+            }
+          });
+          if (probe.ok) {
+            return { success: false, error_code: 'workflow_exists', error: `A workflow with id ${workflowId} already exists. Nothing was created or changed. To change it, use update_workflow on that id (held for approval unless you created it in this conversation); to make a new one, call create_workflow without an id.` };
+          }
+          if (probe.status !== 404) {
+            return { success: false, error_code: 'workflow_id_unverified', error: `Could not check whether workflow id ${workflowId} is free (QuoxFlow returned ${probe.status}). Nothing was created. Call create_workflow without an id.` };
+          }
+        }
 
         // Determine nodes and edges
         let nodes = input.nodes || [];
@@ -4251,15 +5108,38 @@ Actions:
 
         // If user provided full nodes+edges, use them directly
         // Otherwise auto-generate trigger node from trigger/schedule params
-        if (nodes.length === 0 && input.trigger && input.trigger !== 'manual') {
+        const buildTriggerNode = () => {
           const triggerId = `trigger-${input.trigger}`;
           if (input.trigger === 'schedule') {
-            nodes = [{ id: triggerId, type: 'trigger:schedule', name: 'Schedule Trigger', config: { expression: input.schedule || '0 * * * *', timezone: 'UTC' } }];
+            return { id: triggerId, type: 'trigger:schedule', name: 'Schedule Trigger', config: { expression: input.schedule || '0 * * * *', timezone: 'UTC' } };
           } else if (input.trigger === 'webhook') {
             const safeName = (input.name || 'workflow').toLowerCase().replace(/[^a-z0-9-]/g, '-').substring(0, 40);
-            nodes = [{ id: triggerId, type: 'trigger:webhook', name: 'Webhook Trigger', config: { path: `/${safeName}`, method: 'POST' } }];
+            return { id: triggerId, type: 'trigger:webhook', name: 'Webhook Trigger', config: { path: `/${safeName}`, method: 'POST' } };
           } else if (input.trigger === 'event') {
-            nodes = [{ id: triggerId, type: 'trigger:event', name: 'Event Trigger', config: { pattern: input.event_pattern || '*' } }];
+            return { id: triggerId, type: 'trigger:event', name: 'Event Trigger', config: { pattern: input.event_pattern || '*' } };
+          }
+          return null;
+        };
+        let triggerAdded = false;
+        if (nodes.length === 0 && input.trigger && input.trigger !== 'manual') {
+          const t = buildTriggerNode();
+          if (t) nodes = [t];
+        } else if (nodes.length > 0 && input.trigger && input.trigger !== 'manual'
+          && !nodes.some((n) => n && typeof n.type === 'string' && n.type.startsWith('trigger:'))) {
+          // QUOXON 2026-11-16 (journey-onboard-contact-followup-v2): the retry after a workflow_cannot_deliver refusal sent
+          // nodes [notification:deliver] with trigger 'schedule' + a cron, and the trigger was silently dropped, so a
+          // "every Monday at 9am" reminder was created with no schedule. Keep the asked-for trigger: add it and wire it to
+          // every step that has no incoming edge.
+          const t = buildTriggerNode();
+          if (t) {
+            let tid = t.id;
+            while (nodes.some((n) => n && n.id === tid)) tid = `${tid}-1`;
+            t.id = tid;
+            const targeted = new Set(edges.map((e) => e && e.target));
+            const roots = nodes.filter((n) => n && n.id && !targeted.has(n.id));
+            nodes = [t, ...nodes];
+            edges = [...roots.map((n) => ({ source: tid, target: n.id })), ...edges];
+            triggerAdded = true;
           }
         }
 
@@ -4270,15 +5150,21 @@ Actions:
         const delivers = nodes.some((n) => n && typeof n.type === 'string' && (n.type === 'call' || n.type.startsWith('call:') || n.type === 'notification:deliver' || n.type === 'human:task'));
         const actionSteps = nodes.filter((n) => n && typeof n.type === 'string' && !n.type.startsWith('trigger:'));
         if (asksToDeliver && !delivers) {
-          return { success: false, error_code: 'workflow_cannot_deliver', error: 'This workflow cannot deliver a reminder or notification: it has no delivering step (util:log only writes the run log). Nothing was created. Add a notification:deliver step { title, message } after the trigger to put an item in the user\'s inbox (or human:task to ask them, or a call step to an endpoint they own), then create it again.' };
+          const keep = input.trigger === 'schedule'
+            ? ` Keep the schedule: call create_workflow again with the same trigger 'schedule' and schedule '${input.schedule || '0 * * * *'}', and nodes that include the trigger:schedule node { expression: '${input.schedule || '0 * * * *'}' } wired by an edge to the notification:deliver step. Do not drop the trigger.`
+            : (input.trigger && input.trigger !== 'manual' ? ` Keep the ${input.trigger} trigger: call create_workflow again with the same trigger, and nodes that include its trigger:${input.trigger} node wired to the delivering step. Do not drop the trigger.` : '');
+          return { success: false, error_code: 'workflow_cannot_deliver', error: 'This workflow cannot deliver a reminder or notification: it has no delivering step (util:log only writes the run log). Nothing was created. Add a notification:deliver step { title, message } after the trigger to put an item in the user\'s inbox (or human:task to ask them, or a call step to an endpoint they own), then create it again.' + keep };
         }
 
+        // Owner decision 2026-11-05: create never arms unless the user explicitly asked (activate, or its old alias deploy).
+        const activate = input.activate === true || input.deploy === true;
         const payload = {
           id: workflowId,
           name: input.name,
           description: input.description || '',
           nodes,
           edges,
+          activate,
           ...(input.settings ? { settings: input.settings } : {}),
           metadata: {
             created_by: ctx?.userId || 'agent',
@@ -4299,13 +5185,17 @@ Actions:
         });
         if (!res.ok) return { success: false, error: `QuoxFlow API returned ${res.status}: ${await res.text()}` };
         const data = await res.json();
+        // QUOXON update_workflow gate: this conversation owns this fresh draft (server-side record, see chatWorkflowDrafts).
+        chatWorkflowDrafts.recordCreated(ctx?.orgId || null, data.data?.id || data.id || workflowId, ctx);
         return {
           success: true,
           ...(actionSteps.length === 0 ? { warning: 'This workflow has a trigger and no steps: it fires and does nothing until steps are added.' } : {}),
+          ...(triggerAdded ? { trigger_added: `The nodes you sent had no trigger node, so the asked-for ${input.trigger} trigger${input.trigger === 'schedule' ? ` (${input.schedule || '0 * * * *'} UTC)` : ''} was added and wired to the first step.` } : {}),
           workflow_id: data.data?.id || data.id || workflowId,
           name: input.name,
           trigger: input.trigger,
           nodes_count: nodes.length,
+          ...workflowStateFields(data.data || data, { created: true }),
           message: `Created workflow "${input.name}" (${workflowId})`
         };
       } catch (err) {
@@ -4341,6 +5231,35 @@ Actions:
           const orgId = ctx?.orgId;
           if (!orgId) return { success: false, error: 'No organization context' };
           const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
+          // A service-driven caller (the core-local loop runner) carries no user JWT: the user route answers 401 to it
+          // (live 2026-10-26, the loop's final notice). Use the service-key internal route, as create_inbox_item does.
+          // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: so does a CLI-tools turn, whose ctx.token is the per-turn tools
+          // token (aud quox:tools-execute). Auth refuses that token on the user inbox route, which can file
+          // approval cards, and it must never be sent there. The aud is only READ here to pick the route (no
+          // trust is placed in it); a real user bearer keeps the user route below. On this path the notice is
+          // always kind 'info' and only these fields are sent, so no approval kind or field can be set.
+          if (!authToken || isTurnToolsToken(authToken)) {
+            if (!serviceKey) return { success: false, error: 'Inbox API refused: no user token and no internal service key to send the notice with' };
+            const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+            const PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+            const ires = await fetch(`${baseUrl}/api/internal/orgs/${orgId}/inbox`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Service-Key': serviceKey },
+              body: JSON.stringify({
+                title: input.title || 'Notification',
+                body_md: input.message,
+                kind: 'info',
+                priority: PRIORITIES.includes(input.priority) ? input.priority : 'normal',
+                assignee_user_id: (typeof input.recipient === 'string' && ULID.test(input.recipient)) ? input.recipient : null,
+                // quox#638 visibility: the same attribution create_inbox_item records
+                created_by_user_id: ctx?.userId || null,
+                aee_correlation_id: ctx?.session_id || null,
+                payload: { source: 'agent', source_agent: ctx?.agentId || 'quox' }
+              })
+            });
+            if (!ires.ok) return { success: false, error: `Inbox API returned ${ires.status}` };
+            return { success: true, channel: 'inbox', message: `Notification sent to inbox for ${input.recipient}` };
+          }
           const res = await fetch(`${baseUrl}/api/orgs/${orgId}/inbox`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}), ...(serviceKey ? { 'X-API-Key': serviceKey } : {}) },
@@ -4411,7 +5330,7 @@ Actions:
           }
           const ledgerOn = true;
           try {
-            const result = await sendNotification(input);
+            const result = await sendNotification({ ...input, orgId: input.orgId || resolveToolOrgId(ctx, input) });
             const _ok = result?.success !== false;
             if (ledgerOn) {
               try { _executionLedger.resolve(_executionLedgerDb, intentId, _ok, _ok ? null : new Error(String(result?.error || 'send failed'))); } catch (_) { /* reconcile covers it */ }
@@ -4438,7 +5357,7 @@ Actions:
 
   org_directory: {
     name: 'org_directory',
-    description: 'Who am I, and my orgs: returns `you` (the calling user: user_id, name, email, active org and their role in it; answer who-am-I from this, never from team rosters) plus the ENTIRE scope tree the CURRENT authenticated user can see: organizations they belong to, each with its divisions, departments, teams, and team member rosters (name + role only, capped per team with a truncated flag; use the accompanying counts to answer numerically without needing the full roster). Read-only. Every organization the user belongs to is expanded, not just one. Never returns an organization the calling user is not an active member of, or another org\'s data via org_id — scoping is enforced server-side by the user\'s own bearer token on every underlying fetch.',
+    description: 'Who am I, and my orgs: returns `you` (the calling user: user_id, name, email, active org and their role in it; answer who-am-I from this, never from team rosters) plus the ENTIRE scope tree the CURRENT authenticated user can see: organizations they belong to, each with its divisions, departments, teams, and team member rosters (name + role only, capped per team with a truncated flag; use the accompanying counts to answer numerically without needing the full roster). Read-only. Every organization the user belongs to is expanded, not just one. Never returns an organization the calling user is not an active member of, or another org\'s data via org_id — scoping is enforced server-side by the user\'s own bearer token on every underlying fetch. Name people by name, and give an email address only when the user asks for one.',
     input_schema: {
       type: 'object',
       properties: {
@@ -4768,7 +5687,7 @@ Actions:
 
   delete_workflow: {
     name: 'delete_workflow',
-    description: 'Delete a workflow by ID. This is permanent and cannot be undone.',
+    description: 'Delete a workflow by ID, only when the user wants it removed. This is permanent, cannot be undone and is held for the user\'s approval. It is not to edit, fix or repair a workflow: change a workflow (including one you just created) in place with update_workflow.',
     input_schema: {
       type: 'object',
       properties: {
@@ -4788,7 +5707,15 @@ Actions:
             ...(ctx?.orgId ? { 'X-Org-ID': ctx.orgId } : {})
           }
         });
-        if (!res.ok) return { success: false, error: `QuoxFlow returned ${res.status}: ${await res.text()}` };
+        if (!res.ok) {
+          const body = await res.text();
+          // Idempotent delete: an approved replay can land after the workflow was already removed
+          // (cleanup ran between the approval being minted and the human approving). Goal state met.
+          if (res.status === 404 && /WORKFLOW_NOT_FOUND/.test(body)) {
+            return { success: true, alreadyGone: true, message: `Workflow ${input.workflow_id} was already deleted` };
+          }
+          return { success: false, error: `QuoxFlow returned ${res.status}: ${body}` };
+        }
         return { success: true, message: `Deleted workflow ${input.workflow_id}` };
       } catch (err) {
         return { success: false, error: `Failed to delete workflow: ${err.message}` };
@@ -4796,9 +5723,67 @@ Actions:
     }
   },
 
+  // QUOXON journey-automate-weekday-site-check (ev_mw2xvgfj_b1bcf2): with no edit tool, chat repaired a wrong draft
+  // by delete_workflow + recreate, which is held for approval. PUT /api/workflows/:id edits in place, org-scoped.
+  update_workflow: {
+    name: 'update_workflow',
+    description: 'Change an existing workflow in place by ID: its nodes, edges, name, description or variables. Use this to repair a workflow you just created (add a missing trigger:schedule, swap a wrong step), not delete_workflow and create_workflow again. Send the COMPLETE new nodes and edges arrays (they replace the old ones; read the current graph with get_workflow first). Same node types as create_workflow; the plain HTTP request step is call { url, method: \'GET\' }, whose output { status, statusText, headers, data } gives the next step the HTTP status code as input.status. If the workflow is already active, deactivate_workflow then activate_workflow so its trigger uses the new graph. To use an earlier step\'s output in a later step\'s text (a notification:deliver or human:task title or message), write ${nodes.<nodeId>.output.<field>}; the step just before is also ${input.<field>}. Example: call step id c1, then notification:deliver message "quox.ai answered ${nodes.c1.output.status}" delivers "quox.ai answered 200". After a test run, check the delivered text holds the real value before saying it worked.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        workflow_id: { type: 'string', description: 'ID of the workflow to change' },
+        name: { type: 'string', description: 'New workflow name' },
+        description: { type: 'string', description: 'New description' },
+        nodes: { type: 'array', items: { type: 'object' }, description: 'The complete new node list. Each node: { id, type, name?, config }.' },
+        edges: { type: 'array', items: { type: 'object' }, description: 'The complete new edge list. Each edge: { source, target, condition? }.' },
+        variables: { type: 'object', description: 'Workflow variables (read in expressions as vars.<name>)' }
+      },
+      required: ['workflow_id']
+    },
+    execute: async (input, ctx) => {
+      try {
+        const body = {};
+        for (const k of ['name', 'description', 'nodes', 'edges', 'variables']) if (input[k] !== undefined) body[k] = input[k];
+        if (!Object.keys(body).length) {
+          return { success: false, error_code: 'nothing_to_update', error: 'Nothing to change: pass the new nodes and edges (or a name, description or variables) for this workflow.' };
+        }
+        const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
+        const res = await fetch(`${QUOXFLOW_URL}/api/workflows/${encodeURIComponent(input.workflow_id)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(ctx?.token ? { 'Authorization': `Bearer ${ctx.token}` } : {}),
+            ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
+            ...(ctx?.orgId ? { 'X-Org-ID': ctx.orgId } : {})
+          },
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) return { success: false, error: `Update failed: QuoxFlow API returned ${res.status}: ${await res.text()}` };
+        const data = await res.json();
+        const wf = data.data || data;
+        return {
+          success: true,
+          workflowId: wf.id || input.workflow_id,
+          name: wf.name,
+          nodeCount: Array.isArray(wf.nodes) ? wf.nodes.length : undefined,
+          ...workflowStateFields(wf),
+          message: `Updated workflow ${wf.name ? `"${wf.name}" ` : ''}(${wf.id || input.workflow_id}) in place`
+        };
+      } catch (err) {
+        return { success: false, error: `Failed to update workflow: ${err.message}` };
+      }
+    }
+  },
+
   execute_workflow: {
     name: 'execute_workflow',
-    description: 'Execute a workflow by ID with optional trigger data. Returns execution result or execution ID for async runs.',
+    // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4 (QuoxTrust T3): running a workflow fires its
+    // steps' real effects, so the choke claims durable intent first (null store refuses).
+    // gatedInExecute: dispatch is stamped by execute immediately before the QuoxFlow
+    // fetch, so a refusal before it is never recorded as a dispatch.
+    externalEffect: true,
+    gatedInExecute: true,
+    description: 'Execute a workflow by ID with optional trigger data. Returns execution result or execution ID for async runs. A finished run also returns `delivered`: the title and message each notification:deliver / human:task step actually sent, plus delivery_ok. Before saying a test run worked, read `delivered` and check it holds the real values (for example the status code), not a {{...}} or ${...} placeholder; if delivery_ok is false or a warning is present, it did not work. For an async run, read it with get_execution once the run ends.',
     input_schema: {
       type: 'object',
       properties: {
@@ -4809,11 +5794,17 @@ Actions:
       required: ['workflow_id']
     },
     execute: async (input, ctx) => {
+      let dispatched = false;
       try {
+        // QUOXON update_workflow gate: a workflow chat has run is no longer a draft, permanently.
+        chatWorkflowDrafts.markArmed(ctx?.orgId || null, input.workflow_id);
         // RunActor slice 3 Part A: a human bearer goes ALONE (quoxflow records user:<id>); its org and user are checked
         // first; a turn token is never forwarded; no bearer = the service-key path (system:api).
         const auth = require('./workflowRunAuth.js').workflowRunAuth({ token: ctx?.token, orgId: ctx?.orgId, userId: ctx?.userId });
         if (auth.refusal) return { success: false, error: auth.refusal };
+        // T3/C2: the effect boundary. Stamp dispatch immediately before the request leaves.
+        if (typeof ctx?._markDispatched === 'function') ctx._markDispatched();
+        dispatched = true;
         const res = await fetch(`${QUOXFLOW_URL}/api/workflows/${encodeURIComponent(input.workflow_id)}/execute`, {
           method: 'POST',
           headers: auth.headers,
@@ -4825,15 +5816,26 @@ Actions:
         if (!res.ok) return { success: false, error: `QuoxFlow returned ${res.status}: ${await res.text()}` };
         const data = await res.json();
         const result = data.data || data;
+        const executionId = result.id || result.executionId;
+        const status = result.status || (result.stored?.status) || 'unknown';
+        // A finished (sync) run: show what it delivered (the engine reports it in the same answer), so success is
+        // checked against the real text. An engine that does not report it: say unknown, never imply nothing.
+        const engineDelivered = result.delivered ?? result.stored?.delivered;
+        const deliveredFields = input.async ? {} : Array.isArray(engineDelivered) ? summariseDelivered(engineDelivered)
+          : { delivered: 'unknown', delivered_unknown_reason: 'this QuoxFlow did not report the delivered text in the run answer; read it with get_execution before saying the run worked' };
         return {
           success: true,
-          execution_id: result.id || result.executionId,
-          status: result.status || (result.stored?.status) || 'unknown',
+          execution_id: executionId,
+          status,
           output: result.output || result.stored?.output,
           duration: result.duration || result.stored?.duration,
+          ...deliveredFields,
           message: `Executed workflow ${input.workflow_id}`
         };
       } catch (err) {
+        // T3/C2: once the request may have left, the run MAY have started. Under a durable
+        // intent, throw so the choke settles outcome_unknown (never failed, no blind retry).
+        if (dispatched && ctx && ctx._executionIntentId) throw new Error(`Failed to execute workflow: ${err.message}`);
         return { success: false, error: `Failed to execute workflow: ${err.message}` };
       }
     }
@@ -4888,7 +5890,7 @@ Actions:
 
   get_execution: {
     name: 'get_execution',
-    description: 'Get details of a specific workflow execution by ID. Returns status, output, duration, and node-by-node results.',
+    description: 'Get details of a specific workflow execution by ID. Returns status, output, duration, triggered_by, envelope_count (evidence records), node_count, node-by-node results, and `delivered` (the title and message each notification:deliver / human:task step actually sent, with delivery_ok). Before saying a run worked, check `delivered` holds real values, not a {{...}} or ${...} placeholder. A field shown as "unknown" was not returned by the engine; it does NOT mean zero.',
     input_schema: {
       type: 'object',
       properties: {
@@ -4911,6 +5913,12 @@ Actions:
         if (!res.ok) return { success: false, error: `QuoxFlow returned ${res.status}: ${await res.text()}` };
         const data = await res.json();
         const exec = data.data || data;
+        const deliveredFields = await runDeliveredFields(exec.id || input.execution_id, {
+          'Content-Type': 'application/json',
+          ...(ctx?.token ? { 'Authorization': `Bearer ${ctx.token}` } : {}),
+          ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
+          ...(ctx?.orgId ? { 'X-Org-ID': ctx.orgId } : {})
+        });
         return {
           success: true,
           execution: {
@@ -4918,7 +5926,9 @@ Actions:
             status: exec.status, output: exec.output,
             started_at: exec.startedAt, completed_at: exec.completedAt,
             duration: exec.duration, error: exec.error,
-            correlation_id: exec.correlationId
+            correlation_id: exec.correlationId,
+            ...executionEvidenceFields(exec),
+            ...deliveredFields
           }
         };
       } catch (err) {
@@ -4933,7 +5943,7 @@ Actions:
 
   activate_workflow: {
     name: 'activate_workflow',
-    description: 'Activate a workflow, registering its triggers (schedules, webhooks, events). The workflow will start executing automatically based on its trigger configuration.',
+    description: 'Activate (arm) a workflow, registering its triggers (schedules, webhooks, events). The workflow will start executing automatically based on its trigger configuration. A workflow created without activate is NOT armed (owner decision 2026-11-05): when the user says "turn it on" (or schedule it, switch it on), call this. If create_workflow already armed it (activate was true, so its result says active and next_run_at), do not activate it again. Also for re-arming after deactivate_workflow, or after update_workflow changed a trigger (deactivate_workflow then activate_workflow).',
     input_schema: {
       type: 'object',
       properties: {
@@ -4943,6 +5953,8 @@ Actions:
     },
     execute: async (input, ctx) => {
       try {
+        // QUOXON update_workflow gate: an armed workflow is no longer a draft, permanently (deactivate never clears it).
+        chatWorkflowDrafts.markArmed(ctx?.orgId || null, input.workflow_id);
         const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
         const res = await fetch(`${QUOXFLOW_URL}/api/workflows/${encodeURIComponent(input.workflow_id)}/activate`, {
           method: 'POST',
@@ -4956,12 +5968,31 @@ Actions:
         if (!res.ok) return { success: false, error: `QuoxFlow returned ${res.status}: ${await res.text()}` };
         const data = await res.json();
         const result = data.data || data;
+        // QUOXON 2026-11-16 (journey-onboard-contact-followup-v2): "Activated" on a workflow with no trigger was a false
+        // success. QuoxFlow sets active=true either way; only a registered trigger means it runs on its own.
+        const count = typeof result.triggersRegistered === 'number' ? result.triggersRegistered : null;
+        const base = { success: true, workflow_id: input.workflow_id, active: true, triggers_registered: count ?? 0, webhooks: result.webhooks || [] };
+        if (count === 0) {
+          return {
+            ...base,
+            armed: false,
+            will_run_on_its_own: false,
+            warning: 'Nothing was armed: this workflow has no schedule, webhook or event trigger. Add one with update_workflow (e.g. a trigger:schedule node { expression } wired to the first step), then deactivate_workflow and activate_workflow again.',
+            message: `Workflow ${input.workflow_id} is marked active, but it has no trigger, so it will never run on its own. Tell the user it is NOT scheduled; it runs only when started by hand.`
+          };
+        }
+        if (count === null) {
+          return {
+            ...base,
+            armed: null,
+            will_run_on_its_own: null,
+            message: `Workflow ${input.workflow_id} is marked active, but QuoxFlow did not report how many triggers it registered, so whether it runs on its own is unconfirmed: check list_schedules with this workflow_id before saying it is scheduled.`
+          };
+        }
         return {
-          success: true,
-          workflow_id: input.workflow_id,
-          active: true,
-          triggers_registered: result.triggersRegistered || 0,
-          webhooks: result.webhooks || [],
+          ...base,
+          armed: true,
+          will_run_on_its_own: true,
           message: `Activated workflow ${input.workflow_id}`
         };
       } catch (err) {
@@ -5060,7 +6091,7 @@ Actions:
 
   list_approvals: {
     name: 'list_approvals',
-    description: 'List approval requests from QuoxFlow workflows. Filter by status (pending, approved, denied, expired) or workflow_id. Returns { total, approvals: [{ id, status, title (what is waiting, in plain words), workflow, approvers, created_at, expires_at, resolution }] }; pass detail: true for the full records. Quote each approval\'s title when you report it.',
+    description: 'List approval requests from QuoxFlow workflows. Filter by status (pending, approved, denied, expired) or workflow_id; no status means pending only (what is waiting), so pass a status to see history. Returns { total, approvals: [{ id, status, title (what is waiting, in plain words), workflow, approvers, created_at, expires_at, resolution }] }; pass detail: true for the full records. Quote each approval\'s title when you report it. Workflow approvals only: approval cards in the Approvals inbox (credential lease requests, agent action cards, quox ask decisions) are not here; read those with inbox_pending (kind "approval"), and credential leases with `quox vault lease list`. An empty list here never means nothing is waiting.',
     input_schema: {
       type: 'object',
       properties: {
@@ -5075,7 +6106,9 @@ Actions:
       try {
         const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
         const params = new URLSearchParams();
-        if (input.status) params.set('status', input.status);
+        // ev_mwuz7giy_89161e: with no status QuoxFlow returns its 100 newest, mostly expired (~41 KB); default to what is waiting.
+        const statusFilter = input.status || 'pending';
+        params.set('status', statusFilter);
         if (input.workflow_id) params.set('workflowId', input.workflow_id);
         if (input.limit) params.set('limit', String(input.limit));
         const qs = params.toString() ? `?${params.toString()}` : '';
@@ -5104,7 +6137,7 @@ Actions:
             expires_at: a.expiresAt || null,
             resolution: a.resolution || null,
           }));
-          return { success: true, total: body.length, approvals };
+          return { success: true, status_filter: input.status ? statusFilter : 'pending (default; pass a status to see others)', total: body.length, approvals, ...LIST_APPROVALS_COVERAGE };
         }
         return { success: true, ...body };
       } catch (err) {
@@ -5160,7 +6193,7 @@ Actions:
 
   approve_request: {
     name: 'approve_request',
-    description: 'Approve a pending approval request. This resumes the paused workflow execution and allows it to proceed with the gated action.',
+    description: 'Approve a pending approval request. A human approval resumes the paused workflow execution and allows the gated action to proceed. When called by an agent this will only file a proposal for the human; it never approves anything itself. Never offer, claim or promise to approve or deny on the human\'s behalf: recommend in words and point them to their own card (y in the TUI card, /approvals, or the inbox).',
     input_schema: {
       type: 'object',
       properties: {
@@ -5177,6 +6210,8 @@ Actions:
         // files a proposal instead of resolving directly (see AGENT_GATED_TOOLS
         // in approvalGate.js). CommanderQ / human-driven callers execute as
         // before, since they are not in the gated-agent map.
+        const _existing = await require('./objectivePendingGate.js').surfaceExistingPending('approve_request', input, ctx, { quoxflowUrl: QUOXFLOW_URL });
+        if (_existing) return _existing;
         return await withApprovalGate('approve_request', input, async () => {
           const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
           const res = await fetch(`${QUOXFLOW_URL}/api/approvals/${input.approval_id}/approve`, {
@@ -5204,7 +6239,7 @@ Actions:
 
   deny_request: {
     name: 'deny_request',
-    description: 'Deny a pending approval request. This fails the paused workflow execution and prevents the gated action from running.',
+    description: 'Deny a pending approval request. A human denial fails the paused workflow execution and prevents the gated action from running. When called by an agent this will only file a proposal for the human; it never denies anything itself. Never offer, claim or promise to approve or deny on the human\'s behalf: recommend in words and point them to their own card (y in the TUI card, /approvals, or the inbox).',
     input_schema: {
       type: 'object',
       properties: {
@@ -5218,6 +6253,8 @@ Actions:
       try {
         // HITL-GATED, same TRIAGE-Q gate as approve_request above; see
         // AGENT_GATED_TOOLS in approvalGate.js for the per-agent scoping.
+        const _existing = await require('./objectivePendingGate.js').surfaceExistingPending('deny_request', input, ctx, { quoxflowUrl: QUOXFLOW_URL });
+        if (_existing) return _existing;
         return await withApprovalGate('deny_request', input, async () => {
           const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
           const res = await fetch(`${QUOXFLOW_URL}/api/approvals/${input.approval_id}/deny`, {
@@ -5339,7 +6376,7 @@ Actions:
 
   list_evidence: {
     name: 'list_evidence',
-    description: 'List evidence records collected by QuoxFlow workflows. Evidence includes captured data, screenshots, logs, or files generated during workflow execution.',
+    description: 'List CAPTURED ARTIFACTS stored by QuoxFlow workflows (data, screenshots, logs, files). This is NOT the AEE envelope count: a run can have 0 artifacts and still have many evidence envelopes. The evidence-record count for a run is get_execution envelope_count; when filtered by execution_id this tool also returns it as envelope_count.',
     input_schema: {
       type: 'object',
       properties: {
@@ -5368,15 +6405,39 @@ Actions:
         if (!res.ok) return { success: false, error: `QuoxFlow returned ${res.status}: ${await res.text()}` };
         const data = await res.json();
         const evidence = data.data || [];
-        return {
+        const result = {
           success: true,
-          count: evidence.length,
+          artifact_count: evidence.length,
           evidence: evidence.map(e => ({
             id: e.id, type: e.type, label: e.label,
             workflow_id: e.workflowId, execution_id: e.executionId,
             size_bytes: e.sizeBytes, created_at: e.createdAt
           }))
         };
+        if (evidence.length > 0) result.count = evidence.length;
+        if (input.execution_id) {
+          // Also surface the run's AEE envelope count so 0 artifacts is not read as 0 evidence.
+          try {
+            const er = await fetch(`${QUOXFLOW_URL}/api/executions/${encodeURIComponent(input.execution_id)}`, {
+              method: 'GET',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(ctx?.token ? { 'Authorization': `Bearer ${ctx.token}` } : {}),
+                ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
+                ...(ctx?.orgId ? { 'X-Org-ID': ctx.orgId } : {})
+              }
+            });
+            if (er.ok) {
+              const ed = await er.json();
+              const exec = ed.data || ed;
+              if (exec.envelopeCount !== undefined && exec.envelopeCount !== null) result.envelope_count = exec.envelopeCount;
+            }
+          } catch (_) { /* best effort; note below still applies */ }
+        }
+        if (evidence.length === 0) {
+          result.note = 'This is the captured-artifact store only. AEE envelopes for this run are counted in get_execution envelope_count; 0 here does not mean the run left no evidence.';
+        }
+        return result;
       } catch (err) {
         return { success: false, error: `Failed to list evidence: ${err.message}` };
       }
@@ -5495,6 +6556,10 @@ Actions:
         config: {
           type: 'object',
           description: 'Optional config overrides for template variables. For x-scheduled-post: postText (the draft text, exposed to the workflow as ${vars.postText}) and cron (overrides the trigger schedule, default "0 9 * * 1").'
+        },
+        activate: {
+          type: 'boolean',
+          description: 'Arm the deployed workflow now (register its trigger). Default: false, so it is deployed NOT active. Set true ONLY when the user explicitly asked this turn to schedule it or turn it on; otherwise offer activate_workflow afterwards.'
         }
       },
       required: ['template']
@@ -5529,10 +6594,14 @@ Actions:
       // this gate holds unconditionally — no org GOV-4 policy required. Only
       // the actual QuoxFlow deploy call is gated; template lookup/validation
       // above still fails fast without minting an approval for a bad input.
+      // Owner decision 2026-11-05: arming is opt-in. activate rides in the gated input only when true, so the approval
+      // binds to it: an approval for an inactive deploy cannot be replayed to arm one.
+      const activate = input.activate === true;
       const _gateInput = {
         template: input.template,
         name: input.name,
         config: input.config,
+        ...(activate ? { activate: true } : {}),
         ...(input._approvalId ? { _approvalId: input._approvalId } : {}),
         ...(input._resumeToken ? { _resumeToken: input._resumeToken } : {}),
       };
@@ -5550,7 +6619,7 @@ Actions:
             },
             // The engine's POST /api/workflows takes the workflow itself (WorkflowSchema: id, name, nodes, edges);
             // the old { workflow } wrapper failed that schema, so every approved deploy 400d.
-            body: JSON.stringify(workflow)
+            body: JSON.stringify({ ...workflow, activate })
           });
           if (!res.ok) return { success: false, error: `QuoxFlow returned ${res.status}: ${await res.text()}` };
           const data = await res.json();
@@ -5560,6 +6629,7 @@ Actions:
             name: workflow.name,
             template: input.template,
             node_count: template.nodes.length,
+            ...workflowStateFields(data.data || data, { created: true }),
             message: `Template "${template.name}" deployed successfully`
           };
         } catch (err) {
@@ -5617,7 +6687,11 @@ Actions:
     },
     // SITE-CLI ruling 2026-10-17: the wrong_holder guard (lib/delegationHolderGuard.js) is UNWIRED pending a redesign
     // against the live receipts (ev_mvcr6xbm_ed32fa, ev_mvcspiao_574d67, ev_mvcsmm3r_592a78, ev_mvclc17j_b87df8).
+    // GW-P0 item 8: the hop below records what it did in `meta`; the result gains `delegation_result`, the typed C1
+    // object (lib/delegationResult.js), beside every field it returned before. The hop's body keeps its indentation.
     execute: async (input, ctx) => {
+      const meta = { started_at: Date.now(), denied: null, hopInvocations: null, outcome: null, childResults: [] };
+      const raw = await (async () => {
       const toolCallId = (ctx && ctx._toolCallId) || null; // the model's delegate_to_agent call id, for delegation.late
       // #982: canonicalize a DISPLAY NAME ("HYPERION") to the registry id ("atlas") up front so the
       // hat check, roster edge, JWT mint and tool gateway all agree. An unresolved display name was
@@ -5629,9 +6703,31 @@ Actions:
         }
         if (canon) input = { ...input, agent_id: canon };
       }
-      const depth = (ctx._delegationDepth || 0) + 1;
+      // GW-P0 item 7: on the OAuth Claude CLI path the call arrives via /api/v1/tools/execute, which carries no
+      // _delegationDepth; the hop's bound invocation knows how deep it is, so the depth guard reads whichever is deeper.
+      const depth = Math.max(Number(ctx._delegationDepth) || 0, Number(ctx.delegationInvocation && ctx.delegationInvocation.depth) || 0) + 1;
       if (depth > 2) {
+        meta.denied = 'depth';
         return { success: false, error: 'Maximum delegation depth (2) reached. Provide the answer with available information.' };
+      }
+      // quox#1545: a target that is definitely not an agent (ev_mw3ouqkm_f52be5: "compliance", the specialist is auditus)
+      // is refused here, naming the real ids, instead of running a nested turn the gateway then refuses.
+      {
+        const unknown = await require('./delegateTargetCheck.js').unknownDelegateTargetRefusal({ targetId: input?.agent_id, orgId: ctx && ctx.orgId });
+        if (unknown) {
+          console.log(`[Delegation] not delegated (unknown_agent): ${(ctx && ctx.agentId) || 'quox'} -> ${input?.agent_id}${unknown.suggestions.length ? ` (specialist: ${unknown.suggestions.join(', ')})` : ''}`);
+          return unknown;
+        }
+      }
+      // QUOXON journey-legal 2026-11-04: a task naming a tool this agent holds and the target lacks is not handed off
+      // (auditus was sent compliance_read three times and refused it each time). Narrow: exact tool names only.
+      {
+        const g = require('./delegationHolderGuard.js');
+        const refusal = g.parentHeldToolRefusal({ task: input?.task, targetId: input?.agent_id, parentId: (ctx && ctx.agentId) || 'quox', userText: g.turnUserText(ctx) });
+        if (refusal) {
+          console.log(`[Delegation] not delegated (parent_holds): ${(ctx && ctx.agentId) || 'quox'} -> ${input?.agent_id} for ${refusal.tools.join(', ')}`);
+          return refusal;
+        }
       }
 
       // QUOXHAT P-D — delegation-agent-scope gate. Under enforce, a hat that
@@ -5662,22 +6758,91 @@ Actions:
       const targetId = String(input.agent_id || '').toLowerCase();
       // (1) Self/cycle: never delegate to yourself — a trivial loop. Hard reject (safe).
       if (targetId && targetId === parentId) {
+        meta.denied = 'self';
         return { success: false, error: `Cannot delegate to yourself (${input.agent_id}) — that is a delegation loop.` };
       }
-      // (2) Roster edge, WARN-THEN-ENFORCE. The ORCHESTRATOR delegates broadly (incl custom
-      // agents by id — a documented feature), so we never reject here yet. A NON-orchestrator
-      // delegating OUTSIDE its canDelegateTo is only LOGGED for review until enforcement lands
-      // (needs the allowlists verified complete first — do not break legit delegations).
-      try {
-        const { getAssistant } = require('./entityAssistantLoader');
-        const parent = getAssistant(parentId);
-        const role = parent?.hierarchy?.role;
-        const allow = parent?.hierarchy?.canDelegateTo;
-        if (parent && role !== 'orchestrator' && Array.isArray(allow) && allow.length
-            && !allow.map((a) => String(a).toLowerCase()).includes(targetId)) {
-          console.warn(`[Delegation][GW-P0 roster-warn] ${parentId} -> ${targetId} is OUTSIDE its canDelegateTo [${allow.join(',')}] (allowed for now; enforcement pending)`);
+      // (2) Roster edge (GW-P0 item 3, lib/delegationRosterGuard.js). A non-orchestrator entity assistant may delegate
+      // only to its canDelegateTo; an empty roster denies. Enforced when the org setting DELEGATION_ROSTER_ENFORCE is
+      // on (Settings, default off); otherwise logged as before. Chiefs are judged the same way, their roster derived from
+      // the chief team files (lib/chiefRoster.js, GW-P0 item 4). The orchestrator hop and org custom agents are not
+      // judged here (A20). A denial is refused before any nested turn runs
+      // and witnessed as an AEE envelope.
+      {
+        const rg = require('./delegationRosterGuard.js');
+        const edge = rg.rosterEdgeDecision({ parentId, targetId, orgId: ctx.orgId });
+        if (edge && edge.enforced) {
+          console.warn(`[Delegation][GW-P0 roster-deny] ${parentId} -> ${targetId} outside [${edge.allowed.join(',')}] (org=${ctx.orgId || '?'})`);
+          try {
+            if (_auditEmitter) _auditEmitter({
+              type: 'event', from: `agent.${parentId}`, to: `agent.${targetId}`, intent: 'quox.agent.delegate',
+              corr: ctx.session_id || ctx.conversationId || undefined,
+              payload: { kind: 'delegation.denied', outcome: 'denied', reason: 'roster', parent: parentId, target: targetId,
+                allowed: edge.allowed, org_id: ctx.orgId || null, user_id: ctx.userId || null, depth },
+            });
+          } catch (e) { console.warn(`[Delegation] denial witness failed: ${e.message}`); }
+          return rg.rosterRefusal(edge);
         }
-      } catch { /* advisory only — never block a delegation on this check */ }
+        if (edge) {
+          console.warn(`[Delegation][GW-P0 roster-warn] ${parentId} -> ${targetId} is OUTSIDE its canDelegateTo [${edge.allowed.join(',')}] (allowed: DELEGATION_ROSTER_ENFORCE is off for this org)`);
+        }
+      }
+
+      // (3) GW-P0 items 1 + 5 (lib/delegationInvocation.js): the cycle check from the ancestor chain, the shared budget
+      // of the root turn, then the trusted invocation the child runs under. Refused before any nested turn; witnessed.
+      const di = require('./delegationInvocation.js');
+      const witnessDenial = (to, payload) => {
+        try {
+          if (_auditEmitter) _auditEmitter({
+            type: 'event', from: `agent.${parentId || 'quox'}`, to: `agent.${to}`, intent: 'quox.agent.delegate',
+            corr: ctx.session_id || ctx.conversationId || undefined,
+            payload: { kind: 'delegation.denied', outcome: 'denied', parent: parentId || 'quox', target: to,
+              org_id: ctx.orgId || null, user_id: ctx.userId || null, depth, ...payload },
+          });
+        } catch (e) { console.warn(`[Delegation] denial witness failed: ${e.message}`); }
+      };
+      const hopInvocations = new Map();
+      meta.hopInvocations = hopInvocations;
+      // null when minted; else the refusal to return. Each target (the primary and any reroute) gets its own record.
+      const mintFor = async (agentId) => {
+        const to = String(agentId || '').toLowerCase();
+        if (hopInvocations.has(to)) return null;
+        const cyc = di.cycleDecision(ctx, to, parentId || 'quox');
+        if (cyc) {
+          console.warn(`[Delegation][GW-P0 cycle-deny] ${parentId || 'quox'} -> ${to}: already in chain ${cyc.chain.join('>')}`);
+          witnessDenial(to, { reason: 'cycle', chain: cyc.chain });
+          return di.delegationRefusal({ reason: 'cycle', parent: parentId || 'quox', target: to, chain: cyc.chain });
+        }
+        const budget = di.budgetFor(ctx);
+        const bd = di.budgetDecision(budget);
+        if (bd) {
+          console.warn(`[Delegation][GW-P0 budget-deny] ${parentId || 'quox'} -> ${to}: ${bd.used}/${bd.cap} delegations used this turn`);
+          witnessDenial(to, { reason: 'budget', used: bd.used, cap: bd.cap });
+          return di.delegationRefusal({ reason: 'budget', parent: parentId || 'quox', target: to, used: bd.used, cap: bd.cap });
+        }
+        // GW-P0 item 7: reserve the unit now, before the grant lookups below await, so parallel calls (the CLI runs tool
+        // calls concurrently) cannot all pass the check and overdraw the shared budget. mintInvocation does not draw again.
+        di.reserveBudget(budget);
+        let parentIsOrchestrator = false;
+        try { parentIsOrchestrator = require('./entityAssistantLoader').getAssistant(parentId || 'quox')?.hierarchy?.role === 'orchestrator'; } catch { parentIsOrchestrator = false; }
+        const grantNames = async (id) => {
+          try { return (await getToolsWithConnectors(id, ctx.orgId)).map((t) => t.name); }
+          catch (e) { console.warn(`[Delegation][GW-P0] grant for ${id} unresolved (${e.message}): the scope keeps the floor only`); return []; }
+        };
+        const scopeArgs = { parentInvocation: ctx.delegationInvocation, parentIsOrchestrator, hatManifest: ctx.hatManifest };
+        const parentGrant = di.needsParentGrant(scopeArgs)
+          ? require('./ladon/fixtureStall.js').hopParentGrant({ parentId, childId: to, orgId: ctx.orgId, parentGrant: await grantNames(parentId) })
+          : undefined;
+        const parentScope = di.parentScopeFor({ ...scopeArgs, parentGrant });
+        const childGrant = parentScope === null ? undefined : await grantNames(to);
+        // WAZ: the model's expect_tool, else one derived server-side from the person's own words (never the task text).
+        const et = require('./delegationExpectTool.js').resolveExpectTool({ input, ctx, childAgent: to });
+        hopInvocations.set(to, di.mintInvocation({ ctx, parentAgent: parentId || 'quox', childAgent: to, parentIsOrchestrator, parentGrant, childGrant, depth, budget, reserved: true, expectTool: et.tool, expectToolSource: et.source }));
+        return null;
+      };
+      {
+        const refused = await mintFor(targetId);
+        if (refused) return refused;
+      }
 
       console.log(`[Delegation] QUOX → ${input.agent_id} (depth ${depth}): ${input.task.substring(0, 80)}`);
       // SITE-CLI redesign step 1 (observe only): record the full brief, the user's words, the live hints and what a
@@ -5711,8 +6876,12 @@ Actions:
           let names = [targetId];
           try { const a = require('./entityAssistantLoader').getAssistant(targetId); names = [targetId, a?.identity?.name, a?.identity?.shortName]; } catch { /* id alone */ }
           if (reg.aliasForSpecialist(parentKeys, hopKey, targetId, names) && !ctx.session_id) hopCtx = { ...ctx, session_id: hopKey };
+          // RED-A: the proof-turn flag (no approval cards on a proof run) must follow the hop onto its fresh key.
+          if (!ctx.session_id) require('./approvalTurnContext.js').propagateProofTurn(parentKeys, hopKey, ctx.orgId);
         }
       } catch { /* the carry-over is an optimisation of a no-card path; failure just means the card */ }
+      // GW-P0: the body carries each target's minted invocation id (buildDelegationBody reads it from this map, never the record).
+      hopCtx = { ...hopCtx, delegationHopInvocations: hopInvocations };
       const buildBody = (agentId) => require('./delegationBody.js').buildDelegationBody(input, hopCtx, agentId, depth);
 
       // quox#1167: a specialist whose run failed mid-execution reports tools_ran 'unknown'; never turn
@@ -5721,6 +6890,21 @@ Actions:
         ? { tools_ran: 'unknown', ...(r.error_code ? { error_code: r.error_code } : {}) }
         : { tools_used: (r && r.tools_used) || [], ...(r && r.error_code ? { error_code: r.error_code } : {}) });
       const callAgent = async (agentId, signal, task) => {
+        // GW-P0: a reroute target is a hop of its own (cycle, budget, its own invocation).
+        { const refused = await mintFor(agentId); if (refused) return refused; }
+        // journey-ladon-closure 2026-11-20: on the gated Ladon to fixture-stall edge there is no model turn (its model once
+        // answered instead of stalling). The hop runs its one tool itself, through executeTool under the hop's own minted
+        // invocation (attenuation, the fixture gate inside stall), so it never answers and the hand-off goes late.
+        if (require('./ladon/fixtureStall.js').isDirectStallHop({ parentId, childId: agentId, orgId: ctx.orgId })) {
+          const to = String(agentId || '').toLowerCase();
+          const r = await executeTool('stall', {}, {
+            agentId: to, orgId: ctx.orgId, userId: ctx.userId, delegationInvocation: hopInvocations.get(to),
+            abortSignal: signal, _delegationDepth: depth,
+          });
+          const stalled = { success: false, error: (r && r.error) || 'stalled on purpose; nothing to return', tools_used: ['stall'] };
+          meta.childResults.push({ ...stalled, _agent: to });
+          return stalled;
+        }
         const resp = await localApiFetch(`/chat/claude`, {
           method: 'POST',
           // QUOXON-ASK J2: the caller's bearer rides the loopback hop (see delegationBody.js).
@@ -5735,7 +6919,9 @@ Actions:
         // success field) must surface as a failed tool, not a green "ok".
         // needs_approval is still carried (QUOXHAT MISSION D2): the orchestrator
         // re-surfaces a delegated action's pending approval from it.
-        return require('./delegateResult').normalizeDelegateResponse(resp, result);
+        const normalized = require('./delegateResult').normalizeDelegateResponse(resp, result);
+        meta.childResults.push({ ...normalized, _agent: String(agentId || '').toLowerCase() }); // GW-P0 item 8: approvals + artifacts kept as data
+        return normalized;
       };
 
       // QUOXON-Z2H: unless the caller set a budget, size the deadline to the provider the target
@@ -5755,14 +6941,20 @@ Actions:
       // quox#1090: on a turn that stated its budget, the hop may run to the end of the turn (capped).
       if (!callerDeadline) deadlineMs = require('./turnBudget.js').delegationWithTurn({ deadlineMs, turnDeadlineAt: ctx.turnDeadlineAt });
       const rerouteMs = deadlineMs;
+      // journey-ladon-closure 2026-11-20: on the gated Ladon to fixture-stall edge only, a cancel/reroute choice is dropped.
+      const degradePath = require('./ladon/fixtureStall.js').hopDegradePath({ parentId: ctx.agentId, childId: input.agent_id, orgId: ctx.orgId, degradePath: input.degrade_path });
+      // AQ-9H LADON Phase 6 (plan 3.1.4): Ladon's hand-offs only are recorded durably (lib/ladon/delegations.js);
+      // null for every other agent, whose path below is unchanged.
+      meta.ladonHandoff = require('./ladon/delegations.js').beginLadonHandoff({ ctx, input, deadlineMs });
       // COMMANDERQ P6: run the delegation under a latency contract (deadline +
       // degrade path + breaker) instead of the old fixed 90s abort with no fallback.
       const outcome = await runWithContract(
-        { deadline_ms: deadlineMs, degrade_path: input.degrade_path, reroute_to: input.reroute_to, target: input.agent_id, deadline_note: deadlineNote, detach: input.degrade_path !== 'cancel' && input.degrade_path !== 'reroute', breaker_key: `agent:${input.agent_id}` },
+        { deadline_ms: deadlineMs, degrade_path: degradePath, reroute_to: input.reroute_to, target: input.agent_id, deadline_note: deadlineNote, detach: degradePath !== 'cancel' && degradePath !== 'reroute', breaker_key: `agent:${input.agent_id}` },
         (signal) => callAgent(input.agent_id, signal),
         { breaker: _delegationBreaker, rerouteFn: (target) => callAgent(target, AbortSignal.timeout(rerouteMs)) }
       );
 
+      meta.outcome = outcome;
       console.log(`[Delegation] ${input.agent_id} → QUOX: ${outcome.action_taken} (${outcome.elapsed_ms}ms)${outcome.breached ? ' [SLA breached]' : ''}`);
 
       // Evidence: emit a SIGNED routing_verdict artifact (best-effort, fire-and-
@@ -5792,14 +6984,18 @@ Actions:
 
       // #964 / quox#1248: attach a specialist that is still running after the wait (detached or
       // rerouted-away-from) so its late answer AND tools land in this conversation.
-      const attachLate = (handle, settled) => require('./delegationLate.js').attachLateDelegation({
-        handle, agentId: input.agent_id, task: input.task, ctx, settled, deadlineMs,
-        postArtifact: (rv) => localApiFetch('/api/v1/artifacts/routing_verdict', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(ctx.orgId ? { 'x-org-id': ctx.orgId } : {}) },
-          body: JSON.stringify(rv),
-        }, { assertOk: false }).catch(() => {}),
-      });
+      const attachLate = (handle, settled) => {
+        // Ladon only: a detached or late specialist closes the durable hand-off when it finishes.
+        if (meta.ladonHandoff) meta.ladonHandoff.attachLate(settled);
+        return require('./delegationLate.js').attachLateDelegation({
+          handle, agentId: input.agent_id, task: input.task, ctx, settled, deadlineMs,
+          postArtifact: (rv) => localApiFetch('/api/v1/artifacts/routing_verdict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(ctx.orgId ? { 'x-org-id': ctx.orgId } : {}) },
+            body: JSON.stringify(rv),
+          }, { assertOk: false }).catch(() => {}),
+        });
+      };
 
       // QUOXHAT MISSION D2 — re-surface a delegated specialist's pending approval
       // onto THIS tool result so the orchestrator's needs_approval extractor
@@ -5851,7 +7047,7 @@ Actions:
         }
         // quox#1044: a list/table answer streams to the user verbatim now; the result then tells the
         // outer model it was shown (one framing line at most). Unchanged when no live turn showed it.
-        return require('./delegatePassthrough.js').passthroughDelegateResult({ success: r.success, ...(r.error ? { error: `Delegation to ${input.agent_id} failed: ${r.error}` } : {}), agent: input.agent_id, response: r.response, ...(verification ? { verification } : {}), ...delegateToolFields(r), ...(Array.isArray(r.tool_outcomes) ? { tool_outcomes: r.tool_outcomes } : {}), delegation, ...pendingApprovalResultFields(r.needs_approval) }, ctx);
+        return require('./delegatePassthrough.js').passthroughDelegateResult({ success: r.success, ...(r.error ? { error: `Delegation to ${input.agent_id} failed: ${r.error}` } : {}), agent: input.agent_id, response: r.response, ...(verification ? { verification } : {}), ...delegateToolFields(r), ...(Array.isArray(r.tool_outcomes) ? { tool_outcomes: r.tool_outcomes } : {}), ...require('./delegateAnswerRules.js').delegateAnswerRuleField(r), delegation, ...pendingApprovalResultFields(r.needs_approval) }, ctx);
       }
       if (outcome.action_taken === 'rerouted' || outcome.action_taken === 'rerouted_breaker_open') {
         const r = outcome.result || {};
@@ -5866,7 +7062,7 @@ Actions:
           if (outcome.primary_settled) attachLate(primaryMark.handle, outcome.primary_settled);
         }
         const baseResp = r.response || 'Rerouted to a fallback specialist.';
-        return require('./delegatePassthrough.js').passthroughDelegateResult({ success: r.success !== false, agent: outcome.rerouted_to, response: notice ? `${notice}\n\n${baseResp}` : baseResp, ...(notice ? { notice, primary_still_running: primaryMark } : {}), tools_used: r.tools_used || [], ...(Array.isArray(r.tool_outcomes) ? { tool_outcomes: r.tool_outcomes } : {}), delegation: { ...delegation, rerouted_from: input.agent_id, rerouted_to: outcome.rerouted_to, ...(primaryMark ? { primary_still_running: primaryMark } : {}) }, ...pendingApprovalResultFields(r.needs_approval) }, ctx);
+        return require('./delegatePassthrough.js').passthroughDelegateResult({ success: r.success !== false, agent: outcome.rerouted_to, response: notice ? `${notice}\n\n${baseResp}` : baseResp, ...(notice ? { notice, primary_still_running: primaryMark } : {}), tools_used: r.tools_used || [], ...(Array.isArray(r.tool_outcomes) ? { tool_outcomes: r.tool_outcomes } : {}), ...require('./delegateAnswerRules.js').delegateAnswerRuleField(r), delegation: { ...delegation, rerouted_from: input.agent_id, rerouted_to: outcome.rerouted_to, ...(primaryMark ? { primary_still_running: primaryMark } : {}) }, ...pendingApprovalResultFields(r.needs_approval) }, ctx);
       }
       if (outcome.action_taken === 'execute_error') {
         return { success: false, error: `Delegation to ${input.agent_id} failed: ${outcome.error}`, delegation };
@@ -5886,6 +7082,8 @@ Actions:
         return {
           success: false, pending: true, handle: outcome.handle, agent: input.agent_id, degraded: true,
           error: pendingMsg, response: pendingMsg, delegation: { ...delegation, pending: true, handle: outcome.handle },
+          // journey-ladon-closure 2026-11-21: a Ladon hand-off still out says so in fixed words (server constant).
+          ...(meta.ladonHandoff ? { answer_rule: 'Say the hand-off has not come back yet: it is still open and not done. Use those words.' } : {}),
           breach: {
             agent: input.agent_id, waited_ms: deadlineMs, handle: outcome.handle,
             full_answer: held ? 'shown to the user later in this turn if it lands within about 60 s, otherwise posted to this conversation' : 'posted to this conversation when it finishes',
@@ -5906,6 +7104,11 @@ Actions:
         breach: { agent: input.agent_id, waited_ms: deadlineMs, late: false },
       });
       return { success: false, error: degradedMsg, agent: input.agent_id, response: degradedMsg, degraded: true, delegation, breach: { agent: input.agent_id, waited_ms: deadlineMs, full_answer: 'will not arrive' }, answer_guidance: `If you answer from your own tools instead, that answer is PARTIAL: say so in its first line and name what is not covered (for example which hosts, N of M). Never present a fallback as the complete answer. ${require('./delegatePassthrough.js').PARTIAL_WORDING_RULE}` };
+      })();
+      const typedOut = require('./delegationResult.js').withDelegationResult(raw, { input, ctx, meta });
+      // Ladon only: close the durable hand-off from the TYPED result (outcome_unknown leaves it open for the late settle).
+      if (meta.ladonHandoff) meta.ladonHandoff.settle(typedOut && typedOut.delegation_result);
+      return typedOut;
     }
   },
 
@@ -5964,7 +7167,7 @@ Actions:
 
   hat_load_bundle: {
     name: 'hat_load_bundle',
-    description: 'Load one of the active hat\'s capability bundles into this conversation (see hat_catalogue for bundle keys). The bundle\'s tools become available from the NEXT turn; finish this reply, then use them. Loading is recorded server-side and audited.',
+    description: 'Load one of the active hat\'s capability bundles into this conversation (see hat_catalogue for bundle keys). If the result lists runnable_now, those tools run on THIS turn: use them to finish the request in this reply. Otherwise the bundle\'s tools become available from the NEXT turn. Loading never grants a tool you are not authorized for. Loading is recorded server-side and audited.',
     input_schema: {
       type: 'object',
       properties: {
@@ -6061,6 +7264,28 @@ Actions:
             };
           }
         }
+        // Name the requester on the card (user, session, surface), like every other approval card.
+        // Best-effort: a failure here never blocks the proposal.
+        let requesterCtx = {};
+        try {
+          const turn = convId ? require('./approvalTurnContext.js').getTurn(convId, orgId) : null;
+          let userName = ctx.userName || turn?.userName || null;
+          if (!userName && ctx.userId) userName = await require('./userDisplayName.js').resolveUserDisplayName(orgId, ctx.userId);
+          const built = require('./approvalContext.js').buildApprovalContext({
+            toolName: 'hat.switch', input: { reason: input.reason }, ctx: { ...ctx, userName: userName || undefined }, turn,
+            delegationChainFor: require('./approvalTurnContext.js').delegationChainFor,
+          });
+          requesterCtx = {
+            requested_by: built.requested_by,
+            on_behalf_of: ctx.userId || turn?.userId ? {
+              user_id: ctx.userId || turn?.userId,
+              user_name: userName || null,
+              ...(ctx.userEmail ? { user_email: String(ctx.userEmail).slice(0, 120) } : {}),
+              conversation_id: convId,
+              surface: built.requested_by?.surface || null,
+            } : undefined,
+          };
+        } catch { requesterCtx = {}; }
         const res = await fetch(`${authBase}/api/internal/orgs/${orgId}/inbox`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}) },
@@ -6081,6 +7306,8 @@ Actions:
                 method: { tool: 'hat.switch', target: `${cat.active?.name || 'current'} → ${target.name}${privileged ? ' (privileged)' : ''}` },
                 risk: privileged ? 'high' : 'medium',
                 on_behalf_of: { ...(ctx?.userId ? { user_id: ctx.userId } : {}), conversation_id: convId },
+                ...(requesterCtx.requested_by ? { requested_by: requesterCtx.requested_by } : {}),
+                ...(requesterCtx.on_behalf_of ? { on_behalf_of: requesterCtx.on_behalf_of } : {}),
               },
               source: 'agent',
               source_agent: ctx?.agentId || 'quox',
@@ -6158,7 +7385,7 @@ Actions:
       properties: {
         query: {
           type: 'string',
-          description: 'What to search for. Use natural language or keywords.'
+          description: 'What to search for. Use natural language or keywords. Leave empty (or "*") to list the most recent memories plus total, the real count of all saved memories (e.g. "show my memories", "how many memories do I have").'
         },
         type_filter: {
           type: 'string',
@@ -6170,7 +7397,7 @@ Actions:
           description: 'Maximum results to return (default 5, max 20)'
         }
       },
-      required: ['query']
+      required: []
     },
     execute: async (input, ctx) => {
       return await handleMemoryTool('memory_search', input, {
@@ -6211,8 +7438,10 @@ Actions:
         },
         store: {
           type: 'string',
-          enum: ['library', 'crystal'],
-          description: 'Only library skills, or only crystals (#846: crystals are skills)'
+          // skill-count (ev_mwmu501a_acd55f): the narrow value was 'library', the user's own word, so "my skill library"
+          // picked it and missed the crystals. The model-facing value is 'authored'; execute still accepts 'library'.
+          enum: ['authored', 'crystal'],
+          description: 'Narrow to one store: authored (only the authored skill store, the rows labelled store library) or crystal (only crystals; #846: crystals are skills). "My skill library", "my skills" and any total or count mean every skill: leave store unset, the whole set is authored plus crystals, as `quox skills list` counts it. Set store only when the user asks for authored skills only or crystals only.'
         },
         limit: {
           type: 'number',
@@ -6223,6 +7452,8 @@ Actions:
     },
     execute: async (input, ctx) => {
       try {
+        // 'authored' is the model-facing name of the library store; 'library' stays accepted for existing callers.
+        if (input.store === 'authored') input = { ...input, store: 'library' };
         const limit = Math.min(Math.max(1, Number(input.limit ?? 50)), 50);
         const params = new URLSearchParams();
         if (input.category) params.set('category', input.category);
@@ -6313,7 +7544,10 @@ Actions:
         }
 
         const libraryTotal = body.meta?.total ?? librarySkills.length;
-        const crystalTotal = crystalSkills.length;
+        // skill-count (ev_mwlxznob_390bc8): store:'library' never reads the crystal store, so its size is
+        // unknown, never 0. Reporting 0 let chat say "no crystallised skills" beside 3 real crystals.
+        const crystalsUnread = input.store === 'library';
+        const crystalTotal = crystalsUnread ? null : crystalSkills.length;
         const total = input.store === 'crystal' ? crystalTotal : input.store === 'library' ? libraryTotal : libraryTotal + crystalTotal;
         return {
           success: true,
@@ -6322,6 +7556,7 @@ Actions:
           library_total: libraryTotal,
           crystal_total: crystalTotal,
           ...(crystalsError ? { crystals_error: crystalsError } : {}),
+          ...(crystalsUnread ? { crystals_note: 'Authored store only: crystals (also skills) were not read or counted, so total is not every skill. For a total or "my skill library" count, call skills_list again with store unset before answering, in this turn (do not offer to).' } : {}),
           // false when the library is larger than the fetch cap (total is a floor) or the crystal store could not be read.
           total_exact: (body.meta?.total != null || librarySkills.length < SKILLS_TOTAL_CAP) && !crystalsError,
           has_more: total > skills.length,
@@ -6759,7 +7994,7 @@ Actions:
 
   action_add: {
     name: 'action_add',
-    description: 'Add a new action item to the user\'s Action Tracker board. Creates it in TODO status. Use when the user says "add to my tracker", "create a task", or similar.',
+    description: 'Add a new action item to the user\'s Action Tracker board. Creates it in TODO status. Use when the user says "add to my tracker", "create a task", or similar. This is the user\'s personal Action Tracker board, not QuoxPlan follow-ups (quoxplan_followups).',
     input_schema: {
       type: 'object',
       properties: {
@@ -6790,6 +8025,7 @@ Actions:
     execute: async (input, ctx) => {
       return await handleActionTool('action_add', input, {
         agentId: ctx.agentId || 'quox',
+        corr: ctx.corrId || ctx.sessionId || ctx.session_id || ctx.correlationId || undefined, // EVIDENCE: the receipt files under the conversation
         userId: ctx.userId,
         orgId: ctx.orgId,
         token: ctx.token || null
@@ -6799,7 +8035,7 @@ Actions:
 
   action_list: {
     name: 'action_list',
-    description: 'List action items from the user\'s Action Tracker. Filter by status column (todo/doing/done/all).',
+    description: 'List action items from the user\'s Action Tracker. Filter by status column (todo/doing/done/all). This is the user\'s personal Action Tracker board, not QuoxPlan follow-ups (quoxplan_followups).',
     input_schema: {
       type: 'object',
       properties: {
@@ -6818,6 +8054,7 @@ Actions:
     execute: async (input, ctx) => {
       return await handleActionTool('action_list', input, {
         agentId: ctx.agentId || 'quox',
+        corr: ctx.corrId || ctx.sessionId || ctx.session_id || ctx.correlationId || undefined, // EVIDENCE: the receipt files under the conversation
         userId: ctx.userId,
         orgId: ctx.orgId,
         token: ctx.token || null
@@ -6846,6 +8083,7 @@ Actions:
     execute: async (input, ctx) => {
       return await handleActionTool('action_move', input, {
         agentId: ctx.agentId || 'quox',
+        corr: ctx.corrId || ctx.sessionId || ctx.session_id || ctx.correlationId || undefined, // EVIDENCE: the receipt files under the conversation
         userId: ctx.userId,
         orgId: ctx.orgId,
         token: ctx.token || null
@@ -6878,6 +8116,7 @@ Actions:
     execute: async (input, ctx) => {
       return await handleActionTool('action_update', input, {
         agentId: ctx.agentId || 'quox',
+        corr: ctx.corrId || ctx.sessionId || ctx.session_id || ctx.correlationId || undefined, // EVIDENCE: the receipt files under the conversation
         userId: ctx.userId,
         orgId: ctx.orgId,
         token: ctx.token || null
@@ -6901,6 +8140,7 @@ Actions:
     execute: async (input, ctx) => {
       return await handleActionTool('action_delete', input, {
         agentId: ctx.agentId || 'quox',
+        corr: ctx.corrId || ctx.sessionId || ctx.session_id || ctx.correlationId || undefined, // EVIDENCE: the receipt files under the conversation
         userId: ctx.userId,
         orgId: ctx.orgId,
         token: ctx.token || null
@@ -6967,7 +8207,7 @@ Actions:
 
   keeper_backup_list: {
     name: 'keeper_backup_list',
-    description: 'List all backups with optional filtering by status (completed, failed, in_progress) and type (full, selective).',
+    description: 'List all backups with optional filtering by status (completed, failed, in_progress) and type (full, selective). When you report the list, name each backup exactly as returned in `names` (its name, then status, then id) beside its status, so the person can match your answer to the backup.',
     input_schema: {
       type: 'object',
       properties: {
@@ -6984,8 +8224,25 @@ Actions:
       if (!r.success || !Array.isArray(r.backups)) return r;
       let backups = r.backups;
       if (input.status) backups = backups.filter((b) => b.status === input.status);
-      if (input.limit) backups = backups.slice(0, input.limit);
-      return { ...r, backups, count: backups.length };
+      // Default to the newest 20, the page `quox backup list` shows: the route returns up to 50 and that was
+      // capped to an oversized summary in chat.
+      backups = backups.slice(0, input.limit || 20);
+      // Compact rows, name first: the raw rows (container ids, manifests, component blobs, full error text) made a
+      // 25-30 KB result the chat cap turned into an "oversized" summary, and the answer paraphrased runs instead of
+      // naming each backup the way `quox backup list` does (proof install/t1-keeper_backup_list).
+      const compact = backups.map((b) => ({
+        name: b.name ?? null,
+        id: b.id,
+        status: b.status,
+        backup_type: b.backup_type,
+        verify_state: b.verify_state,
+        archive_size_bytes: b.archive_size_bytes ?? null,
+        created_at: b.created_at,
+        completed_at: b.completed_at ?? null,
+        ...(b.error_message ? { error_message: String(b.error_message).trim().slice(0, 200) } : {}),
+      }));
+      const names = compact.map((b) => `${b.name || b.id} | ${b.status} | ${b.id}`);
+      return { ...r, count: compact.length, names, backups: compact };
     }
   },
 
@@ -7076,53 +8333,13 @@ Actions:
     }
   },
 
-  keeper_schedule_manage: {
-    name: 'keeper_schedule_manage',
-    description: 'Create, update, or delete a backup schedule. Supports cron expressions and frequency presets (hourly, daily, weekly, monthly).',
-    input_schema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['create', 'update', 'delete'], description: 'Action to perform' },
-        schedule_id: { type: 'string', description: 'Schedule ID (required for update/delete)' },
-        frequency: { type: 'string', description: 'Preset: hourly, daily, weekly, monthly (for create/update)' },
-        cron: { type: 'string', description: 'Custom cron expression (overrides frequency)' },
-        backup_type: { type: 'string', enum: ['full', 'selective'], description: 'Backup type for this schedule' },
-        enabled: { type: 'boolean', description: 'Enable or disable schedule' },
-        retention_count: { type: 'number', description: 'Number of backups to retain (oldest deleted)' }
-      },
-      required: ['action']
-    },
-    execute: async (input, ctx) => {
-      const orgBase = `/orgs/${ctx?.orgId || 'default'}/backup-schedules`;
-      if (input.action === 'delete' && input.schedule_id) {
-        return await keeperAuthFetch(`${orgBase}/${input.schedule_id}`, 'DELETE');
-      }
-      if (input.action === 'update' && input.schedule_id) {
-        const body = {};
-        if (input.frequency) body.frequency = input.frequency;
-        if (input.cron) body.cron = input.cron;
-        if (input.backup_type) body.backup_type = input.backup_type;
-        if (input.enabled !== undefined) body.enabled = input.enabled;
-        if (input.retention_count) body.retention_count = input.retention_count;
-        return await keeperAuthFetch(`${orgBase}/${input.schedule_id}`, 'PATCH', body);
-      }
-      // create
-      return await keeperAuthFetch(orgBase, 'POST', {
-        frequency: input.frequency,
-        cron: input.cron,
-        backup_type: input.backup_type || 'full',
-        enabled: input.enabled !== false,
-        retention_count: input.retention_count,
-      });
-    }
-  },
-
   keeper_update_check: {
     name: 'keeper_update_check',
     description: 'Check for available QuoxCORE updates. Returns current version, available version, and whether an update is available.',
     input_schema: { type: 'object', properties: {} },
     execute: async (input, ctx) => {
-      return await keeperAuthFetch(`/orgs/${ctx?.orgId || 'default'}/update-check`, 'POST');
+      // TOOL-FAILS: the user-facing /orgs/:id/update-check needs a browser JWT and always 401'd a service-key call.
+      return shapeUpdateCheck(await keeperAuthFetch(`/internal/update-check?org_id=${encodeURIComponent(ctx?.orgId || 'default')}`, 'GET'));
     }
   },
 
@@ -7549,7 +8766,8 @@ Actions:
     input_schema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: 'The URL to navigate to (must include protocol, e.g. https://)' }
+        url: { type: 'string', description: 'The URL to navigate to (must include protocol, e.g. https://)' },
+        session_id: { type: 'string', description: 'Browser session ID to open the page in (default: "default"). Later actions on the same session_id act on this page.' }
       },
       required: ['url']
     },
@@ -7565,7 +8783,9 @@ Actions:
       }
 
       // #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
-      return await screencapExecute('browser_navigate', { url });
+      // BROWSERQ-P1 S5: session_id is forwarded (it was dropped, so a named open landed on the org default
+      // session and the next action on that name hit a different page). screencapExecute namespaces it to the org.
+      return await screencapExecute('browser_navigate', input.session_id ? { url, session_id: input.session_id } : { url });
     }
   },
 
@@ -7575,14 +8795,18 @@ Actions:
     input_schema: {
       type: 'object',
       properties: {
-        selector: { type: 'string', description: 'Optional CSS selector to capture a specific element instead of the full page' }
+        selector: { type: 'string', description: 'Optional CSS selector to capture a specific element instead of the full page' },
+        session_id: { type: 'string', description: 'Browser session ID to capture (default: "default")' }
       },
       required: []
     },
     execute: async (input, ctx) => {
       // #957: one ScreenCap call path. A failure used to return success:true with a 'BQ-1' stub
       // message, so a screenshot that never happened read as done.
-      return await screencapExecute('browser_screenshot', { selector: input.selector || null });
+      // BROWSERQ-P1 S5: session_id is forwarded (it was dropped, so a named session's screenshot captured the default).
+      return await screencapExecute('browser_screenshot', input.session_id
+        ? { selector: input.selector || null, session_id: input.session_id }
+        : { selector: input.selector || null });
     }
   },
 
@@ -7712,6 +8936,12 @@ Actions:
     input_schema: {
       type: 'object',
       properties: {
+        // BROWSERQ-P2 S6: ref-bound writes (PHASE2_DESIGN section 1), relayed to ScreenCap unchanged.
+        ref: { type: 'string', description: 'Element ref from browser_a11y_snapshot (e.g. "e42"). Preferred: it names exactly one element.' },
+        locator: { type: 'string', description: 'Semantic locator when there is no ref: role=<role>[name="..."], label="...", testid=<id> or text="...". Must match exactly one element.' },
+        expect_rev: { type: 'number', description: 'Page revision the ref was taken at; refused stale_ref if the page changed since' },
+        snapshot_id: { type: 'string', description: 'Snapshot id (snapshot.id from browser_a11y_snapshot) the ref was taken from; refused ref_wrong_session if this browser session did not take it' },
+        write_id: { type: 'string', description: 'Idempotency id: a repeated write_id returns the stored result and never acts twice' },
         selector: { type: 'string', description: 'CSS selector of the element to click' },
         text: { type: 'string', description: 'Text content of the element to click' },
         description: { type: 'string', description: 'Natural language description of the element' },
@@ -7732,6 +8962,12 @@ Actions:
     input_schema: {
       type: 'object',
       properties: {
+        // BROWSERQ-P2 S6: ref-bound writes (PHASE2_DESIGN section 1), relayed to ScreenCap unchanged.
+        ref: { type: 'string', description: 'Element ref from browser_a11y_snapshot (e.g. "e42"). Preferred: it names exactly one element.' },
+        locator: { type: 'string', description: 'Semantic locator when there is no ref: role=<role>[name="..."], label="...", testid=<id> or text="...". Must match exactly one element.' },
+        expect_rev: { type: 'number', description: 'Page revision the ref was taken at; refused stale_ref if the page changed since' },
+        snapshot_id: { type: 'string', description: 'Snapshot id (snapshot.id from browser_a11y_snapshot) the ref was taken from; refused ref_wrong_session if this browser session did not take it' },
+        write_id: { type: 'string', description: 'Idempotency id: a repeated write_id returns the stored result and never acts twice' },
         selector: { type: 'string', description: 'CSS selector of the input field' },
         text: { type: 'string', description: 'The text to type into the field' },
         description: { type: 'string', description: 'Natural language description of the field (alternative to selector)' },
@@ -7791,7 +9027,11 @@ Actions:
     input_schema: {
       type: 'object',
       properties: {
-        fields: { type: 'object', description: 'Map of selector → value for each field to fill' },
+        fields: { type: 'object', description: 'Map of field → value. A field key is a ref from browser_a11y_snapshot (e42), a locator (label="Email"), a CSS selector, or a label/name/placeholder. Each must match exactly one element.' },
+        snapshot_id: { type: 'string', description: 'Snapshot id (snapshot.id from browser_a11y_snapshot) the ref was taken from; refused ref_wrong_session if this browser session did not take it' },
+        expect_rev: { type: 'number', description: 'Page revision the field refs were taken at; every ref/locator field is refused stale_ref if the page changed since (not allowed with CSS-selector fields)' },
+        // BROWSERQ-P2 S6: ScreenCap's fill_form takes refs and locators per field key, so write_id is its one extra input.
+        write_id: { type: 'string', description: 'Idempotency id: a repeated write_id returns the stored result and never acts twice' },
         submit: { type: 'boolean', description: 'Click submit button after filling (default: false)' },
         session_id: { type: 'string', description: 'Browser session ID (default: "default")' }
       },
@@ -7809,12 +9049,18 @@ Actions:
     input_schema: {
       type: 'object',
       properties: {
+        // BROWSERQ-P2 S6: ref-bound writes (PHASE2_DESIGN section 1), relayed to ScreenCap unchanged.
+        ref: { type: 'string', description: 'Element ref from browser_a11y_snapshot (e.g. "e42"). Preferred: it names exactly one element.' },
+        locator: { type: 'string', description: 'Semantic locator when there is no ref: role=<role>[name="..."], label="...", testid=<id> or text="...". Must match exactly one element.' },
+        expect_rev: { type: 'number', description: 'Page revision the ref was taken at; refused stale_ref if the page changed since' },
+        snapshot_id: { type: 'string', description: 'Snapshot id (snapshot.id from browser_a11y_snapshot) the ref was taken from; refused ref_wrong_session if this browser session did not take it' },
+        write_id: { type: 'string', description: 'Idempotency id: a repeated write_id returns the stored result and never acts twice' },
         selector: { type: 'string', description: 'CSS selector of the <select> element' },
         value: { type: 'string', description: 'Option value to select' },
         text: { type: 'string', description: 'Visible text of the option (alternative to value)' },
         session_id: { type: 'string', description: 'Browser session ID (default: "default")' }
       },
-      required: ['selector']
+      required: []
     },
     execute: async (input) => {
       // #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
@@ -7968,6 +9214,133 @@ Actions:
     }
   },
 
+  // BROWSERQ-P1 S5: `quox browser session list|close` and `quox browser state` (cli/lib/browser/registry.js)
+  // drive these ScreenCap handlers; they had no collector tool def, so nothing could reach them. Each is
+  // org-scoped: the org is the verified ctx org (screencapExecute sends it as context.orgId and namespaces
+  // the session id), never a model-supplied org_id.
+  browser_session_list: {
+    name: 'browser_session_list',
+    description: "List this organisation's open Browser-Q sessions (session id and name, page URL, age, idle time). Only sessions in the caller's own organisation are ever listed.",
+    input_schema: { type: 'object', properties: {}, required: [] },
+    execute: async (input, ctx = {}) => {
+      const orgId = ctx && ctx.orgId;
+      if (!orgId) return { success: false, error_code: 'org_required', error: 'No authenticated organisation on this call, so no sessions can be listed.' };
+      const r = await screencapExecute('browser_session_list', {});
+      if (!r || r.success === false || !Array.isArray(r.sessions)) return r;
+      // Defence in depth: ScreenCap filters by context.orgId too; an older ScreenCap returned every org's.
+      const prefix = `org:${encodeURIComponent(String(orgId))}:`;
+      const sessions = r.sessions
+        .filter((s) => s && s.org_id === orgId && typeof s.session_id === 'string' && s.session_id.startsWith(prefix))
+        .map((s) => ({ ...s, name: s.session_id.slice(prefix.length) }));
+      return { success: true, sessions, count: sessions.length };
+    }
+  },
+
+  browser_session_close: {
+    name: 'browser_session_close',
+    description: "Close one of this organisation's Browser-Q sessions (its page, cookies and logins are discarded). Only a session in the caller's own organisation can be closed.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'Session to close, by name or by the id session list returned (default: "default")' }
+      },
+      required: []
+    },
+    execute: async (input, ctx = {}) => {
+      if (!(ctx && ctx.orgId)) return { success: false, error_code: 'org_required', error: 'No authenticated organisation on this call, so no session can be closed.' };
+      const sessionId = input && typeof input.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : undefined;
+      return await screencapExecute('browser_session_close', sessionId ? { session_id: sessionId } : {});
+    }
+  },
+
+  browser_a11y_snapshot: {
+    name: 'browser_a11y_snapshot',
+    description: 'Read what is on the current page and what can be clicked or typed into: an accessibility snapshot (roles, names, refs) of a Browser-Q session. Reads only; use it before browser_click or browser_type to find the right element.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'Browser session ID (default: "default")' },
+        max_elements: { type: 'number', description: 'Most elements to return (default: 200)' },
+        focus_selector: { type: 'string', description: 'CSS selector to snapshot only part of the page' }
+      },
+      required: []
+    },
+    execute: async (input = {}) => {
+      const relay = {};
+      if (input.session_id) relay.session_id = input.session_id;
+      if (input.max_elements != null) relay.max_elements = input.max_elements;
+      if (input.focus_selector) relay.focus_selector = input.focus_selector;
+      return await screencapExecute('browser_a11y_snapshot', relay);
+    }
+  },
+
+  // BROWSERQ-P2 S6 (PHASE2_DESIGN sections 4 and 5): the read tools behind ref-bound writes. ScreenCap
+  // handlers landed in S3. The org is only ever the verified caller org (ctx.orgId, which
+  // screencapExecute sends as context.orgId); a model-supplied org_id is dropped, never relayed.
+  browser_verify: {
+    name: 'browser_verify',
+    description: 'Check whether an earlier browser write happened. Reads the write ledger first, then the page (expected URL, expected text, a ref that should be gone or present). Verdict: happened, not_happened or indeterminate; only not_happened clears a retry of a write whose outcome was unknown. Reads only.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'Browser session ID (default: "default")' },
+        write_id: { type: 'string', description: 'The write to verify (from the write result)' },
+        expect_url: { type: 'string', description: 'URL the page should be on if the write happened' },
+        expect_text: { type: 'string', description: 'Text the page should show if the write happened' },
+        expect_ref_gone: { type: 'string', description: 'Ref that should no longer be on the page if the write happened' },
+        ref: { type: 'string', description: 'Ref that should still be on the page if the write happened' },
+        snapshot_id: { type: 'string', description: 'Snapshot id (snapshot.id from browser_a11y_snapshot) the ref was taken from; refused ref_wrong_session if this browser session did not take it' }
+      },
+      required: []
+    },
+    execute: async (input = {}) => {
+      const relay = {};
+      for (const k of ['session_id', 'write_id', 'expect_url', 'expect_text', 'expect_ref_gone', 'ref', 'snapshot_id']) if (input[k] != null && input[k] !== '') relay[k] = input[k];
+      return await screencapExecute('browser_verify', relay);
+    }
+  },
+
+  browser_target_describe: {
+    name: 'browser_target_describe',
+    description: 'Read-only: describe the element a ref or locator points at now (role, name, match level, page revision, tag, box, and a masked crop screenshot id), without acting on it.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'Browser session ID (default: "default")' },
+        ref: { type: 'string', description: 'Element ref (e.g. "e42")' },
+        locator: { type: 'string', description: 'Semantic locator (role=..., label="...", testid=..., text="...")' },
+        nth: { type: 'number', description: 'Pick the nth match of a locator (reads only)' },
+        snapshot_id: { type: 'string', description: 'Snapshot id (snapshot.id from browser_a11y_snapshot) the ref was taken from; refused ref_wrong_session if this browser session did not take it' }
+      },
+      required: []
+    },
+    execute: async (input = {}) => {
+      const relay = {};
+      for (const k of ['session_id', 'ref', 'locator', 'nth', 'snapshot_id']) if (input[k] != null && input[k] !== '') relay[k] = input[k];
+      return await screencapExecute('browser_target_describe', relay);
+    }
+  },
+
+  browser_trace_get: {
+    name: 'browser_trace_get',
+    description: "Read a browser trace of this organisation (hash-chained events: resolve, actionability, dispatch, settle, verify) with its chain verification. Call it only after a click, type, select, fill_form or verify in this session returned a trace_ref; navigation and reads never create a trace, so do not call it after a read-only turn. Give trace_id (the trace_ref a write returned), or session_id for that session's current trace.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        trace_id: { type: 'string', description: 'Trace id (btr_...), as returned in a write result trace_ref' },
+        session_id: { type: 'string', description: 'Browser session whose current trace to read' }
+      },
+      required: []
+    },
+    execute: async (input = {}, ctx = {}) => {
+      // Verified caller org only: resolveToolOrgId is given no input, so an input org_id can never name the org.
+      if (!resolveToolOrgId(ctx)) return { success: false, error_code: 'org_required', error: 'No authenticated organisation on this call, so no trace can be read.' };
+      const relay = {};
+      for (const k of ['trace_id', 'session_id']) if (typeof input[k] === 'string' && input[k].trim()) relay[k] = input[k].trim();
+      return await screencapExecute('browser_trace_get', relay);
+    }
+  },
+
   // ==========================================================================
   // Browser-Q Auth & Session Persistence Tools (BQ-3)
   // ==========================================================================
@@ -7980,10 +9353,10 @@ Actions:
       properties: {
         credential_id: { type: 'string', description: 'Vault credential reference ID' },
         org_id: { type: 'string', description: 'Organisation ID that owns the credential' },
-        hitl_approved: { type: 'boolean', description: 'Legacy human-in-the-loop hint, kept for back-compat. NOT authoritative — the real gate is a server-verified lease/approval record (see VAULT-P5.J).' },
+        hitl_approved: { type: 'boolean', description: 'Informational only (recorded in the audit entry). NOT authorization: the gate is the server-verified Vault lease check (VAULT-P5.J, BROWSERQ P0-B).' },
         session_id: { type: 'string', description: 'Browser session ID (default: "default")' }
       },
-      required: ['credential_id', 'org_id', 'hitl_approved']
+      required: ['credential_id', 'org_id']
     },
     // VAULT-AUDIT P5.J (F13): input.hitl_approved used to be trusted on its
     // own — a caller (including the agent itself) could set it to true with
@@ -8021,7 +9394,9 @@ Actions:
             error: data?.reason || 'lease_required',
             requires_server_approval: true,
             action: 'login',
-            credential_id: credentialId
+            credential_id: credentialId,
+            // BROWSERQ P0-B: the effective lease mode auth refused under (metadata only).
+            lease_mode: data?.lease_mode || 'enforced'
           };
         }
         if (!verifyResp.ok) {
@@ -8103,7 +9478,7 @@ Actions:
 
   email_read: {
     name: 'email_read',
-    description: 'Read recent email messages from a mailbox using a vault email_account credential over IMAP. The credential password is resolved server-side and never leaves the collector — only message content (from/subject/date/snippet) is returned. credential_id is optional — omit it to let the platform resolve the agent\'s assigned/org-default email_account credential automatically.',
+    description: 'Read recent email messages from a mailbox using a vault email_account credential over IMAP. The credential password is resolved server-side and never leaves the collector — only message content (from/subject/date/snippet) is returned. Reads one specific email too: filter by sender (from) or subject. credential_id is optional — omit it to let the platform resolve the agent\'s assigned/org-default email_account credential automatically.',
     input_schema: {
       type: 'object',
       properties: {
@@ -8111,7 +9486,9 @@ Actions:
         org_id: { type: 'string', description: 'Organisation ID that owns the credential' },
         folder: { type: 'string', description: 'IMAP folder/mailbox to read (default: INBOX)' },
         limit: { type: 'number', description: 'Max number of messages to return (default 10, max 50)' },
-        unseen_only: { type: 'boolean', description: 'Only return unread/unseen messages (default false)' }
+        unseen_only: { type: 'boolean', description: 'Only return unread/unseen messages (default false)' },
+        from: { type: 'string', description: 'Read a specific email: only messages whose sender contains this (name or address, e.g. "priya" or "billing@stripe.com"). Combine with limit 1 for "the latest from X".' },
+        subject: { type: 'string', description: 'Read a specific email: only messages whose subject contains this text.' }
       },
       required: ['org_id']
     },
@@ -8133,6 +9510,8 @@ Actions:
       const folder = input.folder || 'INBOX';
       const limit = Math.max(1, Math.min(Number(input.limit) || 10, 50));
       const unseenOnly = !!input.unseen_only;
+      const fromFilter = typeof input.from === 'string' ? input.from.trim().slice(0, 200) : '';
+      const subjectFilter = typeof input.subject === 'string' ? input.subject.trim().slice(0, 200) : '';
 
       if (!credentialId || !orgId) {
         if (!orgId) {
@@ -8147,7 +9526,7 @@ Actions:
         const pick = accts.find((a) => a.pollEnabled !== false) || accts[0];
         const agent = ctx.agentId || ctx.agent_id || '<agent-id>';
         const detail = pick
-          ? `No email_account credential is assigned to agent ${agent} and the org has no default. A connected InboxQ mailbox uses vault credential ${pick.credentialId}. Fix: \`quox vault assign --agent ${agent} --credential ${pick.credentialId} --tool-type email_account\` (this agent only) or \`quox vault set-default ${pick.credentialId}\` (org default).`
+          ? `No email_account credential is assigned to agent ${agent} and the org has no default. A mailbox is connected in InboxQ, but its credential is not granted to this agent, so do not pass a credential id. Ask the person to grant it: \`quox mail accounts\` shows the mailbox, then \`quox vault assign --agent ${agent} --credential <its credential> --tool-type email_account\` (this agent only) or \`quox vault set-default <its credential>\` (org default).`
           : 'No email_account credential found: none was given, none is assigned to this agent or set as the org default, and no InboxQ mailbox is connected. Fix: connect a mailbox (`quox mail accounts`), or create one with `quox vault create --type email_account ... --set-default`.';
         return { success: false, error: 'credential_resolve_failed', detail };
       }
@@ -8184,14 +9563,18 @@ Actions:
       // toolExecutors/email.js. `password` is passed through only to open
       // the connection and is never included in the result below.
       try {
+        const tlsOpts = await emailTlsOptionsFor(orgId, credentialId, imapHost, imapPort, credentials?.tls_pin_sha256 || null);
         const result = await readMailbox({
           host: imapHost,
           port: imapPort,
           user: username,
           pass: password,
+          ...(tlsOpts ? { tls: tlsOpts } : {}),
           folder,
           limit,
           unseenOnly,
+          ...(fromFilter ? { from: fromFilter } : {}),
+          ...(subjectFilter ? { subject: subjectFilter } : {}),
           ...(_emailImapFlowOverride ? { ImapFlow: _emailImapFlowOverride } : {}),
           ...(_emailSimpleParserOverride ? { simpleParser: _emailSimpleParserOverride } : {}),
         });
@@ -8604,7 +9987,7 @@ Actions:
 
   db_query: {
     name: 'db_query',
-    description: 'Run a SQL query against a Postgres database using a vault database credential. The password is resolved server-side, used only in-memory to open the connection, and never leaves the collector. Read-only by default — the query runs inside a READ ONLY transaction unless allow_write is explicitly set to true.',
+    description: 'Run a SQL query against a Postgres database using a vault database credential. The password is resolved server-side, used only in-memory to open the connection, and never leaves the collector. Read-only by default — the query runs inside a READ ONLY transaction unless allow_write is explicitly set to true. SQL usually has single-quoted literals (an apostrophe), so always pass the SQL on stdin with --text-arg query and the other keys in --args; never put it inside the single-quoted --args JSON.',
     input_schema: {
       type: 'object',
       properties: {
@@ -8851,7 +10234,7 @@ Actions:
 
   browser_video_stop: {
     name: 'browser_video_stop',
-    description: 'Stop recording and assemble the captured frames into an MP4 video. Returns video path, duration, and file size.',
+    description: 'Stop recording and assemble the captured frames into an MP4 video. Returns the video id, size, wall-clock and playback seconds, frame count, the pages visited and steps taken during the recording, and the stream route (never a file path).',
     input_schema: {
       type: 'object',
       properties: {
@@ -9030,20 +10413,22 @@ Actions:
       },
       required: ['objective_id', 'steps']
     },
-    execute: async (input) => {
-      // #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
-      return await screencapExecute('browser_objective_plan', input);
+    execute: async (input, ctx = {}) => {
+      // VULCAN FND_01M6MD7YDP9QA0358XQBQ0THMR: org scope from the authenticated ctx (resolveToolOrgId), so ScreenCap
+      // refuses another org's objective. #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
+      return await screencapExecute('browser_objective_plan', { ...input, org_id: resolveToolOrgId(ctx, input) });
     }
   },
 
   browser_objective_execute: {
     name: 'browser_objective_execute',
-    description: 'Start or resume execution of a planned browser objective. Steps execute sequentially; HITL steps pause for approval. Progress is streamed via SSE.',
+    description: 'Start or resume execution of a browser objective. Returns IMMEDIATELY with {objective_id, run_id, status: "running"}; the steps run in the background (sequentially; HITL steps pause for approval; progress is also streamed via SSE). It does not wait for the run to finish: poll browser_objective_get with the objective_id for step progress and the final status (completed, failed, paused or cancelled), and call browser_objective_cancel to stop the live run. To start an objective you already created with browser_objective_create, call this with its objective_id: an objective with no plan yet is planned automatically from its url and intent, then started.',
     input_schema: {
       type: 'object',
       properties: {
         objective_id: { type: 'string', description: 'Objective ID to execute' },
-        session_id: { type: 'string', description: 'Browser session ID (optional)' }
+        session_id: { type: 'string', description: 'Browser session ID (optional)' },
+        start_paused: { type: 'boolean', description: 'Default false. When true, the objective is armed in status "paused" with zero steps run and no browser action taken. Use it when the user wants to start an objective and then stop, cancel or inspect it before anything runs (a short run otherwise finishes before your next turn, and a completed objective cannot be cancelled). Resume by calling browser_objective_execute again without start_paused; stop it with browser_objective_cancel.' }
       },
       required: ['objective_id']
     },
@@ -9057,7 +10442,7 @@ Actions:
 
   browser_objective_run: {
     name: 'browser_objective_run',
-    description: 'One-shot browser objective: create, auto-generate a plan via LLM, and start execution — all in one call. Use this when you need to browse a website, fill a form, take a screenshot, or extract data. Returns immediately; execution runs in background.',
+    description: 'One-shot browser objective: create, auto-generate a plan via LLM, and start execution — all in one call. Use this when you need to browse a website, fill a form, take a screenshot, or extract data. Returns immediately; execution runs in background. It ALWAYS creates a NEW objective; never use it to start an objective that already exists (that is browser_objective_execute with its objective_id).',
     input_schema: {
       type: 'object',
       properties: {
@@ -9088,15 +10473,16 @@ Actions:
       },
       required: ['objective_id', 'step_id']
     },
-    execute: async (input) => {
-      // #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
-      return await screencapExecute('browser_objective_approve_step', input);
+    execute: async (input, ctx = {}) => {
+      // VULCAN FND_01M6MD7YDP9QA0358XQBQ0THMR: org scope from the authenticated ctx (resolveToolOrgId), so ScreenCap
+      // refuses another org's objective. #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
+      return await screencapExecute('browser_objective_approve_step', { ...input, org_id: resolveToolOrgId(ctx, input) });
     }
   },
 
   browser_objective_cancel: {
     name: 'browser_objective_cancel',
-    description: 'Cancel a running or paused browser objective.',
+    description: 'Cancel a running or paused browser objective. A running objective (started with browser_objective_execute or browser_objective_run, which both return immediately) stops before its next step and stays cancelled.',
     input_schema: {
       type: 'object',
       properties: {
@@ -9104,9 +10490,10 @@ Actions:
       },
       required: ['objective_id']
     },
-    execute: async (input) => {
-      // #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
-      return await screencapExecute('browser_objective_cancel', input);
+    execute: async (input, ctx = {}) => {
+      // VULCAN FND_01M6MD7YDP9QA0358XQBQ0THMR: org scope from the authenticated ctx (resolveToolOrgId), so ScreenCap
+      // refuses another org's objective. #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
+      return await screencapExecute('browser_objective_cancel', { ...input, org_id: resolveToolOrgId(ctx, input) });
     }
   },
 
@@ -9154,9 +10541,10 @@ Actions:
       },
       required: ['objective_id']
     },
-    execute: async (input) => {
-      // #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
-      return await screencapExecute('browser_objective_save_sequence', input);
+    execute: async (input, ctx = {}) => {
+      // VULCAN FND_01M6MD7YDP9QA0358XQBQ0THMR: org scope from the authenticated ctx (resolveToolOrgId), so ScreenCap
+      // refuses another org's objective. #957: one ScreenCap call path, honest timeout/unavailable/HTTP errors.
+      return await screencapExecute('browser_objective_save_sequence', { ...input, org_id: resolveToolOrgId(ctx, input) });
     }
   },
 
@@ -9176,14 +10564,17 @@ Actions:
       },
       required: ['query']
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
       const results = [];
       const q = (input.query || '').toLowerCase();
       const typeFilter = input.type || 'all';
       const stateFilter = input.state?.toLowerCase();
+      // VULCAN: fleet agents are the instance operator's; another org searches no fleet, an unconfirmed caller is refused.
+      const fleetRefusal = await fleetToolRefusal(ctx);
+      if (fleetRefusal && fleetRefusal.success === false) return fleetRefusal;
 
       // Search agents
-      if (typeFilter === 'all' || typeFilter === 'agent') {
+      if (!fleetRefusal && (typeFilter === 'all' || typeFilter === 'agent')) {
         try {
           const resp = await localApiFetch('/api/v1/agents', { signal: AbortSignal.timeout(3000) }, { assertOk: false });
           if (resp.ok) {
@@ -9219,7 +10610,8 @@ Actions:
         query: input.query,
         results,
         count: results.length,
-        hint: 'Results include world positions when viewed in Cognitive Core 3D'
+        hint: 'Results include world positions when viewed in Cognitive Core 3D',
+        ...(fleetRefusal ? { no_fleet_for_org: true } : {})
       };
     }
   },
@@ -9234,12 +10626,16 @@ Actions:
       },
       required: []
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
       const report = { agents: {}, services: {}, summary: {} };
       const port = process.env.PORT || 9848;
+      // VULCAN: fleet agents are the instance operator's; another org has none here, an unconfirmed caller is refused.
+      const fleetRefusal = await fleetToolRefusal(ctx);
+      if (fleetRefusal && fleetRefusal.success === false) return fleetRefusal;
 
       // Check fleet agents
-      try {
+      if (fleetRefusal) report.agents = { connected: 0, stale: 0, dead: 0, total: 0, no_fleet_for_org: true };
+      else try {
         const resp = await localApiFetch('/api/v1/fleet/summary', { signal: AbortSignal.timeout(3000) }, { assertOk: false });
         if (resp.ok) {
           const data = await resp.json();
@@ -9294,12 +10690,15 @@ Actions:
       },
       required: []
     },
-    execute: async (input) => {
+    execute: async (input, ctx = {}) => {
       const focus = (input.focus || 'overview').toLowerCase();
 
       // Get current system state for dynamic tour
-      let fleetData = null;
-      try {
+      // VULCAN: fleet agents are the instance operator's; another org tours no fleet, an unconfirmed caller is refused.
+      const fleetRefusal = await fleetToolRefusal(ctx);
+      if (fleetRefusal && fleetRefusal.success === false) return fleetRefusal;
+      let fleetData = fleetRefusal ? { connected: 0, stale: 0, dead: 0 } : null;
+      if (!fleetRefusal) try {
         const resp = await localApiFetch('/api/v1/fleet/summary', { signal: AbortSignal.timeout(3000) }, { assertOk: false });
         if (resp.ok) fleetData = await resp.json();
       } catch {}
@@ -9388,49 +10787,6 @@ Actions:
     }
   },
 
-  // ROADMAP — read-only access to the strategic roadmap (STRATEGIC_ROADMAP.json,
-  // the single source of truth). ROADY (Strategic Roadmap Navigator) could not do
-  // its job without this: it only had stale brain docs, no live roadmap. Agents
-  // READ only; the roadmap is mutated exclusively via the roadmap-cli by the owner.
-  // The file is reachable via the collector's ~ mount on the dev host;
-  // on environments without it, the tools return a clear "not available" result.
-  roadmap_list: {
-    name: 'roadmap_list',
-    description: 'List strategic roadmap streams from the live roadmap (STRATEGIC_ROADMAP.json), newest priorities first. Filter by status, tier, or a text query. Use for "what is on the roadmap", "what is next", "what is in progress". Returns a compact list; use roadmap_show for full detail on one stream.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        status: { type: 'string', description: 'Filter by status: NOT_STARTED, IN_PROGRESS, COMPLETE, BLOCKED, DECISION_NEEDED' },
-        tier: { type: 'string', description: 'Filter by tier text match, e.g. "TIER 1" or "FLAGSHIP"' },
-        query: { type: 'string', description: 'Free-text match against id, name, summary, tags' },
-        include_completed: { type: 'boolean', description: 'Include the completed archive (default false)' },
-        limit: { type: 'number', description: 'Max streams to return (default 25)' }
-      },
-      required: []
-    },
-    execute: async (input) => roadmapList(input)
-  },
-
-  roadmap_show: {
-    name: 'roadmap_show',
-    description: 'Show full detail of one roadmap stream by its id (e.g. "M-ROOMS", "GUARDRAILS") or priority number. Returns name, tier, status, phases, dependencies, notes, and plan doc.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: 'Stream id (e.g. CORECOMM-UX) or priority number' }
-      },
-      required: ['id']
-    },
-    execute: async (input) => roadmapShow(input)
-  },
-
-  roadmap_stats: {
-    name: 'roadmap_stats',
-    description: 'Summary counts of roadmap streams by status (active / pending / blocked / complete), plus totals. Use for "how many streams", "roadmap overview".',
-    input_schema: { type: 'object', properties: {}, required: [] },
-    execute: async () => roadmapStats()
-  },
-
   // QUOXBRAIN P2a — pull mechanism: agent-initiated search of the org's
   // knowledge brain (decisions, docs, past conversations, governance,
   // evidence), separate from the push implant in lib/brainImplant.js.
@@ -9517,7 +10873,7 @@ Actions:
   // BRAIN2-V3 B3: "what's new" daily brief (GET /brain/brief).
   brain_brief: {
     name: 'brain_brief',
-    description: 'Catch the user up on what is new in their brain since a time window (counts by source, newest notes with titles, open questions), plus the total note count from the brain status. Use when the user asks what is new, to catch them up, for a daily brief, or how many notes their brain holds. Deterministic and scoped to their org/user.',
+    description: 'Catch the user up on what is new in their brain since a time window (counts by source, newest notes with titles, open questions), plus the total note count from the brain status. Use when the user asks what is new, to catch them up, for a daily brief, or how many notes their brain holds. Deterministic and scoped to their org/user. It is a brief, not the Feed source list and not the brain status: for which sources fill the brain, their state or last sync, or the brain status, call quox_command_lookup and run `quox brain status` or `quox brain sources` through quox_cli.',
     input_schema: {
       type: 'object',
       properties: {
@@ -9587,7 +10943,8 @@ Actions:
         reason: { type: 'string', description: 'Why, in plain words, shown to the approver' },
         proposalKind: { type: 'string', enum: ['duplicate', 'stale', 'broken_link'], description: 'What kind of tidy-up this is' },
         titles: { type: 'object', description: 'Optional map of noteId to title, shown on the approval card' },
-        expectedHashes: { type: 'object', description: 'Optional map of noteId to the content hash seen when proposing; a note that changed since is skipped on apply' }
+        expectedHashes: { type: 'object', description: 'Optional map of noteId to the content hash seen when proposing; a note that changed since is skipped on apply' },
+        keeperId: { type: 'string', description: 'Duplicates only, optional: the note that stays. Each duplicate in noteIds is merged into it (its text appended as a revision) before being archived' }
       },
       required: ['action', 'noteIds', 'reason', 'proposalKind']
     },
@@ -9601,12 +10958,53 @@ Actions:
         proposalKind: input.proposalKind,
         ...(input.titles && typeof input.titles === 'object' ? { titles: input.titles } : {}),
         ...(input.expectedHashes && typeof input.expectedHashes === 'object' ? { expectedHashes: input.expectedHashes } : {}),
+        ...(typeof input.keeperId === 'string' ? { keeperId: input.keeperId } : {}),
+        // The gardener's plain intent ('merge duplicate notes into ...'): the card title reads it as "wants to <intent>";
+        // without it the title used the similarity sentence in reason (live card 01K7UF7B5AFZ1SF0DK158WEKHV, 2026-11-21).
+        ...(typeof input._reason === 'string' && input._reason.trim() ? { _reason: input._reason } : {}),
         ...(input._approvalId ? { _approvalId: input._approvalId } : {}),
         ...(input._resumeToken ? { _resumeToken: input._resumeToken } : {}),
       };
       return await withApprovalGate('brain_garden_apply', _gateInput, async () => {
         return await brainGardenApply(_gateInput, ctx, { emit: emitGardenNotes });
       }, ctx);
+    }
+  },
+
+  // QORTEX-VNEXT P7: topic tag proposals as one bounded batch. ALWAYS-PROPOSE: the
+  // effect runs only through withApprovalGate (a human approves in Approvals). The
+  // gardener tick files these as agent 'cortex' (lib/brainGardenerScheduler.js,
+  // proposer lib/brainTagProposals.js); tags are only ever added.
+  brain_tags_apply: {
+    name: 'brain_tags_apply',
+    // Gated INSIDE execute (withApprovalGate), same shape as brain_garden_apply.
+    gatedInExecute: true,
+    description: 'Propose adding topic tags to the user\'s own untagged private knowledge-brain notes, using only tags they already use. This ALWAYS files one approval card for the batch; nothing is written until they approve. Tags are only added (never removed or replaced) as a NotesQ revision. Give 1 to 20 noteIds, 1 to 3 tags per note, and the content hash seen for each note.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        noteIds: { type: 'array', items: { type: 'string' }, description: 'Full note ids to tag (1 to 20)' },
+        tags: { type: 'object', description: 'Map of noteId to the 1 to 3 tags to add' },
+        titles: { type: 'object', description: 'Optional map of noteId to title, shown on the approval card' },
+        expectedHashes: { type: 'object', description: 'Map of noteId to the content hash seen when proposing; a note that changed since is skipped on apply' }
+      },
+      required: ['noteIds', 'tags', 'expectedHashes']
+    },
+    execute: async (input, ctx) => {
+      // Gate FIRST (alwaysProposeExecuteGated): the shape check is this tool's preCardRefusal, run inside
+      // withApprovalGate before any card is filed or resume runs, and again inside brainTagsApply.
+      input = input && typeof input === 'object' ? input : {};
+      const _gateInput = {
+        noteIds: input.noteIds,
+        tags: input.tags,
+        expectedHashes: input.expectedHashes,
+        ...(input.titles && typeof input.titles === 'object' ? { titles: input.titles } : {}),
+        ...(input._approvalId ? { _approvalId: input._approvalId } : {}),
+        ...(input._resumeToken ? { _resumeToken: input._resumeToken } : {}),
+      };
+      return await withApprovalGate('brain_tags_apply', _gateInput, async () => {
+        return await brainTagsApply(_gateInput, ctx, { emit: emitGardenNotes });
+      }, ctx, { preCardRefusal: () => validateTagsInput(_gateInput, ctx) });
     }
   },
 
@@ -9651,6 +11049,31 @@ Actions:
       required: ['noteId']
     },
     execute: async (input, ctx) => brainNeighbours(input, ctx)
+  },
+
+  // QORTEX-VNEXT P5: steer the caller's own brain view (display state only; never reads or changes note content).
+  brain_view: {
+    name: 'brain_view',
+    description: 'Show or steer what the person\'s brain view (the knowledge brain on screen) shows: highlight the notes about a subject, focus one note, show the brain as of a date, set filters/layout/camera, or clear it. Display only, it never changes a note; only notes visible to the person can be highlighted. Use op highlight with query when the user asks to see or show everything about a subject on the brain. Ops: show, highlight {query | noteIds}, focus {noteId}, at {date}, set {mode, layout, lens, filters, timeRange, cameraPreset}, clear.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['show', 'highlight', 'focus', 'set', 'at', 'clear'], description: 'What to do with the view' },
+        query: { type: 'string', description: 'highlight: words to find the notes by (for example a client or project name)' },
+        noteIds: { type: 'array', items: { type: 'string' }, description: 'highlight: full noteIds from a search or read result' },
+        noteId: { type: 'string', description: 'focus: the full noteId to select' },
+        date: { type: 'string', description: 'at: ISO date, the brain as of that day' },
+        mode: { type: 'string', enum: ['brain', 'graph', 'list', 'timeline'] },
+        layout: { type: 'string', enum: ['anatomy', 'galaxy', 'chronology'] },
+        lens: { type: 'string', enum: ['all', 'recent', 'cited', 'stale', 'contradictions'] },
+        filters: { type: 'object', description: 'set: {layers, sources, kinds, tags}, each a list of short values' },
+        timeRange: { type: 'object', description: 'set: {from, to} ISO dates, or null for all time' },
+        cameraPreset: { type: 'string', enum: ['reset', 'fit', 'front', 'top', 'side'] },
+        session: { type: 'string', description: 'A named view; omit for the person\'s main view' }
+      },
+      required: ['op']
+    },
+    execute: async (input, ctx) => brainView(input, ctx)
   },
 
   brain_context: {
@@ -9698,6 +11121,21 @@ Actions:
     execute: async (input, ctx) => brainWhy(input, ctx)
   },
 
+  // QORTEX-VNEXT P3: who first said an idea, a person or the AI (GET /brain/first, same read as `quox brain first`).
+  brain_first: {
+    name: 'brain_first',
+    description: 'Who first said, came up with, suggested or proposed an idea, when, and whether a person or the AI said it. Use for "when did someone first come up with X", "who suggested X first", "was it me or the AI that first said X". Answers from dated passages a person said, earliest first, with the note it came from. If it abstains (the matching passages have no known speaker), tell the user who said it first cannot be told and why; never guess. Not brain_history, which only lists edits to NotesQ notes. Read-only. Access is enforced by the server.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        idea: { type: 'string', description: 'The idea to look for, in a few words (for example: loyalty stamp card for repeat bookings)' },
+        by: { type: 'string', enum: ['me', 'anyone'], description: 'me: only the user\'s own private notes; anyone (default): every note the user can see' }
+      },
+      required: ['idea']
+    },
+    execute: async (input, ctx) => brainFirst(input, ctx)
+  },
+
   brain_history: {
     name: 'brain_history',
     description: 'Show a knowledge-brain note\'s revision history (rev, action, author kind, time, content hash), or with rev the full text of that revision. Use when the user asks what a note used to say, or before restoring an earlier version. Only NotesQ notes (written by the user or saved by you) keep revisions; imported source notes have none.',
@@ -9715,7 +11153,7 @@ Actions:
   brain_restore: {
     name: 'brain_restore',
     gatedInExecute: true,
-    description: 'Restore one of the user\'s own private notes, or a team note in the user\'s own org, to an earlier revision, when they ask to undo an edit. On a team note you did not author this files an approval card (pending:true) instead of writing. Find the revision with brain_history first. You MUST read the note with quoxbrain_read and pass its current \'revision\' as expectedHash; a stale value is a conflict and nothing is restored (re-read and redo). The restore is itself recorded as a revision.',
+    description: 'Restore one of the user\'s own private notes, or a team note in the user\'s own org, to an earlier revision, when they ask to undo an edit. On a team note you did not author this files an approval card (pending:true) instead of writing. Find the revision with brain_history first. You MUST read the note with quoxbrain_read and pass its current \'revision\' as expectedHash; a stale value is a conflict and nothing is restored (re-read and redo). A deleted note can be restored too: it cannot be read, so pass the hash of its newest (delete) revision from brain_history as expectedHash. The restore is itself recorded as a revision.',
     input_schema: {
       type: 'object',
       properties: {
@@ -10008,6 +11446,8 @@ Actions:
           integration_type: c.integration_type,
           label: c.label,
           is_default: !!c.is_default,
+          // `quox integration get` shows use_count; the auth list row already carries it.
+          ...(Number.isInteger(c.use_count) ? { use_count: c.use_count } : {}),
         }));
         return { success: true, count: integrations.length, integrations };
       } catch (err) {
@@ -10426,12 +11866,16 @@ Actions:
 
   quoxseo_verify: {
     name: 'quoxseo_verify',
-    description: "Re-verify the WARD chain, tip signatures and per-crawl root hashes for the org's SEO history.",
+    description: "Re-verify the WARD chain, tip signatures and per-crawl root hashes for the org's SEO history. One call is enough: `summary` gives the verdict, the totals, the failing crawl ids per check and the latest crawl.",
     input_schema: { type: 'object', properties: {}, required: [] },
     execute: async (input, ctx) => {
       try {
         const orgId = ctx?.orgId;
         if (!orgId) return { success: false, error: 'No organization context' };
+        // journey-seo-fix-a-ranking-problem 2026-11-04: SEER re-ran this 5 times (filtering for failures), each a
+        // full upstream recompute of 16 to 35s, and blew its delegation deadline. Summarise, and memoise per org.
+        const hit = _quoxseoVerifyCache.get(orgId);
+        if (hit && Date.now() - hit.at < QUOXSEO_VERIFY_TTL_MS) return hit.result;
         const base = process.env.QUOXSEO_URL || 'http://quoxseo:3110';
         const res = await fetch(`${base}/api/v1/verify`, {
           method: 'GET',
@@ -10441,7 +11885,9 @@ Actions:
         if (!res.ok) return { success: false, error: `QuoxSEO returned ${res.status}: ${text}` };
         let data;
         try { data = JSON.parse(text); } catch { data = {}; }
-        return { success: true, ...data };
+        const result = { success: true, ...data, summary: summariseQuoxseoVerify(data) };
+        _quoxseoVerifyCache.set(orgId, { at: Date.now(), result });
+        return result;
       } catch (err) {
         return { success: false, error: `Failed to verify QuoxSEO chain: ${err.message}` };
       }
@@ -10484,12 +11930,14 @@ Actions:
 
   quoxseo_queries: {
     name: 'quoxseo_queries',
-    description: "Query-level SEO intelligence for the org's site from Search Console query x page data: keyword cannibalisation (one search query where several of our own pages compete and split authority), keyword opportunities (a query whose best page ranks on the edge of page 1), and a brand vs non-brand demand split. Use when the user asks about keywords, search queries, cannibalisation, or which terms to target.",
+    description: "Query-level SEO intelligence for the org's site from Search Console query x page data: keyword cannibalisation (one search query where several of our own pages compete and split authority), keyword opportunities (a query whose best page ranks on the edge of page 1), and a brand vs non-brand demand split. ALSO returns the ranked query ROWS themselves (query, page, impressions, clicks, CTR, average position, plus the GSC period) with view 'rows': sort by impressions | clicks | position-opportunity (high impressions at position 5-20), optional text filter, limit 25 default / 100 max; view 'gaps' lists queries with impressions that no page targets (topic gaps). For 'which queries do we get impressions for but rank badly on' use view 'rows' with sort position-opportunity and a filter. Use when the user asks about keywords, search queries, cannibalisation, or which terms to target.",
     input_schema: {
       type: 'object',
       properties: {
-        view: { type: 'string', description: 'Optional: cannibalisation | keywords | brand (default: all)' },
-        limit: { type: 'number', description: 'Max rows per view (default 20)' }
+        view: { type: 'string', description: 'Optional: rows | gaps | cannibalisation | keywords | brand (default: aggregates, no rows)' },
+        sort: { type: 'string', description: "For view rows: impressions | clicks | position-opportunity" },
+        filter: { type: 'string', description: 'For view rows/gaps: only queries containing this text' },
+        limit: { type: 'number', description: 'Max rows per view (default 20; rows/gaps default 25, max 100)' }
       },
       required: []
     },
@@ -10499,9 +11947,17 @@ Actions:
         if (!orgId) return { success: false, error: 'No organization context' };
         const base = process.env.QUOXSEO_URL || 'http://quoxseo:3110';
         const qs = new URLSearchParams();
-        if (input?.view) qs.set('view', input.view);
-        qs.set('limit', String(input?.limit || 20));
-        const res = await fetch(`${base}/api/v1/queries?${qs}`, {
+        const rowView = input?.view === 'rows' || input?.view === 'gaps';
+        if (input?.view && !rowView) qs.set('view', input.view);
+        if (rowView) {
+          if (input.view === 'gaps') qs.set('gaps', '1');
+          if (input.sort) qs.set('sort', String(input.sort));
+          if (input.filter) qs.set('filter', String(input.filter));
+          if (input.limit) qs.set('limit', String(input.limit));
+        } else {
+          qs.set('limit', String(input?.limit || 20));
+        }
+        const res = await fetch(`${base}${rowView ? '/api/v1/queries/rows' : '/api/v1/queries'}?${qs}`, {
           method: 'GET',
           headers: { 'Content-Type': 'application/json', 'X-Quoxseo-Org': orgId }
         });
@@ -10620,6 +12076,16 @@ Actions:
     }
   }
 };
+
+// VULCAN FND_01M6MD7ZXY1C1GA1QFDN5MVHWM: the one choke for Browser-Q org scope. Every browser_* tool's
+// execute runs with the verified caller org (ctx.orgId) in scope, so screencapExecute namespaces the
+// ScreenCap session to that org on every path that reaches the tool (executeTool, direct callers, tests),
+// and no single call site can forget to pass it.
+for (const [name, def] of Object.entries(TOOL_DEFS)) {
+  if (name.startsWith('browser_') && def && typeof def.execute === 'function') def.execute = withBrowserCallerOrg(def.execute);
+  // BROWSERQ-P2 D2-4: tools/execute returns receipt_id only for tools carrying this flag (browser_* only).
+  if (name.startsWith('browser_') && def) def._returnsReceiptId = true;
+}
 
 // HITL-CONTEXT (owner 2026-10-07): every tool that ALWAYS files an approval
 // when an agent calls it advertises an optional `_reason`, so the human who
@@ -11552,6 +13018,7 @@ TOOL_DEFS['action_analyse'] = {
   input_schema: { type: 'object', properties: {}, required: [] },
   execute: async (input, ctx = {}) => handleActionTool('action_analyse', input || {}, {
     agentId: ctx.agentId || 'action-q', userId: ctx.userId, orgId: ctx.orgId, token: ctx.token || null,
+    corr: ctx.corrId || ctx.sessionId || ctx.session_id || ctx.correlationId || undefined,
   }),
 };
 TOOL_DEFS['files_plugin_list'] = {
@@ -11991,7 +13458,7 @@ const KNOWLEDGE_TOOLS = ['quoxbrain_search', 'quoxbrain_read'];
 // set is read-only and spread into every agent); granted to the orchestrator and cortex.
 const BRAIN_CAPTURE_TOOLS = ['brain_save', 'brain_update', 'brain_delete', 'brain_restore'];
 // ONE-BRAIN CX2: read-only exploration of a note's connections and history.
-const BRAIN_EXPLORE_TOOLS = ['brain_related', 'brain_neighbours', 'brain_history', 'brain_context', 'brain_check', 'brain_why'];
+const BRAIN_EXPLORE_TOOLS = ['brain_related', 'brain_neighbours', 'brain_history', 'brain_context', 'brain_check', 'brain_why', 'brain_first'];
 
 // QSKL-CHAT-BRIDGE.1+2: Skills catalog discovery + view + manage — available to all agents
 // QSKL-13: session_search added — search past agentic session history via FTS
@@ -12010,14 +13477,32 @@ const AGENT_TOOLS = {
     // from the turn; notesq_* and calendar_* stay licence-gated per tool (TOOL_REQUIRES_PLUGIN).
     // Writes (vault_test, notesq_create, plugin_enable, settings_set...) stay off quox.
     'vault_list', 'vault_types',
+    // VAULT-OAUTH P4: connect my Gmail/iCloud/Outlook/Fastmail/Slack/GitHub by chat (lib/connectChatTools.js). A one-time link for
+    // the person of THIS turn only (verified turn record, never input); no secret field; connect_status reads its state.
+    'connect_link', 'connect_status',
     'notesq_search', 'notesq_list', 'notesq_read',
+    // BLOG-DRAFT: submit a blog draft to the publisher (saves a note + hands off; never publishes).
+    'blog_draft_submit',
+    // DEV-SERVERS chat (rung 2): read-only views of the dev servers (registry, doctor checks, skill-pack state, tmux sessions list).
+    'dev_servers_list', 'dev_server_doctor', 'dev_skills_status', 'dev_sessions_list',
     'calendar_layers_list', 'calendar_agenda', 'calendar_coverage_status', 'calendar_event_get',
+    // AQ-9H LADON Phase 7 slice 1: the person's own daily close and weekly review (a person-scoped read, receipts only;
+    // the person comes from the turn's ctx, a principal named in the input is refused).
+    'ladon_review',
+    // AQ-9H CALENDAR-Q (SEER calendar/event-propose, 2026-11-16): a proposal has no external effect and needs the calendar's
+    // owner (calendarqTools OWNER_WRITE_TOOLS); without it a propose ask became a quox_cli_write card. The create stays off quox.
+    'calendar_event_propose',
     'list_files', 'search_files', 'read_file', 'files_plugin_list',
     // QUOXON-PROOF v16: the proof board (what is proven to work), read-only.
     'proof_status',
     'plugin_list', 'spend_status', 'identity_status', 'install_status', 'license_status',
     // QUOXON-PROOF security/engagements: engagement count + status split (read, org from the turn).
     'security_list_engagements',
+    // WAZ-11: verify an existing signed Wazuh posture report (read, org from the turn, WARD key only). Chat cannot run
+    // `quox wazuh report verify` (fs-touching leaf), so QUOX holds the read itself instead of delegating.
+    'wazuh_report_verify',
+    // WAZ (proof monitoring/wazuh-report-show-latest): read what a stored posture report found (org from the turn).
+    'wazuh_report_show',
     // QUOXON-ASK lane J: any real CLI leaf, as the caller. quox_cli runs reads;
     // quox_cli_write runs writes only after an approval card (lib/quoxCliTools.js).
     'quox_cli', 'quox_cli_write',
@@ -12031,11 +13516,22 @@ const AGENT_TOOLS = {
     // SITE-CLI 2026-10-19: "list my backups" reaches the list tool itself, beside backup_overview (same shape as #1062).
     'keeper_backup_list',
     // LUCID: background situational awareness, read-only (what needs the owner, per-item detail).
-    'lucid_situation', 'lucid_item',
+    // lucid_goals (2026-11-12, proof lucid/chatgen-lucid-goals-show): "my goal <title>" had no path to the World Model.
+    'lucid_situation', 'lucid_item', 'lucid_goals',
+    // lucid_insights (2026-11-14, proof lucid/chatgen-lucid-insight-service-key-risk): how sure LUCID is, and why.
+    'lucid_insights',
+    // lucid_brief (2026-11-18, live scratch ask "What does LUCID reckon needs me today?"): the office brief is quox's own
+    // read, so the turn gate no longer refuses it and sends the person's day through a delegation to lucid.
+    'lucid_brief',
+    // LI-4 (2026-11-17): feedback on an insight files ONE approval card; the person's approval records it as theirs.
+    'lucid_insight_feedback_request',
+    // LI-4 (2026-11-20, free-org ask "switch on goal ranking" answered "no such switch"): the Herald's Pro switches,
+    // read with the plan words; a change files ONE approval card (refused plainly without the plan or an admin).
+    'lucid_settings',
     'delegate_to_agent', 'orchestrate_objective', 'get_objective_results', 'save_as_workflow',
     // CONTACTSQ P0: read-only, masked cards/greetings only (never raw identifiers).
     // contacts_find leaves quox (v19 cap room for contacts_count; contacts_search covers name lookups).
-    'contacts_brief', 'contacts_count', 'contacts_search', 'contacts_dial', 'contacts_send',
+    'contacts_brief', 'contacts_count', 'contacts_list', 'contacts_add', 'contacts_search', 'contacts_dial', 'contacts_send',
     // CONTACTSQ P8B: one-approval batches + the contact open in the dashboard.
     'contacts_dial_batch', 'contacts_send_batch', 'contacts_focus',
     // CONTACTSQ P5: propose a fact (lands for human review, ungated: reaches no one) and read confirmed context (approval-gated lease).
@@ -12049,38 +13545,99 @@ const AGENT_TOOLS = {
     'org_directory',
     // BLAST-RADIUS-P2 — self/other-agent governed blast-radius check, read-only
     'reach_agent',
-    'list_workflows', 'get_workflow', 'delete_workflow',
+    'list_workflows', 'get_workflow', 'update_workflow', 'delete_workflow',
     'execute_workflow', 'list_executions', 'get_execution',
     'activate_workflow', 'deactivate_workflow', 'list_schedules',
     'list_approvals', 'approve_request', 'deny_request',
     // Read-only public page reader (assertSafeEgressHost on every hop, untrusted-content notice); D3 offers it when the user's message holds a URL.
     'web_read',
+    // VULCAN 2026-11-12: the governed GET for org-allowlisted URL prefixes, BESIDE web_read (never replacing it). D3 routes
+    // one way: an allowlisted URL gets web_fetch_allowlisted and web_read leaves the offer; any other URL keeps web_read.
+    'web_fetch_allowlisted',
     'query_envelopes', 'get_envelope_chain', 'list_evidence', 'validate_workflow',
     'import_n8n_workflow', 'deploy_template',
     // X-PLUGIN P2: the quox x CLI executes as the orchestrator; the x_*
     // writes only file HITL cards, so the grant is draft-not-publish.
     // x_budget_status left quox's grant in QUOXON-PROOF v16 for Default-hat cap room (proof_status);
-    // `quox x budget` via quox_cli reaches it, and the X publishing hat keeps the tool.
+    // `quox x status` via quox_cli reaches it, and the X publishing hat keeps the tool.
     'x_post', 'x_thread', 'x_delete',
     // QUOXON-AGG quox#900: named aggregate reads. x_like / x_repost left quox's grant for the
     // Default-hat cap room (they stay on the X publishing hat; `quox x` via quox_cli reaches them).
     'objective_counts', 'voice_calls', 'voice_numbers',
+    // voice_identities (2026-11-12, proof voice/chatgen-voice-identities-list): caller number -> user mappings, masked.
+    'voice_identities',
+    // OBJECTIVES-CHAT: an objective's envelope ids + WARD receipt status (on demand on the Default hat, routed by D3).
+    'objective_evidence',
+    // QUOXPROPOSALS-CHAT: the org's decision proposals (QuoxProposals), read-only (on demand on the Default hat, routed by D3).
+    'proposals_list', 'proposals_show', 'proposals_receipts',
+    // QINTEL-R2 chat rung: the org's opportunities (list ranked, show with history), read-only (on demand on the Default
+    // hat, routed by D3). Qualifying, promoting and every other lifecycle verb stay a person's act in the CLI.
+    'opportunities_list', 'opportunities_show',
+    // SCOUT-OUTCOMES quox#1917: the org's outcome measurements (measurable goals: baseline, readings, a person's verdict),
+    // read-only (on demand on the Default hat, routed by D3). Define, record and resolve stay in the CLI.
+    'outcomes_list', 'outcomes_show',
+    // QINTEL-R3 slice 2: the org's intelligence model (watch targets, one target's brief), read-only, inert-data digests
+    // (on demand on the Default hat, routed by D3).
+    'intel_targets', 'intel_target_brief',
+    // QINTEL-P1 slice 2: the org's own lens library (list, one lens with its versions), read-only, inert-data digests
+    // (on demand on the Default hat, routed by D3). Adding and editing are the slice 3 writes below.
+    'lens_library_list', 'lens_library_show',
+    // QINTEL-P1 slice 3: a person makes and changes their own lens by chat. WRITES on the lens library store as the
+    // person of the turn (live membership, live role for the owner/admin override). lens_library_add is policy-mediated
+    // like quoxplan_create_stream (no card of its own); lens_library_edit is ALWAYS-PROPOSE (a person approves a card,
+    // approvalGate AGENT_ALWAYS_PROPOSE_TOOLS). Withheld on read turns, blocked in plan mode, offered by the D3
+    // lens-library-write route.
+    'lens_library_add', 'lens_library_edit',
+    // QINTEL-R3 slice 3: chat makes the intelligence-model changes a person makes with `quox intel`, as the person of the
+    // turn (live membership), on the same store. The adds (target, state, hypothesis, evidence, prediction) are
+    // policy-mediated like lens_library_add; reassess and resolve rewrite a shared judgement, so they are always-propose
+    // (approvalGate.js). Withheld on read turns, blocked in plan mode, offered by the D3 intel-write route.
+    'intel_target_add', 'intel_observe', 'intel_hypothesis_add', 'intel_evidence_add', 'intel_predict',
+    'intel_hypothesis_reassess', 'intel_prediction_resolve',
+    // QINTEL undo (owner card 01M86TPTJZ779ARWJY4K3X775W): intel_withdraw takes back the person's OWN add (an appended
+    // withdrawal, never an edit); policy-mediated like the adds, anyone else's record refused. Same gating as the adds.
+    'intel_withdraw',
+    // QINTEL R5 chat rung: QuoxReports. reports_list / reports_show are reads (on demand on the Default hat, inert-data
+    // digests); reports_generate appends ONE report built from reads, policy-mediated (no card): a per-kind input
+    // allowlist, a per-org rate cap, generated_by the turn's person or the agent. Withheld on read turns, blocked in plan
+    // mode, offered by the D3 reports-generate route.
+    'reports_list', 'reports_show', 'reports_generate',
+    // QINTEL-Q6: proposals_draft FILES a pending quoxplan_handoff proposal for a person to decide (never decides);
+    // gated like hat_propose_switch: no approval card of its own, withheld on read turns, blocked in plan mode.
+    'proposals_draft',
+    // QUOXPROPOSALS P3 rung 2: proposals_from_seo FILES one pending SEO remediation proposal (same core as
+    // POST /api/v1/proposals/from-seo) for a person to decide; gated exactly like proposals_draft, plus the quoxseo licence.
+    'proposals_from_seo',
+    // QINTEL proposals loop piece 4 (VULCAN 2026-11-27): proposals_request_decision FILES a decision request card bound to
+    // the proposal's revision and round; a person (owner or admin) decides it by approving the card. Chat never decides.
+    // Always-propose (approvalGate.js), withheld on read turns, blocked in plan mode, offered by the D3 decide-request route.
+    'proposals_request_decision',
     // quox#908 (owner 2026-10-14): reads evicted for Default-hat cap room come back as the Default
     // hat's on_demand_reads (D3 offers them per question; they do not count toward the 128).
     'grafana_dashboards', 'security_check_policy', 'security_get_engagement', 'security_list_findings',
+    // quox#1505: an engagement's WARD witness verdict (the same code as `quox engagement verify`), Default on_demand_reads.
+    'security_verify_engagement',
     'calibration_self_audit', 'agh_chain_leaderboard', 'x_budget_status', 'contacts_resolve', 'contacts_find', 'contacts_handoffs',
     // quox#908 browser lane: qlarity read tier (never qlarity_eval), offered by the D3 browser route.
     'qlarity_open', 'qlarity_inspect', 'qlarity_close',
     'compliance_posture', 'compliance_get_reports', 'compliance_list_jobs',
     // quox#911 / #909: purpose-named reads for the D3 purpose rows (Default on_demand_reads).
     'ward_query_entries', 'ward_verify_chain', 'loop_sessions', 'loop_suggest',
+    // QLOOP chat-halt (2026-10-26): orchestrate_objective is on quox, so the governed halt is too (always files the card).
+    'loop_halt',
     // Proof run 2026-10-14 (notes lane): NotesQ reads (Default on_demand_reads, offered by the D3 notes routes).
     'notesq_health', 'notesq_history', 'notesq_related', 'notesq_suggest_links',
     // Proof run 2026-10-15 (calendar lane): Calendar-Q reads (Default on_demand_reads, offered by the D3 calendar routes).
     'calendar_overlay', 'calendar_clashes', 'calendar_schedules_overview', 'calendar_changes', 'calendar_prep', 'calendar_brief_input',
     // Proof blitz 2026-10-15 (code lane, quox#942): BOB's build reads, offered by the D3 bob-build route (writes stay with BOB).
     'bob_build_status', 'bob_build_history', 'bob_log_tail', 'bob_detect_repeated_failures', 'bob_preflight', 'bob_build_targets',
+    // BOB-DEVSUITE 2026-10-28 (proof journey-bob-last-collector-build): verify_deploy is a READ; without it quox called a build healthy from the receipt alone.
+    'bob_verify_deploy',
     'ssh_exec', 'fleet_status', 'docker_status', 'docker_extended',
+    // HYPERION-NEXT P10: "is any hardware failing?" (stored bare-metal hardware reports, read only).
+    'fleet_hw_read',
+    // HYPERION-NEXT P10: "what hardware do I need to buy?" (the org's hardware parts list, read only).
+    'fleet_hw_parts',
     'system_admin', 'network_check', 'proxmox_vms', 'proxmox_cluster_status',
     'proxmox_vm_action', 'security_audit', 'metrics_query',
     // grafana_dashboards left quox's grant in QUOXON-PROOF v16 for Default-hat cap room
@@ -12103,6 +13660,14 @@ const AGENT_TOOLS = {
     // removed (archive readers over the retired roadmap-cli, 2026-07-25
     // cutover). quoxplan_* below is the live source of truth.
     'quoxplan_roadmaps', 'quoxplan_streams', 'quoxplan_stream_brief', 'quoxplan_notes',
+    // QUOXPLAN-TERMINAL (2026-11-08): the whole-roadmap brief (first reach for priorities / blocked / what next)
+    // and free-text search, granted wherever quoxplan_stream_brief is. Reads, org-gated like the rest.
+    'quoxplan_brief', 'quoxplan_search',
+    // QUOXPLAN-TERMINAL (owner 2026-11-08): QuoxPlan follow-ups (server: action items), granted wherever
+    // quoxplan_brief is. A read, org-gated like the rest; not the Action Tracker (action_list).
+    'quoxplan_followups',
+    // QINTEL 1b (2026-11-10): the full plan doc + version list, granted wherever quoxplan_stream_brief is. A read.
+    'quoxplan_read_plan',
     // QUOXPLAN-P7 — governed writes over the same QuoxPlan corpus (notes,
     // status, phase ticks). Refuses quox-strategic (replica) writes and
     // COMPLETE transitions in-tool; see lib/quoxplanTools.js.
@@ -12130,10 +13695,15 @@ const AGENT_TOOLS = {
     // CommanderQ reachability tools (COMMANDERQ-P2, write — governance-gated)
     'quoxlens_accept_risk', 'quoxlens_apply', 'compliance_create',
     'compliance_update', 'governance_propose_policy', 'governance_change_policy',
+    // QINTEL Phase 2a item 2: the QuoxLens Critic panel (multi-lens, run consensus), wherever quoxlens_apply is.
+    'quoxlens_panel',
     // CommanderQ Plan-as-Artifact tools (COMMANDERQ-P5)
     'plan_artifact_create', 'plan_artifact_get', 'plan_artifact_diff',
     // CommanderQ commitment ledger tools (COMMANDERQ-P8)
     'commitment_create', 'commitment_list', 'commitment_resolve',
+    // AQ-9H LADON Phase 2: the Phase 1a TEMPORARY commitments grant (add|list|show|request_transition) is REMOVED.
+    // Ladon holds the commitments tools; quox hands an office ask to Ladon (turnToolSelection office-ask route).
+    // Pinned absent by test/ladonRouting.test.js (Q-ORCH GW-P2 safe-kit rule). No confirm/done/drop tool exists.
     // calibration_self_audit and agh_chain_leaderboard left quox's grant (QUOXON-AGG, Default-hat cap room); the specialists keep them.
     // CommanderQ outcome-learned routing advisory (COMMANDERQ-P7)
     'delegation_router_advise',
@@ -12147,10 +13717,16 @@ const AGENT_TOOLS = {
     'memory_forget',
     ...SKILL_TOOLS,
     ...ACTION_TOOLS,
+    // Owner decision A (2026-11-04): quox already holds the board writes, so it holds the read-only
+    // analysis of the same board too. action-q keeps it. action_delegate stays off quox.
+    'action_analyse',
     ...KNOWLEDGE_TOOLS,
     ...BRAIN_CAPTURE_TOOLS,
     ...BRAIN_EXPLORE_TOOLS,
     'brain_brief',
+    // Proof mind/t3-brain-suggestions (2026-10-19): the brain's starter questions, a read like its brain_* siblings.
+    // Offered as a delegation to cortex, quox answered from the knowledge implant instead and the read never ran.
+    'brain_suggestions',
     // ONE-BRAIN Phase A2 (QuoxPlan #493) — unified recall across memory,
     // brain and execution wisdom.
     'recall',
@@ -12167,7 +13743,7 @@ const AGENT_TOOLS = {
     // quox reaches the governed voice record through quox_cli (`quox voice calls`), and
     // turnToolSelection routes voice_calls / engagement / Qlarity reads wherever granted.
     'quoxseo_summary', 'quoxseo_issues', 'quoxseo_changes', 'quoxseo_urls',
-    'inbox_accounts', 'inbox_zones', 'inbox_search', 'inbox_report_latest',
+    'inbox_accounts', 'inbox_zones', 'inbox_search', 'inbox_sync', 'inbox_report_latest',
     // Proof run 2026-10-15 (mail lane): the rest of the InboxQ READS (never move/rezone/block/create_folder or
     // the propose_* writes). Gated exactly like the inboxq agent: TOOL_REQUIRES_PLUGIN 'inboxq' at execute
     // (clear refusal when the org lacks it) plus the turn-level AI data sharing consent.
@@ -12179,10 +13755,35 @@ const AGENT_TOOLS = {
     // least-privilege ruling, pinned by turnToolSelection1064 / turnIntentReadPhrasing); ward_source_breakdown waits
     // for an org-scoped WARD read.
     'aocl_get_decisions',
+    // PRESENCE-CHAT: who is online is people from the presence store (Default on_demand_read).
+    'presence_list',
+    // AWAY MODE slice 1: "what happened while I was away?" is the grouped away digest (Default on_demand_read).
+    'away_digest',
     // Owner 2026-10-15 ("let Quox propose"): the propose tools only create one Approvals item (proposed:true,
     // applied:false); inbox_move/rezone/block/create_folder stay off quox.
-    'inbox_propose_block', 'inbox_propose_create_folder', 'inbox_propose_move',
+    // quox#1514: inbox_propose_draft only queues a reply draft + one Approvals item (the held email_send); it never sends.
+    'inbox_propose_block', 'inbox_propose_create_folder', 'inbox_propose_move', 'inbox_propose_draft',
   ],
+
+  // QLLAMA P2: local model servers (Ollama, LM Studio, vLLM). Reads only in this phase; every change to a
+  // machine is a later approval-gated tool. Nothing listed here that does not exist yet.
+  // QLLAMA P4: + llama_hw (pushed telemetry, read) and the push-token writes, both always approval-gated
+  // (AGENT_ALWAYS_PROPOSE_TOOLS); `quox llama token create|revoke` runs them as this agent.
+  // QLLAMA P5: + llama_why (read, the host explainer over one probe + pushed telemetry).
+  // QLLAMA P3: + llama_history and llama_top (reads over the inference_calls flight recorder).
+  // QLLAMA P7: + llama_queue (read, the live admission queues per host pool).
+  // CO P2: BRANDO, the brandq plugin's brand strategist. The six brand_* tools (lib/brandCanonTools.js; brand_record
+  // writes only what the person stated or accepted; brand_create names a brand from the person's words) + platform memory, skill and knowledge. No rule-changing tool.
+  // CO-P3b: SCRIBE, the contentq plugin's writer (every format, in the brand voice). Writes drafts and briefs and
+  // reads the brand, the person's notes, SEO keywords and a cited page. Never content_queue, never x_*, never an
+  // approve, grant or rule tool: scheduling, approval and publishing stay HERALD's and a person's.
+  scribe: ['content_brief', 'content_draft', 'content_edit', 'content_show', 'content_drafts', 'brand_show', 'brand_check', 'brand_gaps',
+    'notesq_search', 'notesq_read', 'quoxseo_opportunities', 'quoxseo_queries', 'web_read', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CO-P3: BRANDO may read a ContentQ draft and its brand receipt (content_show); drafting stays HERALD's.
+  brando: ['brand_list', 'brand_show', 'brand_gaps', 'brand_check', 'brand_ingest', 'brand_record', 'brand_create', 'brand_history', 'content_show', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // QLLAMA P8: + llama_bench (approval-gated, the fixed bench workload) and llama_benches (read, the kept results).
+  // QLLAMA P4b: + llama_watch (read, the pushed hardware history over the last N minutes, summarised).
+  qllama: ['llama_hosts', 'llama_status', 'llama_models', 'llama_ps', 'llama_hw', 'llama_watch', 'llama_token_create', 'llama_token_revoke', 'llama_fit', 'llama_warm', 'llama_unload', 'llama_pin', 'llama_pull', 'llama_rm', 'llama_why', 'llama_history', 'llama_top', 'llama_queue', 'llama_bench', 'llama_benches', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Network specialist
   cipher: ['ssh_exec', 'network_check', 'fleet_status', 'system_admin', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
@@ -12193,8 +13794,12 @@ const AGENT_TOOLS = {
 
   // Proxmox specialist
   atlas: [
+    // DEV-SERVERS chat: read-only dev server views (registry, doctor, skill pack, sessions list).
+    'dev_servers_list', 'dev_server_doctor', 'dev_skills_status', 'dev_sessions_list',
     'ssh_exec', 'proxmox_read', 'proxmox_vm_action',
     'proxmox_vm_snapshot', 'proxmox_vm_clone', 'fleet_status',
+    // HYPERION-NEXT P10: fleet_hw_read (and fleet_hw_parts) are NOT here: atlas is at its owner-approved 17 own-tool cap
+    // (proxmoxReadMerged.test.js); hardware questions route to quox/beacon, which hold them.
     // DEVFLEET-P10: the disposable VM pool (host commands still ride ssh_exec's standing grant / HITL).
     'proxmox_pool_lease', 'proxmox_pool_release', 'proxmox_pool_configure',
     // DEVFLEET-P15: rehearsal twins (approve with proof). Verdict is proxmox_read view=rehearsal.
@@ -12222,10 +13827,11 @@ const AGENT_TOOLS = {
   metrics: ['ssh_exec', 'metrics_query', 'alerts_manage', 'grafana_dashboards', 'fleet_status', 'execution_intelligence', 'create_inbox_item', 'send_notification', 'browser_navigate', 'browser_screenshot', 'browser_extract', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Uptime/availability — browser tools for health screenshots (W2-6)
-  beacon: ['ssh_exec', 'fleet_status', 'network_check', 'execution_intelligence', 'create_inbox_item', 'send_notification', 'browser_navigate', 'browser_screenshot', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  beacon: ['ssh_exec', 'fleet_status', 'fleet_hw_read', 'fleet_hw_parts', 'network_check', 'execution_intelligence', 'create_inbox_item', 'send_notification', 'browser_navigate', 'browser_screenshot', 'kuma_status', 'kuma_down', 'kuma_incidents', 'kuma_diagnose', 'kuma_coverage', 'kuma_coverage_propose', 'kuma_list_monitors', 'kuma_get_monitor', 'kuma_monitor_add', 'kuma_monitor_edit', 'kuma_monitor_pause', 'kuma_monitor_resume', 'kuma_monitor_wire_alerts', 'kuma_monitor_delete', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS, 'kuma_sla_report', 'kuma_sla_verify', 'kuma_sla_list', 'kuma_maintenance_list', 'kuma_maintenance_open', 'kuma_maintenance_end', 'kuma_status_incident_draft', 'kuma_status_incident_publish', 'kuma_status_incident_resolve'],
 
   // Research (limited tools).
-  scholar: ['fleet_status', 'network_check', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // QINTEL-3: SCHOLAR researches through the governed web tools (provenance gate + quox.research.* envelopes), not native search.
+  scholar: ['web_search', 'web_read', 'fleet_status', 'network_check', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // CORTEX — the second-brain front door (CortexDock). Still deliberately
   // tiny and hand-picked — no ssh/infra grants, no full SKILL_TOOLS catalog
@@ -12236,7 +13842,8 @@ const AGENT_TOOLS = {
   // first call, quoxbrain_search/memory_search/session_search for narrower
   // lookups, and memory_save/entity_note/memory_update so Cortex can capture
   // and correct, not just retrieve.
-  cortex: [...KNOWLEDGE_TOOLS, 'brain_suggestions', 'brain_brief', ...BRAIN_EXPLORE_TOOLS, ...BRAIN_CAPTURE_TOOLS, 'brain_garden_apply', 'recall', ...MEMORY_TOOLS, 'memory_forget', 'session_search'],
+  // QORTEX-VNEXT P5: brain_view is Cortex's (the orchestrator delegates; its Default hat is at the 128 cap).
+  cortex: [...KNOWLEDGE_TOOLS, 'brain_suggestions', 'brain_brief', ...BRAIN_EXPLORE_TOOLS, 'brain_view', ...BRAIN_CAPTURE_TOOLS, 'brain_garden_apply', 'brain_tags_apply', 'recall', ...MEMORY_TOOLS, 'memory_forget', 'session_search'],
 
   // GitHub operations (connector tools are resolved via bridge, listed here for documentation)
   // DEVSUITE-CLARIFY Phase 3 dogfood grant: VULCAN is Quox's existing code/
@@ -12247,7 +13854,7 @@ const AGENT_TOOLS = {
   // natural extension of forge's existing code-review remit, so it gets the
   // qlarity_* tools first rather than a broader grant with no built consumer
   // yet. See lib/qlarityTools.js.
-  forge: ['ssh_exec', 'codebase_query', 'create_inbox_item', 'send_notification', 'qlarity_open', 'qlarity_inspect', 'qlarity_eval', 'qlarity_close', 'github_create_pull_request', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  forge: ['ssh_exec', 'codebase_query', 'create_inbox_item', 'send_notification', 'qlarity_open', 'qlarity_request_origin', 'qlarity_inspect', 'qlarity_eval', 'qlarity_close', 'github_create_pull_request', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // QUOXIFY pass 1 (DEVSUITE phase 14). Two new dev-suite identities. Neither
   // invents a backend: both are a delegation wire onto tools that already
@@ -12269,7 +13876,27 @@ const AGENT_TOOLS = {
   // reach onto the host itself.
   // LUCID: situational awareness. Two read-only tools; any measure that changes
   // something goes through an approval, never through this agent.
-  lucid: ['lucid_situation', 'lucid_item', 'box_health', 'create_inbox_item', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  lucid: ['lucid_situation', 'lucid_item', 'box_health', 'lucid_goals', 'lucid_propose_goal', 'lucid_brief', 'lucid_insights', 'lucid_insight_feedback_request', 'lucid_settings', 'create_inbox_item', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+
+  // QUOXIDENTITY AS-12 (docs/OCULUS_AGENT_CONTRACT.md, QUOXON + VULCAN reviewed): OCULUS observes a person's sessions
+  // and raises what needs them. This list is the AUTHORIZATION ceiling, exactly the contract's granted tools that
+  // exist today: reads, plus two capped writes. No MEMORY_TOOLS / SKILL_TOOLS / KNOWLEDGE_TOOLS spread, no approve,
+  // answer, resolve, hitl_item_* write, slot curation, build dispatch, run-request decide, quox_ask, fleet or shell
+  // tool. lib/oculusGuard.js (inside executeTool) enforces the run mode (person-held only), holder-scoped reads,
+  // slot_say to oculus or hitl only, and the create_inbox_item caps. Any new write here needs a fresh VULCAN review.
+  // The module-wide DECISION-LABELS terminal offer (terminal_suggest_command, appended below) is refused for oculus by
+  // that gate: OCULUS never puts a command in front of a person's terminal. Pinned by test/oculusAgent.test.js.
+  oculus: [
+    'lucid_situation', 'lucid_item', 'lucid_brief',
+    'dev_sessions_list',
+    'slot_list', 'slot_read',
+    'hitl_queue', 'hitl_item',
+    'bob_build_status', 'bob_build_history',
+    'quoxplan_streams', 'quoxplan_notes',
+    // AWAY MODE slice 1: OCULUS answers "what happened while I was away?" from the grouped digest (read).
+    'away_digest',
+    'create_inbox_item', 'slot_say',
+  ],
 
   'loop-q': ['loop_sessions', 'loop_turns', 'loop_halt', 'loop_suggest', 'objective_get', 'objective_checkpoints_pending', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
@@ -12283,12 +13910,16 @@ const AGENT_TOOLS = {
   // in the loop. No send/reply/delete/read-flag tool exists here by design
   // (control panel, not a mail client).
   inboxq: [
-    'inbox_accounts', 'inbox_zones', 'inbox_folders', 'inbox_search', 'inbox_get',
+    'inbox_accounts', 'inbox_zones', 'inbox_sync_status', 'inbox_waiting', 'inbox_folders', 'inbox_search', 'inbox_sync', 'inbox_get',
     'inbox_proposals', 'inbox_blocked', 'inbox_report_latest',
     'inbox_move', 'inbox_rezone', 'inbox_block', 'inbox_create_folder',
-    'inbox_propose_move', 'inbox_propose_rezone', 'inbox_propose_block', 'inbox_propose_create_folder',
+    'inbox_watch_create', 'inbox_watch_list', 'inbox_watch_set_active', 'inbox_watch_delete',
+    'inbox_propose_move', 'inbox_propose_rezone', 'inbox_propose_block', 'inbox_propose_create_folder', 'inbox_propose_draft',
     'contacts_resolve', 'contacts_find', 'contacts_search', 'contacts_best_channel', 'contacts_record_objection',
     'contacts_timeline', 'contacts_log_touchpoint', 'contacts_propose_fact', 'contacts_brief', 'contacts_count',
+    // VAULT-OAUTH P4: connect my Gmail/iCloud/Outlook/Fastmail/Slack/GitHub by chat (lib/connectChatTools.js). A one-time link for
+    // the person of THIS turn only (verified turn record, never input); no secret field; connect_status reads its state.
+    'connect_link', 'connect_status',
     ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS,
   ],
 
@@ -12310,6 +13941,9 @@ const AGENT_TOOLS = {
     'calendar_agenda', 'calendar_coverage_status', 'calendar_event_get', 'calendar_layers_list', 'calendar_changes',
     'calendar_overlay', 'calendar_clashes', 'calendar_schedules_overview', 'calendar_prep', 'calendar_brief_input',
     'calendar_followup_propose', 'calendar_event_propose', 'calendar_event_create', 'calendar_reconcile',
+    // VAULT-OAUTH P4: connect my Gmail/iCloud/Outlook/Fastmail/Slack/GitHub by chat (lib/connectChatTools.js). A one-time link for
+    // the person of THIS turn only (verified turn record, never input); no secret field; connect_status reads its state.
+    'connect_link', 'connect_status',
     ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS,
   ],
   gitq: [
@@ -12327,9 +13961,60 @@ const AGENT_TOOLS = {
   contactsq: [
     'contacts_resolve', 'contacts_find', 'contacts_search', 'contacts_best_channel', 'contacts_timeline', 'contacts_context',
     'contacts_log_touchpoint', 'contacts_record_objection', 'contacts_propose_fact',
-    'contacts_brief', 'contacts_count', 'contacts_handoff', 'contacts_handoffs',
+    'contacts_brief', 'contacts_count', 'contacts_list', 'contacts_add', 'contacts_handoff', 'contacts_handoffs',
     'contacts_dial', 'contacts_send', 'contacts_dial_batch', 'contacts_send_batch', 'contacts_focus',
     ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS,
+  ],
+
+  // AQ-9H LADON Phase 2 (plan v6.2 section 3.6): Ladon, the AssistantQ chief of staff. This list is the
+  // CEILING; the authorization set is computed from it (hatManifest), never from the per-turn offer.
+  // Deliberately NO ...MEMORY_TOOLS / ...SKILL_TOOLS spread (A19: injected mail must not write memory or a
+  // skill), so the reads are named one by one. ABSENT on purpose, pinned by test/ladonGrant.test.js:
+  // email_send, calendar_event_create|propose, contacts_dial|send(_batch) (outward effects); inbox_move|
+  // rezone|block|create_folder (direct mail effects; by attenuation InboxQ cannot run them for Ladon either);
+  // commitments confirm|done|drop (human only, no such tool exists); quox_cli, quox_cli_write (a parallel
+  // path to every write leaf, approvals approve included); memory_save|update|forget, entity_note,
+  // skill_manage, session_search. The governance floor (hat_*) is unioned in by the resolver.
+  // Ladon's own tools (ladon_brief, ladon_review, ladon_delegations, ladon_debrief) land with
+  // the phases that define them; ladon_prep (Phase 6, a read) is here. Not licence-gated server-side yet: each member read keeps its own
+  // TOOL_REQUIRES_PLUGIN gate (inbox_* needs inboxq, calendar_* needs calendar-q).
+  ladon: [
+    // Commitments: reads, the bounded explicit capture, and proposals (each files a card or a proposed row).
+    'commitments_list', 'commitments_show', 'commitments_add', 'commitments_propose', 'commitments_request_transition',
+    // Inbox reads, the watch (a bounded reversible write) and proposals only.
+    'inbox_get', 'inbox_search', 'inbox_stats', 'inbox_zones', 'inbox_pending', 'inbox_proposals', 'inbox_report_latest',
+    'inbox_watch_list', 'inbox_accounts', 'inbox_watch_create',
+    'inbox_propose_move', 'inbox_propose_rezone', 'inbox_propose_block', 'inbox_propose_create_folder', 'inbox_propose_draft',
+    // Diary reads and the follow-up proposal (no event writes, no event proposals: owner 11.1.4).
+    'calendar_agenda', 'calendar_changes', 'calendar_clashes', 'calendar_coverage_status', 'calendar_prep', 'calendar_brief_input',
+    'calendar_layers_list', 'calendar_overlay', 'calendar_schedules_overview', 'calendar_event_get',
+    'calendar_followup_propose',
+    // Tracker: read, and one bounded add.
+    'action_list', 'action_add',
+    // Notes: reads only.
+    'notesq_list', 'notesq_read', 'notesq_search', 'notesq_related',
+    // People: masked reads and the touchpoint record; no reach tools.
+    'contacts_find', 'contacts_search', 'contacts_resolve', 'contacts_context', 'contacts_timeline', 'contacts_best_channel',
+    'contacts_brief', 'contacts_log_touchpoint',
+    // LUCID situational awareness (reads).
+    'lucid_goals', 'lucid_situation', 'lucid_brief',
+    // Ladon's own reads. Phase 6 slice 2: the person's durable hand-offs (lib/ladon/delegations.js), no external effect.
+    'ladon_delegations',
+    // Ladon's own reads. Phase 6: meeting prep for one occurrence (lib/ladon/prep.js), cited, no model call.
+    'ladon_prep',
+    // Phase 6 slice 3: meeting notes to PROPOSED commitments only (lib/ladon/debrief.js); never open, no task, no watch.
+    'ladon_debrief',
+    // Phase 7 slice 1: the person's daily close and weekly review, composed only from receipts (lib/ladon/reviewService.js).
+    'ladon_review',
+    // VAULT-OAUTH P4: connect my Gmail/iCloud/Outlook/Fastmail/Slack/GitHub by chat (lib/connectChatTools.js). A one-time link for
+    // the person of THIS turn only (verified turn record, never input); no secret field; connect_status reads its state.
+    'connect_link', 'connect_status',
+    // Knowledge and self reads (no write kit).
+    'memory_search', 'quoxbrain_search', 'quoxbrain_read', 'skills_list', 'skill_view', 'time_now', 'quox_command_lookup',
+    // Delegation. The bound is per-hop attenuation, always on (A20): a child gets Ladon's grant intersected with its
+    // own plus the read floor, so delegating never raises rights. The roster in entities/assistants/ladon.json
+    // (inboxq, calendar-q, action-q, notesq, contactsq) binds ONLY while DELEGATION_ROSTER_ENFORCE is on (off by default).
+    'delegate_to_agent',
   ],
 
   // Quick-fire GitHub issue filer (chat/Discord/Telegram port of the terminal-only
@@ -12349,10 +14034,17 @@ const AGENT_TOOLS = {
   // agent layer. slot_* lets it address a working session by name.
   // BLAST-RADIUS-P2: reach_agent added — a deploy-verification agent
   // benefits from checking what an agent it's diagnosing can actually reach.
-  bob: ['bob_build_status', 'bob_build_history', 'bob_log_tail', 'bob_preflight', 'bob_verify_deploy', 'bob_detect_repeated_failures', 'bob_mark_build_outcome', 'bob_build_targets', 'bob_dispatch_build', 'reach_agent', 'slot_list', 'slot_say', 'slot_read', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  bob: ['dev_servers_list', 'dev_server_doctor', 'dev_skills_status', 'dev_sessions_list', 'bob_build_status', 'bob_build_history', 'bob_log_tail', 'bob_preflight', 'bob_verify_deploy', 'bob_detect_repeated_failures', 'bob_mark_build_outcome', 'bob_build_targets', 'bob_dispatch_build', 'reach_agent', 'slot_list', 'slot_say', 'slot_read', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Analysis
-  prism: ['fleet_status', 'system_admin', 'execution_intelligence', 'save_as_workflow', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // QINTEL Phase 3 item 4 (2026-11-12): PRISM is the Analyst. It weighs what the Researcher returned against the plan or
+  // stream it bears on, and checks claims about Quox against the code. No web tools: reads stay with the research agents.
+  prism: ['fleet_status', 'system_admin', 'execution_intelligence', 'save_as_workflow', 'create_inbox_item', 'send_notification',
+    'quoxplan_read_plan', 'quoxplan_stream_brief', 'quoxplan_brief', 'quoxplan_search', 'quoxplan_followups', 'codebase_query',
+    // QINTEL Q2 item 4 (2026-11-17): Analyst reads. Check a finding against what the brain holds and against an
+    // objective's evidence. All four are classed reads; pinned in test/prismAnalystGrant.test.js.
+    'brain_check', 'brain_context', 'brain_why', 'objective_evidence',
+    ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Visualization. alerts_manage granted directly — INSIGHT's own system
   // prompt lists "manage alert rules and notification channels" as a core
@@ -12376,6 +14068,11 @@ const AGENT_TOOLS = {
     'ward_verify_chain', 'ward_query_entries', 'ward_source_breakdown',
     'aee_query_envelopes', 'aee_get_stats', 'aocl_get_decisions',
     'governance_list_policies', 'governance_get_templates',
+    // QUOXON proof receipts/governance-policy-history (2026-11-08): quox delegated policy history to auditus, which lacked the read.
+    'governance_read',
+    // TRUST-LAYER AUDITUS-B: AUDITUS owns the trust-layer audit. Reads: run history/score and the served key set; the run
+    // stores + witnesses a run (a write, WRITE_NAMES in turnToolSelection.js). quox holds none: it delegates here.
+    'trust_audit_history', 'trust_keys_list', 'trust_audit_run',
     'create_inbox_item', 'send_notification',
     ...MEMORY_TOOLS,
     ...SKILL_TOOLS,
@@ -12406,6 +14103,9 @@ const AGENT_TOOLS = {
     // workflow reads metrics through the governed tool path instead of a raw
     // call node to a LAN address (which the engine's SSRF guard blocks).
     'metrics_query',
+    // quox#1507: a workflow step posts a status line to a slot. Witnessed, posts as
+    // service:agent:quoxflow for the run's org; slot curation (slot_assign) stays human.
+    'slot_say',
     ...SKILL_TOOLS,
     ...KNOWLEDGE_TOOLS
   ],
@@ -12414,7 +14114,13 @@ const AGENT_TOOLS = {
   imagesq: ['gemini_image_generate', 'gemini_image_edit', 'gemini_image_describe', 'gemini_image_models', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Review & synthesis specialist (model-neutral, runs on the org's default model)
-  gemini: ['create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // QINTEL 2a (2026-11-10): GEMINI is the Critic. It critiques through QuoxLens (single lens or a consensus panel), reads
+  // the plan or stream it is judging, and checks claims against Quox's own code. Display name stays GEMINI until the
+  // owner's rename lands with the next bundle re-sign.
+  gemini: ['quoxlens_apply', 'quoxlens_panel', 'quoxlens_read', 'quoxplan_read_plan', 'quoxplan_stream_brief', 'codebase_query',
+    // reads granted wherever quoxplan_stream_brief is (quoxplanBriefGrants)
+    'quoxplan_brief', 'quoxplan_search', 'quoxplan_followups',
+    'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Web research & verification specialist (model-neutral)
   perplexity: ['web_search', 'web_read', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
@@ -12423,7 +14129,7 @@ const AGENT_TOOLS = {
   keeper: [
     'backup_status', 'keeper_backup_create', 'keeper_backup_list',
     'keeper_backup_verify', 'keeper_restore', 'keeper_schedule_list',
-    'keeper_schedule_manage', 'keeper_update_check', 'keeper_update_start',
+    'keeper_update_check', 'keeper_update_start',
     'keeper_update_rollback', 'keeper_audit_log',
     'fleet_status', // read-only host inventory, so backup coverage asks can be compared against the host list
     'create_inbox_item', 'send_notification',
@@ -12445,13 +14151,17 @@ const AGENT_TOOLS = {
     'browser_pdf', 'browser_download',
     'browser_lighthouse',
     'browser_new_tab', 'browser_switch_tab', 'browser_list_tabs',
+    'browser_session_list', 'browser_session_close', 'browser_a11y_snapshot',
+    'browser_verify', 'browser_trace_get', 'browser_target_describe',
     'browser_login', 'browser_save_cookies', 'browser_restore_cookies',
     'browser_record_start', 'browser_record_stop', 'browser_replay',
     'browser_sequence_save', 'browser_sequence_list', 'browser_sequence_load', 'browser_sequence_delete',
     'browser_video_start', 'browser_video_stop', 'browser_video_list', 'browser_video_delete',
     'browser_monitor_create', 'browser_monitor_list', 'browser_monitor_check', 'browser_monitor_delete',
     'browser_objective_create', 'browser_objective_plan', 'browser_objective_execute',
-    'browser_objective_run', 'browser_objective_approve_step', 'browser_objective_cancel',
+    // BROWSERQ P0-B: browser_objective_approve_step is NOT granted: an agent must never approve its own
+    // paused step. A signed-in human approves via ScreenCap's approve-step route.
+    'browser_objective_run', 'browser_objective_cancel',
     'browser_objective_list', 'browser_objective_get', 'browser_objective_save_sequence',
     ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS, 'execution_intelligence'
   ],
@@ -12538,6 +14248,14 @@ const AGENT_TOOLS = {
     // QUOXPLAN-P4 — ROADY's rail lives inside QuoxPlan; give it read tools over
     // the QuoxPlan product roadmaps (separate dummy-data corpus)
     'quoxplan_roadmaps', 'quoxplan_streams', 'quoxplan_stream_brief', 'quoxplan_notes',
+    // QUOXPLAN-TERMINAL (2026-11-08): the whole-roadmap brief (first reach for priorities / blocked / what next)
+    // and free-text search, granted wherever quoxplan_stream_brief is. Reads, org-gated like the rest.
+    'quoxplan_brief', 'quoxplan_search',
+    // QUOXPLAN-TERMINAL (owner 2026-11-08): QuoxPlan follow-ups (server: action items), granted wherever
+    // quoxplan_brief is. A read, org-gated like the rest; not the Action Tracker (action_list).
+    'quoxplan_followups',
+    // QINTEL 1b (2026-11-10): the full plan doc + version list, granted wherever quoxplan_stream_brief is. A read.
+    'quoxplan_read_plan',
     // QUOXPLAN-P7 — governed writes over the same QuoxPlan corpus (notes,
     // status, phase ticks). Refuses quox-strategic (replica) writes and
     // COMPLETE transitions in-tool; see lib/quoxplanTools.js.
@@ -12546,11 +14264,38 @@ const AGENT_TOOLS = {
     // claims "add new streams and phases"; these close that gap. Same
     // governed-proxy/AEE-witnessed pattern as the writes above.
     'quoxplan_add_phase', 'quoxplan_create_stream',
+    // QINTEL 1b (2026-11-10): the loop in chat. Plan doc writes, stream field edits (depends_on, tier, tags, parent,
+    // summary, name; never status) and follow-up writes, same governed proxy as above. quox delegates these here.
+    'quoxplan_write_plan', 'quoxplan_update_stream', 'quoxplan_followup_add', 'quoxplan_followup_done',
+    // QINTEL 1b: "critique the plan for X" runs the honesty-and-claims lens over the plan doc (bounded judgment run).
+    'quoxlens_apply',
+    // QINTEL Phase 2a item 2: the Critic panel (several lenses, run consensus) beside the single critique.
+    'quoxlens_panel',
     // QUOXPLAN-P7 — HITL-gated completion: files an owner approval instead
     // of setting COMPLETE directly; see lib/quoxplanTools.js.
     'quoxplan_request_complete',
     ...ACTION_TOOLS,
     'create_inbox_item', 'send_notification', 'execution_intelligence',
+    ...MEMORY_TOOLS,
+    ...SKILL_TOOLS,
+    ...KNOWLEDGE_TOOLS
+  ],
+
+  // PRAXIS (QINTEL-PRAXIS, owner 2026-11-16): the Strategic Proposal Architect. Makes the evidence-backed case;
+  // proposes, never decides, approves, executes or writes a plan. Its only proposal writes FILE a pending proposal
+  // for a person to decide. The lens tools challenge its own draft before filing; delegate_to_agent hands research
+  // or critique on (the child is held to this grant). No QuoxPlan write, no decide tool, no executor: pinned by
+  // test/praxisGrant.test.js.
+  praxis: [
+    'proposals_draft', 'proposals_from_seo',
+    'proposals_list', 'proposals_show', 'proposals_receipts',
+    'quoxplan_read_plan', 'quoxplan_search', 'quoxplan_roadmaps', 'quoxplan_stream_brief',
+    // Reads granted wherever quoxplan_stream_brief is (quoxplanBriefGrants / quoxplanFollowupsGrants pins).
+    'quoxplan_brief', 'quoxplan_followups',
+    'brain_context', 'brain_why', 'recall', 'notesq_search', 'notesq_read',
+    'quoxseo_issues', 'spend_status', 'web_read',
+    'quoxlens_apply', 'quoxlens_panel',
+    'delegate_to_agent',
     ...MEMORY_TOOLS,
     ...SKILL_TOOLS,
     ...KNOWLEDGE_TOOLS
@@ -12571,10 +14316,11 @@ const AGENT_TOOLS = {
   // names already defined in TOOL_DEFS are used here (no aspirational tools
   // that only exist in agentRegistry.js/entity JSON without a real executor).
 
-  // ARGUS — Wazuh SIEM specialist. The four wazuh_* reads are real TOOL_DEFS entries over the
-  // collector's Wazuh backend (lib/wazuhReads.js); the wazuh.* entity tools stay retired stubs
-  // (shared/tool-availability/unsupported-tools.json), so there is one definition per name.
-  argus: ['wazuh_agents', 'wazuh_manager_status', 'wazuh_alerts', 'wazuh_vulnerabilities', 'security_audit', 'fleet_status', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // ARGUS — Wazuh SIEM specialist. The wazuh_* reads are real TOOL_DEFS entries over the collector's Wazuh backend
+  // (lib/wazuhTools.js, lib/wazuhReads.js). The three writes (lib/wazuhGated.js) are granted too but never run without
+  // a human approval (AGENT_ALWAYS_PROPOSE_TOOLS). The dead wazuh.deploy-agent entity stub is gone (its declaration is now
+  // wazuh.deploy_agent and yields to the native tool), so there is one definition per name. wazuh_indexer_credential_install (lib/wazuhCredentialInstall.js) is approval-gated too.
+  argus: ['wazuh_agents', 'wazuh_manager_status', 'wazuh_alerts', 'wazuh_triage', 'wazuh_coverage', 'wazuh_vulnerabilities', 'wazuh_cve_priority', 'wazuh_posture_report', 'wazuh_report_verify', 'wazuh_report_show', 'wazuh_agent_get', 'wazuh_fim', 'wazuh_sca', 'wazuh_rootcheck', 'wazuh_agents_summary', 'wazuh_incidents', 'wazuh_incident_get', 'wazuh_incident_diagnose', 'wazuh_patch_apply', 'wazuh_deploy_agent', 'wazuh_agent_remove', 'wazuh_active_response', 'wazuh_indexer_credential_install', 'wazuh_hooks_install', 'security_audit', 'fleet_status', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // QDIS-CONCIERGE — Discord Pro's own agent. discord_list_bindings and
   // discord_diagnose are read-only; discord_bind_channel/
@@ -12606,6 +14352,14 @@ const AGENT_TOOLS = {
   architect: [
     'codebase_query',
     'quoxplan_roadmaps', 'quoxplan_streams', 'quoxplan_stream_brief', 'quoxplan_notes',
+    // QUOXPLAN-TERMINAL (2026-11-08): the whole-roadmap brief (first reach for priorities / blocked / what next)
+    // and free-text search, granted wherever quoxplan_stream_brief is. Reads, org-gated like the rest.
+    'quoxplan_brief', 'quoxplan_search',
+    // QUOXPLAN-TERMINAL (owner 2026-11-08): QuoxPlan follow-ups (server: action items), granted wherever
+    // quoxplan_brief is. A read, org-gated like the rest; not the Action Tracker (action_list).
+    'quoxplan_followups',
+    // QINTEL 1b (2026-11-10): the full plan doc + version list, granted wherever quoxplan_stream_brief is. A read.
+    'quoxplan_read_plan',
     'quoxplan_add_note', 'quoxplan_add_phase',
     'search_catalog', 'tool_inspect', 'agent_tools', 'roster_coverage',
     'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS,
@@ -12632,7 +14386,8 @@ const AGENT_TOOLS = {
   // LINKEDIN — social publishing specialist. Connector tools (linkedin_*)
   // are resolved dynamically via the connector bridge at chat time, not
   // through TOOL_DEFS, so no connector tool names are hardcoded here.
-  linkedin: ['create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CO-P3 (CONTENT-OPS): + the ContentQ drafting tools, so a channel ask ('draft a linkedin post') lands a brand-checked draft.
+  linkedin: ['create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // YOUTUBE — channel management specialist. Same connector-bridge note as
   // LINKEDIN above applies to youtube_* tools.
@@ -12640,24 +14395,29 @@ const AGENT_TOOLS = {
 
   // INSTAGRAM — social publishing specialist. Same connector-bridge note as
   // LINKEDIN/YOUTUBE above applies to instagram_* tools.
-  instagram: ['create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CO-P3 (CONTENT-OPS): + the ContentQ drafting tools, so a channel ask ('draft a linkedin post') lands a brand-checked draft.
+  instagram: ['create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // TIKTOK — social publishing specialist. Same connector-bridge note as
   // LINKEDIN/YOUTUBE/INSTAGRAM above applies to tiktok_* tools.
-  tiktok: ['create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CO-P3 (CONTENT-OPS): + the ContentQ drafting tools, so a channel ask ('draft a linkedin post') lands a brand-checked draft.
+  tiktok: ['create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // FACEBOOK — social publishing specialist. Same connector-bridge note as
   // LINKEDIN/YOUTUBE/INSTAGRAM/TIKTOK above applies to facebook_pages tools.
   // (Base grant restored 2026-09-19: facebook was previously only in
   // CONNECTOR_FAMILIES, so it lacked the inbox/notification/memory/skill/
   // knowledge tools every sibling social agent has — a real asymmetry.)
-  facebook: ['create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CO-P3 (CONTENT-OPS): + the ContentQ drafting tools, so a channel ask ('draft a linkedin post') lands a brand-checked draft.
+  facebook: ['create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // XTWITTER — X (Twitter) publishing specialist. twitter_* reads come via
   // the connector bridge (CONNECTOR_FAMILIES); the x_* writes are NATIVE
   // tools that only file HITL approval cards (lib/xTools.js), so granting
   // them here never publishes anything directly.
-  xtwitter: ['x_post', 'x_thread', 'x_delete', 'x_like', 'x_repost', 'x_budget_status', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CO-P3: + the ContentQ drafting tools (lib/contentqTools.js; drafts and reads only, no publish/edit/discard in P3).
+  // CO-P4: + content_queue (one approval card through the shared gate) and content_slots (read); no grant/approve tool.
+  xtwitter: ['x_post', 'x_thread', 'x_delete', 'x_like', 'x_repost', 'x_budget_status', 'create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // QUOXCODE — terminal AI assistant (QuoxTerminal). Shell/fleet visibility
   // plus codebase_query for code-fluent answers.
@@ -12670,7 +14430,11 @@ const AGENT_TOOLS = {
   // withApprovalGate/AGENT_GATED_TOOLS instead of resolving directly; a human
   // must confirm from the inbox before the underlying resolution executes.
   // TRIAGE-TOOLS (2026-10-16): hitl_* triage reads + non-decision housekeeping (approve/deny unchanged).
-  'triage-q': [...ACTION_TOOLS, 'inbox_pending', 'inbox_stats', 'presence_get', 'hitl_queue', 'hitl_item', 'hitl_groups', 'hitl_item_dismiss', 'hitl_item_snooze', 'hitl_item_assign', 'hitl_bulk_dismiss', 'list_approvals', 'create_inbox_item', 'send_notification', 'execution_intelligence', 'approve_request', 'deny_request', 'org_directory', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  'triage-q': [...ACTION_TOOLS, 'inbox_pending', 'inbox_stats', 'presence_get', 'hitl_queue', 'hitl_item', 'hitl_groups', 'hitl_item_dismiss', 'hitl_item_snooze', 'hitl_item_assign', 'hitl_bulk_dismiss', 'list_approvals', 'create_inbox_item', 'send_notification', 'execution_intelligence', 'approve_request', 'deny_request', 'org_directory',
+    // QUOXON (owner, live 2026-11-06): attached to triage-q, "send all that to Vulcan" had no tool. Same slot trio as quox;
+    // slot_say posts through the CLI's governed say route (org-scoped, witnessed quox.slot.say, sender set by Quox).
+    'slot_list', 'slot_read', 'slot_say',
+    ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // QUOXPERTICUS: resident governed agent, shipped with the server core
   // (QUOXPERTICUS P2). Read/observe surface only: fleet_status, memory,
@@ -12684,7 +14448,7 @@ const AGENT_TOOLS = {
   // SKILL_TOOLS spread: skill_manage writes, and this agent files findings
   // rather than editing the platform. Nothing destructive is granted: no
   // ssh_exec, no proxmox tools, no github write tools.
-  quoxperticus: ['fleet_status', 'create_inbox_item', 'send_notification', 'list_approvals', 'approve_request', 'deny_request', 'skills_list', 'skill_view', 'continuity', ...MEMORY_TOOLS, ...KNOWLEDGE_TOOLS],
+  quoxperticus: ['fleet_status', 'dev_servers_list', 'dev_server_doctor', 'dev_skills_status', 'dev_sessions_list', 'create_inbox_item', 'send_notification', 'list_approvals', 'approve_request', 'deny_request', 'skills_list', 'skill_view', 'continuity', ...MEMORY_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // ===== QUOX-SECURITY Phase 1: engagement/scope tools only, no scanning
   // capability has shipped yet (see lib/securityEngagementTools.js). No
@@ -12696,19 +14460,19 @@ const AGENT_TOOLS = {
 
   // Security Engagement Lead. Owns engagement/scope, endorses specialist
   // work once a target is verified and in scope.
-  security_lead: ['security_create_engagement', 'security_get_engagement', 'security_list_engagements', 'security_add_target', 'security_verify_target', 'security_check_policy', 'security_list_findings', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  security_lead: ['security_create_engagement', 'security_get_engagement', 'security_verify_engagement', 'security_list_engagements', 'security_add_target', 'security_verify_target', 'security_check_policy', 'security_list_findings', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Reconnaissance specialist. Scope/verification read tools only, no
   // discovery capability provider exists yet.
-  recon_specialist: ['security_get_engagement', 'security_check_policy', 'sectest_discover_hosts', 'sectest_probe_http', 'sectest_discover_app_ports', 'sectest_resolve_dns', 'security_report_finding', 'security_list_findings', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  recon_specialist: ['security_get_engagement', 'security_verify_engagement', 'security_check_policy', 'sectest_discover_hosts', 'sectest_probe_http', 'sectest_discover_app_ports', 'sectest_resolve_dns', 'security_report_finding', 'security_list_findings', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Web application testing specialist. Scope/verification read tools
   // only, no web-testing capability provider exists yet.
-  web_specialist: ['security_get_engagement', 'security_check_policy', 'sectest_probe_http', 'sectest_discover_app_ports', 'sectest_vuln_scan', 'sectest_inspect_tls', 'security_report_finding', 'security_list_findings', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  web_specialist: ['security_get_engagement', 'security_verify_engagement', 'security_check_policy', 'sectest_probe_http', 'sectest_discover_app_ports', 'sectest_vuln_scan', 'sectest_inspect_tls', 'security_report_finding', 'security_list_findings', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Findings verifier. Scope/verification read tools only, no findings
   // storage pipeline exists yet.
-  findings_verifier: ['security_get_engagement', 'security_check_policy', 'security_list_findings', 'security_verify_finding', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  findings_verifier: ['security_get_engagement', 'security_verify_engagement', 'security_check_policy', 'security_list_findings', 'security_verify_finding', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // DEVSUITE-DEVMODE / QLoop self-extension: the identity a running dev loop
   // acts under when it reaches back into the collector to read and write
@@ -12884,7 +14648,6 @@ const CHIEF_AGENT_TOOLS = {
   'cto-infra': CHIEF_TOOLS_TECH,
   'cto-platform': CHIEF_TOOLS_TECH,
   cio: CHIEF_TOOLS_TECH,
-  cdo: CHIEF_TOOLS_TECH,
   'cdo-data': CHIEF_TOOLS_TECH,
   'cdo-digital': CHIEF_TOOLS_TECH,
   'vp-engineering': CHIEF_TOOLS_TECH,
@@ -13179,6 +14942,7 @@ function _buildMcpHostedExecute(toolName, meta) {
       resolvedToolId,
       requestedTool,
       callArgs,
+      { orgId: callerOrgId },
     );
 
     if (result.ok === true) {
@@ -13199,7 +14963,7 @@ function _buildMcpHostedExecute(toolName, meta) {
       if (shouldFirstProbe && !_firstProbeFired.has(cacheKey)) {
         _firstProbeFired.add(cacheKey);
         console.log('[LIFECYCLE-P1-D2] first-invocation probe tool=%s', resolvedToolId);
-        _runFirstInvocationProbe(resolvedToolId, cacheKey).catch(err => {
+        _runFirstInvocationProbe(resolvedToolId, cacheKey, callerOrgId).catch(err => {
           // Remove from Set on failure so next invocation can retry
           _firstProbeFired.delete(cacheKey);
           console.warn('[LIFECYCLE-P1-D2] first-probe unhandled rejection tool=%s: %s', resolvedToolId, err.message);
@@ -13216,7 +14980,7 @@ function _buildMcpHostedExecute(toolName, meta) {
         '[INTROSPECT-P1] mcp_hosted -32601 method_not_found tool=%s inner=%s — scheduling re-probe',
         toolName, requestedTool
       );
-      _scheduleHostedToolsReprobe(resolvedToolId, cacheKey).catch(err => {
+      _scheduleHostedToolsReprobe(resolvedToolId, cacheKey, callerOrgId).catch(err => {
         console.warn('[INTROSPECT-P1] re-probe unhandled rejection tool=%s: %s', resolvedToolId, err.message);
       });
     }
@@ -13242,8 +15006,14 @@ function _buildMcpHostedExecute(toolName, meta) {
  *
  * @param {string} resolvedToolId - The tool_id used in powers-host
  * @param {string} closureCacheKey - Key to evict from _mcpHostedClosureCache
+ * @param {string} orgId - org that owns the tool, sent as X-Quox-Org
  */
-async function _scheduleHostedToolsReprobe(resolvedToolId, closureCacheKey) {
+async function _scheduleHostedToolsReprobe(resolvedToolId, closureCacheKey, orgId) {
+  // FND_01M6V4BM290E1G6AG25QP2B93E: powers-host binds /tools to the owning org.
+  if (!orgId) {
+    console.warn('[INTROSPECT-P1] re-probe skipped tool=%s: no org (fail closed)', resolvedToolId);
+    return;
+  }
   const powersHostUrl = process.env.POWERS_HOST_URL || 'http://powers-host:9849';
   const url = `${powersHostUrl}/internal/mcp-hosted/${encodeURIComponent(resolvedToolId)}/tools`;
 
@@ -13251,7 +15021,10 @@ async function _scheduleHostedToolsReprobe(resolvedToolId, closureCacheKey) {
 
   let resp;
   try {
-    resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    resp = await fetch(url, {
+      headers: require('./powersHostHeaders.js').powersHostHeaders({ orgId }),
+      signal: AbortSignal.timeout(5000),
+    });
   } catch (err) {
     console.warn('[INTROSPECT-P1] re-probe fetch error tool=%s: %s', resolvedToolId, err.message);
     return;
@@ -13373,8 +15146,13 @@ async function _postAvailableToolsDriftToAuth(toolDefId, tools) {
  *
  * @param {string} toolDefId - tool_definitions.id (= powers_hosted.tool_id)
  * @param {string} cacheKey  - closure cache key, used for Set membership
+ * @param {string} orgId     - org that owns the tool, sent as X-Quox-Org
  */
-async function _runFirstInvocationProbe(toolDefId, cacheKey) {
+async function _runFirstInvocationProbe(toolDefId, cacheKey, orgId) {
+  // FND_01M6V4BM290E1G6AG25QP2B93E: powers-host binds /tools to the owning org.
+  if (!orgId) {
+    throw new Error('first-probe: no org (fail closed)');
+  }
   const powersHostUrl = process.env.POWERS_HOST_URL || 'http://powers-host:9849';
   const url = `${powersHostUrl}/internal/mcp-hosted/${encodeURIComponent(toolDefId)}/tools`;
 
@@ -13382,7 +15160,10 @@ async function _runFirstInvocationProbe(toolDefId, cacheKey) {
 
   let resp;
   try {
-    resp = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    resp = await fetch(url, {
+      headers: require('./powersHostHeaders.js').powersHostHeaders({ orgId }),
+      signal: AbortSignal.timeout(10000),
+    });
   } catch (err) {
     console.warn('[LIFECYCLE-P1-D2] first-probe fetch error tool=%s: %s', toolDefId, err.message);
     throw err; // propagate so caller can remove from _firstProbeFired
@@ -13625,7 +15406,8 @@ function getToolDef(name, orgId = '__global__') {
 // DB tool cache for custom agents: agentKey → { toolNames, expiry }
 // quox#1171: built-in tools a user can give their own agent via the catalog
 // (src/config/entities/tools/agent-basics.json). Their native descriptor always wins.
-const ASSIGNABLE_NATIVE_TOOLS = new Set(['memory_save', 'slot_say', 'web_fetch_allowlisted', 'proof_status']);
+// quox#1802: plus the read-only, org-scoped ContactsQ reads (contacts_search, contacts_count); org comes from ctx only.
+const ASSIGNABLE_NATIVE_TOOLS = new Set(['memory_save', 'slot_say', 'web_fetch_allowlisted', 'proof_status', 'contacts_search', 'contacts_count']);
 const _dbToolCache = new Map();
 // one entry per (org, agent): a custom agent's slug is unique per org only
 function _dbToolCacheKey(agentKey, orgId) {
@@ -13933,7 +15715,7 @@ function readResultFields(output, noteId) {
 // from the signed attach JWT): the same person could run the same read/write
 // directly with their own session. Evidence still records the agent as actor
 // and the holder separately; every other tool keeps the agent identity.
-const BRAIN_HOLDER_TOOLS = new Set(['recall', 'quoxbrain_search', 'quoxbrain_read', 'brain_save', 'brain_update', 'brain_delete', 'brain_restore', 'brain_garden_apply', 'brain_related', 'brain_neighbours', 'brain_history', 'brain_context', 'brain_check', 'brain_why', 'brain_brief', 'brain_suggestions']);
+const BRAIN_HOLDER_TOOLS = new Set(['brain_view', 'recall', 'quoxbrain_search', 'quoxbrain_read', 'brain_save', 'brain_update', 'brain_delete', 'brain_restore', 'brain_garden_apply', 'brain_tags_apply', 'brain_related', 'brain_neighbours', 'brain_history', 'brain_context', 'brain_check', 'brain_why', 'brain_first', 'brain_brief', 'brain_suggestions']);
 function brainHolderCtx(toolName, ctx = {}) {
   if (!ctx || !ctx.attachLeaseId || !ctx.holderUserId || !BRAIN_HOLDER_TOOLS.has(toolName)) return ctx;
   return { ...ctx, userId: String(ctx.holderUserId), brainUserFromHolder: true };
@@ -13942,7 +15724,45 @@ function brainHolderCtx(toolName, ctx = {}) {
 // quoxai/quox #1062: retired duplicates that still resolve for old callers (stored plans, scripts).
 const RETIRED_TOOL_ALIASES = { keeper_backup_status: 'backup_status' };
 
+// QUOXON 2026-10-17 / research follow-up: the start of a specialist's tool call is forwarded inside; the outcome
+// (status, and a non-blank error on failure) is forwarded here, on every return path, as a second delegation.progress.
 async function executeTool(toolName, input, ctx = {}) {
+  // QUOXIDENTITY AS-12 (docs/OCULUS_AGENT_CONTRACT.md): agent oculus acts only for a person (a person-held attach or
+  // the person's own chat turn), as that holder, inside its allowlist, with slot_say and create_inbox_item capped.
+  // Here, at the one choke point every dispatch crosses, before anything else runs (lib/oculusGuard.js). A no-op for
+  // every other agent.
+  const oculusGate = await require('./oculusGuard.js').gate(toolName, input, ctx);
+  if (oculusGate.refusal) return oculusGate.refusal;
+  if (oculusGate.ctx !== ctx) {
+    // VULCAN MINOR 3: the caller's own receipts (the tools/execute gold path) name the verified human too.
+    if (ctx && typeof ctx === 'object') ctx.oculusHolder = oculusGate.ctx.oculusHolder;
+    let r = null;
+    try { r = await executeToolUnguarded(toolName, oculusGate.input, oculusGate.ctx); } finally { oculusGate.after(r); }
+    return r;
+  }
+  return executeToolUnguarded(toolName, input, ctx);
+}
+async function executeToolUnguarded(toolName, input, ctx = {}) {
+  // Auth-refusal short-circuit: after the first auth refusal in a turn, no further tool runs (lib/authRefusalGuard.js).
+  const guard = require('./authRefusalGuard.js');
+  const skipped = guard.shortCircuit(ctx, toolName);
+  if (skipped) return skipped;
+  // TOOL-FAILS: an identical call that already failed this turn returns its error instead of running again.
+  const repeat = require('./repeatFailureGuard.js');
+  const repeated = repeat.shortCircuit(ctx, toolName, input);
+  if (repeated) return repeated;
+  // QUOXON 2026-11-04: inside one delegation, an identical READ returns its earlier result instead of running
+  // again (keeper re-ran keeper_audit_log {limit:50} three times and blew the 90 s deadline). lib/delegationReadMemo.js
+  const memo = require('./delegationReadMemo.js');
+  const remembered = memo.shortCircuit(ctx, toolName, input);
+  if (remembered) return remembered;
+  const result = guard.noteResult(ctx, toolName, await executeToolInner(toolName, input, ctx));
+  repeat.noteResult(ctx, toolName, input, result);
+  memo.noteResult(ctx, toolName, input, result);
+  try { require('./delegatePassthrough.js').forwardDelegateProgress(toolName, input, ctx, result); } catch { /* progress only */ }
+  return result;
+}
+async function executeToolInner(toolName, input, ctx = {}) {
   // WORKER2 review: an aliased call records the name that was asked for, in the result (so it
   // reaches tool.finished and the receipts) and as an envelope. The grant/hat checks run on the
   // RESOLVED name, so an agent that holds only keeper_backup_status (a custom or DB agent) is now
@@ -13963,6 +15783,36 @@ async function executeTool(toolName, input, ctx = {}) {
   {
     const operatorRefusal = await require('./operatorOnlyTools').operatorOnlyRefusal(toolName, ctx);
     if (operatorRefusal) return { success: false, error: operatorRefusal, operator_only: true };
+  }
+  // VULCAN MCP-02 (owner decision 2a): a viewer's or runner's agent runs read tools only (lib/roleToolCap.js).
+  {
+    const roleRefusal = require('./roleToolCap.js').roleToolRefusal(toolName, input, ctx);
+    if (roleRefusal) return roleRefusal;
+  }
+  // Q-ORCH GW-P0 item 6: IDENTITY. A delegated hop's user-scoped tool runs only as the human who started the work
+  // (the invocation's initiating_user_id); a hop that lost that human, or stands a system actor in for it, is refused
+  // here with reason 'identity', never run as 'owner' or a service user (lib/delegationIdentity.js). Ahead of the
+  // system-actor refusal so a user-less CLI hop (system actor turn token) is refused for what it is. Root turns are
+  // never judged. The attenuation check (after the hat gate, below) is the other half of the delegation choke. Witnessed.
+  {
+    const idDeny = require('./delegationIdentity.js').identityDecision(toolName, ctx);
+    if (idDeny) {
+      const inv = ctx.delegationInvocation || null;
+      const child = (inv && inv.child_agent) || String(ctx.agentId || '').toLowerCase() || null;
+      const parent = (inv && inv.parent_agent) || null;
+      console.warn(`[Delegation][GW-P0 identity-deny] ${child || '?'} may not run ${toolName}: ${idDeny.why} (org=${ctx.orgId || '?'}, depth ${inv ? inv.depth : Number(ctx._delegationDepth) || 0})`);
+      try {
+        if (_auditEmitter) _auditEmitter({
+          type: 'event', from: `agent.${child || 'unknown'}`, to: `tool.${toolName}`, intent: 'quox.agent.delegate',
+          corr: ctx.session_id || ctx.conversationId || undefined,
+          payload: { kind: 'delegation.denied', outcome: 'denied', reason: 'identity', why: idDeny.why, tool: toolName, parent,
+            target: child, chain: inv && Array.isArray(inv.ancestor_chain) ? inv.ancestor_chain : null, invocation_id: (inv && inv.invocation_id) || null,
+            org_id: ctx.orgId || (inv && inv.org_id) || null, user_id: (inv && inv.initiating_user_id) || null,
+            depth: inv ? inv.depth : Number(ctx._delegationDepth) || 0 },
+        });
+      } catch (e) { console.warn(`[Delegation] identity witness failed: ${e.message}`); }
+      return require('./delegationInvocation.js').delegationRefusal({ reason: 'identity', parent, target: child, tool: toolName });
+    }
   }
   // RunActor slice 2: a scheduled/workflow run's system actor cannot use tools that act as a person.
   {
@@ -14135,6 +15985,27 @@ async function executeTool(toolName, input, ctx = {}) {
     }
   }
 
+  // Q-ORCH GW-P0 item 1 (A20): per-hop attenuation. A delegated child runs under the server-minted invocation its hop
+  // carried (lib/delegationInvocation.js); a tool outside its authorized_scope (the parent's scope INTERSECT the child's
+  // grant, plus the universal floor) is refused here, after the hat gate and BEFORE policy and approval. No direct-
+  // request exemption: the human asked the agent at the top of the chain, not this one. A null scope (the orchestrator
+  // hop, A20) is not narrowed. Witnessed.
+  if (ctx.delegationInvocation && ctx.delegationInvocation.authorized_scope instanceof Set
+    && !ctx.delegationInvocation.authorized_scope.has(toolName)) {
+    const inv = ctx.delegationInvocation;
+    console.warn(`[Delegation][GW-P0 attenuation-deny] ${inv.child_agent} may not run ${toolName}: outside the scope ${inv.parent_agent} handed on (chain ${inv.ancestor_chain.join('>')}, org=${ctx.orgId || '?'})`);
+    try {
+      if (_auditEmitter) _auditEmitter({
+        type: 'event', from: `agent.${inv.child_agent}`, to: `tool.${toolName}`, intent: 'quox.agent.delegate',
+        corr: ctx.session_id || ctx.conversationId || undefined,
+        payload: { kind: 'delegation.denied', outcome: 'denied', reason: 'attenuation', tool: toolName, parent: inv.parent_agent,
+          target: inv.child_agent, chain: inv.ancestor_chain, invocation_id: inv.invocation_id,
+          org_id: ctx.orgId || inv.org_id || null, user_id: ctx.userId || inv.initiating_user_id || null, depth: inv.depth },
+      });
+    } catch (e) { console.warn(`[Delegation] attenuation witness failed: ${e.message}`); }
+    return require('./delegationInvocation.js').delegationRefusal({ reason: 'attenuation', parent: inv.parent_agent, target: inv.child_agent, tool: toolName });
+  }
+
   // LICENSE-LAUNCH LL-6d: governed-agent entitlement gate. If ctx.agentId is a
   // paid governed agent (AGENT_REQUIRES_PLUGIN — GRIPE is the first, its id is
   // in the auth service's GOVERNED_PLUGIN_IDS), the caller org must hold that
@@ -14234,7 +16105,17 @@ async function executeTool(toolName, input, ctx = {}) {
     // choke every connector caller crosses — agent, direct HTTP route, gripe
     // handler), so one policy governs every path, not just this one.
     console.log(`[Tools] Routing ${toolName} to connector bridge (${connectorParsed.connectorId}/${connectorParsed.toolName})`);
-    const connectorResult = await executeConnectorTool(orgId, connectorParsed.connectorId, connectorParsed.toolName, input, ctx);
+    let connectorResult;
+    try {
+      connectorResult = await executeConnectorTool(orgId, connectorParsed.connectorId, connectorParsed.toolName, input, ctx);
+    } finally {
+      // VULCAN FND_01M7KEKZ0766FRD2PP2WQKM3C5 (APPROVAL-SPAM 4/6): this call reached the connector bridge, which talks
+      // to an outside service, so whatever it returned (a result, or a failure carrying provider text) is outside
+      // content in the conversation now: taint it for every LATER call. Decided from the bridge route (the connector
+      // id as the provider), never a tool-name list, and noted only after the bridge returns, so the call is not judged
+      // by its own taint. Calls refused above (RBAC, allowlist) never reach here and bring nothing in.
+      try { require('./directRequestRegistry.js').noteToolForTaint(ctx, toolName, { _provider: connectorParsed.connectorId }); } catch { /* never blocks */ }
+    }
     // QDIS-NEXT #439: gripe-feed real completion hook — gripe agent only,
     // real connector-bridge success only (never on every call/attempt/
     // failure). Deliberately scoped narrower than CONNECTOR_FAMILIES.github
@@ -14261,8 +16142,17 @@ async function executeTool(toolName, input, ctx = {}) {
   // APPROVAL-SPAM 4/6: a tool that pulls in content from OUTSIDE the org
   // (web, email body, issue, any connector) taints a human-driven conversation
   // until the human's next message, so a later action does not run on their
-  // say-so when it may have been steered by what was just read.
-  try { require('./directRequestRegistry.js').noteToolForTaint(ctx, toolName, tool); } catch { /* never blocks */ }
+  // say-so when it may have been steered by what was just read. The taint is
+  // noted AFTER the tool runs (below the execute): outside content enters the
+  // conversation only with the result, so a call is never judged by its own
+  // taint (WAZ 2026-11-17: an entity alerts_silence, _provider so tainting,
+  // held its own direct ask).
+  // QUOXON mail/email-read: who is directly driving this conversation, read BEFORE this call
+  // taints it (email_read is itself a tainting tool), for the mailbox fallback below.
+  let _humanBeforeThisCall = null;
+  if (tool.credentialedIntegration?.toolType === 'email_account' && toolName === 'email_read') {
+    try { _humanBeforeThisCall = require('./directRequestRegistry.js').isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId); } catch { /* none */ }
+  }
 
   // RBAC: Check if the agent is authorized to use this tool
   if (ctx.agentId) {
@@ -14327,6 +16217,21 @@ async function executeTool(toolName, input, ctx = {}) {
     }
   }
 
+  // VULCAN FND_01M6M9K01JDMW2C7XXNVK05YT7: ssh_exec and the other tools that run on a fleet host through the instance
+  // Bastion are the operator's; another org is refused here, before any card or Bastion call (operatorOnlyTools.js).
+  {
+    const hostRefusal = await require('./operatorOnlyTools').instanceHostExecRefusal(toolName, ctx);
+    // QUOXON: a scope refusal names a registered governed sibling the caller can use, if the table has one; the turn
+    // names it only if it already offers it (lib/scopeRefusalFallback.js).
+    if (hostRefusal) return require('./scopeRefusalFallback.js').withScopeFallback(toolName, input || {}, hostRefusal);
+  }
+  // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: every proxmox_* tool. The instance cluster (env token, Bastion, pool,
+  // rehearsal, doctor) is the operator's: another org's action is refused here (after the agent grant check), before the governance monitor or
+  // withApprovalGate can raise a card, and its reads run only on its own vault credential (operatorOnlyTools.js).
+  {
+    const proxmoxRefusal = await require('./operatorOnlyTools').instanceProxmoxRefusal(toolName, input || {}, ctx);
+    if (proxmoxRefusal) return proxmoxRefusal;
+  }
   const agentLabel = ctx.agentId || 'unknown';
   console.log(`[Tools] ${agentLabel} executing ${toolName}:`, summarizeToolInputForLog(input)); // QUOXTRUST v1.4 CF1: redacted, never raw input
 
@@ -14338,6 +16243,39 @@ async function executeTool(toolName, input, ctx = {}) {
   // lease-gated by the org's vault.lease_enforcement mode. Tools that always
   // require an explicit, caller-chosen credential_id (e.g. email_read/
   // email_send today) simply never set this and are unaffected.
+  // VULCAN FND_01M6Q5V3BG2W0C8G8XQE29JCXJ: an explicit credential_id is AUTHORIZED, never trusted. It runs only
+  // when it is the credential resolution would hand this caller (its assignment / org default, or for
+  // email_read the verified human's one InboxQ mailbox); anything else is refused before the tool runs, so a
+  // credential id learned from an error, a log or another agent grants nothing. Fail closed on lookup errors.
+  // Scope: email_account (email_read/email_send, the only credentialedIntegration tools in TOOL_DEFS today).
+  // Widening to every toolType changes the pinned VAULT-P5.H "explicit id skips resolution" contract
+  // (vaultResolveForAgentDispatch.test.js), which needs its own reviewed test change.
+  // Keyed on credential_id ALONE (VULCAN 2nd review): /api/internal/tools/execute gives a service-key caller
+  // no ctx.orgId when the org rides in the input, and the tool resolves the org from input the same way, so
+  // authorize on that org; no org or no agent = refused, never skipped.
+  if (tool.credentialedIntegration?.toolType === 'email_account' && input?.credential_id) {
+    const asked = String(input.credential_id);
+    const credOrg = ctx.orgId || require('./toolExecuteOrgScope.js').resolveToolOrgId(ctx, input);
+    const resolved = (credOrg && ctx.agentId) ? await resolveCredentialForAgent(credOrg, ctx.agentId, tool.credentialedIntegration.toolType) : null;
+    let allowed = !!(resolved && !resolved.leaseBlocked && resolved.credentialId && String(resolved.credentialId) === asked);
+    if (!allowed && ctx._claimedApproval) {
+      // A human approved THIS stored input (toolResume sets _claimedApproval server-side, bound to tool + org +
+      // input; never model-writable): the approval is the authorization for the credential it names
+      // (InboxQ draft send, quox#1514).
+      const c = ctx._claimedApproval;
+      let approvedCred = null;
+      try { approvedCred = JSON.parse(c.input_json || 'null')?.credential_id ?? null; } catch { approvedCred = null; }
+      allowed = !!credOrg && c.tool_name === toolName && String(c.org_id) === String(credOrg) && approvedCred != null && String(approvedCred) === asked;
+    }
+    if (!allowed && _humanBeforeThisCall && ctx.orgId && ctx.agentId) {
+      const mailbox = await _inboxqMailboxForHuman(ctx, _humanBeforeThisCall);
+      allowed = !!(mailbox && String(mailbox.credentialId) === asked);
+    }
+    if (!allowed) {
+      console.warn(`[Tools] ${toolName} refused: ${ctx.agentId || '<no agent>'} named a ${tool.credentialedIntegration.toolType} credential it is not allowed (org ${credOrg ? 'known' : 'missing'})`);
+      return { success: false, error: 'credential_not_authorized', detail: `The ${tool.credentialedIntegration.toolType} credential named is not assigned to agent ${ctx.agentId || '<none>'}. Do not pass a credential id; ask the person to connect or assign one (\`quox mail accounts\`).` };
+    }
+  }
   if (tool.credentialedIntegration?.toolType && !input?.credential_id && ctx.orgId && ctx.agentId) {
     const resolved = await resolveCredentialForAgent(ctx.orgId, ctx.agentId, tool.credentialedIntegration.toolType);
     if (resolved?.leaseBlocked) {
@@ -14346,6 +16284,14 @@ async function executeTool(toolName, input, ctx = {}) {
     }
     if (resolved?.credentialId) {
       input = { ...input, credential_id: resolved.credentialId, _resolvedCredential: resolved.credentials || null };
+    } else if (_humanBeforeThisCall) {
+      // QUOXON mail/email-read (ev_mw423kjl_92b624): nothing assigned and no org default, so the
+      // first email_read failed and a retry only worked because the error named the InboxQ
+      // credential. A verified human directly asking (undelegated, untainted, same user) may read
+      // the ONE mailbox their org connected in InboxQ: they can already read it there, so this
+      // grants nothing new. Agent-only, delegated or ambiguous calls keep the quox#813 refusal.
+      const mailbox = await _inboxqMailboxForHuman(ctx, _humanBeforeThisCall);
+      if (mailbox) input = { ...input, credential_id: mailbox.credentialId };
     }
   }
 
@@ -14370,18 +16316,50 @@ async function executeTool(toolName, input, ctx = {}) {
     ? classifyPluginToolEffect({ baseName: tool._pluginBaseName || toolName, declared: tool._pluginEffect })
     : null;
   const _toolMeta = { isPluginEffect: _pluginEffectClass === 'effect' };
+  // QLLAMA-P4 (live 2026-11-23): a tool def may carry preCardRefusal(input, ctx), its own "there is nothing to act on"
+  // check, run here BEFORE the monitor so a destructive-default card is never filed for a target that does not exist
+  // (llama_token_revoke on an unknown token filed one). First ask only (no _approvalId, no claimed approval). It can
+  // only REFUSE, never release: a non-null object ends the call with nothing filed or dispatched; null or a throw
+  // carries on to the monitor unchanged.
+  if (tool && typeof tool.preCardRefusal === 'function' && !(input && input._approvalId) && !ctx._claimedApproval) {
+    let _preRefusal = null;
+    try { _preRefusal = await tool.preCardRefusal(input || {}, ctx); } catch { _preRefusal = null; }
+    if (_preRefusal && typeof _preRefusal === 'object') {
+      // Always a refusal: a hook can never report success for an action that did not run (VULCAN).
+      console.log(`[Tools] PRE-MONITOR REFUSAL: ${toolName} ${_preRefusal.error || 'refused'} (nothing filed or dispatched)`);
+      return { ..._preRefusal, success: false };
+    }
+  }
   const govNative = await referenceMonitor.mediateGovernancePolicy(toolName, input, ctx, GOV_MONITOR_DEPS, _toolMeta);
   if (govNative.outcome !== referenceMonitor.OUTCOME.ALLOW) {
     // QUOXTRUST WP3.5 (D4): a refusal is WITNESSED, not silent — the deny
     // receipt (ops.tool.denied, mandatory-evidence channel) binds the same
     // canonical action the policy evaluated, so "policy stopped it" is as
     // provable as "it ran". Previously the monitor returned BEFORE any emitter.
-    _emitChokeToolEvidence(toolName, tool, input, ctx, 0, false,
+    // BROWSERQ-P2 S7 (D2-4): a browser_* hold/deny receipt carries the browser block (_emitChokeToolEvidence),
+    // and its id goes back as receipt_id
+    const _govEv = _emitChokeToolEvidence(toolName, tool, input, ctx, 0, false,
       govNative.response?.error || govNative.response?.message || `policy_${govNative.outcome}`,
-      'denied', /* force */ true);
+      require('./toolRouteReceipts.js').isHeld(govNative.response) ? 'held' : 'denied', /* force */ true);
+    if (tool && tool._returnsReceiptId === true && _govEv && _govEv.envelopeId && govNative.response && typeof govNative.response === 'object') {
+      govNative.response.receipt_id = _govEv.envelopeId;
+    }
     // Tell gold/internal callers (which emit their own EXECUTION receipt) that
     // this is a governance decision the choke already witnessed — skip their emit.
     if (govNative.response && typeof govNative.response === 'object') govNative.response._governanceDenied = true;
+    // QUOXON write-proofs 2026-11-03: a policy HOLD must reach the turn-scoped registry like the in-tool gate does
+    // (approvalGate.js), else a delegated specialist's held call leaves needs_approval null and the outer turn completes.
+    if (govNative.outcome === referenceMonitor.OUTCOME.PENDING_APPROVAL && govNative.response && govNative.response.approvalId) {
+      try {
+        require('./pendingApprovalRegistry').recordPendingApproval(ctx?.conversationId || ctx?.session_id || null, {
+          approval_id: govNative.response.approvalId,
+          inbox_item_id: govNative.response.inbox_item_id || null,
+          tool: toolName,
+          summary: govNative.response.message || `Approval required to run ${toolName}`,
+          risk: null,
+        });
+      } catch { /* registry is best-effort; never blocks the hold */ }
+    }
     return govNative.response;
   }
 
@@ -14450,7 +16428,23 @@ async function executeTool(toolName, input, ctx = {}) {
   let _chokeError;
   let _chokeThrew = false;
   try {
-    const result = await tool.execute(input, ctx);
+    // DENY-BY-DEFAULT settings writes (lib/settingsRisk.js + approvalGate.settingsWriteNeedsCard): an agent's settings_set
+    // is enforced HERE, where every agent tool call passes (chat, MCP, /api/v1/tools/execute, delegated hops), not inside
+    // the raw TOOL_DEFS plumbing. Not SAFE and not directly asked for by the human this turn means a high-risk card bound
+    // to the exact key and value; a direct ask is audited as a "direct human request".
+    let result;
+    if (toolName === 'settings_set' && settingsWriteNeedsCard(toolName, input, ctx)) {
+      result = await withApprovalGate(toolName, { ...(input || {}) }, () => tool.execute(input, ctx), ctx);
+    } else if (browserActWriteNeedsCard(toolName, ctx)) {
+      // FND_01M8FKHKJWDT29QJSQM7VT7D93: a Browser-Q Act write by an agent is held here (approvalGate
+      // browserActWriteNeedsCard); only the person-only CLI Act route (ctx.actPlaneOnBehalfOf) runs it unheld.
+      result = await withApprovalGate(toolName, { ...(input || {}) }, () => tool.execute(input, ctx), ctx);
+    } else {
+      if (toolName === 'settings_set' && !require('./settingsRisk.js').isSafeSetting(input && input.key) && typeof ctx.emitEnvelope === 'function') {
+        try { ctx.emitEnvelope({ intent: 'quox.approval.direct_request', payload: { tool: 'settings_set', basis: 'direct human request', key: String(input.key), agent: ctx.agentId || null, user: ctx.userId || null, conversation: ctx.conversationId || ctx.session_id || null } }); } catch { /* evidence never blocks */ }
+      }
+      result = await tool.execute(input, ctx);
+    }
     // Dispatcher hardening (tooling audit 2026-09-21): a tool that returns
     // null/undefined (e.g. skill_view on a 404) crashed the `result.success`
     // read below and the outer catch masked it. Normalise to an honest error.
@@ -14481,6 +16475,9 @@ async function executeTool(toolName, input, ctx = {}) {
     _chokeThrew = true;
     _chokeResult = { success: false, error: err.message };
   }
+  // APPROVAL-SPAM 4/6: the tool has run (success, failure or throw), so any outside content it fetched is now in the
+  // conversation: taint it for every LATER call. Noted before anything below can throw, on every path that ran execute.
+  try { require('./directRequestRegistry.js').noteToolForTaint(ctx, toolName, tool); } catch { /* never blocks */ }
 
   // QUOXTRUST T3/C2 — settle the durable intent on EVERY exit path:
   //   awaiting_approval/pending return → rejected_before_dispatch (a card is a
@@ -14536,9 +16533,8 @@ function settleObligationDelivered(intentId, envelopeId = null) {
 const { COMPLIANCE_TOOLS } = require('./complianceTools');
 Object.assign(TOOL_DEFS, COMPLIANCE_TOOLS);
 
-// ===== ROADY Roadmap Tools (ROADY-2) =====
-const { ROADMAP_TOOLS } = require('./roadmapTools');
-Object.assign(TOOL_DEFS, ROADMAP_TOOLS);
+// ROADY's roadmap_* tools (ROADY-2) were removed 2026-11-05 (owner decision 3, after the 2026-07-25
+// QuoxPlan cutover retired roadmap-cli): the quoxplan_* tools below are the roadmap surface.
 
 // ===== QuoxPlan Agent Tools (QUOXPLAN-P4) — separate dummy-data corpus,
 // distinct from the live roadmap tools above. See lib/quoxplanTools.js. =====
@@ -14584,6 +16580,26 @@ const { PARITY_READ_TOOLS, setParityReadDeps } = require('./parityReadTools');
 Object.assign(TOOL_DEFS, PARITY_READ_TOOLS);
 // QUOXON-ENGINE lane N (#837): governed-store reads (lib/governedStoreReadTools.js).
 Object.assign(TOOL_DEFS, require('./governedStoreReadTools').GOVERNED_STORE_READ_TOOLS);
+// QUOXPROPOSALS-CHAT: QuoxProposals reads (list/show/receipts) on the store the /api/v1/proposals routes use (lib/proposalsReadTools.js).
+Object.assign(TOOL_DEFS, require('./proposalsReadTools').PROPOSALS_READ_TOOLS);
+// QINTEL-R2: opportunities reads (list/show) on the store the /api/v1/opportunities routes use (lib/opportunitiesReadTools.js).
+Object.assign(TOOL_DEFS, require('./opportunitiesReadTools').OPPORTUNITIES_READ_TOOLS);
+// SCOUT-OUTCOMES quox#1917: outcomes reads (list/show) on the store the /api/v1/outcomes routes use (lib/outcomesReadTools.js).
+Object.assign(TOOL_DEFS, require('./outcomesReadTools').OUTCOMES_READ_TOOLS);
+// QINTEL-R3 slice 2: the intelligence model reads (targets, one target's brief) on the store /api/v1/intel uses (lib/intelReadTools.js).
+Object.assign(TOOL_DEFS, require('./intelReadTools').INTEL_READ_TOOLS);
+// QINTEL-P1 slice 2: the org's lens library reads (list, show) on the store the lens library routes use (lib/lensLibraryReadTools.js).
+Object.assign(TOOL_DEFS, require('./lensLibraryReadTools').LENS_LIBRARY_READ_TOOLS);
+// QINTEL-P1 slice 3: the org's lens library writes (add, edit) as the person of the turn, on the same store (lib/lensLibraryWriteTools.js).
+Object.assign(TOOL_DEFS, require('./lensLibraryWriteTools').LENS_LIBRARY_WRITE_TOOLS);
+// QINTEL R5 chat rung: QuoxReports by chat (list, show, generate) on the store and kind registry the /api/v1/reports
+// routes use (lib/reportsTools.js).
+Object.assign(TOOL_DEFS, require('./reportsTools').REPORTS_TOOLS);
+// QINTEL-R3 slice 3: the intelligence model writes as the person of the turn, on the same store (lib/intelWriteTools.js).
+Object.assign(TOOL_DEFS, require('./intelWriteTools').INTEL_WRITE_TOOLS);
+Object.assign(TOOL_DEFS, require('./proposalsDraftTool').PROPOSALS_DRAFT_TOOLS); // QINTEL-Q6: files, never decides
+Object.assign(TOOL_DEFS, require('./proposalsDecisionRequestTool').PROPOSALS_DECISION_REQUEST_TOOLS); // QINTEL piece 4: files a decision card, a person decides
+Object.assign(TOOL_DEFS, require('./proposalsFromSeoTool').PROPOSALS_FROM_SEO_TOOLS); // QUOXPROPOSALS P3: files from QuoxSEO, never decides
 setParityReadDeps({ getVoltDb: () => _govVoltDb });
 
 // ===== INBOXQ Agent Tools (INBOXQ_AGENT_DESIGN.md §A): every mutating tool
@@ -14599,6 +16615,10 @@ Object.assign(TOOL_DEFS, INBOXQ_TOOLS);
 // lib/notesqTools.js. =====
 const { NOTESQ_TOOLS } = require('./notesqTools');
 Object.assign(TOOL_DEFS, NOTESQ_TOOLS);
+// BLOG-DRAFT: chat can submit a blog draft to the publisher (lib/blogDraftTools.js); it can never publish.
+Object.assign(TOOL_DEFS, require('./blogDraftTools').BLOG_DRAFT_TOOLS);
+// DEV-SERVERS chat: read-only dev server tools (lib/devServerTools.js); server.js wires the data.
+Object.assign(TOOL_DEFS, require('./devServerTools').DEV_SERVER_TOOLS);
 
 // Research tools (web_search, web_read) and the NotesQ to SCHOLAR handoff
 // (notesq_research). Defined in lib/researchTools.js.
@@ -14619,6 +16639,45 @@ Object.assign(TOOL_DEFS, CALENDARQ_TOOLS);
 const { REACH_READ_TOOLS } = require('./reachReadTools');
 Object.assign(TOOL_DEFS, REACH_READ_TOOLS);
 
+// ===== QLLAMA P2: llama_hosts / llama_status / llama_models / llama_ps, read-only monitoring of the
+// org's local model servers. Each GETs the collector's own /api/v1/llama/* route with the caller's
+// bearer (same auth, licence gate, org scoping and egress rules as `quox llama`). Gated per tool on
+// 'local-inference' (TOOL_REQUIRES_PLUGIN). See lib/qllamaReadTools.js. =====
+const { QLLAMA_READ_TOOLS } = require('./qllamaReadTools');
+Object.assign(TOOL_DEFS, QLLAMA_READ_TOOLS);
+// QLLAMA P4: llama_token_create / llama_token_revoke, approval-gated host push-token writes (lib/qllamaTokenTools.js;
+// the gate runs inside execute, the proxmox_vm_action shape). The plaintext token is never in a tool result.
+const { QLLAMA_TOKEN_TOOLS } = require('./qllamaTokenTools');
+Object.assign(TOOL_DEFS, QLLAMA_TOKEN_TOOLS);
+// QLLAMA P6: llama_warm / llama_unload / llama_pin / llama_pull / llama_rm, approval-gated model lifecycle writes on one
+// org Ollama host (same gate shape as the token tools; lib/qllamaLifecycleTools.js), and llama_fit (read).
+const { QLLAMA_LIFECYCLE_TOOLS } = require('./qllamaLifecycleTools');
+Object.assign(TOOL_DEFS, QLLAMA_LIFECYCLE_TOOLS);
+
+// ===== CO P2: brand_list / brand_show / brand_gaps / brand_check / brand_ingest / brand_record (+ brand_create, brand_history), BRANDO's brand profile
+// tools. Each calls the P0/P1 route with the caller's bearer (auth brand routes, collector brand ingest); gated per
+// tool on 'brandq' (TOOL_REQUIRES_PLUGIN). brand_record enforces the write rule. See lib/brandCanonTools.js. =====
+const { BRAND_CANON_TOOLS } = require('./brandCanonTools');
+Object.assign(TOOL_DEFS, BRAND_CANON_TOOLS);
+
+// ===== CO-P3: content_draft / content_drafts / content_show, HERALD's ContentQ tools. Each calls the collector's own
+// /api/v1/content/drafts with the caller's bearer (OBO); gated per tool on 'contentq' (TOOL_REQUIRES_PLUGIN).
+// content_edit (a human edit through PATCH, classed a write like content_draft) joined 2026-11-23. No publish or
+// discard tool in P3. See lib/contentqTools.js. =====
+const { CONTENTQ_TOOLS } = require('./contentqTools');
+Object.assign(TOOL_DEFS, CONTENTQ_TOOLS);
+
+// ===== CO-P4: content_queue / content_slots (lib/contentqQueueTools.js). content_queue files ONE approval card through
+// the shared gate (withApprovalGate; AGENT_ALWAYS_PROPOSE_TOOLS) unless a ContentQ standing grant covers the slot;
+// content_slots reads /api/v1/content/slots as the caller (OBO). Gated on 'contentq'. =====
+const { CONTENTQ_QUEUE_TOOLS } = require('./contentqQueueTools');
+Object.assign(TOOL_DEFS, CONTENTQ_QUEUE_TOOLS);
+
+// ===== CO-P3b: content_brief (lib/contentqBriefTools.js), SCRIBE's structured brief. POSTs /api/v1/content/briefs as
+// the caller (OBO); gated on 'contentq'. No model call; content_draft { brief_id } drafts from it. =====
+const { CONTENTQ_BRIEF_TOOLS } = require('./contentqBriefTools');
+Object.assign(TOOL_DEFS, CONTENTQ_BRIEF_TOOLS);
+
 // ===== QUOXON-ASK lane J: quox_cli (read leaves) and quox_cli_write (write leaves,
 // approval-gated) run any real quox CLI leaf as the caller: validated against the CLI's
 // own command tree, classed by the leaf policy, caller bearer and org only, capped,
@@ -14636,8 +16695,8 @@ Object.assign(TOOL_DEFS, QUOXON_PROOF_READ_TOOLS);
 // over the shared service lib/contactsq/api.js (the same one the governed HTTP
 // routes use). Card/Greeting projections only, never a raw identifier. See
 // lib/contactsqTools.js. =====
-const { CONTACTSQ_TOOLS } = require('./contactsqTools');
-Object.assign(TOOL_DEFS, CONTACTSQ_TOOLS);
+const { CONTACTSQ_TOOLS, CONTACTSQ_CONVO_TOOLS } = require('./contactsqTools');
+Object.assign(TOOL_DEFS, CONTACTSQ_TOOLS, CONTACTSQ_CONVO_TOOLS);
 // contacts_send: durable-intent ledger + the same notification path send_notification uses.
 require('./contactsqTools').setContactsqSendRuntime({
   getLedger: () => (_executionLedgerDb ? { db: _executionLedgerDb, ledger: _executionLedger } : null),
@@ -14695,6 +16754,8 @@ Object.assign(TOOL_DEFS, TERMINAL_SUGGEST_TOOLS);
 // not an HTTP proxy like quoxplanTools.js). See lib/securityEngagementTools.js. =====
 const { SECURITY_ENGAGEMENT_TOOLS } = require('./securityEngagementTools');
 Object.assign(TOOL_DEFS, SECURITY_ENGAGEMENT_TOOLS);
+// quox#1505: the engagement witness read (`quox engagement verify`), same code as the REST route.
+Object.assign(TOOL_DEFS, require('./securityEngagementVerifyTools').SECURITY_ENGAGEMENT_VERIFY_TOOLS);
 
 // ===== QUOX-SECURITY Capability Tools (Phase 1): the first 3 real
 // capability tools the plan names for Core (subfinder/httpx/nuclei), gated
@@ -14724,6 +16785,13 @@ Object.assign(TOOL_DEFS, SECURITY_FINDINGS_TOOLS);
 // See lib/discordProTools.js. =====
 const { DISCORD_PRO_TOOLS } = require('./discordProTools');
 Object.assign(TOOL_DEFS, DISCORD_PRO_TOOLS);
+
+// ===== Uptime Kuma monitor management (NQ-KUMA P2): VIGIL (beacon) lists and, behind
+// withApprovalGate, adds/edits/pauses/resumes/deletes the org's Kuma monitors. Registered here
+// so toolResume.js can re-invoke the five write tools by name after a human approves.
+// See lib/kumaTools.js and lib/uptimeKuma/. =====
+const { KUMA_TOOLS } = require('./kumaTools');
+Object.assign(TOOL_DEFS, KUMA_TOOLS);
 
 // ===== X (Twitter) Agent Tools (X-PLUGIN P2): x_post/x_thread/x_delete are
 // natively registered here (not the connector bridge — connectors/types/
@@ -14768,6 +16836,25 @@ Object.assign(TOOL_DEFS, COMMANDERQ_PLAN_TOOLS);
 const { COMMANDERQ_COMMITMENT_TOOLS } = require('./commanderqCommitmentTools');
 Object.assign(TOOL_DEFS, COMMANDERQ_COMMITMENT_TOOLS);
 
+// ===== AQ-9H LADON P1a: commitments store tools (lib/commitments/tools.js). list, show, add
+// (explicit capture, server-verified against the person's own turn, else proposed), propose,
+// request_transition (ONE approval card through the existing gate). No confirm/done/drop tool:
+// those transitions are human-only (owner S4). =====
+Object.assign(TOOL_DEFS, require('./commitments/tools.js').COMMITMENTS_TOOLS);
+
+// ===== AQ-9H LADON Phase 6 slice 2 (plan v6.2 3.1.4): ladon_delegations (lib/ladon/delegations.js), a READ of
+// the person's own durable hand-offs (ids, agents, states, times; never the task text). No external effect. =====
+Object.assign(TOOL_DEFS, require('./ladon/delegations.js').LADON_DELEGATIONS_TOOLS);
+// ===== AQ-9H LADON Phase 6: ladon_prep (lib/ladon/prep.js), a READ: Calendar-Q prep + attendees mapped to
+// ContactsQ + the person's own open promises with them + a short timeline, every item cited, zero model calls.
+// Access is Calendar-Q's (connectionOwnership lazyAccessFor), never wider. =====
+Object.assign(TOOL_DEFS, require('./ladon/prep.js').LADON_PREP_TOOLS);
+// ===== AQ-9H LADON Phase 6 slice 3: ladon_debrief (lib/ladon/debrief.js), meeting notes to proposed commitments only.
+Object.assign(TOOL_DEFS, require('./ladon/debrief.js').LADON_DEBRIEF_TOOLS);
+// ===== AQ-9H LADON Phase 7 slice 1: ladon_review (lib/ladon/reviewService.js), a READ: the person's daily close or
+// weekly review, every number a receipt count with its {intent, from, to}, plus at most 3 memos from the cards. =====
+Object.assign(TOOL_DEFS, require('./ladon/reviewService.js').LADON_REVIEW_TOOLS);
+
 // ===== CommanderQ calibration self-audit tool (COMMANDERQ-P11/B3): read-only
 // honesty-calibration report from P3's per-turn grounding counts. =====
 const { COMMANDERQ_CALIBRATION_TOOL } = require('./commanderqCalibrationTool');
@@ -14780,6 +16867,18 @@ Object.assign(TOOL_DEFS, COMMANDERQ_ROUTING_TOOL);
 // COMMANDERQ P9 (C1+C3): contactability check + propose-only consent/watch tools.
 // Wazuh reads (ARGUS): lib/wazuhTools.js, over lib/wazuhReads.js
 Object.assign(TOOL_DEFS, require('./wazuhTools').WAZUH_TOOLS);
+// VAULT-OAUTH P4: connect_link + connect_status (lib/connectChatTools.js), the person from the verified turn record only.
+Object.assign(TOOL_DEFS, require('./connectChatTools').CONNECT_TOOLS);
+Object.assign(TOOL_DEFS, require('./wazuhIncidentTools').WAZUH_INCIDENT_TOOLS);
+Object.assign(TOOL_DEFS, require('./wazuhPatchProposal').WAZUH_PATCH_TOOLS); // WAZ P12 R2: held CVE package upgrade
+Object.assign(TOOL_DEFS, require('./wazuhReportVerifyTools').WAZUH_REPORT_VERIFY_TOOLS); // WAZ-11: verify a stored posture report (read, WARD key only) // WAZ-11: the incident loop (same store as `quox wazuh incidents`)
+// TRUST-LAYER AUDITUS-B: AUDITUS's trust-layer tools (lib/trustAuditTools.js): two reads + trust_audit_run (a write that stores
+// and WARD-witnesses a run through the same runForOrg as POST /api/trust/audit). Org from the turn only.
+Object.assign(TOOL_DEFS, require('./trustAuditTools').TRUST_AUDIT_TOOLS);
+// WAZ P4: the three approval-gated Wazuh writes (lib/wazuhGated.js), always-propose in approvalGate.js.
+Object.assign(TOOL_DEFS, require('./wazuhGated').WAZUH_GATED_TOOLS);
+Object.assign(TOOL_DEFS, require('./wazuhCredentialInstall').WAZUH_WRITE_TOOLS); // WAZ-1: approval-gated indexer credential install
+Object.assign(TOOL_DEFS, require('./wazuhHookInstall').WAZUH_HOOK_TOOLS); // WAZ-6: approval-gated alert hook install on the Wazuh manager
 
 const { COMMANDERQ_CONTACTABILITY_TOOLS } = require('./commanderqContactabilityTool');
 Object.assign(TOOL_DEFS, COMMANDERQ_CONTACTABILITY_TOOLS);
@@ -14792,7 +16891,7 @@ const { loadEntityTools, refreshEntityToolLicenses } = require('./entityToolLoad
 const { loadAssistants, getAssistantPrompt, getAssistant, listAssistants } = require('./entityAssistantLoader');
 // #818: agent_directory reads the same registry the roster uses (lib/parityReadTools.js).
 // #843: plus the org's own agents (auth), so the directory's set and total equal `quox agent list`.
-setParityReadDeps({ listAgents: () => listAssistants(), getAgent: (id) => getAssistant(id), getAgentTools: (id) => [...(AGENT_TOOLS[canonicalAgentId(id)] || [])], listOrgAgents: (orgId) => require('./parityReadTools.js').listOrgAgentsFromAuth(orgId) });
+setParityReadDeps({ listAgents: () => listAssistants(), getAgent: (id) => getAssistant(id), getAgentTools: (id) => [...(AGENT_TOOLS[canonicalAgentId(id)] || [])], listOrgAgents: (orgId) => require('./parityReadTools.js').listOrgAgentsFromAuth(orgId), listOrgAssistants: (orgId) => require('./parityReadTools.js').listOrgAssistantsFromAuth(orgId), agentReports: (orgId, agentId) => require('./agentReports.js').agentRecentReports({ orgId, agentId, quoxflowUrl: QUOXFLOW_URL, serviceKey: process.env.INTERNAL_SERVICE_KEY || '', readSlotPosts: require('./parityReadTools.js').__depsForTesting().readAgentSlotPosts || null }) });
 const _fs = require('fs');
 const _entityToolsPathDev = require('path').join(__dirname, '../../../src/config/entities/tools');
 const _entityToolsPathDocker = '/app/entity-tools';
@@ -14907,7 +17006,8 @@ function __setCognitiveImplantsPathForTesting(filePath) {
 // build time, { cache: 'hit'|'miss'|'shared'|'stale'|'none', ms }, for the
 // per-turn timing log (QUOXON A2). 'none' = this agent has no connector families.
 async function getToolsWithConnectors(agentId, orgId, opts = {}) {
-  const coreTools = await getToolsForAgentAsync(agentId, orgId);
+  // Ladon only, and only where the fixture gate passes: its delegate offer names the scratch stall test member.
+  const coreTools = require('./ladon/fixtureStall.js').withStallOffer(agentId, orgId, await getToolsForAgentAsync(agentId, orgId));
 
   // AGENT-OVERHAUL-2 FIX 1 — only merge connector tools from families this
   // agent is scoped to (see CONNECTOR_FAMILIES). An agent with no scoped
@@ -15024,8 +17124,10 @@ function explainUnconnectedConnector(toolName, agentId) {
   let families = [];
   try { families = getConnectorFamiliesForAgent(agentId) || []; } catch { families = []; }
   if (!families.includes(parsed.connectorId)) return null;
-  return `The ${parsed.connectorId} connector is not connected for this organisation, so ${toolName} is not available yet. `
-    + `Connect ${parsed.connectorId} (Settings > Integrations, or 'quox vault' for its credential), then try again. `
+  let credType = parsed.connectorId;
+  try { credType = (getConnector(parsed.connectorId) || {}).credentialType || parsed.connectorId; } catch { credType = parsed.connectorId; }
+  return `The ${parsed.connectorId} connector is not connected for this organisation: no credential is configured. `
+    + `An org admin adds a ${credType} credential in Vault (Settings > Integrations, or 'quox vault'); then ${toolName} becomes available. `
     + `This is not a permissions problem.`;
 }
 
@@ -15063,23 +17165,33 @@ function canonicalizeDelegateAgentId(rawId) {
 function describeToolFailure(result, toolName) {
   const r = result || {};
   if (r.pending === true) return { held: true, text: `held for approval${r.approvalId ? ` ${r.approvalId}` : ''}` };
-  const detail = r.error || r.stderr || r.message || r.reason || '';
-  const text = typeof detail === 'string' ? detail : JSON.stringify(detail);
+  const detail = r.error || require('./execFailureText').describeExecFailure(r) || r.stderr || r.message || r.reason || '';
+  let text = typeof detail === 'string' ? detail : JSON.stringify(detail);
+  // ContactsQ failures carry a stable code in `error` and the plain-English why in `reason` (reason_code/reasons mark that shape).
+  // The incident card and the log must say why, not just "delivery_failed".
+  if (typeof r.error === 'string' && typeof r.reason === 'string' && r.reason && (r.reason_code || Array.isArray(r.reasons))) text = `${r.error}: ${r.reason}`;
   return { held: false, text: text || `${toolName || 'tool'} returned success:false with no error text` };
 }
 
 module.exports = {
+  _resetDelegationBreakerForTest,
+  CHIEF_AGENT_IDS: Object.keys(CHIEF_AGENT_TOOLS), // GW-P0 item 4: the chiefs granted a kit (test/delegationChiefRoster.test.js)
+  _resetQuoxseoVerifyCache, // test seam for the quoxseo_verify memo
+  shapeUpdateCheck,
   deployTemplates,
   describeToolFailure,
   canonicalizeDelegateAgentId, // #982 — exported for unit test
+  checkReachAgentExists, // quox#1545: lib/delegateTargetCheck.js
   holdersOfTool, describeHolders, // quox#976: the per-turn offer names the holder of a specialist-held tool
   brainHolderCtx,
   readResultFields,
   getToolsForAgent,
   getToolsForAgentAsync,
   resolveHostId, // fleet standing-grant check resolves host the same way ssh_exec does
+  isFleetReadCommand, // BASTION-JANUS P3: fleet recipes plan per-line reads with ssh_exec's own classifier
   makeGrantAwareCallBastion, // QUOXTRUST T4 — exported for unit test
   bastionTimeoutFor,
+  callBastion,
   summarizeToolInputForLog, // QUOXTRUST v1.4 CF1 — exported for the redaction pin
 
   getAccessModeForAgentTool,
@@ -15088,12 +17200,17 @@ module.exports = {
   getAllAgentToolCatalogs,
   getToolDef,
   executeTool,
+  // QUOXON update_workflow gate: the real deps the native choke injects, so tests drive the wired exemption.
+  GOV_MONITOR_DEPS,
   resolveCredentialForAgent,
   parseConnectorTool,
   invalidateAgentToolCache,
   getFleetStatusLocal,
   getFleetRegistryLocal,
+  getFleetStatusForCaller,
+  getFleetRegistryForCaller,
   dockerFleetScan, dockerFleetScanTool, dockerFleetContainers, dockerFleetStacks, _resetDockerHostCacheForTest, _dockerHostRefreshForTest, // DEVFLEET-DOCKER: exported for tests
+  fleetNotHealthy, dockerFleetEnvelope, parseContainerList, summarizeContainers, parseComposeStacks, // P13 S3: shared with fleetBastion/orgFleet.js
   TOOL_DEFS,
   AGENT_TOOLS,
   CONNECTOR_FAMILIES,
@@ -15128,6 +17245,7 @@ module.exports = {
   __setCognitiveImplantsPathForTesting,
   __setImapFlowForTesting,
   __setInboxqAccountsLookupForTesting,
+  __setEmailTlsProbeForTesting,
   __setSimpleParserForTesting,
   __setNodemailerForTesting,
   setExecutionLedger,
@@ -15137,5 +17255,6 @@ module.exports = {
   AGENT_REQUIRES_PLUGIN,
   getRequiredPluginForAgent,
   getRequiredPluginForTool,
+  unlicensedAgentsFor,
   __setLicenseGateForTesting,
 };

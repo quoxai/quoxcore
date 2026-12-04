@@ -205,10 +205,13 @@ function mapWardEntryRow(row) {
  * @param {object} db - better-sqlite3 database handle (or a test double
  *   exposing the same `.prepare(sql).all(...)/.get(...)` shape).
  */
-function queryWardChainPage(db, chainId, { limit, after }) {
+function queryWardChainPage(db, chainId, { limit, after, knownTotal }) {
   const rows = db
     .prepare('SELECT seq, witnessed_at, ward_entry_id, source_kind, source_id, payload_hash, prev_chain_hash, chain_hash FROM ward_entries WHERE chain_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
     .all(chainId, after, limit);
+  if (Number.isFinite(knownTotal)) {
+    return { entries: rows.map(mapWardEntryRow), total: knownTotal };
+  }
   const totalRow = db
     .prepare('SELECT COUNT(*) as total FROM ward_entries WHERE chain_id = ?')
     .get(chainId);
@@ -216,6 +219,25 @@ function queryWardChainPage(db, chainId, { limit, after }) {
     entries: rows.map(mapWardEntryRow),
     total: (totalRow && totalRow.total) || 0,
   };
+}
+
+/**
+ * The chain's exact entry count from its head row, O(1).
+ *
+ * 2026-11-06: the COUNT(*) fallback above walked the whole chain (~6.8M rows)
+ * synchronously on the collector main thread and blocked the event loop for
+ * 59315 ms after a deploy, so no new connection was even accepted (/health
+ * timed out). ward_chains.entry_count is written in the same transaction as
+ * every append (ward/lib/store.js appendEntry -> _updateChainHead), so it is
+ * exact. A chain with no head row has no entries. Returns undefined only when
+ * the ward service exposes no getChain (a bare test double).
+ */
+function wardChainTotalFromHead(ward, chainId) {
+  if (!ward || typeof ward.getChain !== 'function') return undefined;
+  const chain = ward.getChain(chainId);
+  if (!chain) return 0;
+  const n = Number(chain.entry_count);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function createWardChainHandler({
@@ -242,7 +264,8 @@ function createWardChainHandler({
       }
       const db = ward.getDb();
 
-      const { entries, total } = queryWardChainPage(db, chainId, { limit, after });
+      const knownTotal = wardChainTotalFromHead(ward, chainId);
+      const { entries, total } = queryWardChainPage(db, chainId, { limit, after, knownTotal });
       res.json({ chain_id: chainId, entries, total });
     } catch (err) {
       res.status(500).json({ error: 'Failed to read ward chain', detail: err.message });
@@ -301,6 +324,11 @@ function createEvidenceHandler({ getBundle } = {}) {
       let bundle = null;
       if (typeof getBundle === 'function') {
         bundle = await getBundle(corr);
+      }
+      // VULCAN 2026-11-15: the bundle source refuses conversations too large to
+      // hash in one synchronous read (see lib/aeeConversationBounds.js).
+      if (bundle && bundle.tooLarge) {
+        return res.status(413).json({ error: 'conversation_too_large', count: bundle.count, max: bundle.max });
       }
       const envelopes = bundle && Array.isArray(bundle.envelopes) ? bundle.envelopes : [];
       if (envelopes.length === 0) {

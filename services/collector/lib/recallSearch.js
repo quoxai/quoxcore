@@ -13,11 +13,13 @@
 'use strict';
 
 const { mergeRecallResults } = require('./recallMerge.js');
+const { withholdOpsIncidents } = require('./opsIncidentRecallGate.js');
 const { registerRetrieval, lookupHandles } = require('./brainCitationTrace.js');
 const { citeInstruction } = require('./brainCiteInstruction.js');
 
 const MEMORY_URL = `http://${process.env.MEMORY_HOST || 'memory'}:${process.env.MEMORY_PORT || '3103'}`;
-const BRAIN_URL = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const { brainUrl } = require('./brainAddress.js');
+const brainBase = () => brainUrl();
 const TASKS_URL = `http://${process.env.TASKS_HOST || 'tasks'}:${process.env.TASKS_PORT || '3104'}`;
 const SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 const TIMEOUT_MS = 10000;
@@ -127,7 +129,7 @@ async function vaultNames(ctx) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const resp = await fetch(`${BRAIN_URL}/vaults`, {
+    const resp = await fetch(`${brainBase()}/vaults`, {
       headers: {
         'X-Service-Key': SERVICE_KEY,
         'X-Org-Id': ctx?.orgId || 'default',
@@ -226,7 +228,7 @@ async function searchBrainSurface(query, limit, ctx, controller = new AbortContr
   // stale keep-alive, body cut off) dropped the whole brain leg and left
   // memory observations as the answer. One retry; the reason now carries the
   // underlying error code so the next one explains itself.
-  const doFetch = () => fetch(`${BRAIN_URL}/brain/search`, {
+  const doFetch = () => fetch(`${brainBase()}/brain/search`, {
       method: 'POST',
       headers,
       // CORTEX-BENCH pass 2: recall answers "what do I know / what did we
@@ -492,7 +494,7 @@ async function expandShortNotes(merged, ctx, brainItems = []) {
   };
   await Promise.all(targets.map(async (r) => {
     try {
-      const resp = await fetch(`${BRAIN_URL}/notes/${encodeURIComponent(r.noteId)}?range=0:${FULL_NOTE_MAX_CHARS}`, { headers, signal: AbortSignal.timeout(2500) });
+      const resp = await fetch(`${brainBase()}/notes/${encodeURIComponent(r.noteId)}?range=0:${FULL_NOTE_MAX_CHARS}`, { headers, signal: AbortSignal.timeout(2500) });
       if (!resp || !resp.ok) return;
       const note = await resp.json();
       if (typeof note.body === 'string' && note.body.trim() && Number.isFinite(note.body_length) && note.body_length <= FULL_NOTE_MAX_CHARS) {
@@ -551,12 +553,24 @@ async function recallSearch(input, ctx) {
   ]);
 
   const settle = (r) => (r.status === 'fulfilled' ? r.value : { ok: false, reason: r.reason?.message || 'unknown_error', items: [] });
-  const memory = settle(memorySettled);
-  const wisdom = settle(wisdomSettled);
+  let memory = settle(memorySettled);
+  let wisdom = settle(wisdomSettled);
   let brain = settle(brainSettled);
 
   // (CORTEX-BENCH pass 26 tried an adaptive LLM-expansion second pass for weak
   // queries: held-out hit@3 unchanged, dev honesty 10 -> 7.5, slower. Removed.)
+
+  // quox#1560: internal ops incident memories never feed an answer unless the user asks about
+  // ops or incidents (a Legal answer quoted a collector CPU incident note).
+  let opsIncidentsWithheld = 0;
+  const gateOps = (leg) => {
+    if (!leg || !Array.isArray(leg.items)) return leg;
+    const a = withholdOpsIncidents(query, leg.items);
+    const b = withholdOpsIncidents(query, leg.weakItems || []);
+    opsIncidentsWithheld += a.withheld + b.withheld;
+    return { ...leg, items: a.kept, ...(leg.weakItems ? { weakItems: b.kept } : {}) };
+  };
+  memory = gateOps(memory); wisdom = gateOps(wisdom); brain = gateOps(brain);
 
   const brainNamed = [...brain.items, ...(brain.weakItems || [])];
   if (brainNamed.length) {
@@ -605,6 +619,7 @@ async function recallSearch(input, ctx) {
     timings_ms: { ...timings, total: Date.now() - t0 },
     ...(conf.confidence === 'low' ? { confidence_note: conf.ungrounded ? `Weak match: none of the results mention ${conf.ungrounded.join(', ')}. Say plainly that nothing on this was found rather than presenting these as the answer.` : 'Weak match: nothing here clearly answers the question. Say so plainly rather than presenting these as the answer.' } : {}),
     results: merged,
+    ...(opsIncidentsWithheld ? { withheld_internal_ops_incidents: opsIncidentsWithheld } : {}),
     ...(citationHint ? { citation_hint: citationHint } : {}),
     surfaces: {
       memory: { ok: memory.ok, count: memory.items.length, ...(memory.ok ? {} : { reason: memory.reason }) },

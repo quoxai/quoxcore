@@ -10,6 +10,7 @@ import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { basename, dirname, join, resolve } from 'path';
 import { Option } from 'commander';
+import { resolveProfileFlagFromArgv } from '../core/config.js';
 import { formatOutput, formatDetail, printSuccess } from '../core/output.js';
 import { QuoxApiError, QuoxError } from '../core/errors.js';
 import { line as glyphLine, printEvent } from '../core/quoxglyph.js';
@@ -18,6 +19,7 @@ import { resolveOrgId } from './helpers.js';
 import { buildBatchArchive, splitMarkdown, indexMarkdown, MAX_BATCH_NOTES } from './notesBatch.js';
 import { emailToNote, extractTasks, promoteBody } from './notesBridges.js';
 import { linkMention } from './notesLinks.js';
+import { registerNotesSeal, isAlreadySealed, sealedDisplayMarkdown } from './notesSeal.js';
 
 const SCOPES = ['org', 'user'];
 const ARCHIVED = ['exclude', 'only', 'include'];
@@ -156,6 +158,8 @@ export function registerNotesCommands(program, ctx) {
     .command('notes')
     .description('NotesQ: governed markdown notes (list, read, write, history, restore)');
 
+  registerNotesSeal(notes, { program, client, auth, call, getNote, putNote, readContent, isJson, printJson, announce, loadEnqrypt: ctx.loadEnqrypt });
+
   const list = async (options, textQuery) => {
     auth.requireAuth();
     checkEnum(options.scope, [...SCOPES, 'all'], '--scope');
@@ -188,10 +192,18 @@ export function registerNotesCommands(program, ctx) {
       updated: when(n),
     }));
     formatOutput({
-      columns: ['id', 'title', 'scope', 'collection', 'tags', 'updated', ...propKeys.map((_, i) => `prop${i}`)],
-      headers: ['ID', 'Title', 'Scope', 'Collection', 'Tags', 'Updated', ...propKeys],
+      columns: ['title', 'scope', 'collection', 'tags', 'updated', ...propKeys.map((_, i) => `prop${i}`), 'id'],
+      headers: ['Title', 'Scope', 'Collection', 'Tags', 'Updated', ...propKeys, 'ID'],
       rows,
-    }, { format: program.opts().output });
+    }, {
+      format: program.opts().output,
+      quietColumn: 'id',
+      emptyMessage: 'No notes found. Widen the filters (--scope all, drop --tag/--q), or create one with `quox notes new`.',
+    });
+    const total = data.total ?? rows.length;
+    if (program.opts().output !== 'json' && rows.length > 0 && rows.length < total) {
+      console.log(`showing ${rows.length} of ${total} · --limit to see more`);
+    }
     announce('notes ls', `${rows.length} of ${data.total ?? rows.length}`);
   };
 
@@ -226,7 +238,7 @@ export function registerNotesCommands(program, ctx) {
       if (options.raw) { console.log(n.body ?? ''); return; }
       formatDetail({ id: n.id, title: n.title, scope: n.scope, ...(n.properties || {}), link: noteLink(n.id || id) });
       console.log('');
-      console.log(n.markdown ?? '');
+      console.log(isAlreadySealed(n) ? sealedDisplayMarkdown(n.markdown) : (n.markdown ?? ''));
     });
 
   notes
@@ -402,12 +414,23 @@ export function registerNotesCommands(program, ctx) {
       if (isJson(program)) return printJson(data);
       const mentions = data.mentions || [];
       const related = data.related || [];
-      console.log(`Mentions (${mentions.length}): titles that appear as plain text`);
-      formatOutput({
-        columns: ['id', 'title', 'count', 'snippet'],
-        headers: ['ID', 'Title', 'Count', 'Snippet'],
-        rows: mentions.map((m) => ({ id: m.id, title: m.title || '', count: m.count, snippet: m.snippet || '' })),
-      }, { format: program.opts().output });
+      // Link state first, so zero mentions never reads as "nothing linked"
+      // (SULLY finding ev_mwdfu5oy_d52cbb).
+      const wl = (t) => `[[${t}]]`;
+      if (!Array.isArray(data.linked)) console.log(`Existing links: not reported by this server; run \`quox notes show ${id}\` to see them`);
+      else if (data.linked.length) console.log(`Already linked (${data.linked.length}): ${data.linked.map((l) => wl(l.title || l.id)).join(', ')}`);
+      else console.log('Already linked: none');
+      const unresolved = Array.isArray(data.unresolved) ? data.unresolved : [];
+      if (unresolved.length) console.log(`Broken links (${unresolved.length}): ${unresolved.map(wl).join(', ')}`);
+      if (!mentions.length) console.log('Unlinked mentions: none');
+      else {
+        console.log(`Mentions (${mentions.length}): titles that appear as plain text, not yet linked`);
+        formatOutput({
+          columns: ['id', 'title', 'count', 'snippet'],
+          headers: ['ID', 'Title', 'Count', 'Snippet'],
+          rows: mentions.map((m) => ({ id: m.id, title: m.title || '', count: m.count, snippet: m.snippet || '' })),
+        }, { format: program.opts().output });
+      }
       console.log(`Related (${related.length}), mode: ${data.mode || 'lexical'}`);
       formatOutput({
         columns: ['id', 'title', 'score'],
@@ -785,8 +808,8 @@ export function registerNotesCommands(program, ctx) {
 
   notes
     .command('import-status')
-    .description('Show an import job: status, counts and errors. Exits non-zero if the job or any note failed.')
-    .argument('<jobId>', 'job id printed by `quox notes import`')
+    .description('Show an import or batch job by its id, a note\'s batch tag (batch-xxxxxxxx) or an 8+ char id prefix: status, how many notes came in, failures. Exits non-zero on failures.')
+    .argument('<jobId>', 'job id, a note\'s batch tag (batch-xxxxxxxx), or an 8+ character id prefix')
     .action(async (jobId) => {
       auth.requireAuth();
       const ep = resolveEndpoint('notesq.import.status', { jobId });
@@ -1116,8 +1139,15 @@ export function registerNotesCommands(program, ctx) {
       auth.requireAuth();
       const ep = resolveEndpoint('notesq.notes.proposeSkill', { id });
       const body = { ...(options.name ? { name: options.name } : {}), ...(options.category ? { category: options.category } : {}) };
+      // The route refuses a note under its minimum length with 400 {error:'too_short', min_words}: say so, not a bare 400.
+      const propose = (b, opts = {}) => call(() => client.post(ep.path, { service: ep.service, body: b, ...opts })).catch((e) => {
+        if (e instanceof QuoxApiError && e.status === 400 && e.body && e.body.error === 'too_short') {
+          throw new QuoxError(`Note ${id} is too short to become a skill: it needs at least ${e.body.min_words || 'more'} words of procedure. Add the steps (quox notes edit ${id}) and run again.`, 1);
+        }
+        throw e;
+      });
       if (!options.yes) {
-        const r = await call(() => client.post(ep.path, { service: ep.service, body: { ...body, dry_run: true } }));
+        const r = await propose({ ...body, dry_run: true });
         if (isJson(program)) return printJson(r);
         const p = r.payload || {};
         console.log(`name: ${p.name}`);
@@ -1126,11 +1156,58 @@ export function registerNotesCommands(program, ctx) {
         console.log(String(p.bodyMd || '').split('\n').slice(0, 8).join('\n'));
         return console.log('Re-run with --yes to propose it. It lands as an experimental skill, outside the stable library; an automated safety check reviews it and anything flagged goes to the human review queue (quox skills review).');
       }
-      const r = await call(() => client.post(ep.path, { service: ep.service, body, retries: 0 }));
+      const r = await propose(body, { retries: 0 });
       if (isJson(program)) return printJson(r);
       announce('propose-skill', `${r.skill.name} (${r.skill.id}) experimental`);
       if (!r.note_updated) console.log('Note: the skill was created but the note could not be updated with the link (it changed meanwhile).');
       console.log('Review it with: quox skills review');
+    });
+
+  // One planner for `split` (the write) and `split-preview` (the read), so a preview can never disagree with
+  // what the split would write. Reads the note (GET) and computes; writes nothing.
+  const planSplit = async (id, options) => {
+    auth.requireAuth();
+    if (options.level !== undefined && !/^[1-6]$/.test(String(options.level))) throw new QuoxError('--level must be 1 to 6.', 2);
+    const note = await getNote(id);
+    const plan = splitMarkdown(note.markdown, { level: options.level });
+    if (plan.sections.length < 2) throw new QuoxError(`Nothing to split: note ${id} has fewer than two headings at ${plan.level ? `level ${plan.level}` : 'any level'} under its title.`, 2);
+    if (plan.sections.length > MAX_BATCH_NOTES) throw new QuoxError(`That would make ${plan.sections.length} notes; a batch may create at most ${MAX_BATCH_NOTES}.`, 2);
+    const title = plan.title || note.title || 'Untitled';
+    const props = note.properties || {};
+    const tags = (note.tags || props.tags || []).filter((t) => !/^batch-[0-9a-f]{8}$/.test(t));
+    const items = plan.sections.map((sec, k) => ({
+      title: sec.title,
+      markdown: `# ${sec.title}\n\n${sec.body}\n`,
+      collection: typeof props.collection === 'string' ? props.collection : undefined,
+      tags,
+      key: `split:${id}:${k}`,
+    }));
+    const parentMd = indexMarkdown({ title, preamble: plan.preamble, children: items.map((i) => i.title) });
+    return { note, title, props, items, parentMd, plan };
+  };
+
+  notes
+    .command('split-preview')
+    .description('Show exactly what `quox notes split` would produce for a note (part count, each part title and size, and the index the original becomes), without writing anything')
+    .argument('<id>', 'note id')
+    .option('--level <n>', 'heading level to cut at (default: the shallowest heading under the title)')
+    .action(async (id, options) => {
+      const { title, items, parentMd, plan } = await planSplit(id, options);
+      if (isJson(program)) {
+        return printJson({
+          preview: true,
+          id,
+          level: plan.level,
+          part_count: items.length,
+          parts: items.map((i) => ({ title: i.title, chars: i.markdown.length })),
+          index: { id, title, markdown: parentMd, note: 'the original note is rewritten as this index; it is not a new note' },
+        });
+      }
+      console.log(`Splitting "${title}" at heading level ${plan.level} would make ${items.length} parts plus an index:`);
+      items.forEach((i, k) => console.log(`  ${k + 1}. ${i.title} (${i.markdown.length} chars)`));
+      console.log(`\nIndex: the original note "${title}" (${id}) would be rewritten as:\n`);
+      console.log(parentMd);
+      return console.log('Preview only: nothing was written.');
     });
 
   notes
@@ -1141,23 +1218,7 @@ export function registerNotesCommands(program, ctx) {
     .option('--yes', 'write the children and rewrite the parent; without it nothing is written')
     .addOption(new Option('--poll-ms <n>', 'job poll interval').default('2000').hideHelp())
     .action(async (id, options) => {
-      auth.requireAuth();
-      if (options.level !== undefined && !/^[1-6]$/.test(String(options.level))) throw new QuoxError('--level must be 1 to 6.', 2);
-      const note = await getNote(id);
-      const plan = splitMarkdown(note.markdown, { level: options.level });
-      if (plan.sections.length < 2) throw new QuoxError(`Nothing to split: note ${id} has fewer than two headings at ${plan.level ? `level ${plan.level}` : 'any level'} under its title.`, 2);
-      if (plan.sections.length > MAX_BATCH_NOTES) throw new QuoxError(`That would make ${plan.sections.length} notes; a batch may create at most ${MAX_BATCH_NOTES}.`, 2);
-      const title = plan.title || note.title || 'Untitled';
-      const props = note.properties || {};
-      const tags = (note.tags || props.tags || []).filter((t) => !/^batch-[0-9a-f]{8}$/.test(t));
-      const items = plan.sections.map((sec, k) => ({
-        title: sec.title,
-        markdown: `# ${sec.title}\n\n${sec.body}\n`,
-        collection: typeof props.collection === 'string' ? props.collection : undefined,
-        tags,
-        key: `split:${id}:${k}`,
-      }));
-      const parentMd = indexMarkdown({ title, preamble: plan.preamble, children: items.map((i) => i.title) });
+      const { note, title, props, items, parentMd, plan } = await planSplit(id, options);
       if (!options.yes) {
         if (isJson(program)) return printJson({ dry_run: true, id, level: plan.level, children: items.map((i) => ({ title: i.title, chars: i.markdown.length })), parent_markdown: parentMd });
         console.log(`Split "${title}" at level ${plan.level} into ${items.length} notes:`);
@@ -1225,7 +1286,7 @@ export function registerNotesCommands(program, ctx) {
 
   notes
     .command('scorecard')
-    .description('Run the NotesQ scorecard (scripts/notesq-scorecard.mjs in the dashboard repo), streaming its output')
+    .description('Run the NotesQ scorecard (scripts/notesq-scorecard.mjs in the dashboard repo), streaming its output. WRITE: creates notes through chat (raising approval cards) and deletes them afterwards; the child runs as the same -p profile')
     .option('--keep', 'keep the scorecard\'s test data')
     .action(async (options) => {
       if (!existsSync(scorecardPath)) {
@@ -1235,7 +1296,10 @@ export function registerNotesCommands(program, ctx) {
       const args = [scorecardPath];
       if (options.keep) args.push('--keep');
       const code = await new Promise((done, fail) => {
-        const child = spawn(process.execPath, args, { cwd: resolve(dirname(scorecardPath), '..'), stdio: ['inherit', 'pipe', 'pipe'] });
+        // The child must act as the profile the caller chose, never the resident/attached agent identity.
+        const profile = ctx.profile || resolveProfileFlagFromArgv(process.argv.slice(2)) || process.env.QUOX_PROFILE;
+        const env = profile ? { ...process.env, QUOX_PROFILE: profile } : process.env;
+        const child = spawn(process.execPath, args, { cwd: resolve(dirname(scorecardPath), '..'), env, stdio: ['inherit', 'pipe', 'pipe'] });
         child.stdout.on('data', (c) => process.stdout.write(c));
         child.stderr.on('data', (c) => process.stderr.write(c));
         child.on('error', fail);

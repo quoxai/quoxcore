@@ -2,6 +2,8 @@
  * QUOXON view layer (Ink 6, React.createElement). Width-aware everywhere,
  * horizontal rules only (no side borders), semantic colour, mono-safe.
  */
+import { toolCardLines } from './toolCards.js';
+import { DelegationDragon, delegationDragonLines } from './delegationDragon.js';
 import React from 'react';
 import chalk from 'chalk';
 import { Box, Text, useStdout } from 'ink';
@@ -23,11 +25,16 @@ import { dividerRuleEl } from './dividerRule.js';
 import * as themeNs from './theme.js';
 import { qArt, qArtFrame } from '../core/banner.js';
 import { cmd } from './palette.js';
-import { themeRole, rowParts, clipParts, labelWidth } from './rows.js';
+import { themeRole, layoutRows, expandLines, limitGrid } from './rows.js';
+import { wrapHang } from './objects/model.js';
 import { Markdown, wrapCell, markdownRows, wrapRows, WText, Heading } from './markdown.js';
 import { parseAsk, keysLabel, askText } from './ask.js';
 import { parseAsideNote } from './asideView.js';
-import { formatSlotBody, inlineable, codeRows } from './slotFormat.js';
+import { formatSlotBody, inlineable, codeRows, GUTTER } from './slotFormat.js';
+import { inputFieldRows } from './inputFields.js';
+import { clipVisible, CMD_CARD_MAX } from './approvalFacts.js';
+import { scriptRows, runCardFooter, runWaitingNote, runSenderLine, ownerRouteRow, inertRunCmd } from './slotRun.js';
+import { BACKGROUND_NOTE } from './backgroundWork.js';
 import { termRows } from './term.js';
 import { cellWidth, ambiguousWide } from './cells.js';
 import { welcomeModel } from './welcome.js';
@@ -41,6 +48,9 @@ import { CLIPS as DRAGON_CLIPS, clipCells } from './qdragonScenes.js';
 import { dragonLayout } from './qdragon.js';
 import { ObjectView } from './objects/view.js';
 import { aoclLineSegs, aoclTableLines } from './aocl.js';
+import { cardLines, wrapText, loopPinned } from './loopCard.js';
+import { orgLabel } from './orgLabel.js';
+import { CHAT_AGENT } from './session.js';
 export { COLORS, MODE_COLOR, MIN_COLS, clampCols, clip, reducedMotion };
 
 // ---- working indicator (the one animated line) -------------------------------------------------
@@ -67,12 +77,50 @@ export function describeActivity(state) {
   return state.turn?.stage || 'Working';
 }
 
+/** Clip to `w` columns, ending in … when anything was cut. */
+function clipCols(t, w) {
+  if (stringWidth(t) <= w) return t;
+  if (w <= 0) return '';
+  let o = '';
+  for (const g of graphemes(t)) { if (stringWidth(o + g) > w - 1) break; o += g; }
+  return `${o}…`;
+}
+
+/**
+ * TUI-POLISH (owner 2026-11-12, a 72-column footer spilled its last "p" onto the next row): fit the busy footer to
+ * `room` columns. The lowest-priority parts go first: token count, then the long Esc hint shortens, then the detail
+ * clips with … (or goes), then the Esc hint goes, then the word itself clips. The elapsed seconds stay to the last.
+ * `fixed` = columns the caller draws beside the word (the handoff track). -> { word, detail, tail } (separators included).
+ */
+export function fitFooter({ word, detail = '', secs = '', tokens = '', esc = '', escShort = 'Esc', detailSep = ' · ', fixed = 0 }, room) {
+  const st = { word, detail, tokens, esc };
+  const make = () => {
+    const bits = [secs, st.tokens, st.esc].filter(Boolean);
+    return { word: st.word, detail: st.detail ? `${detailSep}${st.detail}` : '', tail: bits.length ? `${st.detail ? ' · ' : ' '}${bits.join(' · ')}` : '' };
+  };
+  const width = (f) => fixed + stringWidth(f.word) + stringWidth(f.detail) + stringWidth(f.tail);
+  let f = make();
+  const fits = () => { f = make(); return width(f) <= room; };
+  if (fits()) return f;
+  st.tokens = ''; if (fits()) return f;
+  if (st.esc && escShort && st.esc !== escShort) { st.esc = escShort; if (fits()) return f; }
+  if (st.detail) {
+    const keep = stringWidth(st.detail) - (width(f) - room);
+    st.detail = keep >= 8 ? clipCols(st.detail, keep) : '';
+    if (fits()) return f;
+  }
+  st.esc = ''; if (fits()) return f;
+  st.word = clipCols(st.word, Math.max(1, room - fixed - stringWidth(f.tail)));
+  if (fits()) return f;
+  return { word: clipCols(word, Math.max(1, room - fixed)), detail: '', tail: '' };
+}
+
 /**
  * The one animated status line. It owns no timer: the app's motion clock re-renders it (frames while motion
  * is on, once a second otherwise) and passes `now`. `motion` false = static word and colour (reduced motion);
  * colour is separately off under NO_COLOR.
  */
-export const Working = ({ activity, since, interrupting, escLabel, state, failing = false, tokens = 0, act = null, now: nowProp, motion = !reducedMotion(), handoff = false }) => {
+export const Working = ({ activity, since, interrupting, escLabel, state, failing = false, tokens = 0, act = null, now: nowProp, motion = !reducedMotion(), handoff = false, width = null }) => {
   const now = useFrame(nowProp);
   const quiet = !motion;
   const t = Math.floor(now / 120); // the indicator's colour periods are in 120 ms ticks
@@ -94,28 +142,37 @@ export const Working = ({ activity, since, interrupting, escLabel, state, failin
   const longWait = Boolean(act) && st === 'working' && actSecs >= 3 && act.word !== 'Writing';
   const waitTool = longWait && act.tool ? act.tool : null;
   const stale = longWait && !act.tool && (act.word === 'Sending' || act.word === 'Routing');
-  const plain = clip(stateWord(st, stale ? 'Thinking' : (act ? act.word : activity)), 40);
+  const plain0 = clip(stateWord(st, stale ? 'Thinking' : (act ? act.word : activity)), 40);
   const scramble = st === 'working' && !quiet;
   const cst = st === 'working' && (act ? act.word : activity) === 'Writing' ? 'writing' : st;
+  const detail0 = waitTool ? clip(`waiting on ${waitTool}`, 40) : (act?.detail && st !== 'failing' ? clip(act.detail, 28) : '');
+  // Expressive: while delegating, a dot travels from Quox to the agent it is handing to (motion/level.js).
+  const delegating = handoff && !quiet && st === 'working' && (act ? act.word : activity) === 'Delegating';
+  const { stdout: so } = useStdout();
+  const cols = width ?? ((so?.columns || 100) - 1); // one column of margin, like every other row (app.js cols)
+  const narrow = cols + 1 < 60; // keep the line on one row: short hint, tokens still shown
+  const tok = tokens > 0 ? `↓ ${fmtTokens(tokens)} tokens` : '';
+  const hasEll = st !== 'failing';
+  // TUI-POLISH: fit to the width ourselves (fitFooter): parts drop by priority, never a wrap, never a hint cut mid-word.
+  const fit = fitFooter({
+    word: `${plain0}${hasEll ? '…' : ''}`, detail: detail0, detailSep: delegating ? ' ' : ' · ', fixed: delegating ? 6 : 0,
+    secs: st === 'failing' ? '' : `${waitTool ? actSecs : secs}s`, tokens: st === 'failing' ? '' : tok,
+    esc: st === 'failing' ? '' : (interrupting ? 'stopping; waiting for the server to confirm' : (narrow ? 'Esc' : (escLabel || 'Esc to stop'))),
+    escShort: interrupting ? 'stopping…' : 'Esc'
+  }, Math.max(1, cols - 4)); // paddingLeft 2, the Q, one space
+  const wordFits = fit.word === `${plain0}${hasEll ? '…' : ''}`;
+  const plain = wordFits ? plain0 : fit.word;
   const cells = scramble ? wordFrame(plain, now, { since: seenRef.current.at }) : [...plain].map(ch => ({ ch, glyph: false, flash: false }));
   const n = cells.length;
   const wordNodes = cells.map((g, i) => h(Text, {
     key: i, bold: g.flash,
     color: mono() ? undefined : `rgb(${wordColor(cst, i, n, now, g.flash ? 'flash' : g.glyph ? 'glyph' : 'letter', quiet).join(',')})`
   }, g.ch));
-  const ell = st === 'failing' ? null : h(Text, { key: 'e', color: mono() ? undefined : `rgb(${wordColor(cst, n, n + 1, now, 'letter', quiet).join(',')})` }, '…');
-  const detail = waitTool ? clip(`waiting on ${waitTool}`, 40) : (act?.detail && st !== 'failing' ? clip(act.detail, 28) : '');
-  // Expressive: while delegating, a dot travels from Quox to the agent it is handing to (motion/level.js).
-  const delegating = handoff && !quiet && st === 'working' && (act ? act.word : activity) === 'Delegating';
+  const ell = !hasEll || !wordFits ? null : h(Text, { key: 'e', color: mono() ? undefined : `rgb(${wordColor(cst, n, n + 1, now, 'letter', quiet).join(',')})` }, '…');
   const track = delegating ? h(Text, { key: 'ho' }, ' ', ...handoffFrame(now, 5, { mono: mono() }).map((cl, i) => h(Text, { key: i, color: cl.rgb ? rgbStr(cl.rgb) : undefined }, cl.ch))) : null;
   const word = h(Text, { wrap: 'truncate-end' }, h(Text, null, ...wordNodes, ell), track,
-    detail ? h(Text, { color: c('dim') }, ` ${delegating ? '' : '· '}${detail}`) : '');
-  const { stdout: so } = useStdout();
-  const narrow = (so?.columns || 100) < 60; // keep the line on one row: short hint, tokens still shown
-  const tok = tokens > 0 ? ` · ↓ ${fmtTokens(tokens)} tokens` : '';
-  const sep = st === 'failing' ? '' : (detail ? ' · ' : ' '); // the separator lives in the tail so a squeezed word never swallows it
-  const tail = st === 'failing' ? '' : `${sep}${waitTool ? actSecs : secs}s${tok} · ${interrupting ? 'stopping; waiting for the server to confirm' : (narrow ? 'Esc' : (escLabel || 'Esc to stop'))}`;
-  return h(Box, { paddingLeft: 2 }, q, h(Text, null, ' '), word, h(Text, { color: c('dim'), wrap: 'truncate-end' }, tail));
+    fit.detail ? h(Text, { color: c('dim') }, fit.detail) : '');
+  return h(Box, { paddingLeft: 2 }, q, h(Text, null, ' '), word, h(Text, { color: c('dim'), wrap: 'truncate-end' }, fit.tail));
 };
 
 // ---- drop-in reveals (motion/reveal.js) ------------------------------------------------------------
@@ -158,6 +215,15 @@ export const Row = ({ glyph, tone, name, body, tail, cols }) => {
   const nameW = cols >= 70 ? 14 : 10;
   const used = 2 + 2 + nameW + 3;
   const room = Math.max(8, cols - used);
+  // NO-TRUNCATE (owner 2026-11-17): a body or tail that does not fit the one line wraps under the name, never cut
+  const b0 = String(body ?? '').replace(/\s+/g, ' '), t0 = String(tail ?? '').replace(/\s+/g, ' ');
+  if (gw(b0) + (t0 ? gw(t0) + 3 : 0) > room) {
+    return h(Box, { flexDirection: 'column', width: cols },
+      h(Box, null,
+        h(Box, { width: used, flexShrink: 0 }, h(Text, null, '  ', h(Text, { color: c(tone) }, glyph), ' ', h(Text, { bold: true, color: c('text') }, clip(name, nameW - 1).padEnd(nameW - 1)), h(Text, { color: c('dim') }, ' │ '))),
+        h(Box, { flexGrow: 1, flexShrink: 1 }, h(WText, { color: c('text') }, b0))),
+      t0 ? h(Box, { paddingLeft: used, width: cols }, h(WText, { color: c(tone) }, t0)) : null);
+  }
   const tailStr = tail ? clip(tail, Math.max(8, Math.floor(room / 2))) : '';
   const bodyStr = clip(body, Math.max(4, room - (tailStr ? [...tailStr].length + 3 : 0)));
   return h(Box, null,
@@ -241,7 +307,50 @@ export function delegationText(b) {
   return { body, result: '', warn: false };
 }
 
+/**
+ * NO-TRUNCATE (owner 2026-11-17: "any truncated output is major bug"): a tool row whose body or result does not fit
+ * its one line is drawn whole instead of clipped: the body wraps beside the family label and the full result (every
+ * key: value pair) plus its facts wrap on the rows under it. Pure, so liveRows sizes it the same way the row draws it.
+ */
+export function toolRowWhole(b, cols) {
+  const { family, verb } = toolLabel(b.tool);
+  const name = clip(family, 10);
+  const deleg = b.agentName ? delegationText(b) : null;
+  const body = String(deleg ? deleg.body : b.summary && b.summary !== b.tool ? b.summary : verb).replace(/\s+/g, ' ').trim();
+  const running = b.status === 'running';
+  const room = Math.max(4, cols - 2 - 2 - gw(name) - 3);
+  let after = [];
+  if (!running && b.receipt) { const v = b.receipt.verified; after = [fmtDuration(b.durationMs), v === true ? 'witnessed' : v === false ? 'unverified' : 'verification pending', `receipt ward:${b.receipt.ward_seq}`].filter(Boolean); }
+  else if (!running) after = [fmtDuration(b.durationMs), b.envelopeId ? `envelope ${b.envelopeId}` : '', b.envelopeId ? 'witnessing pending' : ''].filter(Boolean);
+  const result = running ? '' : deleg && deleg.result ? deleg.result : (b.resultSummary ? `${b.status === 'unknown' ? 'unknown: ' : ''}${b.resultSummary}` : b.status);
+  const res = result ? fitResult(result, Infinity) : '';
+  const tail = [res, after.join(' · ')].filter(Boolean).join(' · ');
+  const fits = gw(body) + (tail ? 3 + gw(tail) : 0) <= room;
+  if (fits) return null;
+  const bodyW = room;
+  const tailW = Math.max(8, cols - 4);
+  const tailLines = tail ? wrapPlain(tail, tailW) : [];
+  return { name, body, bodyRows: wrapPlain(body, bodyW).length, tail, tailLines, deleg, envelope: b.receipt && b.envelopeId ? `envelope ${b.envelopeId}` : null };
+}
+/** Rows the head of a tool row takes (1 when it fits on its line). */
+export const toolHeadRows = (b, cols) => { const w = toolRowWhole(b, cols); return w ? w.bodyRows + w.tailLines.length + (w.envelope ? wrapHang(w.envelope, Math.max(12, cols - 6), 2).length : 0) : 1; };
+
 export function ToolRow({ b, cols, fx = null, pulse = null, ignite = 0 }) {
+  const whole = toolRowWhole(b, cols);
+  if (whole) {
+    const glyph = STATUS_GLYPH[b.status] || '◐';
+    const tone = STATUS_TONE[b.status] || 'sky';
+    const glyphColor = b.receipt && b.status !== 'running' ? (b.receipt.verified === true ? 'ok' : 'warn') : tone;
+    const lead = 2 + 2 + gw(whole.name) + 3;
+    const tailRole = whole.deleg && whole.deleg.warn ? 'warn' : tone === 'ok' ? 'value' : tone;
+    return h(Box, { flexDirection: 'column', width: cols },
+      h(Box, null,
+        h(Box, { width: lead, flexShrink: 0 }, h(Text, null, '  ', h(Text, { color: c(glyphColor) }, glyph), ' ', h(Text, { color: agentColor(whole.name), bold: true }, whole.name), h(Text, { color: c('muted') }, ' │ '))),
+        h(Box, { flexGrow: 1, flexShrink: 1 }, h(WText, { color: c('text') }, whole.body))),
+      ...whole.tailLines.map((l, i) => h(Text, { key: `t${i}` }, '    ', ...paintRuns(l, tailRole).map((r, j) => h(Text, { key: j, color: c(/^(witnessed)$/.test(r.text.trim()) ? 'ok' : (r.role || tailRole)) }, r.text)))),
+      ...(whole.envelope ? wrapHang(whole.envelope, Math.max(12, cols - 6), 2).map((l, i) => h(Text, { key: `e${i}`, color: c('muted') }, `    ${l}`)) : []),
+      ...(b.status !== 'running' ? toolCardLines(b, cols).map((l, i) => h(Text, { key: `c${i}`, color: c(l.head ? 'muted' : (l.tone || 'prose')), wrap: 'truncate-end' }, `    ${l.text}`)) : []));
+  }
   const glyph = STATUS_GLYPH[b.status] || '◐';
   const tone = STATUS_TONE[b.status] || 'sky';
   const dur = fmtDuration(b.durationMs);
@@ -254,15 +363,24 @@ export function ToolRow({ b, cols, fx = null, pulse = null, ignite = 0 }) {
   const running = b.status === 'running';
   // the facts after the result: duration, then witnessing state
   let after = [];
+  let envExtra = null; // an id never shares a clipped line: when it does not fit it wraps onto its own line(s)
   if (!running && b.receipt) {
     const v = b.receipt.verified;
     after = [dur, v === true ? 'witnessed' : v === false ? 'unverified' : 'verification pending', `receipt ward:${b.receipt.ward_seq}`].filter(Boolean);
+    if (b.envelopeId) envExtra = `envelope ${b.envelopeId}`;
   } else if (!running) {
-    after = [dur, b.envelopeId ? `envelope ${String(b.envelopeId).slice(0, 8)}` : '', b.envelopeId ? 'witnessing pending' : ''].filter(Boolean);
+    after = [dur, b.envelopeId ? `envelope ${b.envelopeId}` : '', b.envelopeId ? 'witnessing pending' : ''].filter(Boolean);
   }
   const result = running ? '' : deleg && deleg.result ? deleg.result : (b.resultSummary ? `${b.status === 'unknown' ? 'unknown: ' : ''}${b.resultSummary}` : b.status);
   const bodyStr = clipWords(body0, running || !result ? room : Math.max(6, Math.min(gw(body0), Math.floor(room / 2))));
   const tailRoom = room - gw(bodyStr) - 3;
+  if (!running && !b.receipt && b.envelopeId && gw(after.join(' · ')) + 3 > Math.max(0, tailRoom)) {
+    envExtra = `envelope ${b.envelopeId} · witnessing pending`;
+    after = after.filter(f => !/^envelope /.test(f) && f !== 'witnessing pending');
+  }
+  const extra = envExtra ? wrapHang(envExtra, Math.max(12, cols - 6), 2).map((l, i) => h(Text, { key: `e${i}`, color: c('muted') }, `    ${l}`)) : [];
+  if (!running) extra.push(...toolCardLines(b, cols).map((l, i) => h(Text, { key: `c${i}`, color: c(l.head ? 'muted' : (l.tone || 'prose')), wrap: 'truncate-end' }, `    ${l.text}`))); // HITL-INBOX-BAR: a list answer as a table
+  const withExtra = (node) => (extra.length ? h(Box, { flexDirection: 'column' }, node, ...extra) : node);
   let tail = '';
   if (!running && tailRoom > 0) {
     const facts = after.join(' · ');
@@ -285,9 +403,9 @@ export function ToolRow({ b, cols, fx = null, pulse = null, ignite = 0 }) {
   if (fx?.settle != null && !running) {
     const flash = fx.settle < 0.12 && !mono();
     if (flash) head[1] = { t: glyph, color: '#ffffff', bold: true };
-    return h(Box, null, ...fxNodes(head, null), ...fxNodes(tailSegs, { e: fx.settle, timing: TIMING.settle }, 7));
+    return withExtra(h(Box, null, ...fxNodes(head, null), ...fxNodes(tailSegs, { e: fx.settle, timing: TIMING.settle }, 7)));
   }
-  return h(Box, null, ...fxNodes([...head, ...tailSegs], fx, 3));
+  return withExtra(h(Box, null, ...fxNodes([...head, ...tailSegs], fx, 3)));
 }
 
 /** Compact protocol detail: drop the quox.chat./quox. intent prefix and keep only the tail of long correlation ids, so the line fits instead of clipping. */
@@ -381,6 +499,7 @@ export function HelpView({ model, cols }) {
   const keyW = Math.min(24, Math.max(...model.filter(m => m.key).map(m => [...m.key].length), 8) + 2);
   return h(Box, { flexDirection: 'column', marginTop: 1, width: cols }, ...model.map((m, i) => {
     if (m.kind === 'gap') return h(Text, { key: i }, ' ');
+    if (m.kind === 'subhead') return h(Heading, { key: i, text: m.text });
     if (m.kind === 'head') return m.dim ? h(Text, { key: i, bold: true, color: c('muted') }, m.text) : h(Heading, { key: i, text: m.text });
     if (m.kind === 'row' || (m.kind === 'dim' && m.key)) {
       const dim = m.kind === 'dim';
@@ -484,7 +603,7 @@ export function AoclRow({ item, cols }) {
   const label = h(Text, { color: proto('aocl'), bold: true }, ' AOCL ');
   if (item.table) {
     const rows = aoclTableLines(item.sum);
-    return h(Box, { paddingLeft: 2, flexDirection: 'column', width: cols }, ...rows.map(([t, tone], i) => h(Text, { key: i, color: c(AOCL_TONE[tone] || 'input') }, clip(i === 0 ? t : '  ' + t, cols - 4))));
+    return h(Box, { paddingLeft: 2, flexDirection: 'column', width: cols }, ...rows.map(([t, tone], i) => h(WText, { key: i, color: c(AOCL_TONE[tone] || 'input') }, i === 0 ? t : '  ' + t))); // NO-TRUNCATE: /aocl is the detail view, it wraps
   }
   let room = Math.max(10, cols - 10);
   const segs = [];
@@ -504,15 +623,17 @@ export function AoclRow({ item, cols }) {
  *     frame, bang block); tight only inside a block: a run of tool rows, a run of notices, the AOCL + Thought
  *     footer lines. A blank follows the prompt, separates the answer from the footer, and follows the footer.
  *   - items that draw their own leading blank (intro, welcome, help, object cards) add none here
- *   - under 20 terminal rows nothing is padded: only a new turn keeps its blank
+ *   - under 20 terminal rows nothing is padded: only a new turn keeps its blank, and every slot or room message (QUOXON-OUTPUT)
  */
 const SELF_SPACED = new Set(['intro', 'welcome', 'help', 'object']);
 const GROUP = { tool: 'tools', trace: 'tools', note: 'notice', error: 'notice', aocl: 'footer', summary: 'footer' };
 const FOOTER = new Set(['aocl', 'summary']);
 export function historyGap(prev, item, rows = null) {
   if (!item || SELF_SPACED.has(item.kind)) return 0;
+  if (item.kind === 'loopcard' && loopPinned(item.card)) return 0; // drawn above the composer, not here
   if (item.kind === 'user') return 1;
   if (!prev) return item.kind === 'text' ? 1 : 0;
+  if (item.kind === 'slotmsg') return 1; // QUOXON-OUTPUT (owner 2026-11-20): every slot or room message is its own block, at any height
   if (rows != null && rows < 20) return 0;
   if (FOOTER.has(item.kind) && FOOTER.has(prev.kind)) return 0; // the AOCL line and the Thought line are one footer block
   const g = GROUP[item.kind];
@@ -533,19 +654,22 @@ export function HistoryItem({ item, cols, live = false, fx = null, pulse = null,
     case 'help': return h(HelpView, { model: item.model, cols });
     case 'object': return h(ObjectView, { item, cols, fx });
     case 'summary': { // the closing line wraps at its ' · ' separators: no fact (model, receipt id) is ever cut off
-      const ls = noteLines(item.text, cols - 4).map(l => clip(l, cols - 4));
+      const ls = noteLines(item.text, cols - 4); // NO-TRUNCATE: a segment wider than the row wraps, never clipped
       const segs = (l) => paintRuns(l, 'muted').map(r => ({ t: r.text, color: r.role || 'muted' }));
-      return h(Box, { paddingLeft: 2, flexDirection: 'column' }, ...ls.map((l, i) => (fx
+      return h(Box, { paddingLeft: 2, flexDirection: 'column', width: cols }, ...ls.map((l, i) => (fx && wrapRows(stripMarks(l), cols - 4) === 1
         ? h(Text, { key: i }, ...fxNodes(segs(l), { e: fx.e - i * 0.05, timing: fx.timing }, 11 + i))
-        : h(Text, { key: i, color: c('dim') }, ...runs(paintRuns(l, 'muted'))))));
+        : h(WText, { key: i, color: c('dim') }, ...runs(paintRuns(l, 'muted'))))));
     }
     case 'text': return h(Box, { marginTop: gap ?? 1, paddingLeft: 2, flexDirection: 'column' }, h(Markdown, { text: item.text, cols: cols - 2, live }));
-    case 'tool': return h(ToolRow, { b: item, cols, fx, pulse, ignite });
+    case 'tool': return item.dragon // dragons on: a static dragon marks CommanderQ's hand-off (delegationDragon.js)
+      ? h(Box, { flexDirection: 'column' }, h(DelegationDragon, { b: item, cols }), h(ToolRow, { b: item, cols, fx, pulse, ignite }))
+      : h(ToolRow, { b: item, cols, fx, pulse, ignite });
     case 'trace': return h(TraceRow, { b: item, cols, fx, pulse });
     case 'aocl': return h(AoclRow, { item, cols });
     case 'error': return h(ErrorView, { item, cols, fx });
     case 'note': return h(NoteView, { item, cols, fx });
     case 'slotmsg': return h(SlotMsgView, { item, cols });
+    case 'loopcard': return loopPinned(item.card) ? null : h(LoopCardView, { item, cols });
     case 'tip': return h(TipView, { item, cols });
     case 'whatsnew': return h(WhatsNewView, { item, cols });
     case 'bcard': return h(BroadcastCardView, { item, cols });
@@ -572,7 +696,10 @@ export function noteLines(text, width) {
 }
 /** A note line that is one bare URL longer than the row: never hard-wrapped (a break inside a token breaks copy and click). */
 const longUrl = (l, width) => { const t = stripMarks(l); return /^https?:\/\/\S+$/.test(t) && graphemes(t).length > width; };
-export const noteRows = (text, cols, tone) => noteLines(toneText(text, tone), cols - 2).reduce((n, l) => n + (longUrl(l, cols - 2) ? 1 : wrapRows(stripMarks(l), cols - 2)), 0);
+/** A note line that opens with a status glyph and wraps hangs under its text, not under the glyph (the glyph keeps its own 2 cells). */
+const GLYPH_LEAD = /^(?:▶|✔|✖|⚠|∞) /u;
+const hangs = (l, width) => GLYPH_LEAD.test(l) && !longUrl(l, width) && wrapRows(stripMarks(l), width) > 1;
+export const noteRows = (text, cols, tone) => noteLines(toneText(text, tone), cols - 2).reduce((n, l) => n + (longUrl(l, cols - 2) ? 1 : hangs(l, cols - 2) ? wrapRows(stripMarks(l).slice(2), cols - 4) : wrapRows(stripMarks(l), cols - 2)), 0);
 
 /**
  * Z2H-7B3: a failure message can be several lines (what ran, what did not, the advice). Every line shows,
@@ -601,11 +728,11 @@ function AsideView({ item, cols }) {
   const { head, body, foot } = parseAsideNote(item.text);
   const w = Math.max(10, cols - 5);
   return h(Box, { marginLeft: 2, marginTop: 1, flexDirection: 'column', width: cols - 2, borderStyle: 'bold', borderTop: false, borderRight: false, borderBottom: false, borderLeftColor: c('violet'), paddingLeft: 1 },
-    h(Text, { color: c('violet'), bold: true }, clip(head, w)),
+    h(WText, { color: c('violet'), bold: true }, head), // NO-TRUNCATE: the question and the footer wrap, never clipped
     h(Markdown, { text: body.join('\n') || '(no answer)', cols: w }),
-    ...(foot ? [h(Text, { key: 'f', color: c('quiet') }, clip(foot, w))] : []));
+    ...(foot ? [h(WText, { key: 'f', color: c('quiet') }, foot)] : []));
 }
-export const asideRows = (text, cols) => { const { body, foot } = parseAsideNote(text); return 2 + Math.max(1, markdownRows(body.join('\n') || '(no answer)', Math.max(10, cols - 5))) + (foot ? 1 : 0); };
+export const asideRows = (text, cols) => { const { head, body, foot } = parseAsideNote(text); const w = Math.max(10, cols - 5); return 1 + Math.max(1, wrapRows(head, w)) + Math.max(1, markdownRows(body.join('\n') || '(no answer)', w)) + (foot ? Math.max(1, wrapRows(foot, w)) : 0); };
 
 function NoteView({ item, cols, fx = null }) {
   if (item.tone === 'ask') return h(AskCard, { text: item.text, cols }); // QUOXON-ASK: every ask is the approval card
@@ -618,6 +745,8 @@ function NoteView({ item, cols, fx = null }) {
   // While it reveals, a line that fits decodes in; a line that wraps keeps plain wrapping (never mis-measured).
   return h(Box, { paddingLeft: 2, flexDirection: 'column', width: cols }, ...noteLines(text, cols - 2).map((l, i) => longUrl(l, cols - 2)
     ? h(Box, { key: i, width: graphemes(stripMarks(l)).length, flexShrink: 0 }, h(Text, { color: c('link'), wrap: 'truncate-end' }, stripMarks(l)))
+    : hangs(l, cols - 2)
+    ? h(Box, { key: i }, h(Box, { width: 2, flexShrink: 0 }, h(Text, null, ...runs(paintLine(l.slice(0, 2), item.tone)))), h(Box, { flexGrow: 1, flexShrink: 1 }, h(WText, { color, bold: item.tone === 'ask' }, ...runs(paintLine(l.slice(2), item.tone)))))
     : (fx && wrapRows(stripMarks(l), cols - 2) === 1
     ? h(Text, { key: i }, ...fxNodes(paintLine(l, item.tone).map(r => (typeof r === 'string' ? { t: r, color: 'prose' } : { t: r.text, color: r.role || 'prose' })), { e: fx.e - i * 0.05, timing: fx.timing }, 17 + i))
     : h(WText, { key: i, color, bold: item.tone === 'ask' }, ...runs(paintLine(l, item.tone))))));
@@ -628,14 +757,35 @@ function NoteView({ item, cols, fx = null }) {
  * outgoing "→ quox2 04:56 hello ✔" (sky: you). A file shows its name, three lines and a /slot log pointer;
  * /slot log prints the whole file (`full`).
  */
+/** QLOOP-LIVE: the live loop card. The card object is updated in place by loopCards.js; this reads it on every draw. */
+export const loopCardLines = (card, cols, now = Date.now(), hint = false) => cardLines(card.state, { cols, now, frame: Math.floor(now / 250), expanded: card.expanded, focused: card.focused, confirm: card.confirm, hint });
+const cardMemo = new WeakMap(); // card -> { key, lines }: re-laid-out only when what it draws changed
+export function LoopCardView({ item, cols, pinned = false }) {
+  const card = item.card, now = Date.now(), st = card.state;
+  const key = [cols, pinned, card.focused, card.expanded, card.confirm, Math.floor(now / 250), Math.floor(now / 1000), st, st.observed?.length, st.spool?.length].map(String).join('|');
+  let hit = cardMemo.get(card);
+  if (!hit || hit.st !== st || hit.key !== key) { hit = { st, key, lines: loopCardLines(card, cols, now, pinned) }; cardMemo.set(card, hit); }
+  const lines = hit.lines;
+  return h(Box, { flexDirection: 'column', paddingLeft: 2, width: cols },
+    ...lines.map((rs, i) => h(Text, { key: i }, ...rs.map((r, j) => h(Text, { key: j, color: c(r.role), bold: r.bold || undefined }, r.t)))));
+}
+
 function SlotMsgView({ item, cols }) {
   const l = item.line || {};
-  if (l.roomLine) { // QUOXON-ROOMS: `#group-chat  QUOXON: text`, a stable colour per sender
-    return h(Box, { paddingLeft: 2, width: cols },
+  // SLOT-RICH: one painter for formatted body segments (bold, italic, code/command/id/link colours).
+  const segNodes = (segs) => segs.map((sg, i) => h(Text, { key: i, color: c(sg.role || 'text'), bold: sg.bold || undefined, italic: sg.italic || undefined }, sg.t));
+  const segRow = (segs, key) => h(Box, { key, paddingLeft: 4, width: cols }, segs.length ? h(Text, null, ...segNodes(segs)) : h(Text, null, ' '));
+  if (l.roomLine) { // QUOXON-ROOMS: each message is its own block: a dim `── SENDER · 14:02 · #room ──` row, the body below
+    // QUOXON-OUTPUT (owner 2026-11-20, reading hitl: "one enormous paragraph... needs a row or a divider between each"):
+    // a header row per message (sender in its stable colour, the time kept), the body indented under it, structured.
+    const rbody = String(l.text ?? '');
+    const head = h(Box, { key: 'h', paddingLeft: 2, width: cols },
       h(WText, null,
-        h(Text, { color: c('label') }, `#${l.room}  `),
-        h(Text, { color: c(l.color || 'sky'), bold: true }, `${l.who}: `),
-        h(Text, { color: c('text') }, String(l.text ?? ''))));
+        h(Text, { color: c('label') }, '── '),
+        h(Text, { color: c(l.color || 'sky'), bold: true }, l.who || 'someone'),
+        h(Text, { color: c('label') }, `${l.time ? ` · ${l.time}` : ''} · #${l.room} ──`)));
+    if (!rbody.trim()) return head;
+    return h(Box, { flexDirection: 'column' }, head, ...formatSlotBody(rbody, cols - 4).map((segs, i) => segRow(segs, `b${i}`)));
   }
   const role = l.out ? 'sky' : l.urgent ? 'error' : 'violet';
   const body = String(l.text ?? '');
@@ -645,26 +795,32 @@ function SlotMsgView({ item, cols }) {
   const headLen = graphemes(`${l.glyph || '◆'} ${l.who || ''}${!l.out && l.noReply ? ' (no reply address)' : ''}${time} `).length;
   const run = !l.out && l.run ? l.run : null;
   const inline = !run && (Boolean(l.file) || l.out || inlineable(body, cols - 2 - headLen - 2));
-  const segRow = (segs, key) => h(Box, { key, paddingLeft: 4, width: cols }, segs.length ? h(Text, null, ...segs.map((sg, i) => h(Text, { key: i, color: c(sg.role || 'text'), bold: sg.bold || undefined }, sg.t))) : h(Text, null, ' '));
   const out = [h(Box, { key: 'h', paddingLeft: 2, width: cols },
     h(WText, null,
       h(Text, { color: c(role), bold: true }, `${l.glyph || '◆'} ${l.who || ''}`),
       !l.out && l.noReply ? h(Text, { color: c('label') }, ' (no reply address)') : null,
       h(Text, { color: c('label') }, `${time} `),
-      inline ? h(Text, { color: c(l.urgent ? 'error' : 'text') }, body) : null,
+      inline && (l.file || l.out) ? h(Text, { color: c(l.urgent ? 'error' : 'text') }, body) : null,
+      inline && !l.file && !l.out ? h(Text, null, ...segNodes(formatSlotBody(body, Infinity, { role: l.urgent ? 'error' : 'text' })[0] || [])) : null,
       l.out && l.delivered ? h(Text, { color: c('ok') }, ' ✔') : null))];
-  if (!inline && !l.file && !run && body.trim()) formatSlotBody(body, cols - 6, { role: l.urgent ? 'error' : 'text' }).forEach((segs, i) => out.push(segRow(segs, `b${i}`)));
+  if (!inline && !l.file && !run && body.trim()) formatSlotBody(body, cols - 4, { role: l.urgent ? 'error' : 'text' }).forEach((segs, i) => out.push(segRow(segs, `b${i}`)));
   // SLOT-RUN B: a run request shows the shared ask, the FULL command (never clipped), and its answer line.
   // ASK-SETTLE: an answered or expired run request is one line (what was asked and the answer), never a live card.
   if (run && run.settled) out.push(h(Box, { key: 'run', paddingLeft: 4, width: cols }, h(WText, { color: c('prose') }, ...runs(paintLine(toneText(run.settled, run.settledTone), run.settledTone)))));
-  else if (run) out.push(h(Box, { key: 'run' }, h(NeedsYouCard, { // QUOXON-ASK: a run request is the approval card too
-    cols, title: `⚠ ${run.who} asks you to run this here`, rows: run.why ? [['why', run.why]] : [], block: codeRows([run.cmd], cols - 4),
-    notes: run.runnable ? [] : [`✖ Not offered: ${run.refuse}. Copy it yourself only if you trust it.`],
-    footer: run.danger ? `▶ ${run.danger}. Type run to run it, n to skip? run · n no · c chat` : '▶ Run it? y yes · n no · c chat',
+  if (run && !run.settled && run.answering) out.push(h(Box, { key: 'answering', paddingLeft: 2, width: cols }, h(WText, { color: c('prose') }, ...runs(paintLine(toneText(run.answering, 'accent'), 'accent'))))); // NO-TRUNCATE: wraps, never clipped. QUOXON ONE-PROMPT: the marker lives on the live card and goes when it settles
+  if (run && !run.settled) out.push(h(Box, { key: 'run' }, h(NeedsYouCard, { // QUOXON-ASK: a run request is the approval card too
+    // QUOXON RUN-REQUEST: an edited command says so in the title; a danger is a row ABOVE the command; a request the
+    // server records offers e (edit). An unrecorded request keeps the original card exactly.
+    cols, title: run.edited ? `✎ You edited ${run.who}'s command. This is what will run` : `⚠ ${run.who} asks you to run this here`,
+    rows: [...(run.ownerRouted ? [['', ownerRouteRow(run)]] : []), /* QUOXIDENTITY AS-10(e) */ ...((run.editable || run.ownerRouted) && runSenderLine(run) ? [['', runSenderLine(run)]] : []), /* VULCAN: the verified sender, on every card that can run (a recorded one); the unrecorded card never runs and keeps its exact layout */ ...(run.why ? [['why', run.why]] : []), ...(run.runnable && run.danger ? [['⛔', `DANGER: ${run.danger}. Read the whole command; y alone will not run it.`]] : [])],
+    full: Boolean(run.full), moreHint: run.runnable ? 'press ? to read all' : null, // the full why is always reachable before y/n (app.js runExpand)
+    block: [...codeRows([run.runnable ? run.cmd : inertRunCmd(run.cmd)], cols - 4), ...scriptRows(run.script, cols - 4)], // FND_01M7NEY5Q68N0SSH9V7RS2FMQ2: a refused command is drawn inert, its hidden characters named // scripts: the file it runs, under the command
+    notes: run.runnable ? (runWaitingNote(run.waiting) ? [runWaitingNote(run.waiting)] : []) : [`✖ Not offered: ${run.refuse}. Copy it yourself only if you trust it.`], // queue: other senders' requests wait behind this card
+    footer: runCardFooter(run), // QUOXON RUN-REQUEST: y in background · r here, interactive (slotRun.js)
     arming: run.runnable ? null : h(Text, null, '') })));
   if (l.file && !l.out) {
     const lines = l.full ? String(l.file.body).split('\n') : l.file.preview;
-    lines.forEach((t, i) => out.push(h(Box, { key: `f${i}`, paddingLeft: 6, width: cols }, h(Text, { color: c('text') }, clip(t || ' ', cols - 8)))));
+    lines.forEach((t, i) => out.push(h(Box, { key: `f${i}`, paddingLeft: 6, width: cols }, h(WText, { color: c('text') }, t || ' ')))); // NO-TRUNCATE: a long file line wraps
     if (!l.full && l.file.lines > lines.length) out.push(h(Box, { key: 'more', paddingLeft: 6 }, h(Text, { color: c('prose') }, `… ${l.file.lines - lines.length} more line${l.file.lines - lines.length === 1 ? '' : 's'}: `), h(Text, { color: c('command') }, '/slot log')));
     else if (!l.full) out.push(h(Box, { key: 'more', paddingLeft: 6 }, h(Text, { color: c('prose') }, 'full file: '), h(Text, { color: c('command') }, '/slot log')));
   }
@@ -697,12 +853,14 @@ function TipView({ item, cols }) {
   const W = Math.min(cols - 4, 76), inner = W - 4, edge = { color: c('brand') };
   const row = (key, kids, len) => h(Box, { key }, h(Text, edge, '│ '), h(Text, null, ...kids), h(Text, null, ' '.repeat(Math.max(0, inner - len))), h(Text, edge, ' │'));
   const body = wrapPlain(item.text, inner).map((l, i) => row(`t${i}`, [h(Text, { key: 0, color: c('prose') }, l)], [...l].length));
-  const cmdText = clip(item.cmd, inner - 5);
-  const tryRow = row('try', [h(Text, { key: 0, color: c('prose'), bold: true }, 'Try: '), h(Text, { key: 1, color: c('command') }, cmdText)], 5 + [...cmdText].length);
-  const hintRow = row('hint', runs(paintRuns(TIP_HINT, 'quiet')), [...stripMarks(TIP_HINT)].length);
+  const cmdLines = wrapPlain(item.cmd, inner - 5); // NO-TRUNCATE: a long command wraps inside the frame, never cut
+  const tryRow = cmdLines.map((k, i) => row(`try${i}`, [h(Text, { key: 0, color: c('prose'), bold: true }, i ? '     ' : 'Try: '), h(Text, { key: 1, color: c('command') }, k)], 5 + [...k].length));
+  const hintPlain = stripMarks(TIP_HINT); // too long for the frame: wrap it inside, never let the terminal wrap the border
+  const hintRows = [...hintPlain].length <= inner ? [row('hint', runs(paintRuns(TIP_HINT, 'quiet')), [...hintPlain].length)]
+    : wrapPlain(hintPlain, inner).map((l, i) => row(`hint${i}`, [h(Text, { key: 0, color: c('quiet') }, l)], [...l].length));
   return h(Box, { paddingLeft: 2, flexDirection: 'column' },
     h(Text, edge, '╭─ ', h(Text, { bold: true }, 'Tip'), ' ', '─'.repeat(W - 8), '╮'),
-    ...body, tryRow, hintRow,
+    ...body, ...tryRow, ...hintRows,
     h(Text, edge, '╰', '─'.repeat(W - 2), '╯'));
 }
 
@@ -730,9 +888,13 @@ function WhatsNewView({ item, cols }) {
     return out;
   });
   if (more) rows.push(row('more', [h(Text, { key: 0, color: c('prose') }, lead), h(Text, { key: 1, color: c('prose'), bold: true }, 'Try: '), h(Text, { key: 2, color: c('command') }, '/whatsnew')], [...more].length));
+  // a head that does not fit in the top edge (the compact "N new commands (...)" line at a narrow width) goes inside the
+  // frame, wrapped, under a bare top edge: the terminal must never be the one to wrap a border row
+  const headFits = [...HEAD].length <= W - 6;
+  if (!headFits) rows.unshift(...wrapPlain(HEAD, inner).map((l, i) => row(`h${i}`, [h(Text, { key: 0, color: c('prose'), bold: true }, l)], [...l].length)));
   if (item.pad) { rows.unshift(row('p0', [], 0)); rows.push(row('p1', [], 0)); }
   return h(Box, { paddingLeft: 2, flexDirection: 'column' },
-    h(Text, edge, '╭─ ', h(Text, { bold: true }, HEAD), ' ', '─'.repeat(Math.max(1, W - 5 - HEAD.length)), '╮'),
+    headFits ? h(Text, edge, '╭─ ', h(Text, { bold: true }, HEAD), ' ', '─'.repeat(W - 5 - [...HEAD].length), '╮') : h(Text, edge, '╭', '─'.repeat(W - 2), '╮'),
     ...rows,
     h(Text, edge, '╰', '─'.repeat(W - 2), '╯'));
 }
@@ -767,9 +929,11 @@ export function liveRows(blocks, cols) {
     switch (b.kind) {
       case 'text': return n + 1 + markdownRows(b.text, cols - 2, true);
       case 'note': return n + (b.tone === 'ask' ? askCardRows(b.text, cols) : b.tone === 'aside' ? asideRows(b.text, cols) : noteRows(b.text, cols, b.tone));
-      case 'summary': return n + noteLines(b.text, cols - 4).length;
+      case 'summary': return n + noteLines(b.text, cols - 4).reduce((k, l) => k + Math.max(1, wrapRows(stripMarks(l), cols - 4)), 0);
       case 'error': return n + errorRows(b.text, cols);
-      case 'slotmsg': return n + (b.line?.run && !b.line.run.settled ? 9 + Math.ceil(String(b.line.run.cmd || '').length / Math.max(10, cols - 8)) : 1); // ASK-SETTLE: an armed run card is held live
+      case 'slotmsg': return n + (b.line?.run && !b.line.run.settled ? 9 + (b.line.run.answering ? 1 : 0) + Math.ceil(String(b.line.run.cmd || '').length / Math.max(10, cols - 8)) : 1); // ASK-SETTLE: an armed run card is held live
+      case 'tool': return n + toolHeadRows(b, cols) + delegationDragonLines(b, cols).length + (b.status === 'running' ? 0 : toolCardLines(b, cols).length);
+      case 'loopcard': return n + (loopPinned(b.card) ? 0 : 1 + loopCardLines(b.card, cols).length);
       default: return n + 1;
     }
   }, 0);
@@ -790,10 +954,11 @@ export const Grad = ({ text }) => {
  * never wraps: full, then a shortened provider (`anth claude-sonnet-5-5`), then the model alone, then the
  * model clipped. Leaves at least four rule cells on the left. Below 30 cols, or no model: ''.
  */
-export function modelRuleLabel(cols, model) {
+export function modelRuleLabel(cols, model, reserve = 0) {
   const full = String(model || '').trim();
   if (!full || cols < 30) return '';
-  const room = cols - 7; // ' label ' + one trailing dash + four leading dashes
+  const room = cols - 7 - reserve; // ' label ' + one trailing dash + four leading dashes (+ the approvals indicator)
+  if (reserve && room < 6) return '';
   const fits = (t) => cellWidth(t) <= room; // cells under the ambiguous-width policy (cells.js)
   if (fits(full)) return full;
   const segs = full.split(' · ');
@@ -803,7 +968,103 @@ export function modelRuleLabel(cols, model) {
   const provider = segs.length > 1 ? segs[0] : words.length > 1 ? words[0] : '';
   if (provider) { const short = `${provider.slice(0, 4)} ${name}`; if (fits(short)) return short; }
   if (fits(name)) return name;
-  return clip(name, room);
+  return reserve ? '' : clip(name, room); // with the approvals indicator the model is dropped before the indicator is cut
+}
+
+/** Pure: a failed approvals poll goes stale (footer `?`) only after 3 consecutive misses or 60 s without a good read. */
+export function approvalsPollStale({ fails, lastOkAt, now }) {
+  if (!(fails > 0)) return false;
+  return fails >= 3 || (typeof lastOkAt === 'number' && now - lastOkAt > 60000);
+}
+
+/**
+ * Pure: the permanent approvals indicator on the bottom rule. `a` = { count, error, signedOut }.
+ * Never a false 0: signed out, an unreachable inbox, or a count not read yet is `approvals ?` (warn).
+ */
+export function approvalsIndicator(a) {
+  if (!a) return null;
+  // QUOXON (transcript review 2026-11-14, HIGH): what do not disturb collected (arrivals, held run requests) is
+  // waiting too, so the bar never says "nothing waiting" beside a footer that says "N waiting" (waiting.js tally).
+  const cn = Number(a.collected) || 0;
+  if (cn > 0) {
+    const ct = `🌙 ${cn} waiting · /morningreport`;
+    const base = approvalsIndicator({ ...a, collected: 0 });
+    if (!base || base.text === '✔ nothing waiting') return { text: ct, role: 'warn' };
+    return { text: `${base.text} · ${ct}`, role: 'warn' };
+  }
+  // QUOXON RUN-REQUEST (transcript review 2026-11-11, HIGH): a local y/N question open on screen is waiting too, so the
+  // bar never says "nothing waiting" beside one ("Turn on do not disturb too?" and friends).
+  const qn = Number(a.asks) || 0;
+  if (qn > 0) {
+    const qt = `${qn} question${qn === 1 ? '' : 's'} waiting`;
+    const base = approvalsIndicator({ ...a, asks: 0 });
+    if (!base || base.text === '✔ nothing waiting') return { text: `▶ ${qt}`, role: 'warn' };
+    return { text: `${base.text} · ${base.text.includes('▶') ? '' : '▶ '}${qt}`, role: 'warn' }; // one ▶ per bar
+  }
+  // AS-24 (owner 2026-11-24: "nothing waiting" beside 5 run requests on his hitl slot): run requests pending on the
+  // server for you that this window has not armed count too, and an unreadable run-request source is said, never an all-clear.
+  if (a.runs && a.runs.serverError) {
+    const base = approvalsIndicator({ ...a, runs: { ...a.runs, serverError: null } });
+    const et = '? could not check run requests';
+    if (!base || base.text === '✔ nothing waiting') return { text: et, role: 'warn' };
+    return { text: `${base.text} · ${et}`, role: 'warn' };
+  }
+  const sn = a.runs ? Number(a.runs.server) || 0 : 0;
+  if (sn > 0) {
+    const base = approvalsIndicator({ ...a, runs: { ...a.runs, server: 0 } });
+    const rr = `run request${sn === 1 ? '' : 's'} waiting`;
+    const st = Number(a.runs.open) > 0 ? `${sn} more ${rr}` : `⏳ ${sn} ${rr} · /waiting`;
+    if (!base || base.text === '✔ nothing waiting') return { text: st, role: 'warn' };
+    return { text: `${base.text} · ${st}`, role: 'warn' };
+  }
+  // QUOXON RUN-REQUEST (open HIGH finding): an open run-request card is something waiting, so the bar never says
+  // "nothing waiting" beside it, and says how many more queue behind it.
+  const ro =a.runs && Number(a.runs.open) > 0 ? a.runs : null;
+  if (ro) {
+    const q = Number(ro.queued) || 0;
+    // QUOXON ONE-PROMPT (owner 2026-11-13: '"run request waiting" yeah but where?'): who asks, the keys, and /waiting
+    const rt = `▶ run request waiting${q > 0 ? ` · ${q} more waiting` : ''}${ro.who ? ` · ${ro.who}${ro.keys ? ` ${ro.keys}` : ''} · /waiting` : ''}${Number(ro.held) > 0 ? ` · ${ro.held} held` : ''}`; // short: a long bar is dropped on a narrow terminal
+    const base = approvalsIndicator({ ...a, runs: null });
+    if (!base || base.text === '✔ nothing waiting') return { text: rt, role: 'warn' };
+    return { text: `${base.text} · ${rt}`, role: 'warn' };
+  }
+  // QUOXON ONE-PROMPT: a run request queued behind another prompt, or held because it came from another org, is
+  // waiting too: never an all-clear beside one, and /waiting shows where it is.
+  const rq = a.runs && (Number(a.runs.queued) > 0 || Number(a.runs.held) > 0) ? a.runs : null;
+  if (rq) {
+    const nq = Number(rq.queued) || 0, nh = Number(rq.held) || 0;
+    const parts = [nq ? `${nq} run request${nq === 1 ? '' : 's'} queued${rq.who ? ` (${rq.who})` : ''}` : null, nh ? `${nh} run request${nh === 1 ? '' : 's'} held: other org${rq.heldWho ? ` (${rq.heldWho})` : ''}` : null].filter(Boolean);
+    const rt = `▶ ${parts.join(' · ')} · /waiting`;
+    const base = approvalsIndicator({ ...a, runs: null });
+    if (!base || base.text === '✔ nothing waiting') return { text: rt, role: 'warn' };
+    return { text: `${base.text} · ${rt}`, role: 'warn' };
+  }
+  const n = a.count;
+  if (!a.signedOut && a.error && a.slow) return { text: 'approvals ? (server slow)', role: 'warn' }; // sustained failure, never an all-clear
+  if (a.signedOut || a.error || typeof n !== 'number') return { text: 'approvals ?', role: 'warn' };
+  // Never an all-clear next to outstanding items or an unseen source: scope the claim to approvals and say what else is open.
+  const out = Number(a.outstanding) || 0, blind = Number(a.blind) || 0;
+  if (n === 0 && (out > 0 || blind > 0)) {
+    const more = [out > 0 ? `${out} other item${out === 1 ? '' : 's'} open` : null, blind > 0 ? `can't see ${blind} source${blind === 1 ? '' : 's'}` : null].filter(Boolean).join(' · ');
+    return { text: `no approvals in this view · ${more}`, role: 'warn' };
+  }
+  // Other orgs the user belongs to (cached counts, core/crossOrgApprovals): never an all-clear beside a waiting approval elsewhere.
+  const others = (Array.isArray(a.others) ? a.others : []).filter((o) => o && o.count > 0);
+  const elsewhere = others.reduce((t, o) => t + o.count, 0);
+  // quox#2037: a count kept across failed reads says how old it is (oldest entry), past 2 minutes.
+  const oldest = others.reduce((m, o) => (Number.isFinite(o.asOf) ? Math.min(m, o.asOf) : m), Infinity);
+  const ageMs = Number.isFinite(oldest) ? (Number.isFinite(a.now) ? a.now : Date.now()) - oldest : 0;
+  const age = ageMs > 2 * 60000 ? ` · ${ageMs >= 3600000 ? `${Math.floor(ageMs / 3600000)}h` : `${Math.floor(ageMs / 60000)}m`} ago` : '';
+  if (n === 0 && elsewhere > 0) return { text: others.length === 1 ? `⏸ ${elsewhere} in ${others[0].name}${age} · /approvals` : `⏸ ${elsewhere} in ${others.length} other orgs${age} · /approvals`, role: 'warn' };
+  if (n === 0) return { text: '✔ nothing waiting', role: 'ok' };
+  return { text: `⏸ ${n} approval${n === 1 ? '' : 's'} waiting${elsewhere ? ` · +${elsewhere} in ${others.length === 1 ? others[0].name : `${others.length} other orgs`}${age}` : ''}`, role: 'warn' };
+}
+
+/** Pure: the labels for this width. The indicator sits top-left, the model bottom-right: independent of each other. */
+export function barLabels(cols, model, a) {
+  const ind = cols >= 30 ? approvalsIndicator(a) : null;
+  if (ind && cols - cellWidth(` ${ind.text} `) - 5 < 4) return { model: modelRuleLabel(cols, model), ind: null }; // no room for the whole indicator
+  return { model: modelRuleLabel(cols, model), ind };
 }
 
 /** Pure: the rule split around a right-aligned session name: `───── name ─`. Below 30 cols, or no name: plain. */
@@ -836,10 +1097,23 @@ function ringString(str, rgbs, from = 0) {
  * A composer rule. `ring` (motion only, never under NO_COLOR) = { state, top }: the rule becomes half of the
  * light ring (motion/ring.js); the session name stays bright on top of it.
  */
-export const Rule = ({ cols, color, name, ring = null, labelColor = null }) => {
+export const Rule = ({ cols, color, name, ring = null, labelColor = null, extra = null }) => {
   const p = ruleParts(cols, name);
   // `labelColor` (the model on the bottom rule): its own colour, not bold, so it reads as context, not a title
   const lab = labelColor ? { color: labelColor } : null;
+  if (extra) { // TUI-BAR: the approvals indicator at the LEFT, the session name (if any) at the RIGHT: `─ ✔ nothing waiting ──── name ─`
+    const d = cellWidth('─');
+    const el = ` ${extra.text} `;
+    const nm = name ? ` ${name} ` : '';
+    const fill = '─'.repeat(Math.max(1, Math.floor((cols - cellWidth(nm) - cellWidth(el) - 2 * d) / d)));
+    const ex = { color: c(extra.role), bold: true };
+    if (ring && ring.state && ring.state.k > 0 && !mono()) {
+      const rgbs = ruleColors(cols, ring.top, ring.state, COLORS[color] || color);
+      const fl = [...fill].length, ln = [...el].length;
+      return h(Text, null, ringString('─', rgbs), h(Text, ex, el), ringString(fill, rgbs, 1 + ln), nm ? h(Text, lab || { color: c('violet'), bold: true }, nm) : null, ringString('─', rgbs, 1 + ln + fl + [...nm].length));
+    }
+    return h(Text, null, h(Text, { color: c(color) }, '─'), h(Text, ex, el), h(Text, { color: c(color) }, fill), nm ? h(Text, lab || { color: c('violet'), bold: true }, nm) : null, h(Text, { color: c(color) }, '─'));
+  }
   if (ring && ring.state && ring.state.k > 0 && !mono()) {
     const rgbs = ruleColors(cols, ring.top, ring.state, COLORS[color] || color);
     if (!p.label) return h(Text, null, ringString(p.left, rgbs));
@@ -889,23 +1163,50 @@ export function endsInRule({ card = null, asks = [], background = 0, pending = [
   return Boolean(card);
 }
 
-export function Composer({ buf, cols, mode, busy, placeholder, name, model = null, ring = null, divider = null, now = 0, topRule = true }) {
+// QUOXON-PREDICTIVE-INPUT: `ghost` = the characters Tab would add (slash/paletteController.js ghost()). Drawn after the
+// cursor in the placeholder role (legible, >= 4.5:1, never a hard-to-read grey), the cursor cell on its first character,
+// and only when the draft is one line with the cursor at its end and nothing selected.
+/**
+ * QUOXON (owner 2026-11-11 "why qortex? what just happened"): while the window is attached to a slot, plain text goes
+ * to that slot, so the prompt says so where you type: `› to qortex · ` before the cursor while empty, and `to qortex`
+ * at the right end of the first row once typing. Compact for 72 columns (name clipped to fit).
+ */
+export function composerTarget(name, cols) {
+  if (!name) return '';
+  const room = Math.max(6, Math.min(16, Math.floor(cols / 5)));
+  return `to ${clip(String(name), room)} · `;
+}
+
+export function Composer({ buf, cols, mode, busy, placeholder, name, model = null, ring = null, divider = null, now = 0, topRule = true, approvals = null, ghost = null, target = null }) {
+  const bar = barLabels(cols, model, approvals);
+  const tgt = composerTarget(target, cols);
+  const tgtEl = tgt ? h(Text, { color: c('warn'), bold: true }, tgt) : null;
+  // TUI-BAR (owner 2026-10-23): the indicator once, top-left; the session name top-right (it drops before the indicator
+  // is cut); the model bottom-right. The top rule is drawn whenever the indicator is, even above a card's closing rule.
+  const topExtra = bar.ind;
+  const nameRoom = topExtra ? cols - 4 - cellWidth(` ${topExtra.text} `) - 4 : cols - 8;
+  const topName = name && topExtra ? (nameRoom >= 6 ? clip(name, nameRoom) : '') : name;
   const empty = buf.text === '';
   const lines = composerLines(buf);
+  const showGhost = Boolean(ghost) && !empty && !buf.text.includes('\n') && buf.cursor === buf.text.length && !selection(buf);
   const body = empty
-    ? [h(Box, { key: 'p' }, h(Text, { color: c('sky'), bold: true }, '› '), h(Text, { inverse: true }, ' '), h(Text, { color: c('placeholder') }, clip(placeholder, cols - 5)))]
+    ? [h(Box, { key: 'p' }, h(Text, { color: c('sky'), bold: true }, '› '), ...(tgtEl ? [tgtEl] : []), h(Text, { inverse: true }, ' '), h(Text, { color: c('placeholder') }, clip(placeholder, Math.max(1, cols - 5 - cellWidth(tgt)))))]
     : lines.map((l, i) => h(Box, { key: l.key },
       h(Box, { flexShrink: 0 }, h(Text, { color: c('sky'), bold: true }, i === 0 ? '› ' : '  ')), // COMPOSER-EDIT: never squeezed, so wrapped rows are cols - 2 wide
       l.sel !== undefined
         ? h(Text, { color: c('input') }, l.pre, h(Text, { inverse: true }, l.sel), l.post)
         : l.at === undefined
         ? h(Text, { color: c('input') }, l.text || ' ')
-        : h(Text, { color: c('input') }, l.before, h(Text, { inverse: true }, l.at), l.after)));
+        : showGhost
+        ? h(Text, { color: c('input') }, l.before, h(Text, { inverse: true, color: c('placeholder') }, [...ghost][0]), h(Text, { color: c('placeholder') }, [...ghost].slice(1).join('')))
+        : h(Text, { color: c('input') }, l.before, h(Text, { inverse: true }, l.at), l.after),
+      // typing: the target stays on the first row, at its right end (the draft itself still starts right after `› `)
+      i === 0 && tgtEl ? h(Box, { flexGrow: 1, flexShrink: 0, justifyContent: 'flex-end', paddingLeft: 1 }, h(Text, { color: c('warn'), bold: true }, tgt.replace(/ · $/, ''))) : null));
   return h(Box, { flexDirection: 'column', width: cols },
-    topRule ? h(Rule, { cols, color: MODE_COLOR[mode] || 'sky', name, ring: ring ? { state: ring, top: true } : null }) : null,
+    (topRule || topExtra) ? h(Rule, { cols, color: MODE_COLOR[mode] || 'sky', name: topName, extra: topExtra, labelColor: topExtra ? c('violet') : null, ring: ring ? { state: ring, top: true } : null }) : null,
     ...body,
-    (ring && divider && dividerRuleEl({ cols, label: modelRuleLabel(cols, model), divider: divider.d, now, ruleColor: c('dim'), labelColor: modelColor(model), mono: mono(), reduced: cellWidth('─') !== 1, slow: divider.slow }))
-      || h(Rule, { cols, color: 'dim', name: modelRuleLabel(cols, model), labelColor: modelColor(model), ring: ring ? { state: ring, top: false } : null }));
+    (ring && divider && dividerRuleEl({ cols, label: bar.model, extra: null, divider: divider.d, now, ruleColor: c('dim'), labelColor: modelColor(model), mono: mono(), reduced: cellWidth('─') !== 1, slow: divider.slow }))
+      || h(Rule, { cols, color: 'dim', name: bar.model, labelColor: modelColor(model), ring: ring ? { state: ring, top: false } : null }));
 }
 
 /** The model label's colour: its provider's brand colour, else the label role (never a grey). */
@@ -919,8 +1220,8 @@ function modelColor(model) {
 export function Pending({ pending, steering, cols }) {
   if (!pending.length && !steering.length) return null;
   return h(Box, { flexDirection: 'column', paddingLeft: 2 },
-    ...steering.map(s => h(Text, { key: 's' + s.id, color: c('sky') }, `↳ steering: ${clip(s.text, cols - 16)}`)),
-    ...pending.map((p, i) => h(Text, { key: 'q' + p.id, color: c('dim') }, `» queued ${i + 1}: ${clip(p.text, cols - 16)}`)),
+    ...steering.map(s => h(Box, { key: 's' + s.id, width: Math.max(1, cols - 2) }, h(WText, { color: c('sky') }, `↳ steering: ${String(s.text ?? '').replace(/\s+/g, ' ')}`))), // NO-TRUNCATE: your own words wrap
+    ...pending.map((p, i) => h(Box, { key: 'q' + p.id, width: Math.max(1, cols - 2) }, h(WText, { color: c('dim') }, `» queued ${i + 1}: ${String(p.text ?? '').replace(/\s+/g, ' ')}`))),
     pending.length ? h(Text, { key: 'hint', color: c('dim') }, 'Up edits the last queued message') : null);
 }
 
@@ -948,17 +1249,37 @@ export function WaitingNotice({ items = [], cols }) {
  * a rule, a bold title saying who is asking, label/value rows (what a yes does, in full, and why), then the
  * "▶ question? keys" footer in the ask colour, and a closing rule. `arming` replaces the footer until keys are live.
  */
-export function NeedsYouCard({ cols, title, rows = [], block = [], notes = [], footer, arming = null, motionE = null }) {
+/** The "▶ question? keys" line: the glyph keeps its own 2 cells and a wrapped question hangs under its text, not under the glyph. */
+const HANG_ASK = /^▶ /;
+export function AskFoot({ footer }) {
+  const f = String(footer ?? '');
+  if (!HANG_ASK.test(f)) return h(Text, { color: c('prose'), bold: true, wrap: 'wrap' }, '  ', ...runs(paintLine(f, 'ask')));
+  return h(Box, { paddingLeft: 2 }, h(Box, { width: 2, flexShrink: 0 }, h(Text, { bold: true }, ...runs(paintLine('▶ ', 'ask')))), h(Box, { flexGrow: 1, flexShrink: 1 }, h(Text, { color: c('prose'), bold: true, wrap: 'wrap' }, ...runs(paintLine(f.slice(2), 'ask')))));
+}
+const footRows = (footer, cols) => (HANG_ASK.test(footer) ? wrapRows(footer.slice(2), cols - 4) : wrapRows(footer, cols - 2));
+/**
+ * QUOXON RUN-REQUEST (transcript review 2026-11-11, HIGH): a row longer than ROW_MAX lines is never cut silently.
+ * Folded, it keeps ROW_MAX - 1 lines and says how many more there are (and, where the card has one, the key that shows
+ * them); `full` shows every line. The folded row is still ROW_MAX lines, so the card's height budget is unchanged.
+ */
+const ROW_MAX = 8;
+function cardRowLines(v, cols, full) {
+  const lines = wrapPlain(String(v), Math.max(10, cols - 10));
+  if (full || lines.length <= ROW_MAX) return { lines, more: 0 };
+  return { lines: lines.slice(0, ROW_MAX - 1), more: lines.length - (ROW_MAX - 1) };
+}
+export function NeedsYouCard({ cols, title, rows = [], block = [], notes = [], footer, arming = null, motionE = null, lead = null, full = false, moreHint = null }) {
   const e = motionE;
   return h(Box, { flexDirection: 'column', width: cols, marginTop: 1 },
     e == null ? h(Rule, { cols, color: 'warn' }) : h(DrawRule, { cols, color: 'warn', e }),
     e == null ? h(Text, { color: c('warn'), bold: true, wrap: 'wrap' }, title) : h(Text, null, ...fxNodes([{ t: title, color: 'warn', bold: true }], { e: e - 0.1, timing: TIMING.title }, 23)),
+    lead ? h(Text, { color: c('warn'), bold: true, wrap: 'wrap' }, `  ${lead}`) : null, // a destructive approval leads with what it deletes
     // APPROVAL-WHAT: wrap at word boundaries under the label instead of cutting the action or target off
-    ...rows.flatMap(([k, v]) => wrapPlain(String(v), Math.max(10, cols - 10)).slice(0, 8).map((line, i) => h(Text, { key: `${k}${i}`, color: c('text') }, '  ', h(Text, { color: c('label') }, (i ? '' : k).padEnd(7)), h(Text, { color: c(k === 'risk' ? 'warn' : 'value') }, line)))),
+    ...rows.flatMap(([k, v], ri) => { const { lines, more } = cardRowLines(v, cols, full || !moreHint); return [...lines.map((line, i) => h(Text, { key: `${ri}${k}${i}`, color: c('text') }, '  ', h(Text, { color: c('label') }, (i ? '' : k).padEnd(7)), h(Text, { color: c(k === 'risk' ? 'warn' : 'value') }, line))), ...(more ? [h(Text, { key: `${ri}${k}more`, color: c('warn'), bold: true }, '  ', ''.padEnd(7), `… ${more} more line${more === 1 ? '' : 's'}${moreHint ? ` · ${moreHint}` : ''}`)] : [])]; }),
     // block: pre-shaped segment rows shown verbatim (a command to run: never word-wrapped, never clipped)
     ...block.map((segs, i) => h(Box, { key: `b${i}`, paddingLeft: 2, width: cols }, h(Text, null, ...segs.map((sg, j) => h(Text, { key: j, color: c(sg.role || 'text'), bold: sg.bold || undefined }, sg.t))))),
     ...notes.map((n, i) => h(Text, { key: `n${i}`, color: c('warn'), bold: true, wrap: 'wrap' }, `  ${n}`)),
-    arming || h(Text, { color: c('prose'), bold: true, wrap: 'wrap' }, '  ', ...runs(paintLine(footer, 'ask'))),
+    arming || h(AskFoot, { footer }),
     e == null ? h(Rule, { cols, color: 'warn' }) : h(DrawRule, { cols, color: 'warn', e }));
 }
 
@@ -971,32 +1292,50 @@ export function askCardModel(text) {
 }
 
 /** Any ask (y/N/c and friends) as the approval card frame. `text` is the askText line. */
-export function AskCard({ text, cols }) {
+export function AskCard({ text, cols, answering = null }) {
   if (!String(text ?? '').replace(/^\s*▶?\s*/, '').trim()) return null; // an empty ask draws nothing: no rules, no blank line
+  // QUOXON ONE-PROMPT: the "▶ ANSWERING: ..." header lives on the live card (as on the run card), so it goes when the card settles
+  if (answering) return h(Box, { flexDirection: 'column', width: cols }, h(Box, { key: 'answering', marginTop: 1, paddingLeft: 2, width: cols }, h(WText, { color: c('prose') }, ...runs(paintLine(toneText(answering, 'accent'), 'accent')))), h(AskCard, { key: 'card', text, cols }));
   const m = askCardModel(text);
-  if (m.plain) return h(Box, { width: cols, marginTop: 1 }, h(Text, { color: c('prose'), bold: true, wrap: 'wrap' }, '  ', ...runs(paintLine(m.footer, 'ask'))));
+  if (m.plain) return h(Box, { width: cols, marginTop: 1, flexDirection: 'column' }, h(AskFoot, { footer: m.footer }));
   return h(NeedsYouCard, { cols, title: m.title, rows: m.rows, footer: m.footer });
 }
 /** Rows an AskCard takes (sizes the live region). */
 export const askCardRows = (text, cols) => {
   if (!String(text ?? '').replace(/^\s*▶?\s*/, '').trim()) return 0;
   const m = askCardModel(text);
-  if (m.plain) return 1 + wrapRows(m.footer, cols - 2);
-  return 4 + wrapRows(m.title, cols) + m.rows.reduce((n, [, v]) => n + Math.min(8, wrapPlain(String(v), Math.max(10, cols - 10)).length), 0) + wrapRows(m.footer, cols - 2);
+  if (m.plain) return 1 + footRows(m.footer, cols);
+  return 4 + wrapRows(m.title, cols) + m.rows.reduce((n, [, v]) => n + wrapPlain(String(v), Math.max(10, cols - 10)).length, 0) + footRows(m.footer, cols); // NO-TRUNCATE: an ask has no read-all key, so every row shows
 };
 
-export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE = null, confirm = false, position = null }) {
+/** APPROVAL-BURST: one card for 2+ approvals from one agent for one tool (approvalBatch.batchModel). */
+export function BatchCard({ model, cols, armed, motionE = null }) {
+  const e = motionE;
+  const block = model.lines.flatMap((l) => wrapPlain(String(l ?? '').replace(/\s+/g, ' '), Math.max(10, cols - 8)).map((t, i) => [{ t: `${i ? '  ' : '• '}${t}`, role: 'text' }])); // NO-TRUNCATE: a long item wraps under its bullet
+  if (model.more) block.push([{ t: model.more, role: 'dim' }]);
+  const footer = askText(`Approve all ${model.n}?`, { keys: model.keys });
+  return h(NeedsYouCard, { cols, title: model.title, rows: [], block, notes: model.notes, footer, arming: armed ? null : (e == null ? h(Text, { color: c('dim') }, '  arming…') : null), motionE: e });
+}
+
+export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE = null, confirm = false, position = null, signedOut = false }) {
   const when = card.askedAt ? String(card.askedAt).replace('T', ' ').slice(0, 16) + ' UTC' : null;
   const rows = card.undescribable ? [['what', card.what], ['from', card.askedBy || card.origin], ['asked', when], ['org', org]].filter(r => r[1]) : [
-    ['what', card.what && card.what !== card.tool ? card.what : null], ['tool', card.tool], ['target', card.target], ['scope', card.scope], ['risk', card.risk], ['from', card.foreign ? card.origin : null], ['org', org]
+    ['what', card.what && card.what !== card.tool ? card.what : null], ['tool', card.tool], ['target', card.target], ['scope', card.scope], ['risk', card.risk], ['from', card.foreign ? card.origin : null], ['org', card.plan && (card.plan.orgName || card.plan.orgId) ? orgLabel(card.plan.orgName, card.plan.orgId) : org]
   ].filter(r => r[1]);
+  if (card.plan) { // the plan itself, so the approver sees what they are approving
+    if (card.plan.lines.length) card.plan.lines.forEach((l, i) => rows.push([i ? '' : 'plan', l]));
+    else rows.push(['plan', card.plan.loaded ? 'this objective has no steps recorded' : 'could not load the plan steps, deny or check `quox objective get` first']);
+  }
   if (card.privileged) rows.push(['grants', `PRIVILEGED: ${[card.tool, card.target].filter(Boolean).join(' ')}`]);
   // APPROVAL-WWWH: what exactly (verbatim), where, who, why, when, read-only or write. The command is a block: never word-wrapped.
   const f = card.facts || null; const block = [];
   if (f && !card.undescribable) {
     if (f.where && /^\d+ (hosts|targets):/.test(f.where)) { for (const k of ['target', 'what']) { const i = rows.findIndex(r => r[0] === k && (k === 'target' || String(r[1]).includes(f.hostList[1]))); if (i >= 0) rows.splice(i, 1); } }
-    if (f.command) { block.push([{ t: f.command.kind === 'input' ? 'input:' : 'command:', role: 'label' }]); block.push(...codeRows(f.command.shown.split('\n'), cols - 4)); }
-    for (const r of [['where', f.where], ['who', f.who], ['why', f.why], ['asked', [f.asked && `"${f.asked}"`, f.when].filter(Boolean).join(' · ') || null], ['class', f.access]]) if (r[1]) rows.push(r);
+    if (f.background) { const i = rows.findIndex(r => r[0] === 'what'); const note = BACKGROUND_NOTE[0].toUpperCase() + BACKGROUND_NOTE.slice(1); if (i >= 0) rows[i] = ['what', `${rows[i][1]}. ${note}`]; else rows.unshift(['what', note]); }
+    if (f.command) { block.push([{ t: f.command.kind === 'input' ? 'input:' : 'command:', role: 'label' }]); block.push(...(f.command.kind === 'input' && f.command.fields && typeof f.command.fields === 'object' // QUOXON-RENDER: labelled fields, never raw JSON hard-wrapped
+      ? inputFieldRows(f.command.fields, cols - 4 - GUTTER.length, { clip: f.command.clipFields ? (s) => clipVisible(s, CMD_CARD_MAX) : null }).map((r) => [{ t: GUTTER, role: 'label' }, ...r])
+      : codeRows(f.command.shown.split('\n'), cols - 4))); }
+    for (const r of [['where', f.where], ['who', f.who], ['why', f.why], ['asked', [f.asked && (f.askedRich ? f.asked : `"${f.asked}"`), f.when].filter(Boolean).join(' · ') || null], ['class', f.access]]) if (r[1]) rows.push(r);
   }
   const e = motionE;
   const title = `⚠ Approval needed${position && position.n > 1 ? ` (${position.i} of ${position.n})` : ''}: execution is held`;
@@ -1004,12 +1343,15 @@ export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE
   const arming = e == null || mono()
     ? h(Text, { color: c('dim') }, e == null ? '  arming…' : `  arming… ${'▰'.repeat(filled)}${'▱'.repeat(ARM_BAR - filled)}`)
     : h(Text, null, h(Text, { color: c('dim') }, '  arming… '), h(Text, { color: c('warn') }, '▰'.repeat(filled)), h(Text, { color: c('faint') }, '▱'.repeat(ARM_BAR - filled)));
-  const footer = card.privileged && confirm ? `▶ Grant ${[card.tool, card.target].filter(Boolean).join(' ')}? press y again to confirm, any other key cancels`
+  const footer = signedOut ? askText('Read-only while signed out. Sign in to answer?', { keys: 'y signs in' })
+    : card.privileged && confirm ? `▶ Grant ${[card.tool, card.target].filter(Boolean).join(' ')}? press y again to confirm, any other key cancels`
     : card.undescribable && confirm ? '▶ Quox could not describe this action. Approve it anyway? press y again to confirm, any other key cancels'
+      : draftHint === 'reason' ? askText('Why deny it?', { keys: 'type a reason · Enter denies · Esc goes back to y/n' })
       : draftHint === 'focus' ? askText('Approve it?', { keys: 'y approve · n deny · card focused (Esc returns to your draft)' }) // RESTORE-TUI: every y/n goes through askText (same text)
       : draftHint === 'draft' ? askText('Approve it?', { keys: 'y/n answer once your draft is empty · Tab to answer the approval card (your draft is kept)' })
-        : '▶ Approve it? y approve · n deny · c chat · Tab later · /approvals all';
-  return h(NeedsYouCard, { cols, title, rows, block, notes: card.undescribable && !confirm ? ['Quox could not describe this action'] : [], footer, arming: armed ? null : arming, motionE: e });
+        : card.destructive ? '▶ Delete it? y then type the name · n deny · c chat · Tab later · /approvals all'
+          : '▶ Approve it? y approve · n deny · c chat · Tab later · /approvals all';
+  return h(NeedsYouCard, { cols, title, rows, block, lead: card.destructive ? `DELETES ${card.destructive.label}` : null, notes: [...(f && f.askedNone ? ['nothing in your request asks for this'] : []), ...(card.undescribable && !confirm ? ['Quox could not describe this action'] : []), ...(position && position.others > 0 ? [`other sessions: ${position.others} waiting · /approvals`] : [])], footer, arming: armed ? null : arming, motionE: e });
 }
 
 /** Columns the status line's Q takes: 2 for the Braille glyph, 1 for the Ⓠ fallback (2 where Ambiguous is wide). */
@@ -1020,7 +1362,8 @@ export const MODE_WORDS = { ask: 'ask first', auto: 'auto, acts without asking',
 
 /**
  * The status as ONE continuous line that wraps (owner 2026-10-17 19:47: "should just make it one long line that wraps
- * to second or third line if needed ... so much space, looks wrong"; "should say agent: none, when nothing attached").
+ * to second or third line if needed ... so much space, looks wrong"). With nothing attached it names CommanderQ, the
+ * agent plain chat goes to (owner 2026-11-13: "CommanderQ = NONE! fix this please.", replacing the 2026-10-17 "agent: none").
  * `● agent X · ⬢ slot S · ⬢ groups a 2, b · profile P · org O · mode ask first · rules · ↻ auto-restart`, wrapped
  * onto as few rows as it needs, evened out so no item sits alone, broken only between items, every further row at
  * the same left edge (never inside an item; a
@@ -1036,9 +1379,8 @@ export function statusRows({ cols, slot, agent, groups = [], parts, hint, qw = s
   const room = Math.max(4, W - lead);
   // a token: segs to draw, joined to the previous token on the same row by `pre`
   const tokens = [];
-  tokens.push(agent
-    ? { pre: ' · ', segs: [['● ', 'agentDot', agent], ['agent ', 'label'], [agent, 'agent', agent]] }
-    : { pre: ' · ', segs: [['○ ', 'icon'], ['agent: ', 'label'], ['none', 'value']] });
+  const who = agent || CHAT_AGENT.name;
+  tokens.push({ pre: ' · ', segs: [['● ', 'agentDot', who], ['agent ', 'label'], [who, 'agent', who]] });
   tokens.push({ pre: ' · ', segs: slot ? [['⬢ ', 'icon'], ['slot ', 'label'], [slot, 'value']] : [['⬡ no slot', 'label']] });
   (groups || []).filter(g => g?.name).forEach((g, i) => tokens.push({ pre: i ? ', ' : ' · ',
     segs: [...(i ? [] : [['⬢ ', 'icon'], ['groups ', 'label']]), [g.name, 'value'], ...(g.unread ? [[' ' + g.unread, 'number']] : [])] }));
@@ -1046,8 +1388,11 @@ export function statusRows({ cols, slot, agent, groups = [], parts, hint, qw = s
   // every context item says what it is (owner: "profile moo .. ask?? what?"); /help status explains each in a line
   const word = { profile: 'profile ', org: 'org ', mode: 'mode ' };
   const val = (k) => k === 'mode' ? (MODE_WORDS[p.mode] || null) : k === 'auto' ? '↻ auto-restart' : String(p[k]);
-  for (const k of ['profile', 'org', 'mode', 'rules', 'auto'].filter(k => p[k])) tokens.push({ pre: ' · ',
-    segs: word[k] && val(k) ? [[word[k], 'label'], [val(k), k === 'mode' && p.mode === 'plan' ? 'violet' : 'value']] : [[k === 'mode' ? String(p[k]) : val(k), 'label']] });
+  for (const k of ['profile', 'org', 'server', 'remote', 'mode', 'rules', 'auto', 'watch'].filter(k => (k === 'watch' ? p.watch != null && p.watch !== false : p[k]))) tokens.push({ pre: ' · ',
+    segs: k === 'watch' ? [['◉ ', 'icon'], ['watching ', 'label'], [String(p.watch), 'value']] // quoxai/quox#1819: /orchestrator on
+      : k === 'server' ? [['⬡ ', 'icon'], ['server ', 'label'], [p.server.name, 'value'], ...(p.server.role ? [[` (${p.server.role})`, 'label']] : [])]
+      : k === 'remote' ? [['→ ', 'icon'], [String(p.remote), 'value']]
+      : word[k] && val(k) ? [[word[k], 'label'], [val(k), k === 'mode' && p.mode === 'plan' ? 'violet' : 'value']] : [[k === 'mode' ? String(p[k]) : val(k), 'label']] });
   const tlen = (tk) => tk.segs.reduce((n, sg) => n + len(sg[0]), 0);
   // split a token too wide for a row into row-sized pieces (whole characters by cell width, never an ellipsis)
   const fit = (tk) => {
@@ -1097,20 +1442,21 @@ export function statusRows({ cols, slot, agent, groups = [], parts, hint, qw = s
 }
 
 /** QUOXON-FW17: custom rows, one truncated line each, just above the status line. */
-export function RowsBar({ rows, cols }) {
+export function RowsBar({ rows, cols, limit }) {
   if (!rows?.length) return null;
-  const shown = rows.slice(0, 3);
-  const labelW = labelWidth(shown); // labels line up across rows
+  // TUI-QPE: layoutRows fits cells rows by keep (whole items drop, never mid-word), lines up a grid's columns and
+  // leaves out rows below their min_cols; plain rows take the classic rowParts + clipParts path unchanged.
+  // /qpe N keeps the first N lines of a grid; it applies to drawn lines (a row can bring several), so expand first.
+  const laid = layoutRows(limit ? limitGrid(expandLines(rows), limit.grid, limit.n) : rows, cols);
+  if (!laid.length) return null;
   return h(Box, { flexDirection: 'column', width: cols },
-    ...shown.map((r) => {
-      const parts = clipParts(rowParts(r, { labelW }), Math.max(1, cols - 2));
+    ...laid.map(({ st: r, parts }) =>
       // ROWS: label, value, tone and trend as their own runs; every role is a palette colour (no grey, owner rule).
-      return h(Text, { key: r.row.id, wrap: 'truncate-end' }, ' ', ...parts.map(([t, role, bold], i) => h(Text, { key: i, color: c(themeRole(role)), bold: Boolean(bold) }, t)));
-    }));
+      h(Text, { key: r.row.id, wrap: 'truncate-end' }, ' ', ...parts.map(([t, role, bold], i) => h(Text, { key: i, color: c(themeRole(role)), bold: Boolean(bold) }, t)))));
 }
 
 export function StatusLine({ cols, slot, agent, groups = [], parts, right }) {
-  const p = Array.isArray(parts) ? { profile: parts[0], org: parts[1], model: parts[2], mode: parts[3], rules: parts[4], auto: parts[5] } : parts;
+  const p = Array.isArray(parts) ? { profile: parts[0], org: parts[1], model: parts[2], mode: parts[3], rules: parts[4], auto: parts[5], server: parts[6], remote: parts[7], watch: parts[8] } : parts;
   const qw = statusGlyphWidth();
   const rows = statusRows({ cols, slot, agent, groups, parts: p, hint: right, qw });
   // The still Q (qglyph.js): two Braille cells, or Ⓠ under NO_COLOR / no Braille. statusRows reserved its width.
@@ -1131,11 +1477,28 @@ function hintNodes(hint) {
 }
 
 /** Live, actionable counts under the status line. Never a transcript message. */
-export function NotifyBar({ approvals, error, cols, signedOut = false, alerts = [], hideCount = false }) {
+export function NotifyBar({ approvals, error, cols, signedOut = false, alerts = [], hideCount = false, inbox = '', spinner = '', away = false, awayCount = 0, dnd = false, dndCount = 0, awaySince = 0, dndUntil = 0, awayUnknown = false }) {
+  const hm = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  if (away && dnd && !signedOut) { // DND: one persistent quiet line, shown even at 0 waiting so the mode is never invisible
+    const head = dndUntil ? `🌙 do not disturb until ${hm(dndUntil)}` : '🌙 do not disturb';
+    return h(Text, { color: c('ask'), bold: true }, ' ' + clip(`${head}${dndCount ? ` · ${dndCount} waiting` : ''} · /morningreport`, cols - 3));
+  }
+  if (away && !signedOut) { // AFK-QUIET-CARDS: away shows one quiet line, never a prompt
+    const n = awayCount || approvals || 0;
+    const head = awaySince ? `🌙 away since ${hm(awaySince)} · /back` : awayUnknown ? '🌙 away (since before this window opened) · /back' : '🌙 away · /back';
+    return h(Text, { color: c('ask'), bold: true }, ' ' + clip(n ? `⏸ ${n} approval${n === 1 ? '' : 's'} waiting · /back to review` : head, cols - 3)); // >0 keeps the existing wording (asserted elsewhere)
+  }
+  const base = NotifyBarBase({ approvals, error, cols, signedOut, alerts, hideCount });
+  const line = inbox && !signedOut ? h(Text, { key: 'inbox', color: c('ask'), bold: true }, ' ' + clip(inbox, cols - 3)) : null; // HITL-INBOX-BAR: 📨 N new · newest title
+  const spin = spinner ? h(Text, { key: 'spin', color: c('ask') }, ' ' + clip(spinner, cols - 3)) : null; // INSTANT-FEEDBACK: ⠋ <verb>…
+  const parts = [base, line, spin].filter(Boolean);
+  return parts.length > 1 ? h(Box, { flexDirection: 'column' }, ...parts) : (parts[0] || base);
+}
+function NotifyBarBase({ approvals, error, cols, signedOut = false, alerts = [], hideCount = false }) {
   if (signedOut) return h(Text, { color: c('warn') }, ' ' + clip('not signed in: approvals unavailable until you sign in', cols - 2));
   const count = approvals && !hideCount ? h(Text, { key: 'n', color: c('ask'), bold: true }, ' ' + clip(`▶ ${approvals} approval${approvals === 1 ? '' : 's'} waiting for you${error ? ' (last known)' : ''} · /approvals`, cols - 3)) : null;
   // Background workflows that keep failing: one deduped line each (max 2), never roster rows.
-  const alertLines = alerts.slice(0, 2).map((t, i) => h(Text, { key: 'a' + i, color: c('fail') }, ' ' + clip(t, cols - 2)));
+  const alertLines = alerts.slice(0, 2).map((t, i) => h(Box, { key: 'a' + i, paddingLeft: 1, width: cols }, h(WText, { color: c('fail') }, String(t ?? '')))); // NO-TRUNCATE: a failure line wraps, never cut
   if (alertLines.length) {
     return h(Box, { flexDirection: 'column' }, count, ...alertLines,
       error ? h(Text, { key: 'e', color: c('warn') }, ' ' + clip('approvals unavailable: inbox not reachable, will retry', cols - 2)) : null);
@@ -1155,13 +1518,14 @@ export function Roster({ view, peek = [], confirm = null, hint = null, cols, fx 
     // glyph keeps the state colour; the rest of the line steps down in tone with position and (for finished rows) age
     ...view.lines.map((l, i) => {
       const e = fx && l.key != null ? fx(l.key) : null; // a row that just appeared decodes in (new rows land on top)
-      return h(Text, { key: 'r' + i, bold: l.selected, wrap: 'truncate-end' },
+      const row = h(Text, { key: 'r' + i, bold: l.selected, wrap: 'truncate-end' },
         h(Text, { color: c(l.selected ? 'text' : (l.glyphRole || ROSTER_TONE[l.state])) }, ' ' + l.marker + l.glyph),
         e == null ? h(Text, { color: c(l.selected ? 'text' : l.tone) }, l.rest) : h(Text, null, ...fxNodes([{ t: l.rest, color: l.selected ? 'text' : l.tone }], { e, timing: TIMING.roster }, 29 + i)),
         l.pulse ? h(Text, { color: c(l.pulseRole === 'dim' && l.selected ? 'text' : l.pulseRole) }, l.pulse) : null);
+      return l.extra ? h(Box, { key: 'rx' + i, flexDirection: 'column' }, row, ...l.extra.map((t, j) => h(Text, { key: j, color: c('error') }, '     ' + t))) : row; // the stop reason, whole and wrapped
     }),
     view.more ? h(Text, { key: 'more', color: c('dim') }, `   +${view.more} more · /roster`) : null,
-    ...peek.map((p, i) => h(Text, { key: 'p' + i, color: c('dim'), wrap: 'truncate-end' }, '   ' + clip(p, cols - 5))),
-    confirm ? h(Text, { key: 'cf', color: c('warn') }, ' ' + clip(confirm, cols - 2)) : null,
+    ...peek.flatMap((p, i) => wrapText(p, cols - 5).map((t, j) => h(Text, { key: `p${i}.${j}`, color: c('dim') }, (j ? '     ' : '   ') + t))), // QLOOP-LIVE: a peek line wraps, it is never cut
+    confirm ? h(Box, { key: 'cf', paddingLeft: 1, width: cols }, h(WText, { color: c('warn') }, confirm)) : null, // NO-TRUNCATE: the question names the whole thing it stops
     hint ? h(Text, { key: 'h', color: c('dim') }, ' ' + clip(hint, cols - 2)) : null);
 }

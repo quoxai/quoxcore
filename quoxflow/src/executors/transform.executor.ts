@@ -102,7 +102,13 @@ export class TransformExecutor implements NodeExecutor {
         envelopes: emitted,
       };
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
+      // ExpressionError keeps the thrown reason in `details`; without it a
+      // deliberate `throw new Error('Disk check FAILED: ...')` in a transform
+      // surfaced as just the expression source, hiding why the run failed.
+      const thrownReason = (error as { details?: unknown })?.details;
+      const errorMessage =
+        (error instanceof Error ? error.message : String(error)) +
+        (typeof thrownReason === 'string' && thrownReason ? `: ${thrownReason}` : '');
 
       const errorEnvelope = factory.event(
         Intents.NODE.FAILED,

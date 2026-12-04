@@ -30,6 +30,44 @@ const OBO_TOOLS = new Set([
   'security_audit',
   // RunActor slice 3 Part A: a chat-started workflow run is recorded as the human who asked (quoxflow refuses turn tokens).
   'execute_workflow',
+  // QLLAMA-FIX (2026-11-18): the read-only local-inference tools (lib/qllamaReadTools.js) GET the collector's own
+  // /api/v1/llama/* routes as the caller; on a Claude CLI turn the bare turn token got 401 there.
+  'llama_hosts', 'llama_status', 'llama_models', 'llama_ps',
+  // QLLAMA P5 (2026-11-18): llama_why and llama_hw (lib/qllamaReadTools.js) GET the collector's own /api/v1/llama/why
+  // and /hw as the caller; on a Claude CLI turn the bare turn token got 401 there (the P2 reads: session/qllama-chatfix).
+  'llama_why', 'llama_hw',
+  // QLLAMA P3 (2026-11-19): llama_history and llama_top (lib/qllamaReadTools.js) GET the collector's own
+  // /api/v1/llama/history and /top as the caller, the same self-call as the reads above. Read tools only.
+  'llama_history', 'llama_top',
+  // QLLAMA P4b: llama_watch GETs the collector's own /api/v1/llama/watch as the caller, the same self-call as llama_hw.
+  'llama_watch',
+  // QLLAMA P8 (2026-11-30): llama_benches GETs the collector's own /api/v1/llama/benches as the caller (the route reads
+  // the caller org's rows only); without this a Claude CLI turn sent the bare turn token and got 401 there.
+  'llama_benches',
+  // QLLAMA P7 (2026-12-01): llama_queue GETs the collector's own /api/v1/llama/queue as the caller (the route answers the
+  // caller org's pools only); listed with the other reads so a Claude CLI turn does not send the bare turn token and 401.
+  'llama_queue',
+  // CO P2 (2026-11-21): BRANDO's brand tools (lib/brandCanonTools.js) call auth's brand routes (requireAuth refuses the
+  // turn token there: not in services/auth/lib/turnAudienceRoutes.js) and the collector's POST /api/v1/brand/ingest
+  // (requireServiceOrUserAuth() with no audience) as the caller. brand_record's write needs the caller's own
+  // ORG_MANAGE_SETTINGS through the P0 route; no service-key write path.
+  'brand_list', 'brand_show', 'brand_gaps', 'brand_check', 'brand_ingest', 'brand_record',
+  // CO P2 follow-up: brand_create POSTs auth's /api/orgs/:orgId/brands as the caller (ORG_MANAGE_SETTINGS).
+  'brand_create',
+  // co-brand-history (2026-12-01): brand_history GETs auth's .../brands/:brand/history as the caller (read).
+  'brand_history',
+  // CO-P3: HERALD's ContentQ tools (lib/contentqTools.js) call the collector's own /api/v1/content/drafts
+  // (requireServiceOrUserAuth() with no audience + the contentq entitlement) as the caller; the route forwards that
+  // bearer to auth's brand check. Drafts and reads only.
+  'content_draft', 'content_drafts', 'content_show',
+  // CO-P3 follow-up: content_edit PATCHes /api/v1/content/drafts/:id as the caller (a human edit, same mount).
+  'content_edit',
+  // CO-P4: content_slots GETs /api/v1/content/slots as the caller; content_queue acts for the person whose turn it is
+  // (the slot's created_by, and user-scoped on a delegated hop via lib/delegationIdentity.js).
+  'content_queue', 'content_slots',
+  // CO-P3b: content_brief POSTs the collector's own /api/v1/content/briefs (requireServiceOrUserAuth() with no
+  // audience, contentq) as the caller, the same self-call as content_draft.
+  'content_brief',
 ]);
 
 const entries = new Map(); // turnId -> { bearer, userId, orgId, expiresAt }
@@ -136,6 +174,7 @@ module.exports = {
   resolveTurnBearer,
   releaseTurnBearer,
   bearerForToolCall,
+  OBO_TOOLS, // Q-ORCH GW-P0 item 6: part of the user-scoped classifier (lib/delegationIdentity.js)
   MAX_TTL_MS,
   _reset: () => { entries.clear(); expired.clear(); },
 };

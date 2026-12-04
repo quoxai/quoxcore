@@ -20,6 +20,14 @@
  *   DURABLE RETIREMENT. Every row ends published, failed, cancelled or
  *   needs_review, and none are selected again. Nothing is retried forever.
  *
+ * LANES (CO-P4, docs/CONTENTQ_P4_CONTRACT.md "Publishing"). This is the ONE
+ * scheduled-publish loop. Other publishers do not start their own timer: they
+ * register a lane ({ name, tick(now) -> stats, reclaim?() }) and this loop
+ * ticks it after the X rows on every tick and runs its reclaim() once at boot.
+ * The ContentQ queue is the first lane (lib/contentq/publishLane.js). A lane's
+ * stats are summed into the tick's totals and reported per lane; a lane that
+ * throws is a counted failure, never a dead loop.
+ *
  * NO STARTUP-TRIGGERED WORK. The tick does not fire anything because the
  * process started; it fires rows whose durable scheduled_publish_at has
  * passed. A restart loop cannot manufacture publishes. The one thing that DOES
@@ -29,12 +37,22 @@
 
 'use strict';
 
+const { runAttributed } = require('./jobs/defaultRunner.js');
 const xScheduledPublish = require('./xScheduledPublish.js');
 const { mintInboxItem } = require('./inboxMint.js');
 const xPostingStore = require('./xPostingStore.js');
 
 const DEFAULT_WARMUP_MS = 45 * 1000;
 const DEFAULT_INTERVAL_MS = 60 * 1000; // a minute's granularity on a chosen time is plenty
+
+const _lanes = [];
+/** Register a publish lane on the one loop (server.js, before startXPublishScheduler). Idempotent by name. */
+function registerPublishLane(lane) {
+  if (!lane || typeof lane.tick !== 'function' || !lane.name) throw new Error('a publish lane needs a name and a tick()');
+  const i = _lanes.findIndex((l) => l.name === lane.name);
+  if (i === -1) _lanes.push(lane); else _lanes[i] = lane;
+}
+const lanesOf = (deps) => (Array.isArray(deps.lanes) ? deps.lanes : _lanes);
 
 const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
 const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
@@ -142,13 +160,13 @@ async function fireOne(db, row, deps = {}) {
  */
 async function runPublishTick(db, deps = {}) {
   const now = deps.now instanceof Date ? deps.now : new Date();
-  const due = xScheduledPublish.listDue(db, now);
+  const due = runAttributed('x-publish-due-read', () => xScheduledPublish.listDue(db, now));
 
   const stats = { due: due.length, fired: 0, failed: 0, retired: 0, skipped: 0 };
 
   for (const row of due) {
     try {
-      const out = await fireOne(db, row, deps);
+      const out = await runAttributed('x-publish-fire', () => fireOne(db, row, deps), { org: row.org_id });
       if (out.skipped) { stats.skipped++; continue; }
       if (out.success) stats.fired++;
       else {
@@ -162,7 +180,23 @@ async function runPublishTick(db, deps = {}) {
     }
   }
 
-  if (stats.due === 0) {
+  const lanes = lanesOf(deps);
+  if (lanes.length) {
+    stats.lanes = {};
+    for (const lane of lanes) {
+      try {
+        const ls = (await lane.tick(now)) || {};
+        stats.lanes[lane.name] = ls;
+        for (const k of ['due', 'fired', 'failed', 'retired', 'skipped']) stats[k] += Number(ls[k]) || 0;
+      } catch (err) {
+        stats.failed++;
+        stats.lanes[lane.name] = { error: err.message };
+        console.error(`[XPublishSched] lane ${lane.name}: tick failed, ${err.message}`);
+      }
+    }
+  }
+
+  if (stats.due === 0 && !(stats.failed > 0)) {
     // Idle, and said so as idle. Not a failure, and it must never be counted
     // as one, nor trigger backoff.
     console.log('[XPublishSched] tick: nothing due');
@@ -209,6 +243,11 @@ async function startXPublishScheduler(deps = {}) {
       ].join('\n'),
     }).catch(() => {});
   }
+  // Each lane's own boot reclaim: retire-only, never a publish (see the lane's file).
+  for (const lane of lanesOf(deps)) {
+    if (typeof lane.reclaim !== 'function') continue;
+    try { await lane.reclaim(); } catch (err) { console.error(`[XPublishSched] lane ${lane.name}: boot reclaim failed, ${err.message}`); }
+  }
 
   const warmupMs = Number.isFinite(deps.warmupMs) ? deps.warmupMs : DEFAULT_WARMUP_MS;
   const intervalMs = Number.isFinite(deps.intervalMs) ? deps.intervalMs : DEFAULT_INTERVAL_MS;
@@ -235,6 +274,7 @@ module.exports = {
   DEFAULT_WARMUP_MS,
   DEFAULT_INTERVAL_MS,
   startXPublishScheduler,
+  registerPublishLane,
   runPublishTick,
   fireOne,
   fileFailureNotice,

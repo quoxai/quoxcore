@@ -12,6 +12,8 @@ import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { scrub } from './transcript.js';
 import { looksLikeKey } from './connect.js';
 import { addressLabel } from './session.js';
+import { isWebPty, FILES_REFUSED } from './webPty.js';
+import { safeForeignText, safeForeignLine } from './foreignText.js';
 
 // ---- outbound ------------------------------------------------------------------------------------
 const AT_RE = /^@([A-Za-z0-9][A-Za-z0-9-]{0,31}):?[ \t]+(\S[\s\S]*)$/;
@@ -73,7 +75,8 @@ export function redactSecrets(text) {
  * Read a local file for /send. Text up to FILE_CAP goes inline; larger or binary files are refused with the cap
  * (slots have no attachment store). -> { ok, name, path, body, redacted, hits, size } | { ok:false, message }.
  */
-export function prepareFile(p, { cwd = process.cwd() } = {}) {
+export function prepareFile(p, { cwd = process.cwd(), env = process.env } = {}) {
+  if (isWebPty(env)) return { ok: false, message: FILES_REFUSED }; // QUOXON web PTY: no file on the server is ever read for a browser user
   const raw = String(p || '').trim().replace(/^['"]|['"]$/g, '');
   if (!raw) return { ok: false, message: 'Usage: /send <slot> <file>' };
   const full = isAbsolute(raw) ? raw : resolve(cwd, raw.replace(/^~(?=\/)/, homedir()));
@@ -89,7 +92,8 @@ export function prepareFile(p, { cwd = process.cwd() } = {}) {
 }
 
 /** Tab completion for /send's path argument: entries of the typed directory, directories with a trailing slash. */
-export function pathItems(partial, { cwd = process.cwd(), max = 200 } = {}) {
+export function pathItems(partial, { cwd = process.cwd(), max = 200, env = process.env } = {}) {
+  if (isWebPty(env)) return []; // QUOXON web PTY: nothing on the server is listed
   const p = String(partial || '');
   const slash = p.lastIndexOf('/');
   const dirPart = slash >= 0 ? p.slice(0, slash + 1) : '';
@@ -116,9 +120,20 @@ export function slotOfHolder(rows, name) {
   return r ? r.name : null;
 }
 
+/** REPLY-ADDRESS: a message with no from_slot gets one when its sender holds a slot (by held session name, else by the slot's own name). Returns m itself when nothing applies. */
+export function withSenderSlot(rows, m) {
+  if (!m || m.from_slot) return m;
+  const n = String(m.from || '').replace(/\s*\(.*\)\s*$/, '').trim().toLowerCase();
+  const held = (Array.isArray(rows) ? rows : []).filter(x => x?.name && x.state !== 'free');
+  const slot = slotOfHolder(held, m.from) || held.find(x => String(x.name).toLowerCase() === n)?.name || null;
+  return slot ? { ...m, from_slot: slot } : m;
+}
+
 /** A slot message as a chat line: { glyph, who, time, text, file }. */
 export function slotLine(m) {
-  m = m && typeof m.text === 'string' ? { ...m, text: decodeEntities(m.text) } : m;
+  m = m && typeof m.text === 'string' ? { ...m, text: safeForeignText(decodeEntities(m.text)) } : m; // another session's escapes and colour codes never reach the terminal
+  if (m && m.from != null) m = { ...m, from: safeForeignLine(m.from) }; // SLOT-RICH: nor through the sender label
+  if (m && m.from_slot != null) m = { ...m, from_slot: safeForeignLine(m.from_slot) };
   const f = parseFileMessage(m?.text);
   const file = f ? { name: f.name, meta: f.meta, body: f.body, lines: f.body.split('\n').length, preview: f.body.split('\n').slice(0, 3) } : null;
   // SLOTS-REPLY: the slot is the address, so it leads; the session/display name follows in brackets. A sender
@@ -284,7 +299,7 @@ export function senderColor(name) {
 /** A room message as a chat line: `#group-chat  QUOXON: text`. */
 export function roomLine(room, m, { out = false } = {}) {
   const base = slotLine(m);
-  const who = senderName(m?.from);
+  const who = senderName(m?.from == null ? m?.from : safeForeignLine(m.from));
   return { ...base, glyph: '#', room, who, color: senderColor(who), text: base.text, out, roomLine: true };
 }
 /** The text form of a room line, for /rooms backlog tests and plain output. */
@@ -297,4 +312,12 @@ export function presenceLine(slot, presence, agoText) {
   if (presence.state === 'nobody_holds') return { text: `✔ delivered to ${slot} · nobody holds this slot`, tone: 'ok', listening: false };
   const seen = presence.last_checked_in_at ? `last checked in ${agoText(presence.last_checked_in_at)}` : 'no check-in on record';
   return { text: `✔ delivered to ${slot} · not listening right now (${seen}); it sees this when it next checks`, tone: 'ok', listening: false };
+}
+
+const DEPLOY_WINDOW_MS = 10 * 60 * 1000;
+/** The "reattach is slow" line. During a deploy (restart signal seen, or the same URL answered within ~10 min) the stale-URL/env advice is wrong, so it says so calmly; a URL that never answered keeps the full diagnostic. */
+export function reattachSlowLine({ slot, message, restartSeenAt = 0, lastGoodAt = 0, now = Date.now() }) {
+  const recent = (t) => Number(t) > 0 && now - Number(t) <= DEPLOY_WINDOW_MS;
+  if (recent(restartSeenAt) || recent(lastGoodAt)) return `slot ${slot}: QuoxCORE is restarting (a deploy); reconnecting, nothing is lost.`;
+  return `slot ${slot}: reattaching after the restart is slow (${message}); retrying.`;
 }

@@ -12,6 +12,7 @@
  */
 
 import { queueHumanReview } from './skill-human-review.js';
+import { queueAndConfirmHumanReview, rollbackSkillWrite, STABLE_PROMOTION_FINDING, hasApprovedReviewOf } from './skill-review-write-gate.js';
 import { ulid } from 'ulid';
 import type { QuoxSkillsStore, QuoxSkillRecord } from '../store/quox-skills-store.js';
 import type { QuoxSkillPatchesStore } from '../store/quox-skill-patches-store.js';
@@ -103,6 +104,11 @@ export interface SkillsActionContext {
    * Absent/null → only the org-scope override (if any) is applied.
    */
   userId?: string | null;
+  /**
+   * VULCAN: the person who started the run this agent acts in (RunActor user). Recorded on the review
+   * queue row of a skill this agent creates, so that person cannot approve it.
+   */
+  requestedByUserId?: string | null;
   /**
    * QSKL-7.5: Optional post-invocation hook for dependency injection.
    * Defaults to runPostInvocationAutoRevertCheck in production.
@@ -970,6 +976,7 @@ export async function skillManageHandler(ctx: SkillsActionContext): Promise<Skil
       await queueHumanReview(ctx.reviewQueueStore, {
         skillId: record.id, version: record.version, orgId: ctx.orgId,
         author: (author as string) ?? ctx.agentId ?? null, source: 'agentic_executor',
+        requestedBy: ctx.requestedByUserId ? [ctx.requestedByUserId] : [],
       });
 
       // ALLOW path: log with real skill_id after DB insert
@@ -1066,6 +1073,29 @@ export async function skillManageHandler(ctx: SkillsActionContext): Promise<Skil
         envelopeShape,
       };
     }
+
+    // VULCAN (FND_01M7HBSQ9R0TVTCZ92R0MXT52Z): every skill_manage write comes from an agent run. A write that
+    // changes the skill's behaviour is queued for human review with the run's requester recorded, and is
+    // rolled back and refused when no active review row can be confirmed (fail closed).
+    const gateAgentWrite = async (written: QuoxSkillRecord, changed: Record<string, unknown>, extraFindings: unknown[] = []): Promise<SkillsActionResult | null> => {
+      // No review queue wired (unit harnesses only; server.ts wires one into the executor): the gate cannot
+      // run. Existing tests pin that an unwired context patches as before, so this stays unchanged here.
+      if (!ctx.reviewQueueStore) return null;
+      const requestedBy = [ctx.requestedByUserId, ctx.userId].filter((x): x is string => typeof x === 'string' && !!x && x !== 'unknown');
+      const review = await queueAndConfirmHumanReview(ctx.reviewQueueStore, {
+        skillId: written.id, version: written.version, orgId: ctx.orgId, author: written.author ?? ctx.agentId ?? null,
+        requestedBy, source: 'agentic_executor', extraFindings,
+      });
+      if (review) return null;
+      await rollbackSkillWrite(ctx.store, { priorId: id, written, before: existing, changed });
+      return {
+        success: false,
+        code: 'REVIEW_QUEUE_WRITE_FAILED',
+        error: 'REVIEW_QUEUE_WRITE_FAILED',
+        message: 'The skill change could not be queued for human review, so it was rolled back.',
+        envelopeShape,
+      };
+    };
 
     // ── body_md patch: Crystal-eval → version bump → patches row ─────────────
     if (body_md !== undefined) {
@@ -1260,9 +1290,11 @@ export async function skillManageHandler(ctx: SkillsActionContext): Promise<Skil
         };
       }
 
+      const refused = await gateAgentWrite(result.skill, { bodyMd: body_md });
+      if (refused) return refused;
       return {
         success: true,
-        data: { skill: result.skill, patch: result.patch },
+        data: { skill: result.skill, patch: result.patch, review: { status: 'pending_human_review' } },
         envelopeShape,
       };
     }
@@ -1353,9 +1385,27 @@ export async function skillManageHandler(ctx: SkillsActionContext): Promise<Skil
       }
     }
 
+    // Housekeeping fields do not change what the skill does; anything else is a behaviour change.
+    const NON_BEHAVIOUR_KEYS = new Set(['decayState', 'lastPatchedBy', 'lastPatchEnvelopeId', 'edition', 'tags']);
+    // An agent's promotion to stable is a governance step, not housekeeping: with a review queue wired it is
+    // NOT applied here; it is recorded on the review row and a person's approval applies it. A move back to
+    // experimental (or any other edition) stays free, and so does promoting a version a person already approved.
+    const promotionRequested = edition === 'stable' && !!ctx.reviewQueueStore
+      && !(await hasApprovedReviewOf(ctx.reviewQueueStore, existing.id, existing.version));
+    if (promotionRequested) delete patch.edition;
+    const changesBehaviour = promotionRequested || Object.keys(patch).some(k => !NON_BEHAVIOUR_KEYS.has(k));
+
     try {
-      const updated = await ctx.store.update(id, patch as any);
-      return { success: true, data: updated, envelopeShape };
+      const updated = Object.keys(patch).length > 0 ? await ctx.store.update(id, patch as any) : existing;
+      if (changesBehaviour) {
+        const refused = await gateAgentWrite(updated, patch, promotionRequested ? [{ ...STABLE_PROMOTION_FINDING }] : []);
+        if (refused) return refused;
+      }
+      return {
+        success: true,
+        data: promotionRequested ? { ...updated, promotion: { to_edition: 'stable', status: 'pending_human_review' } } : updated,
+        envelopeShape,
+      };
     } catch (err: unknown) {
       return {
         success: false,

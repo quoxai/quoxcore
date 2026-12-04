@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "development",
   "identity": {
     "name": "QUOXCODE",
     "shortName": "QC",

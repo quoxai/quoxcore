@@ -6,6 +6,7 @@
 import { CHOICES, connectedChoices, providerId } from '../model.js';
 import { liveModels } from '../modelPrefs.js';
 import { pathItems } from '../slotChat.js';
+import { fromOf, activeMutes } from '../inboxView.js';
 
 /** Provider ids /connect understands (one per provider; the subscription has no key). */
 export const connectIds = () => [
@@ -14,7 +15,7 @@ export const connectIds = () => [
   ).values(),
 ];
 
-export function createArgSources({ api, getPrefs = () => ({ favourites: [], default: null }), getRows = () => [] }) {
+export function createArgSources({ api, getPrefs = () => ({ favourites: [], default: null }), getRows = () => [], getExt = null, getInbox = null }) {
   return async function source(src, param) {
     switch (src) {
       case 'providers':
@@ -38,12 +39,18 @@ export function createArgSources({ api, getPrefs = () => ({ favourites: [], defa
           value: String(i + 1),
           desc: `${f.provider} ${f.model}`,
         }));
+      case 'ext.listed': return (getExt?.().listed?.() || []).map((v) => ({ value: v }));
+      case 'ext.loaded': return (getExt?.().loaded?.() || []).map((v) => ({ value: v }));
+      case 'ext.panels': return [...(getExt?.().panels?.() || []).map((p) => ({ value: p.name, desc: p.title })), { value: 'off', desc: 'collapse the panel region' }];
+      case 'ext.keys': return (getExt?.().keys?.(param) || []).map((d) => ({ value: d.key, desc: d.help }));
+      case 'inbox.sources': return [...new Set((getInbox?.().list?.() || []).map((i) => fromOf(i).toLowerCase()))].map((v) => ({ value: v }));
+      case 'inbox.mutes': return Object.keys(activeMutes(getInbox?.().mutes?.())).map((v) => ({ value: v }));
       case 'rows':
         return (getRows?.() || []).map((r) => ({ value: r.id, desc: r.source.type }));
       case 'orgs':
         return (await api.orgs()).map((o) => ({ value: o.slug || o.id, desc: o.name || '' }));
       case 'agents':
-        return (await api.agents()).map((a) => ({
+        return [...(await api.agents())].sort((x, y) => String(x.agent_id).localeCompare(String(y.agent_id))).map((a) => ({
           value: a.agent_id,
           desc: a.name && a.name !== a.agent_id ? a.name : '',
         }));

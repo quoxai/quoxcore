@@ -3,8 +3,8 @@
  * No I/O. v1 scope: all held slots or --slots, --priority urgent, --ack, /page. Scheduling, voice,
  * fleet and org reach, bulletins and drafting are not built.
  */
-export const BROADCAST_USAGE = 'Usage: /broadcast [--slots a,b] [--priority urgent] [--ack] <text>';
-export const PAGE_USAGE = 'Usage: /page <slot> <text>';
+export const BROADCAST_USAGE = 'Usage: /broadcast [--slots a,b] [--agents a,b] [--priority urgent] [--ack] [--active] [--dry-run] <text>';
+export const PAGE_USAGE = 'Usage: /page <slot>[,<slot>...] <text>  (several slots: a,b,c or a b c)';
 const NOT_YET = new Set(['--fleet', '--org', '--voice', '--at']);
 
 /**
@@ -13,18 +13,25 @@ const NOT_YET = new Set(['--fleet', '--org', '--voice', '--at']);
  */
 export function parseBroadcastArgs(arg) {
   const toks = String(arg || '').trim().split(/\s+/).filter(Boolean);
-  let slots = null; let priority = 'normal'; let ack = false;
+  let slots = null; let agents = null; let priority = 'normal'; let ack = false; let active = false; let dryRun = false;
   let i = 0;
   for (; i < toks.length && toks[i].startsWith('--'); i += 1) {
     const [flag, inline] = toks[i].split(/=(.*)/s);
     if (NOT_YET.has(flag)) return { ok: false, message: `${flag} is not available yet (v1 sends to held slots in this org: --slots, --priority, --ack).` };
     if (flag === '--all') { slots = null; continue; }
     if (flag === '--ack') { ack = true; continue; }
+    if (flag === '--active') { active = true; continue; }
+    if (flag === '--dry-run') { dryRun = true; continue; }
     const val = inline !== undefined ? inline : toks[++i];
     if (flag === '--slots') {
       const list = String(val || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
       if (!list.length) return { ok: false, message: '--slots needs a comma-separated list, e.g. --slots provisioner,quox2' };
       slots = list; continue;
+    }
+    if (flag === '--agents') { // AS-5: session or agent names; the caller resolves each to its bound slot
+      const list = [...new Set(String(val || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))];
+      if (!list.length) return { ok: false, message: '--agents needs a comma-separated list of session or agent names, e.g. --agents vulcan,seer' };
+      agents = list; continue;
     }
     if (flag === '--priority') {
       if (val !== 'urgent' && val !== 'normal') return { ok: false, message: '--priority is urgent or normal' };
@@ -34,14 +41,43 @@ export function parseBroadcastArgs(arg) {
   }
   const text = toks.slice(i).join(' ');
   if (!text) return { ok: false, message: BROADCAST_USAGE };
-  return { ok: true, text, slots, priority, ack };
+  return { ok: true, text, slots, ...(agents ? { agents } : {}), priority, ack, ...(active ? { active: true } : {}), ...(dryRun ? { dryRun: true } : {}) };
 }
 
-/** `/page <slot> <text>` -> urgent, ack-required, one recipient. */
-export function parsePageArgs(arg) {
-  const m = /^(\S+)\s+([\s\S]*\S[\s\S]*)$/.exec(String(arg || '').trim());
-  if (!m || m[1].startsWith('--')) return { ok: false, message: PAGE_USAGE };
-  return { ok: true, text: m[2].trim(), slots: [m[1].toLowerCase()], priority: 'urgent', ack: true };
+/** QuoxGlyph announce line for a broadcast to active sessions: { reached, skipped, dryRun }. */
+export function activeLine({ reached = 0, skipped = 0, dryRun = false } = {}) {
+  return `\u{1F4CD} QUOXSLOTS \u2502 broadcast to active \u2502 ${reached} ${dryRun ? 'would reach' : 'reached'} \u00B7 ${skipped} skipped dormant \u2714`;
+}
+
+/**
+ * TUI-WAKE-MULTI (owner 2026-11-08): the leading slot names of a /page or /wake line, then the message.
+ * The first name is always a target. A name joined by a tight comma (seer,quoxon) is always a target, known or not,
+ * so an unknown one is reported per slot by the server. A name after a space, or after ", ", is a target only when
+ * it is in `known` (the org's slot names); the first word that is not starts the message, kept exactly as typed.
+ * With no `known` list only the tight comma list is targets. -> { slots: [lowercase, deduped], text } | null.
+ */
+export function splitTargets(arg, known = null) {
+  const set = known ? new Set([...known].map((x) => String(x).toLowerCase())) : null;
+  const slots = []; let rest = String(arg || '').trim(); let tight = true;
+  for (;;) {
+    const m = /^\s*([^\s,]+)/.exec(rest);
+    if (!m) break;
+    const name = m[1].toLowerCase();
+    if (!slots.length && name.startsWith('--')) return null;
+    if (!tight && !(set && set.has(name))) break;
+    slots.push(name); rest = rest.slice(m[0].length);
+    const c = /^\s*,(\s*)/.exec(rest);
+    tight = Boolean(c && !c[1]);
+    if (c) rest = rest.slice(c[0].length);
+  }
+  return slots.length ? { slots: [...new Set(slots)], text: rest.trim() } : null;
+}
+
+/** `/page <slot>[,<slot>...| <known slot>...] <text>` -> urgent, ack-required, every named recipient. */
+export function parsePageArgs(arg, known = null) {
+  const t = splitTargets(arg, known);
+  if (!t || !t.text) return { ok: false, message: PAGE_USAGE };
+  return { ok: true, text: t.text, slots: t.slots, priority: 'urgent', ack: true };
 }
 
 const plural = (n) => (n === 1 ? 'session' : 'sessions');
@@ -72,9 +108,10 @@ export function broadcastCard(r, { kind = 'broadcast' } = {}) {
   const c = r?.counts || {};
   const rc = roomC(r);
   const rows = [];
-  if (!c.total) rows.push([['\u26A0 no held slots in this org to hear it', 'warn']]);
+  if (!c.total) rows.push([[r?.skipped_dormant ? `\u26A0 no active sessions to hear it \u00B7 ${r.skipped_dormant.length} dormant skipped` : '\u26A0 no held slots in this org to hear it', 'warn']]);
   else if (c.delivered) {
-    rows.push([[`\u2714 ${c.delivered} ${c.delivered === 1 ? 'session has' : 'sessions have'} it`, 'ok']]);
+    const act = r?.skipped_dormant ? 'active ' : ''; // --active: say who was left alone
+    rows.push([[`\u2714 ${c.delivered} ${act}${c.delivered === 1 ? 'session has' : 'sessions have'} it${r?.skipped_dormant ? ` \u00B7 ${c.dormant_skipped ?? r.skipped_dormant.length} dormant skipped` : ''}`, 'ok']]);
     if (namesRow(r)) rows.push([[namesRow(r), 'prose']]); // an older server sends no per-slot list: no empty row
   }
   for (const d of badSlots(r).slice(0, 3)) rows.push([[`\u2716 ${failText(d)}`, 'error']]);
@@ -105,7 +142,12 @@ export function broadcastSummary(r) {
   const c = r?.counts || {};
   const rc = roomC(r);
   const lines = [];
+  if (!c.total && r.skipped_dormant) return [[`Broadcast ${r.id}: no active sessions to hear it \u00B7 ${r.skipped_dormant.length} dormant skipped${r.skipped_dormant.length ? ` (${r.skipped_dormant.join(', ')})` : ''}.`, 'warn']];
   if (!c.total) return [[`Broadcast ${r.id}: no held slots in this org to hear it.`, 'warn']];
+  if (r.skipped_dormant) { // --active: say who was left alone
+    const dn = r.skipped_dormant;
+    lines.push([`Broadcast ${r.id} ${titleWord(r)}: ${(c.delivered || 0) + (c.queued || 0)} active have it${okSlots(r).length ? ` (${okSlots(r).map((d) => d.slot).join(', ')})` : ''} \u00B7 ${dn.length} dormant skipped${dn.length ? ` (${dn.join(', ')})` : ''}`, c.failed ? 'warn' : 'plain']);
+  } else
   lines.push([`Broadcast ${r.id} ${titleWord(r)}: ${(c.delivered || 0) + (c.queued || 0)} of ${c.total} ${plural(c.total)} have it${okSlots(r).length ? ` (${okSlots(r).map((d) => d.slot).join(', ')})` : ''}`, c.failed ? 'warn' : 'plain']);
   if (c.delivered && roomText(rc, ', ')) lines.push([`  chat rooms: ${roomText(rc, ', ')}`, rc.failed ? 'warn' : 'plain']);
   for (const d of badSlots(r)) lines.push([`  ${failText(d)}`, 'warn']);

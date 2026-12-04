@@ -32,6 +32,46 @@ export const vault = {
     path: ({ orgId }) => `/api/orgs/${orgId}/agent-credential-assignments`,
     tags: ['live-safe'],
   },
+  // VAULT-OAUTH P3: one-person connect links. Not under /vault/ on the server; the person mints,
+  // an agent is refused (403 human_required). The ticket itself only ever rides in the url.
+  'vault.connect-tickets.create': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId }) => `/api/orgs/${orgId}/connect/tickets`,
+    tags: ['live-write'],
+  },
+  'vault.connect-tickets.get': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId, id }) => `/api/orgs/${orgId}/connect/tickets/${id}`,
+    tags: ['live-safe'],
+  },
+  // VAULT-OAUTH P6: the org's OAuth app (Google client id + secret, the secret held in the vault). Org admin,
+  // a person only (an agent gets 403 human_required); reads never carry the secret.
+  'vault.oauth-apps.list': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId }) => `/api/orgs/${orgId}/connect/oauth-apps`,
+    tags: ['live-safe'],
+  },
+  'vault.oauth-apps.get': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId, app }) => `/api/orgs/${orgId}/connect/oauth-apps/${encodeURIComponent(app)}`,
+    tags: ['live-safe'],
+  },
+  'vault.oauth-apps.set': {
+    method: 'PUT',
+    service: 'auth',
+    path: ({ orgId, app }) => `/api/orgs/${orgId}/connect/oauth-apps/${encodeURIComponent(app)}`,
+    tags: ['live-write'],
+  },
+  'vault.oauth-apps.delete': {
+    method: 'DELETE',
+    service: 'auth',
+    path: ({ orgId, app }) => `/api/orgs/${orgId}/connect/oauth-apps/${encodeURIComponent(app)}`,
+    tags: ['live-write'],
+  },
   'vault.create': {
     method: 'POST',
     service: 'auth',
@@ -112,6 +152,19 @@ export const vault = {
     service: 'auth',
     path: ({ orgId }) => `/api/orgs/${orgId}/vault/health-scan`,
     tags: ['live-write'],
+  },
+  // FND_01M7TZYBYHEN2H8SFWHDV18VD1: the org lease switch (services/auth/routes/vault-lease-enforcement.js).
+  'vault.lease-enforcement.set': {
+    method: 'PUT',
+    service: 'auth',
+    path: ({ orgId }) => `/api/orgs/${orgId}/vault/lease-enforcement`,
+    tags: ['live-write'],
+  },
+  'vault.lease-enforcement.show': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId }) => `/api/orgs/${orgId}/vault/lease-enforcement`,
+    tags: ['live-safe'],
   },
   'vault.leases.approve': {
     method: 'POST',

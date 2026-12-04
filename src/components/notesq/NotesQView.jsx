@@ -20,6 +20,8 @@ import NotesQTemplateDialog from './NotesQTemplateDialog'
 import NotesQHealthDialog from './NotesQHealthDialog'
 import NotesQList from './NotesQList'
 import NotesQEditor from './NotesQEditor'
+import SealedNotePanel from './SealedNotePanel'
+import { isSealedNote } from './lib/sealed'
 import NotesQSkillList from './NotesQSkillList'
 import NotesQSkillEditor from './NotesQSkillEditor'
 import { listQuoxSkills } from '../../services/quoxflowClient'
@@ -261,7 +263,9 @@ function NotesQContent({ narrow, stacked, width, orgId, initialNote, restoreLast
             </div>
           </section>
         )
-      ) : projecting ? null : selectedId ? (
+      ) : projecting ? null : selectedId && isSealedNote(notes.find((n) => n.id === selectedId)) ? (
+        <SealedNotePanel key={selectedId} noteId={selectedId} onBack={() => setSelectedId(null)} />
+      ) : selectedId ? (
         <NotesQEditor key={selectedId} noteId={selectedId} scope={filters.scope} collections={facets?.collections}
           onSaved={(n) => { if (n?.id) saveLastNote(orgId, n.id); refresh() }} onDeleted={() => { setSelectedId(null); refresh() }}
           onBack={() => setSelectedId(null)} onOpenNote={setSelectedId}

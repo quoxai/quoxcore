@@ -186,6 +186,8 @@ function getTools(credentials) {
 
     {
       name: 'transition_issue',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: changes a Jira issue status (POST). Durable intent at the bridge.
+      effect: true,
       description: 'Transition a Jira issue to a new status',
       input_schema: {
         type: 'object',

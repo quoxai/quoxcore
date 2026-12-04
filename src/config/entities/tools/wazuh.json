@@ -5,9 +5,9 @@
   },
   "tools": [
     {
-      "id": "wazuh.deploy-agent",
+      "id": "wazuh.deploy_agent",
       "name": "Deploy Agent",
-      "description": "Deploy Wazuh agent to a host via SSH through bastion",
+      "description": "Deploy Wazuh agent to a host via SSH through bastion. Executed by the native approval-gated wazuh_deploy_agent tool (lib/wazuhGated.js): the loader skips this declaration because a native tool of the same name wins, so there is one executor and no dead stub. Kept for the AEE intent and AOCL classification.",
       "aeeIntent": "quox.noc.wazuh.agent.deploy",
       "aoclClassification": {
         "layer": 5,
@@ -18,10 +18,15 @@
       "defconLevel": "RED",
       "requiresApproval": true,
       "parameters": {
-        "host": {
+        "hostname": {
           "type": "string",
           "required": true,
-          "description": "Target hostname or IP"
+          "description": "Target host name"
+        },
+        "host_ip": {
+          "type": "string",
+          "required": true,
+          "description": "Target host IPv4 address"
         }
       },
       "instructions": {

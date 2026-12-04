@@ -307,7 +307,7 @@ function BrainGrowthHero({ brainStatus }) {
 
 function EmbeddingCoverageStat({ embeddings }) {
     if (!embeddings) return null;
-    const { total, embedded, missing, percent, state, pending, provider } = embeddings;
+    const { total, embedded, missing, percent, state, pending, provider, paused } = embeddings;
     if (!total) return null;
     // BRAIN2-SEMANTIC: `state` (ready | indexing | no_provider | unknown)
     // composes coverage with the collector's live provider probe. When it is
@@ -321,7 +321,7 @@ function EmbeddingCoverageStat({ embeddings }) {
                 <span className="qx-stat__head">Semantic search coverage</span>
                 <span className="qx-stat__value">
                     {embedded.toLocaleString()} / {total.toLocaleString()}
-                    <span style={{ fontSize: 14, fontWeight: 400, color: 'var(--m-text-tertiary)', marginLeft: 8 }}>({percent}%)</span>
+                    <span style={{ fontSize: 14, fontWeight: 400, color: 'rgba(255,255,255,0.8)', marginLeft: 8 }}>({percent}%)</span>
                 </span>
                 <span className="qx-stat__sub">{missing.toLocaleString()} chunk{missing === 1 ? '' : 's'} not yet embedded</span>
             </div>
@@ -332,13 +332,20 @@ function EmbeddingCoverageStat({ embeddings }) {
                         : <>Indexing: {(pending ?? 0).toLocaleString()} chunk{pending === 1 ? '' : 's'} still embedding into the current provider's space ({provider})</>}
                 </div>
             )}
+            {paused && (
+                <div className="qx-banner qx-banner--warn" style={{ marginTop: 8 }} role="status" data-testid="brain2-embedding-paused">
+                    Embedding is paused: {paused.reason}. New notes are searchable by keyword only until the provider answers again
+                    {paused.since ? <> (paused since {new Date(paused.since).toLocaleString()})</> : null}.
+                    {' '}Top up the provider account, or switch Qortex to a local Ollama embedding model.
+                </div>
+            )}
             {state === 'no_provider' && (
                 <div className="qx-banner qx-banner--warn" style={{ marginTop: 8 }} role="status" data-testid="brain2-embedding-no-provider">
                     Semantic search is off: no embedding provider is connected, so Qortex answers from keyword matching only.{' '}
                     <a href="/settings#instance/provider-keys" style={{ color: 'inherit', fontWeight: 600 }}>
                         Connect an OpenAI or Gemini key
                     </a>{' '}
-                    to switch it on — indexing starts automatically.
+                    or use a local Ollama model (Local Inference settings) to switch it on. Indexing starts automatically.
                 </div>
             )}
             {lowCoverage && (

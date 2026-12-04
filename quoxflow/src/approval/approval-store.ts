@@ -15,6 +15,11 @@ import {
   ApprovalResponse,
   CreateApprovalRequest,
   ApprovalOrgScope,
+  ApprovalSubject,
+  ApprovalDecisionOwnedError,
+  ApprovalSubjectConflictError,
+  SubjectDecisionInput,
+  SubjectGateListOptions,
 } from './types.js';
 import { SYSTEM_SCOPE } from '../api/middleware/org-scope.js';
 
@@ -49,6 +54,14 @@ function orgMatches(rowOrgId: string | undefined, scope: ApprovalOrgScope): bool
   return rowOrgId === scope;
 }
 
+/** QUOXPROPOSALS-P1: one LIVE gate per org + proposal + revision + round (a cancelled or expired gate does
+ * not burn the round), mirroring the Postgres partial unique index. */
+const LIVE_STATUSES = new Set(['pending', 'approved', 'denied']);
+function sameRound(a: ApprovalRequest, orgId: string | undefined, subject: ApprovalSubject): boolean {
+  return !!a.subject && LIVE_STATUSES.has(a.status) && a.orgId === orgId && a.subject.proposal_id === subject.proposal_id
+    && a.subject.revision === subject.revision && a.subject.round === subject.round;
+}
+
 // ============================================================================
 // In-Memory Approval Store
 // ============================================================================
@@ -81,7 +94,15 @@ export class InMemoryApprovalStore implements ApprovalStore {
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + timeoutMs).toISOString(),
       metadata: request.metadata,
+      ...(request.subject ? { subject: request.subject } : {}),
     };
+
+    // QUOXPROPOSALS-P1: mirrors the Postgres unique partial index (no await between check and set).
+    if (approval.subject) {
+      for (const existing of this.approvals.values()) {
+        if (sameRound(existing, approval.orgId, approval.subject)) throw new ApprovalSubjectConflictError(approval.subject);
+      }
+    }
 
     this.approvals.set(approval.id, approval);
     return approval;
@@ -146,6 +167,8 @@ export class InMemoryApprovalStore implements ApprovalStore {
       throw new Error(`Approval not found: ${id}`);
     }
 
+    if (approval.subject) throw new ApprovalDecisionOwnedError(id);
+
     if (approval.status !== 'pending') {
       throw new Error(`Approval ${id} is not pending (status: ${approval.status})`);
     }
@@ -169,6 +192,7 @@ export class InMemoryApprovalStore implements ApprovalStore {
   async resolveMulti(id: string, response: ApprovalResponse, updatedMetadata: Record<string, unknown>): Promise<ApprovalRequest> {
     const approval = this.approvals.get(id);
     if (!approval) throw new Error(`Approval not found: ${id}`);
+    if (approval.subject) throw new ApprovalDecisionOwnedError(id);
     if (approval.status !== 'pending') throw new Error(`Approval ${id} is not pending`);
 
     const updated: ApprovalRequest = {
@@ -220,6 +244,7 @@ export class InMemoryApprovalStore implements ApprovalStore {
 
       const approval = this.approvals.get(id);
       if (!approval) throw new Error(`Approval not found: ${id}`);
+      if (approval.subject) throw new ApprovalDecisionOwnedError(id);
 
       // Idempotent: already resolved → return as-is
       if (approval.status !== 'pending') return approval;
@@ -302,6 +327,58 @@ export class InMemoryApprovalStore implements ApprovalStore {
     return expiredCount;
   }
 
+  async listSubjectGates(scope: ApprovalOrgScope, options: SubjectGateListOptions = {}): Promise<ApprovalRequest[]> {
+    let out = Array.from(this.approvals.values()).filter(a => a.subject && orgMatches(a.orgId, scope));
+    if (options.statuses && options.statuses.length > 0) out = out.filter(a => options.statuses!.includes(a.status));
+    if (options.proposalId) out = out.filter(a => a.subject!.proposal_id === options.proposalId);
+    if (options.resolvedSince) {
+      const since = new Date(options.resolvedSince).getTime();
+      out = out.filter(a => a.resolvedAt && new Date(a.resolvedAt).getTime() >= since);
+    }
+    out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return options.limit ? out.slice(0, options.limit) : out;
+  }
+
+  async getByDecisionOperationId(operationId: string, scope: ApprovalOrgScope): Promise<ApprovalRequest | null> {
+    for (const a of this.approvals.values()) {
+      if (a.decisionOperationId === operationId && orgMatches(a.orgId, scope)) return a;
+    }
+    return null;
+  }
+
+  /** No await between the checks and the set: atomic in the event loop, like the fenced UPDATE in Postgres. */
+  async applySubjectDecision(id: string, input: SubjectDecisionInput, scope: ApprovalOrgScope): Promise<{ applied: boolean; approval: ApprovalRequest }> {
+    const approval = this.approvals.get(id);
+    if (!approval || !orgMatches(approval.orgId, scope)) throw new Error(`Approval not found: ${id}`);
+    if (!approval.subject) throw new Error(`Approval ${id} has no proposal subject`);
+    if (approval.status !== 'pending') return { applied: false, approval };
+    for (const other of this.approvals.values()) {
+      if (other.id !== id && other.decisionOperationId === input.operationId) {
+        throw new Error(`Decision operation ${input.operationId} already decided approval ${other.id}`);
+      }
+    }
+    const updated: ApprovalRequest = {
+      ...approval,
+      status: input.decision,
+      resolvedBy: input.approver,
+      resolvedAt: input.timestamp ?? new Date().toISOString(),
+      resolution: { decision: input.decision, comment: input.comment, metadata: input.metadata },
+      decisionOperationId: input.operationId,
+      decisionReceiptId: input.receiptId,
+    };
+    this.approvals.set(id, updated);
+    return { applied: true, approval: updated };
+  }
+
+  async clampExpiry(id: string, expiresAt: string): Promise<ApprovalRequest> {
+    const approval = this.approvals.get(id);
+    if (!approval) throw new Error(`Approval not found: ${id}`);
+    if (approval.status !== 'pending' || new Date(expiresAt).getTime() >= new Date(approval.expiresAt).getTime()) return approval;
+    const updated: ApprovalRequest = { ...approval, expiresAt: new Date(expiresAt).toISOString() };
+    this.approvals.set(id, updated);
+    return updated;
+  }
+
   async getPendingForApprover(approver: string, scope: ApprovalOrgScope): Promise<ApprovalRequest[]> {
     return this.list({ status: 'pending', approver }, scope);
   }
@@ -314,6 +391,54 @@ export class InMemoryApprovalStore implements ApprovalStore {
 // ============================================================================
 // PostgreSQL Approval Store
 // ============================================================================
+
+/**
+ * QUOXPROPOSALS-P1 subject columns, kept identical to migrations/024-approval-subject.sql (idempotent, so
+ * init() can run it on every boot, before or after the migration). One branch: proposal_revision; all
+ * subject columns present when set; decision ids only on a subject row; one LIVE gate (pending, approved,
+ * denied) per org + proposal + revision + round; a collector operation id decides at most one approval.
+ */
+export const APPROVAL_SUBJECT_DDL = `
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS subject_type VARCHAR(40);
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS subject_proposal_id VARCHAR(255);
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS subject_revision INTEGER;
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS subject_round INTEGER;
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS subject_action_hash CHAR(64);
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS decision_operation_id VARCHAR(64);
+  ALTER TABLE approvals ADD COLUMN IF NOT EXISTS decision_receipt_id VARCHAR(255);
+
+  DO $$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'approvals_subject_shape') THEN
+      ALTER TABLE approvals ADD CONSTRAINT approvals_subject_shape CHECK (
+        (subject_type IS NULL OR subject_type = 'proposal_revision')
+        AND (
+          (subject_type IS NULL AND subject_proposal_id IS NULL AND subject_revision IS NULL
+            AND subject_round IS NULL AND subject_action_hash IS NULL
+            AND decision_operation_id IS NULL AND decision_receipt_id IS NULL)
+          OR
+          (subject_type IS NOT NULL AND subject_proposal_id IS NOT NULL AND subject_revision >= 1
+            AND subject_round >= 1 AND subject_action_hash ~ '^[0-9a-f]{64}$')
+        )
+      );
+    END IF;
+  END
+  $$;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_decision_operation_id ON approvals(decision_operation_id);
+  DROP INDEX IF EXISTS uq_approvals_subject_round;
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_subject_live_round
+    ON approvals(org_id, subject_proposal_id, subject_revision, subject_round)
+    WHERE subject_type IS NOT NULL AND status IN ('pending', 'approved', 'denied');
+`;
+
+const SUBJECT_ROUND_INDEX = 'uq_approvals_subject_live_round';
+const DECISION_OPERATION_INDEX = 'uq_approvals_decision_operation_id';
+
+function pgUniqueViolation(err: unknown, constraint: string): boolean {
+  const e = err as { code?: string; constraint?: string };
+  return e?.code === '23505' && e.constraint === constraint;
+}
 
 export class PostgresApprovalStore implements ApprovalStore {
   private pool: Pool;
@@ -352,6 +477,7 @@ export class PostgresApprovalStore implements ApprovalStore {
       CREATE INDEX IF NOT EXISTS idx_approvals_workflow ON approvals(workflow_id);
       CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(expires_at) WHERE status = 'pending';
     `);
+    await this.pool.query(APPROVAL_SUBJECT_DDL);
 
     this.initialized = true;
   }
@@ -375,13 +501,17 @@ export class PostgresApprovalStore implements ApprovalStore {
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + timeoutMs).toISOString(),
       metadata: request.metadata,
+      ...(request.subject ? { subject: request.subject } : {}),
     };
+    const sub = approval.subject;
 
+    try {
     await this.pool.query(
       `INSERT INTO approvals (
         id, org_id, correlation_id, workflow_id, workflow_name, execution_id, node_id,
-        trigger, approvers, status, created_at, expires_at, metadata
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        trigger, approvers, status, created_at, expires_at, metadata,
+        subject_type, subject_proposal_id, subject_revision, subject_round, subject_action_hash
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
       [
         approval.id,
         orgId,
@@ -396,8 +526,17 @@ export class PostgresApprovalStore implements ApprovalStore {
         approval.createdAt,
         approval.expiresAt,
         approval.metadata ? JSON.stringify(approval.metadata) : null,
+        sub ? sub.type : null,
+        sub ? sub.proposal_id : null,
+        sub ? sub.revision : null,
+        sub ? sub.round : null,
+        sub ? sub.action_hash : null,
       ]
     );
+    } catch (err) {
+      if (sub && pgUniqueViolation(err, SUBJECT_ROUND_INDEX)) throw new ApprovalSubjectConflictError(sub);
+      throw err;
+    }
 
     return approval;
   }
@@ -527,7 +666,7 @@ export class PostgresApprovalStore implements ApprovalStore {
         resolved_by = $3,
         resolved_at = $4,
         resolution = $5
-      WHERE id = $1 AND status = 'pending'`;
+      WHERE id = $1 AND status = 'pending' AND subject_type IS NULL`;
     if (scope !== SYSTEM_SCOPE) {
       query += ` AND org_id = $${params.length + 1}`;
       params.push(scope);
@@ -537,6 +676,7 @@ export class PostgresApprovalStore implements ApprovalStore {
     const result = await this.pool.query(query, params);
 
     if (result.rows.length === 0) {
+      await this.refuseIfSubject(id, scope);
       // Same generic error for missing/not-pending/cross-org — never leaks
       // which reason applied (QF-MT WP6: hides row existence across orgs).
       throw new Error(`Approval not found or not pending: ${id}`);
@@ -557,7 +697,7 @@ export class PostgresApprovalStore implements ApprovalStore {
          resolved_at = $4,
          resolution = $5,
          metadata = $6
-       WHERE id = $7 AND status = 'pending'
+       WHERE id = $7 AND status = 'pending' AND subject_type IS NULL
        RETURNING *`,
       [
         lockKey,
@@ -575,6 +715,7 @@ export class PostgresApprovalStore implements ApprovalStore {
     );
 
     if (result.rows.length === 0) {
+      await this.refuseIfSubject(id, SYSTEM_SCOPE);
       throw new Error(`Approval not found or not pending: ${id}`);
     }
 
@@ -615,6 +756,7 @@ export class PostgresApprovalStore implements ApprovalStore {
       const current = await client.query('SELECT * FROM approvals WHERE id = $1', [id]);
       if (current.rows.length === 0) throw new Error(`Approval not found: ${id}`);
       const row = current.rows[0];
+      if (row.subject_type) throw new ApprovalDecisionOwnedError(id);
 
       if (row.status !== 'pending') {
         await client.query('COMMIT');
@@ -693,6 +835,77 @@ export class PostgresApprovalStore implements ApprovalStore {
     return result.rowCount ?? 0;
   }
 
+  /** Defense in depth below the engine: a decision write that matched nothing because the row is a subject. */
+  private async refuseIfSubject(id: string, scope: ApprovalOrgScope): Promise<void> {
+    const row = await this.get(id, scope);
+    if (row?.subject) throw new ApprovalDecisionOwnedError(id);
+  }
+
+  async listSubjectGates(scope: ApprovalOrgScope, options: SubjectGateListOptions = {}): Promise<ApprovalRequest[]> {
+    let query = 'SELECT * FROM approvals WHERE subject_type IS NOT NULL';
+    const params: unknown[] = [];
+    if (scope !== SYSTEM_SCOPE) { params.push(scope); query += ` AND org_id = $${params.length}`; }
+    if (options.statuses && options.statuses.length > 0) { params.push(options.statuses); query += ` AND status = ANY($${params.length}::text[])`; }
+    if (options.proposalId) { params.push(options.proposalId); query += ` AND subject_proposal_id = $${params.length}`; }
+    if (options.resolvedSince) { params.push(options.resolvedSince); query += ` AND resolved_at >= $${params.length}`; }
+    query += ' ORDER BY created_at DESC';
+    if (options.limit) { params.push(options.limit); query += ` LIMIT $${params.length}`; }
+    const result = await this.pool.query(query, params);
+    return result.rows.map(row => this.rowToApproval(row));
+  }
+
+  async getByDecisionOperationId(operationId: string, scope: ApprovalOrgScope): Promise<ApprovalRequest | null> {
+    const params: unknown[] = [operationId];
+    let query = 'SELECT * FROM approvals WHERE decision_operation_id = $1';
+    if (scope !== SYSTEM_SCOPE) { params.push(scope); query += ' AND org_id = $2'; }
+    const result = await this.pool.query(query, params);
+    return result.rows.length ? this.rowToApproval(result.rows[0]) : null;
+  }
+
+  /** One conditional UPDATE: the status move and both decision ids land together or not at all. */
+  async applySubjectDecision(id: string, input: SubjectDecisionInput, scope: ApprovalOrgScope): Promise<{ applied: boolean; approval: ApprovalRequest }> {
+    const params: unknown[] = [
+      id,
+      input.decision,
+      input.approver,
+      input.timestamp ?? new Date().toISOString(),
+      JSON.stringify({ decision: input.decision, comment: input.comment, metadata: input.metadata }),
+      input.operationId,
+      input.receiptId,
+    ];
+    let query = `UPDATE approvals SET
+        status = $2, resolved_by = $3, resolved_at = $4, resolution = $5,
+        decision_operation_id = $6, decision_receipt_id = $7
+      WHERE id = $1 AND status = 'pending' AND subject_type IS NOT NULL`;
+    if (scope !== SYSTEM_SCOPE) { params.push(scope); query += ` AND org_id = $${params.length}`; }
+    query += ' RETURNING *';
+    let result: { rows: Record<string, unknown>[] };
+    try {
+      result = await this.pool.query(query, params);
+    } catch (err) {
+      if (pgUniqueViolation(err, DECISION_OPERATION_INDEX)) {
+        throw new Error(`Decision operation ${input.operationId} already decided another approval`);
+      }
+      throw err;
+    }
+    if (result.rows.length === 1) return { applied: true, approval: this.rowToApproval(result.rows[0]) };
+    const current = await this.get(id, scope);
+    if (!current) throw new Error(`Approval not found: ${id}`);
+    if (!current.subject) throw new Error(`Approval ${id} has no proposal subject`);
+    return { applied: false, approval: current };
+  }
+
+  async clampExpiry(id: string, expiresAt: string): Promise<ApprovalRequest> {
+    const result = await this.pool.query(
+      `UPDATE approvals SET expires_at = LEAST(expires_at, $2::timestamptz) WHERE id = $1 AND status = 'pending' RETURNING *`,
+      [id, expiresAt]
+    );
+    if (result.rows.length === 1) return this.rowToApproval(result.rows[0]);
+    const current = await this.get(id, SYSTEM_SCOPE);
+    if (!current) throw new Error(`Approval not found: ${id}`);
+    return current;
+  }
+
   async getPendingForApprover(approver: string, scope: ApprovalOrgScope): Promise<ApprovalRequest[]> {
     return this.list({ status: 'pending', approver }, scope);
   }
@@ -719,6 +932,17 @@ export class PostgresApprovalStore implements ApprovalStore {
       resolvedAt: row.resolved_at ? (row.resolved_at as Date).toISOString() : undefined,
       resolution: row.resolution,
       metadata: row.metadata,
+      subject: row.subject_type
+        ? {
+            type: row.subject_type,
+            proposal_id: row.subject_proposal_id,
+            revision: row.subject_revision,
+            round: row.subject_round,
+            action_hash: row.subject_action_hash,
+          }
+        : undefined,
+      decisionOperationId: row.decision_operation_id ?? undefined,
+      decisionReceiptId: row.decision_receipt_id ?? undefined,
     });
   }
 }

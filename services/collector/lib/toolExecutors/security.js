@@ -109,8 +109,8 @@ async function securityAudit(callBastion, input, ctx = {}, deps = {}) { // eslin
 /**
  * ssl_certificates — check SSL certificate status via bastion SSH
  */
-async function sslCertificates(callBastion, input) {
-  const host = input.host || 'gw-01';
+async function sslCertificates(callBastion, input, deps = {}) {
+  const host = input.host || 'gw-01'; // library default kept (pinned by toolExecutorsSecurity.test.js); the ssl_certificates TOOL never reaches it hostless
   const domain = input.domain;
 
   if (!domain) {
@@ -125,6 +125,11 @@ async function sslCertificates(callBastion, input) {
   const cmd = `echo | openssl s_client -servername ${domain} -connect ${domain}:443 2>/dev/null | openssl x509 -noout -dates -subject -issuer 2>/dev/null`;
 
   const result = await callBastion(host, cmd);
+  // TOOL-FAILS: the model often names the domain as the host, or a host this fleet does not have. A public domain
+  // needs no SSH: probe it directly from the collector and say so (checked_from). Other failures stay failures.
+  if (!result.success && /host not found|Bastion returned 404/i.test(String(result.error || ''))) {
+    return await (deps.probe || require('../tlsProbe.js').probeTls)(domain);
+  }
   if (!result.success) {
     // Honest failure regardless of whether stdout/output is non-empty — see
     // systemAdmin's identical fix for the same defect class.

@@ -10,7 +10,7 @@
  * D3: a tool that ended effect_unknown is reconciled against the server's own record of the call
  * (the ops.tool envelope's payload.success). No envelope id means it cannot be reconciled from here.
  */
-import { seg, fit, short, plural } from './model.js';
+import { seg, fit, plural, wrapHang } from './model.js';
 
 const LINKS = ['AEE', 'AOCL', 'TOOL', 'WARD'];
 
@@ -19,7 +19,7 @@ export function chainLinks(d) {
   const t = d.tool || {};
   const env = d.envelope?.ok ? d.envelope.env : null;
   const out = [];
-  out.push(env ? { name: 'AEE', ok: true, sub: `envelope ${short(env.id || t.envelopeId, 14)}` }
+  out.push(env ? { name: 'AEE', ok: true, sub: 'envelope read, id above' }
     : { name: 'AEE', ok: d.envelope?.status === 404 ? false : null, sub: d.envelope?.status === 404 ? 'envelope not found' : `envelope not read${d.envelope?.error ? ` (${fit(d.envelope.error, 24)})` : ''}` });
   const aocl = d.aocl?.ok ? d.aocl.list || [] : null;
   if (aocl && aocl.length) {
@@ -52,7 +52,13 @@ const markOf = (ok) => (ok === true ? ['✔', 'ok'] : ok === false ? ['✖', 'er
 export function proofChain(d, cols) {
   const links = chainLinks(d);
   const rows = [];
-  rows.push([seg('proof ', 'muted'), seg(fit(`${d.tool?.tool || 'tool call'}${d.tool?.envelopeId ? ` · ${short(d.tool.envelopeId, 18)}` : ''}`, cols - 10), 'value', true)]);
+  const envId = d.tool?.envelopeId || (d.envelope?.ok ? d.envelope.env?.id : null);
+  rows.push([seg('proof ', 'muted'), seg(fit(d.tool?.tool || 'tool call', cols - 10), 'value', true)]);
+  // The full id on its own row, never clipped, so it can be selected and copied whole.
+  if (envId) {
+    wrapHang(envId, cols - 7, 0).forEach((l, i) => rows.push([seg(i ? '   ' : 'id ', 'muted'), seg(l, 'value', true)]));
+    for (const t of [`read it back: quox aee get ${envId}`, 'check a bundle: quox evidence verify <file>']) for (const l of wrapHang(t, cols - 4, 2)) rows.push([seg(l, 'muted')]);
+  }
   if (cols >= 90) {
     const head = [], sub = [], cw = Math.max(23, Math.floor((cols - 4) / 4));
     links.forEach((l, i) => {
@@ -69,7 +75,9 @@ export function proofChain(d, cols) {
     links.forEach((l, i) => {
       const role = `proto:${l.name.toLowerCase() === 'tool' ? 'volt' : l.name.toLowerCase()}`;
       const [m, mr] = markOf(l.ok);
-      rows.push([seg(m, mr), seg(' '), seg(l.name.padEnd(5), l.name === 'TOOL' ? 'value' : role, true), seg(fit(l.sub, cols - 12), l.ok === false ? 'error' : 'muted')]);
+      const subs = wrapHang(l.sub, cols - 11, 0);
+      rows.push([seg(m, mr), seg(' '), seg(l.name.padEnd(5), l.name === 'TOOL' ? 'value' : role, true), seg(subs[0], l.ok === false ? 'error' : 'muted')]);
+      for (const more of subs.slice(1)) rows.push([seg(' '.repeat(7)), seg(more, l.ok === false ? 'error' : 'muted')]);
       if (i < 3) rows.push([seg(l.ok === true && links[i + 1].ok === true ? '┃' : '╎', l.ok === true && links[i + 1].ok === true ? 'indigo' : 'faint')]);
     });
   }

@@ -214,6 +214,14 @@ export function explainError(err, ctx = null) {
   const raw = RAW_HEADLINE.test(String(err.message || '').split('\n')[0]) || err.reasonFromError === true;
   const reason = serverReason(err);
 
+  // SKILLRIGHTS #478: require-acceptance refusal is not a generic 409 conflict.
+  if (status === 409 && (code === 'acceptance_required' || body.error === 'acceptance_required')) {
+    const pack = typeof body.packId === 'string' && body.packId ? body.packId : 'quox-core-dev-pack';
+    return {
+      headline: sentence(reason || `This org's distribution policy is require-acceptance, and nobody has accepted the current terms for pack '${pack}'`),
+      next: `accept the terms as yourself: quox dev skills accept ${pack} (add --i-accept with no terminal), then re-run the sync.`,
+    };
+  }
   // #8 service-key fallback: the real problem is "no stored session", say it once.
   if (err.serviceKeyFallback && (status === 401 || status === 403)) {
     return {
@@ -267,6 +275,28 @@ export function explainError(err, ctx = null) {
   }
   if (status === 404 && /^approval not found$/i.test(reason || '')) {
     return { headline: 'No approval with that id in this org; it may belong to another org or be past retention.', next: notFoundNext(ctx) || '`quox approvals --help` shows how to list what exists.' };
+  }
+  // DS-010 / #1335: a step-up refusal is about WHO is at the keyboard, not about org or role. The old fall-through
+  // sent people to "switch org / ask an admin", which cannot help: only the approver's own PIN does.
+  if (status === 403 && /step_up_required/.test(all)) {
+    if (body.reason === 'non_human') {
+      return { headline: 'This approval needs a person, and this login is an agent or service identity.', next: 'approve it from a person\'s own login (the dashboard, or `quox` in their terminal).' };
+    }
+    return {
+      headline: 'This approval needs your step-up PIN.',
+      next: body.pin_set === false
+        ? 'set a PIN in the dashboard (Settings > Account > Approval PIN), then run this again in a terminal.'
+        : 'run this command in an interactive terminal; it will ask for the PIN with hidden input. The PIN cannot be passed as a flag or environment variable.',
+    };
+  }
+  // the auth service's requireInstanceAdmin refusal (code instance_admin_required): instance admin is instance-wide,
+  // so neither switching org nor asking an org admin can help
+  if (status === 403 && /instance_admin_required|instance administrator access required/i.test(all)) {
+    return { headline: sentence(reason || 'Instance administrator access required'), next: 'this needs an instance administrator account. Run it with a profile that is one (quox -p <profile> ...), or ask your instance admin.' };
+  }
+  // an instance-admin gate: switching org cannot help, only an instance admin can
+  if (status === 403 && /instance admin required/i.test(all)) {
+    return { headline: 'This needs an instance admin, and this login is not one.', next: 'ask an instance admin of this Quox server to run it, or to make your login an instance admin.' };
   }
   // #5 a role refusal is not an org-context problem
   if (status === 403 && /insufficient permissions?|lacks?[ _]capability|requires? (an? |the )?(admin|owner) role|not an? (org )?(admin|owner)/i.test(all)) {
@@ -332,6 +362,7 @@ function fallbackExplain(err, ctx) {
 }
 
 // CLI-ERRORS: an instruction sentence (the step the user takes) vs the rest (what happened).
+const TLS_HINT_CODES = ['DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED'];
 const INSTRUCTION = /^(run|check|use|retry|try|pass|fix|set|pick|switch|ask|log ?in|re-?run|please)\b/i;
 
 function splitInstruction(text) {
@@ -351,6 +382,10 @@ function splitInstruction(text) {
  * CLI-ERRORS: errors the CLI raises itself (auth, network, validation, anything else) in the same
  * contract as API errors: one headline, at most one Next, the rest (`more`) only with --verbose.
  */
+function connectUrl(u) {
+  try { return new URL(u).origin; } catch { return '<url>'; }
+}
+
 export function explainLocal(err) {
   if (!err || err instanceof QuoxApiError || err instanceof QuoxUserError) return null;
   const message = String(err.message || '');
@@ -362,7 +397,7 @@ export function explainLocal(err) {
     const more = message.split('\n').slice(1).map((l) => l.trim()).filter(Boolean);
     if (m && code && /CERT|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code)) {
       return { headline: `Could not reach the ${svc} service at ${url}: its certificate is not trusted (${code}).`,
-        next: 'trust it with export NODE_EXTRA_CA_CERTS=<path to quox.crt> (on the server: ~/quox-install/quox/ssl/quox.crt); never disable TLS verification.', more };
+        next: `trust this server for one profile with quox connect ${connectUrl(url)} --profile <name> (it shows the certificate SHA256 and asks y/N; with no terminal add --fingerprint <sha256>); never disable TLS verification.`, more };
     }
     if (m && (code === 'ERR_SSL_WRONG_VERSION_NUMBER' || code === 'EPROTO')) {
       return { headline: `The ${svc} service at ${url} speaks plain http, but this profile's URL says https://.`,
@@ -389,6 +424,20 @@ export function explainLocal(err) {
     return sp;
   }
   if (err instanceof QuoxValidationError) return splitInstruction(message);
+  // H4: a bare fetch (login, MFA, refresh) that died on a certificate this machine does not trust. undici reports it
+  // as "fetch failed"; name the problem and the exact next command. Never auto-trust, never TLS-off.
+  const tlsCode = TLS_HINT_CODES.find((c) => c === (err.cause?.cause?.code || err.cause?.code || err.code));
+  if (tlsCode && err.quoxUrl) {
+    const profile = err.quoxProfile ? ` --profile ${err.quoxProfile}` : '';
+    const expired = tlsCode === 'CERT_HAS_EXPIRED' || tlsCode === 'ERR_TLS_CERT_ALTNAME_INVALID';
+    return { headline: expired
+        ? `The server at ${err.quoxUrl} presents a certificate that ${tlsCode === 'CERT_HAS_EXPIRED' ? 'has expired' : 'does not name the address you used'} (${tlsCode}).`
+        : `The server at ${err.quoxUrl} uses a certificate this machine does not trust yet.`,
+      next: expired
+        ? 'the server needs a certificate that is current and names this address; trusting it would not help. Never disable TLS verification.'
+        : `run quox connect ${err.quoxUrl}${profile} (it shows the SHA256 fingerprint and asks y/N); with no terminal use quox connect ${err.quoxUrl}${profile} --trust-cert, or --fingerprint <sha256> to pin it. Never disable TLS verification.`,
+      more: [`TLS error: ${tlsCode}`] };
+  }
   const first = message.split('\n')[0];
   return { headline: sentence(first || 'Something went wrong'), next: null, more: message.split('\n').slice(1), stack: true };
 }
@@ -404,6 +453,7 @@ function renderContract(err, ex, ctx) {
   }
   if (err.detail) console.error(chalk.dim(`  Detail: ${renderDetail(err.detail)}`));
   if (isVerbose(ctx)) {
+    if (err.debug) console.error(chalk.dim(`  Debug: ${renderDetail(err.debug)}`));
     if (err.status) console.error(chalk.dim(`  Status: ${err.status} ${typeof err.code === 'object' && err.code ? renderDetail(err.code) : (err.code || '')}`));
     if (err instanceof QuoxApiError && err.message && err.message !== ex.headline) console.error(chalk.dim(`  Server said: ${err.message}`));
     for (const line of ex.more || []) if (line) console.error(chalk.dim(`  More: ${line}`));
@@ -420,6 +470,7 @@ export function handleError(err, outputFormat = 'table', ctx = null) {
     };
     if (err.status) obj.status = err.status;
     if (err.detail) obj.detail = err.detail;
+    if (err.debug) obj.debug = err.debug; // plumbing kept out of the headline, still there for scripts
     // LL-3d: scripts parsing --json get the server's own body verbatim, not
     // our prose rendering of it.
     if (err.body && typeof err.body === 'object') obj.body = err.body;

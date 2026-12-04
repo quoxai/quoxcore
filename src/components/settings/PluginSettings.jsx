@@ -142,7 +142,7 @@ const CATEGORY_ICONS = {
 // Priority order for sorting within categories
 const PLUGIN_PRIORITY = {
   'quoxmind-complete': 1, 'quoxmind-pro': 2,
-  'advanced-memory': 3, 'cognitive-topology': 4, 'web-terminal': 5,
+  'advanced-memory': 3, 'cognitive-topology': 4,
   'quoxagent-fleet': 6, 'bastion-fleet': 7, 'docker-fleet': 8,
   'opsdeck': 9, 'wazuh': 10, 'aocl-compliance-suite': 10,
   'aocl-developer-kit': 11, 'proxmox': 12, 'backup-restore': 13,

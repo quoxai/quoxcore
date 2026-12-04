@@ -24,6 +24,8 @@ services:
   auth:
     networks: !override
       - quox-network
+      # DEVSUITE-TERMINAL P8: quox-webterm checks browser terminal tokens with auth
+      - quox-webterm-net
 
 networks:
   quox-matrix-net: !reset null

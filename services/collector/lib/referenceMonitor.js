@@ -57,8 +57,10 @@ const { buildCanonicalAction } = require('./canonicalAction');
  * org human approved this exact action (C1 rule 6b as revised for the
  * double-card livelock).
  */
-function claimedApprovalBinds(toolName, inp, context) {
-  const ca = context && context._claimedApproval;
+function claimedApprovalBinds(toolName, inp, context, candidate) {
+  // quox#1748: `candidate` is a caller-session approval row the server looked up itself
+  // (deps.callerSessionApproval); it gets exactly the same tool + org + effect_id binding.
+  const ca = candidate || (context && context._claimedApproval);
   if (!ca || typeof ca !== 'object') return false;
   if (ca.tool_name !== toolName) return false;
   const org = (context && context.orgId) || null;
@@ -87,6 +89,15 @@ function claimedApprovalBinds(toolName, inp, context) {
   }
 }
 
+// quox#1748: the input a caller-session caller must send back to run an approved hold: the action's own
+// fields (underscore control fields dropped). Accepts an object or its stored JSON; anything else -> null.
+function resumeInput(raw) {
+  let o = raw;
+  if (typeof raw === 'string') { try { o = JSON.parse(raw); } catch { return null; } }
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  return Object.fromEntries(Object.entries(o).filter(([k]) => !k.startsWith('_')));
+}
+
 /**
  * The single GOV-4 governance + approval decision for a named tool.
  * @returns {Promise<{outcome: string, response?: object}>}
@@ -101,11 +112,41 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
 
   const storeCheck = await checkStorePolicies(toolName, inp, context);
 
+  // quox#1748: does a prior human approval release the hold `holdId` for THIS action? First the
+  // server-set ctx._claimedApproval (toolResume). Failing that, and only when no claimed approval is
+  // present, a caller-session approval (lane J: quox_cli_write approved in the inbox, left pending for
+  // the caller's own turn): deps.callerSessionApproval looks the row up SERVER-SIDE by the
+  // _approvalId hint and returns it only when it is pending, human-approved, fresh, for this tool,
+  // org, user, agent and conversation, and minted under this same hold; then the same tool + org +
+  // effect_id binding as a claimed approval applies. The model-supplied id confers nothing by itself.
+  // Evaluated once, at the first gate that would hold (that gate's id is the hold that applies now);
+  // the single-use claim stays in withApprovalGate. Not injected (connector path) or a throw: hold.
+  let callerSessionBound;
+  let callerSessionMismatch = null;
+  const approvalBinds = (holdId) => {
+    if (claimedApprovalBinds(toolName, inp, context)) return true;
+    if (callerSessionBound === undefined) {
+      let row = null;
+      if (!(context && context._claimedApproval) && deps && typeof deps.callerSessionApproval === 'function') {
+        try { row = deps.callerSessionApproval(toolName, inp, context, holdId) || null; } catch { row = null; }
+      }
+      callerSessionBound = !!row && claimedApprovalBinds(toolName, inp, context, row);
+      // quox#1748 (live miss 2026-11-12): the caller named a real, human-approved row for this hold but sent a
+      // different action (a model re-typing the args dropped a comma). The binding stays exact; remember the row so
+      // the hold below says so, instead of minting a fresh card that the same drift re-holds forever.
+      if (row && !callerSessionBound) callerSessionMismatch = row;
+      if (callerSessionBound) {
+        console.log(`[RefMonitor] CALLER-SESSION APPROVAL: ${toolName} hold ${holdId} released by approval ${row.approval_id} (approved by ${row.caller_approved_by}); single-use claim follows in the gate`);
+      }
+    }
+    return callerSessionBound;
+  };
+
   // QUOXTRUST T2 — the governance policy store could not be consulted
   // (unavailable), which is NOT "no matching rule". Fail CLOSED for consequential
   // tools; a positive allowlist (isSafeUnderPolicyOutage) keeps unambiguous reads
   // flowing, and an unrecognised/new tool defaults to fail-closed.
-  if (storeCheck.unavailable && !isSafeUnderPolicyOutage(toolName) && !claimedApprovalBinds(toolName, inp, context)) {
+  if (storeCheck.unavailable && !isSafeUnderPolicyOutage(toolName) && !approvalBinds('store-unavailable')) {
     console.warn(`[RefMonitor] POLICY STORE UNAVAILABLE: ${toolName} failing closed (require approval)`);
     try {
       const approval = await createApprovalRequest(toolName, inp, {
@@ -152,7 +193,24 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
         },
       };
     }
-    if (storeCheck.effect === 'require_approval' && !claimedApprovalBinds(toolName, inp, context)) {
+    if (storeCheck.effect === 'require_approval' && !approvalBinds(storeCheck.policy.id)) {
+      if (callerSessionMismatch) {
+        const approvedInput = resumeInput(callerSessionMismatch.input_json);
+        console.log(`[RefMonitor] CALLER-SESSION MISMATCH: ${toolName} named approval ${callerSessionMismatch.approval_id} but sent a different action; nothing ran, no new card`);
+        return {
+          outcome: OUTCOME.PENDING_APPROVAL,
+          response: {
+            success: false,
+            pending: true,
+            approvalId: callerSessionMismatch.approval_id,
+            message: `This is not exactly the action approved as ${callerSessionMismatch.approval_id}, so nothing ran.`,
+            instructions: `To run the approved action, call ${toolName} again with exactly resume_with (the same input, unchanged, plus _approvalId). `
+              + `If you meant a different action, call ${toolName} without _approvalId to ask for a new approval.`,
+            ...(approvedInput ? { resume_with: { ...approvedInput, _approvalId: callerSessionMismatch.approval_id } } : {}),
+            _policy: { id: storeCheck.policy.id, name: storeCheck.policy.name, effect: 'require_approval' },
+          },
+        };
+      }
       console.log(`[RefMonitor] POLICY APPROVAL: ${toolName} requires approval per policy ${storeCheck.policy.name}`);
       try {
         const approval = await createApprovalRequest(toolName, inp, {
@@ -171,7 +229,15 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
             pending: true,
             approvalId: approval?.id || null,
             message: storeCheck.policy.reason || `Requires approval per policy: ${storeCheck.policy.name}`,
-            instructions: `Posted for human approval (approval ${approval?.id || 'pending'}). Approve with a 👍 reaction in the room, or from the Inbox.`,
+            instructions: `Posted for human approval (approval ${approval?.id || 'pending'}). Approve with a 👍 reaction in the room, or from the Inbox.`
+              // quox#1748 (live miss 2026-11-12): a caller-session tool runs on the caller's own retry, so the
+              // caller must be told to send the id back. Without it every retry minted a new card. The id is
+              // only a lookup hint: the server-side row checks in callerSessionApprovalCandidate still decide.
+              + (approval?.id && require('./toolApprovalStore').CALLER_SESSION_RESUME_TOOLS.has(toolName)
+                ? ` Nothing has run. Once it is approved, call ${toolName} again with exactly resume_with (the same input, unchanged, plus _approvalId: "${approval.id}") to run it once.`
+                : ''),
+            ...(approval?.id && require('./toolApprovalStore').CALLER_SESSION_RESUME_TOOLS.has(toolName)
+              ? { resume_with: { ...(resumeInput(inp) || {}), _approvalId: approval.id } } : {}),
             _policy: { id: storeCheck.policy.id, name: storeCheck.policy.name, effect: 'require_approval' },
           },
         };
@@ -201,7 +267,42 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
   // user's "delete my memories" deleted a workflow with no card. Only a human approval bound to this exact action
   // (ctx._claimedApproval, set by toolResume) releases it; tool input never does. Tools that also gate inside
   // execute resume with _approvalId + _resumeToken, so one card still means one execution.
-  if (isDestructiveTool(toolName, inp) && !claimedApprovalBinds(toolName, inp, context)) {
+  // Owner rule (feedback-direct-user-action-is-authorization-2026-10-02), proof case actions/action-delete: the
+  // authenticated human driving this conversation who explicitly asked for THIS removal, in their own words this
+  // turn, IS the authorization. deps.directDestructiveAuthorizes (approvalGate.destructiveDirectAuthorizes) decides;
+  // a delegated hop, a system/scheduled/autonomous actor, a tainted conversation, or an ask that does not name the
+  // removal and its target returns null and keeps the card. A caller that does not inject it (or a throw) fails
+  // closed to the card. A release is recorded as a "direct human request" with the quoted ask.
+  // QUOXON update_workflow gate (2026-11-05): a whole-graph replace (update_workflow) is held here like a delete. The
+  // ONE exemption is chat repairing a draft THIS conversation created, never armed and never run, decided by the
+  // injected deps.unheldOwnDraft (chatWorkflowDrafts.isUnheldOwnDraft, server-recorded at create time, never tool
+  // input). Not injected (connector path), a throw, or anything but `true` keeps the card. Never releases a removal.
+  let ownFreshDraft = false;
+  if (REPLACING_TOOLS.has(toolName) && !approvalBinds('destructive-default')
+    && deps && typeof deps.unheldOwnDraft === 'function') {
+    try { ownFreshDraft = (await deps.unheldOwnDraft(toolName, inp, context)) === true; } catch { ownFreshDraft = false; }
+    if (ownFreshDraft) console.log(`[RefMonitor] OWN FRESH DRAFT: ${toolName} on ${inp.workflow_id} runs unheld (created this conversation, never armed or run)`);
+  }
+  let directHuman = null;
+  if (!ownFreshDraft && isDestructiveTool(toolName, inp) && !approvalBinds('destructive-default')
+    && deps && typeof deps.directDestructiveAuthorizes === 'function') {
+    try { directHuman = deps.directDestructiveAuthorizes(toolName, inp, context) || null; } catch { directHuman = null; }
+    if (directHuman) {
+      console.log(`[RefMonitor] DIRECT HUMAN REQUEST: ${toolName} released without a card for human ${directHuman.userId} (org ${directHuman.orgId}, agent ${directHuman.agentId})`);
+      context._directHumanRequest = { basis: 'direct human request', ask: directHuman.ask };
+      try {
+        if (typeof deps.recordDirectHumanRequest === 'function') {
+          deps.recordDirectHumanRequest({
+            tool: toolName, basis: 'direct human request', ask: directHuman.ask,
+            userId: directHuman.userId, orgId: directHuman.orgId, agentId: directHuman.agentId,
+            conversationId: context.conversationId || context.session_id || null,
+            effectId: (() => { try { return buildCanonicalAction(toolName, inp, { orgId: context.orgId || null }).effect_id; } catch { return null; } })(),
+          });
+        }
+      } catch (auditErr) { console.warn(`[RefMonitor] direct-request audit write failed for ${toolName}: ${auditErr.message}`); }
+    }
+  }
+  if (!ownFreshDraft && !directHuman && isDestructiveTool(toolName, inp) && !approvalBinds('destructive-default')) {
     console.log(`[RefMonitor] DESTRUCTIVE DEFAULT GATE: ${toolName} requires approval (no explicit policy)`);
     try {
       const approval = await createApprovalRequest(toolName, inp, {
@@ -219,7 +320,9 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
           success: false,
           pending: true,
           approvalId: approval?.id || null,
-          message: `${toolName} removes something and needs a human approval first.`,
+          message: REPLACING_TOOLS.has(toolName)
+            ? `${toolName} replaces an existing workflow that this conversation did not just create (or that has been armed or has run), so it needs a human approval first.`
+            : `${toolName} removes something and needs a human approval first.`,
           instructions: `Nothing has run yet. This is held for approval (approval ${approval?.id || 'pending'}). Approve with a 👍 reaction in the room, or from the Inbox.`,
           _policy: { id: 'destructive-default', effect: 'require_approval' },
         },
@@ -247,7 +350,7 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
   // (meta.isPluginEffect false) fall straight through to ALLOW — no first-party read
   // UX regression. This is the SAME choke (one boundary), driven by a server-side
   // classification the plugin cannot weaken, mint fail-closed like the policy path.
-  if (meta.isPluginEffect === true && !claimedApprovalBinds(toolName, inp, context)) {
+  if (meta.isPluginEffect === true && !approvalBinds('plugin-effect-default')) {
     console.log(`[RefMonitor] PLUGIN-EFFECT DEFAULT GATE: ${toolName} requires approval (no explicit policy; effect-classified)`);
     try {
       const approval = await createApprovalRequest(toolName, inp, {
@@ -289,15 +392,20 @@ async function mediateGovernancePolicy(toolName, input, ctx, deps, toolMeta) {
 }
 
 // quox#1290: removal verbs. Matched as a whole `_`-separated word of the tool name, or as the leading word of an
-// `action` input (manage-style tools: keeper_schedule_manage action=delete). Deliberately about REMOVAL: reversible
+// `action` input (manage-style tools: an `action: 'delete'` input). Deliberately about REMOVAL: reversible
 // changes (disable, deactivate, archive, dismiss) are not in it; restart/stop/reboot stay with the tools that own them.
 const DESTRUCTIVE_VERBS = 'delete|remove|destroy|purge|drop|wipe|erase|truncate|forget|uninstall|unregister|revoke|prune|kill|terminate';
 const DESTRUCTIVE_NAME_RE = new RegExp(`(^|_)(${DESTRUCTIVE_VERBS})(_|$)`, 'i');
 const DESTRUCTIVE_ACTION_RE = new RegExp(`^\\s*(${DESTRUCTIVE_VERBS})(\\b|_)`, 'i');
+// QUOXON update_workflow gate (2026-11-05): tools that REPLACE a whole stored definition. A full graph swap can do
+// what a delete does (every step becomes something else), so the destructive default gate holds them too; the only
+// unheld case is the own-fresh-draft exemption above.
+const REPLACING_TOOLS = new Set(['update_workflow']);
 function isDestructiveTool(toolName, input) {
+  if (REPLACING_TOOLS.has(String(toolName || ''))) return true;
   if (DESTRUCTIVE_NAME_RE.test(String(toolName || ''))) return true;
   const action = input && typeof input === 'object' ? input.action : null;
   return typeof action === 'string' && DESTRUCTIVE_ACTION_RE.test(action);
 }
 
-module.exports = { OUTCOME, mediateGovernancePolicy, isDestructiveTool };
+module.exports = { OUTCOME, mediateGovernancePolicy, isDestructiveTool, DESTRUCTIVE_VERBS, REPLACING_TOOLS };

@@ -7,7 +7,7 @@
 const actionToolDefinitions = [
   {
     name: 'action_add',
-    description: 'Add a new action item to the user\'s Action Tracker board. Creates it in TODO status. Use when the user says "add to my tracker", "create a task", "add an action item", or similar.',
+    description: 'Add a new action item to the user\'s Action Tracker board. Creates it in TODO status. Use when the user says "add to my tracker", "create a task", "add an action item", or similar. This is the user\'s personal Action Tracker board, not QuoxPlan follow-ups (quoxplan_followups).',
     parameters: {
       type: 'object',
       properties: {
@@ -42,7 +42,7 @@ const actionToolDefinitions = [
   },
   {
     name: 'action_list',
-    description: 'List action items from the user\'s Action Tracker. Use when the user asks "what\'s on my board", "show my tasks", "what actions do I have", or similar.',
+    description: 'List action items from the user\'s Action Tracker. Use when the user asks "what\'s on my board", "show my tasks", "what actions do I have", or similar. This is the user\'s personal Action Tracker board, not QuoxPlan follow-ups (quoxplan_followups).',
     parameters: {
       type: 'object',
       properties: {
@@ -221,6 +221,39 @@ You have access to the user's **Action Tracker** — a Kanban board for tracking
 `;
 
 /**
+ * The action guidance for one agent: only the action tools it HOLDS are described (QUOXON 2026-11-04,
+ * journey-actions-run-your-day). The raw text told every agent to "use action_analyse", which only action-q
+ * holds, so quox called it, was refused at the TurnToolGate and lost the analysis. An unheld tool's section and
+ * guideline are dropped; an analysis ask points at its holder through delegate_to_agent. No held list (a caller
+ * that cannot say what is held) keeps the full text. `base` is the guidance the caller was given (dispatchers
+ * receive it injected), so the caller's own text is what gets corrected.
+ */
+// Who holds each optional action tool (agentTools.js grants). action_delegate has no tool definition, so nobody
+// holds it: its section is dropped with no delegation line (never a phantom delegation).
+const ACTION_TOOL_HOLDER = { action_analyse: 'action-q', action_delegate: null };
+function actionSystemPromptFor(heldNames, base = actionSystemPrompt) {
+  if (!heldNames || typeof base !== 'string') return base;
+  const held = new Set(Array.isArray(heldNames) ? heldNames : [...heldNames]);
+  let text = base;
+  // only a tool the guidance actually names is corrected; text that never mentions it is returned as is
+  const missing = Object.keys(ACTION_TOOL_HOLDER).filter((n) => !held.has(n) && base.includes(n));
+  for (const n of missing) {
+    // the tool's own section: from its bold heading to the next blank line
+    text = text.replace(new RegExp(`\\*\\*${n}\\*\\*[^\\n]*\\n(?:- [^\\n]*\\n)*\\n`), '');
+    // any guideline line that names it
+    text = text.split('\n').filter((line) => !(/^\d+\. /.test(line) && line.includes(n))).join('\n');
+  }
+  if (missing.length) {
+    const how = held.has('delegate_to_agent')
+      ? (n) => `- ${n} is not one of your tools: when the user asks for it, delegate to ${ACTION_TOOL_HOLDER[n]} with delegate_to_agent and tell it to run ${n}.`
+      : (n) => `- ${n} is not one of your tools: say so plainly, or answer from action_list.`;
+    const lines = missing.filter((n) => ACTION_TOOL_HOLDER[n]).map(how);
+    if (lines.length) text += `\n### Not yours\n\n${lines.join('\n')}\n`;
+  }
+  return text;
+}
+
+/**
  * Check if a tool name is an action tool
  */
 function isActionTool(toolName) {
@@ -231,5 +264,6 @@ module.exports = {
   actionToolDefinitions,
   getClaudeTools,
   actionSystemPrompt,
+  actionSystemPromptFor,
   isActionTool
 };

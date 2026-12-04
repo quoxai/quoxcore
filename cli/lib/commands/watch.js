@@ -52,6 +52,14 @@ export async function probeService(url, fetchImpl = fetch, timeoutMs = 8000) {
   }
 }
 
+/** Parse --interval: honour it down to `min`, report when it was raised. */
+export function clampInterval(raw, min, def) {
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n) || n <= 0) return { seconds: def, clamped: false };
+  if (n < min) return { seconds: min, clamped: true };
+  return { seconds: n, clamped: false };
+}
+
 export function registerWatchCommands(program, { client, auth, config }) {
   const watch = program
     .command('watch')
@@ -126,7 +134,8 @@ export function registerWatchCommands(program, { client, auth, config }) {
     .description('Live service health dashboard')
     .option('--interval <seconds>', 'Refresh interval', '10')
     .action(async (opts) => {
-      const interval = Math.max(5, parseInt(opts.interval, 10) || 10) * 1000;
+      const iv = clampInterval(opts.interval, 1, 10);
+      const interval = iv.seconds * 1000;
       const services = [
         { name: 'auth', port: 3101, path: '/health' },
         { name: 'collector', port: 9848, path: '/health' },
@@ -157,7 +166,7 @@ export function registerWatchCommands(program, { client, auth, config }) {
           else if (r.status === 'timeout') console.log(`  ${chalk.yellow('●')} ${r.name.padEnd(14)} ${chalk.yellow('slow (no answer in ' + Math.round(r.latency_ms / 1000) + 's)')}`);
           else console.log(`  ${chalk.red('●')} ${r.name.padEnd(14)} ${chalk.red('down')}  ${chalk.dim(r.reason || '')}`);
         }
-        console.log(chalk.dim('\n  refreshing every ' + (interval / 1000) + 's'));
+        console.log(chalk.dim('\n  refreshing every ' + (interval / 1000) + 's' + (iv.clamped ? ' (minimum is 1s)' : '')));
       };
 
       await tick();

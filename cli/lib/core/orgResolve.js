@@ -19,7 +19,9 @@ import { homedir } from 'node:os';
 import { QuoxValidationError } from './errors.js';
 import { matchOrg } from '../quoxon/orgSwitch.js';
 
-const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+// Accepts ids the auth ulid() minted before 2026-11-23, whose time part could carry I/L/O/U (base32hex); new ids are
+// strict Crockford. Never reject a real stored id (VULCAN on sdk-ulid).
+const ULID = /^[0-7][0-9A-Z]{25}$/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const ORG_CACHE_TTL_MS = 10 * 60 * 1000;
 

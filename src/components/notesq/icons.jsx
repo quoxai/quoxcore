@@ -62,3 +62,5 @@ export const PlayIcon = mk(<path d="M7 4l13 8-13 8z" />);
 export const HeartbeatIcon = mk(<path d="M3 12h4l2-6 4 12 2-6h6" />);
 export const BookOpenIcon = mk(<><path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z" /><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z" /></>);
 // Text size: a letter A with minus / plus.
+export const LockIcon = mk(<><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>);
+export const ChevronRightIcon = mk(<path d="M9 18l6-6-6-6" />);

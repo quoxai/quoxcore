@@ -39,6 +39,10 @@ export function isValidInternalCallbackPath(callbackUrl) {
     if (/^[a-z][a-z0-9+.-]*:/i.test(callbackUrl)) return false;
     if (callbackUrl.includes('\\')) return false;
     if (callbackUrl.includes('\r') || callbackUrl.includes('\n')) return false;
+    // VULCAN FND_01M7GWE7NT6GDMW3EMMV068ZGS: fetch normalises dot-segments, so "/api/internal/quoxplan/%2e%2e/x" or
+    // "/api/internal/../x" would leave the checked prefix. No dot-segment, encoded dot, slash or backslash is allowed.
+    if (/(^|\/)\.\.?(\/|$)/.test(callbackUrl)) return false;
+    if (/%2e|%2f|%5c/i.test(callbackUrl)) return false;
     return true;
 }
 
@@ -55,7 +59,7 @@ export function isValidInternalCallbackPath(callbackUrl) {
  * @param {string} [opts.approver]
  * @param {string} [opts.reason]
  * @param {object} [opts.actionParams] - item.payload.action_params
- * @returns {Promise<{ok: boolean, status?: number, error?: string}>}
+ * @returns {Promise<{ok: boolean, status?: number, error?: string, body?: object|null}>}
  */
 export async function dispatchApprovalCallback(item, callbackUrl, action, opts = {}) {
     const { approver, reason, actionParams } = opts;
@@ -96,7 +100,11 @@ export async function dispatchApprovalCallback(item, callbackUrl, action, opts =
         if (!res.ok) {
             const text = await res.text().catch(() => '');
             console.error(`[ApprovalCallback] Dispatch failed for item ${item.id} (${res.status}): ${text.slice(0, 500)}`);
-            return { ok: false, status: res.status, error: text.slice(0, 500) };
+            // AQ-9E-14: the parsed JSON body (null when not JSON) so the caller can read a
+            // structured refusal (final + reason). Additive; error stays the raw text.
+            let parsed = null;
+            try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+            return { ok: false, status: res.status, error: text.slice(0, 500), body: parsed };
         }
         console.log(`[ApprovalCallback] Dispatched item ${item.id} -> ${callbackUrl} (action=${action})`);
         return { ok: true, status: res.status };

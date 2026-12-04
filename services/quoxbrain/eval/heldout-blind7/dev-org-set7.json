@@ -1,0 +1,393 @@
+{
+  "description": "BLIND held-out set 7 (heldout-blind7), authored 2026-11-10 by the QORTEX-VNEXT P0 worker BEFORE any QORTEX-VNEXT retrieval change, without running search, the eval, or reading ranking code or tuning history. Never to be used for tuning. Targets picked by browsing (read-only ORDER BY random() samples per vault of org-scoped notes with bodies of 400+ characters, plus a title listing for renamed entities), excluding every noteId used in earlier non-sealed sets, and read in full. Questions are paraphrased and pre-checked against the heldout.mjs overlap filter (all within Jaccard <= 0.3 and coverage <= 0.5 against title+body). Extra fields category, layer, source are annotations; loadHeldout ignores them. layer=systems marks the 4 code/commit targets (RepoBrain + git history) so that layer is measured separately. Near-miss verification: each answer was checked absent by reading the adjacent notes and by SQL LIKE over notes.body/title for the org: 'per team per month', 'trademark registration', 'uspto', 'lambda@edge', 'on call rotation', 'fargate', 'penetration testing firm', 'grafana dashboard id', 'first week views', 'youtube views' all 0 matches; the interview note names only a 'head of ops'; the only 'partner survey' mention gives a response count, no results; the pricing note and the 7 other sample-team notes contain no amount.",
+  "org_id": "01KKNKH398KKEWB36JXRYR70QH",
+  "paraphrases": [
+    {
+      "noteId": "3d2acbbd0fe071f79eb3f68ce9d07d61a09c6311",
+      "question": "Who is in charge of the big release day for the demo notebook company, and when is it?",
+      "acceptable": [
+        "3a0829ae41541184d368c98252bef282f95fdfdd"
+      ],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "3a0829ae41541184d368c98252bef282f95fdfdd",
+      "question": "At the early October team check-in, how many pilot customers were already using it, and who was told to follow up on the stragglers?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "8b41fbe8647e0c427154b4250431011d904e7ec4",
+      "question": "What did the small ops customer we spoke to say happens to their choices when one key person is away?",
+      "acceptable": [],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "21543ec43a14a38181d603be1a767baf424ba840",
+      "question": "Why did we go with one price for the whole group rather than billing each user, and when will we look at it again?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "3d2acbbd0fe071f79eb3f68ce9d07d61a09c6311",
+      "question": "Who has to give the final yes on how much we charge, and by what date was it supposed to be in the shop?",
+      "acceptable": [
+        "21543ec43a14a38181d603be1a767baf424ba840",
+        "3a0829ae41541184d368c98252bef282f95fdfdd"
+      ],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "eb21daeaa4f164ab054fe818503704dbe9787507",
+      "question": "How often are we meant to swap out service credentials, and what is the very last step once the service looks healthy?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "6e25f78bc8f7520a06aac9a0b8f3350b3bfcd012",
+      "question": "Why do newcomers keep reopening questions the team thought were settled?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "e4d7778b76cc5ac1c02bdd7902ebed32e6a7e51f",
+      "question": "Is there a short rhyming piece somewhere about jotting ideas down before they slip away?",
+      "acceptable": [],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "91c5e39a667e435ca365189bb7cd3fb1665db4e5",
+      "question": "How long a free trial does the customer announcement message offer?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "notesq"
+    },
+    {
+      "noteId": "20ee71f91ff7128c7ea8ff5093d5922f9c694af5",
+      "question": "Which web automation, inspection and recording utilities were meant to merge, and what kept going wrong in each of them?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "9daacb08833b74ede47e5699b13c71871b2d7e3e",
+      "question": "Did anybody suggest the voice receptionists should adapt from what callers said to them previously?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "c8dc043244fe97ecb59e69a75cc034a8751cdd2d",
+      "question": "Why is it a problem when a product page keeps warning about a gap that has since been closed?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "44a4a980d759cb9595135b136ef0413702ed02a9",
+      "question": "What does the boss dislike about faded lettering on our pages, and what should we use for emphasis?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "599159d3dd26bb4f05f7ce753c5fd936ab58adb9",
+      "question": "What went wrong when phone message forwarding quietly stopped working for most of a week in late summer, and how does it come back now?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "c1106cc4a8603e1012f1d0c048dddc0fcd8901e4",
+      "question": "If the owner turns down a tool call and then just replies with an affirmation, how should that be read?",
+      "acceptable": [],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "d4f4244ad451897247c20fa9399d75633b255feb",
+      "question": "Why couldn't anyone tell which build of the host sidecar each server was running in early September?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "03e0fe05697261f299999f1b1fbd3a563b321172",
+      "question": "In the end of August pre-launch hardening sweep, which second model reviewed the code and how did its claims about the workflow engine hold up?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "1b6c3d5ce91c0e173d6f73ca05960f8757529d60",
+      "question": "Roughly how big was the 3D map of all our repositories that we built in the spring, in files and links?",
+      "acceptable": [],
+      "category": "old",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "84144603ec0fa1ba1c196bba5dbb5d5487593d58",
+      "question": "Back in May, what was the shortcut path inside the collector doing wrong when a scoring job asked for a particular model?",
+      "acceptable": [],
+      "category": "old",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "e52e00963c3e56165e75527c805257e92bd35e29",
+      "question": "Why shouldn't each subagent send its own PIN-gated sign-off card to the boss?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "e498af7f1004f5d0f541dec74ee2bbac2123012c",
+      "question": "Why was Brain2 rebranded in October, and what search-ranking clash drove it?",
+      "acceptable": [],
+      "category": "alias",
+      "layer": "knowledge",
+      "source": "agent-memory"
+    },
+    {
+      "noteId": "d34c82edbd198ebdaa4e86a06888177b59c7eae3",
+      "question": "How does Qortex distil its stored material into lasting knowledge, and does that ship switched on?",
+      "acceptable": [
+        "de87f2e75934dd2c29473a4a01ba68a7c17d378a"
+      ],
+      "category": "alias",
+      "layer": "knowledge",
+      "source": "docs"
+    },
+    {
+      "noteId": "24063dd09fa324b20d7e000b229325d2885b10dc",
+      "question": "After the late October operation against the PHP and Laravel holes, which security observer session was stood down, and what was still open?",
+      "acceptable": [],
+      "category": "recent",
+      "layer": "knowledge",
+      "source": "quoxmemory"
+    },
+    {
+      "noteId": "06771e4890f76e736296ad0742868e6b19aa2e26",
+      "question": "Is there a plan for website chatbot handoffs to be answered from a group chat on a phone?",
+      "acceptable": [],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "0cf066487e3a4a07d4638aa8ecac8c073a26f893",
+      "question": "How did parallel sessions trample each other's sign-in, so work landed under a throwaway user?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "5c12d6846ded90eb7bbdc993aaf46bd05798a559",
+      "question": "When the community chat bot kept asking for the same confirmation twice, what turned out to be the underlying cause?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "e0397eab97698f377692274c75110799e45ecca8",
+      "question": "Does the visual character set in ENQRYPT keep anything secret on its own?",
+      "acceptable": [],
+      "category": "recent",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "c95979e3db4828a4ccdf807bd7cab2436809956f",
+      "question": "Is there a planned review of places where a newly paying customer would have to hand-edit config or would quietly get a worse experience?",
+      "acceptable": [],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "a5732865b6cacab8c7b3db792d8ad072c124056a",
+      "question": "In the first-phase proof of the browser voice agent, how long after someone stopped talking did the reply start playing?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "bd7beba8652401476e4de6e4a9b6da1278f80ed6",
+      "question": "What must be ruled out before the sandboxed Python tool maker can be offered to the public?",
+      "acceptable": [],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "23391fa5d5e6f90534fb69773db22684031f3216",
+      "question": "What was the biggest early weakness of the original assistant design, where long jobs held up everything else?",
+      "acceptable": [],
+      "category": "old",
+      "layer": "knowledge",
+      "source": "docs"
+    },
+    {
+      "noteId": "b7384176ae6359c190f7e939c5f6b02b21da288c",
+      "question": "Is the NOC a paid add-on, and what does a yellow-type warning on a host mean there?",
+      "acceptable": [],
+      "category": "person-project",
+      "layer": "knowledge",
+      "source": "docs"
+    },
+    {
+      "noteId": "26b5df281d239c7bc1e1e57781ce69330b21ddbb",
+      "question": "Why did proof for a remote shell action fail to check out even though it ran, and what fixed it?",
+      "acceptable": [
+        "0b6844cc9adf0449315e65f1b1ae68ac0afd0950",
+        "4c274fac2ca39a411fa6e917714f657ac674f6bc",
+        "e35e0c226305bbbd6ede1ea449b8ff8ec31cf576",
+        "55791eb2e4531f79bd40e02da66538c3153621f4"
+      ],
+      "category": "why",
+      "layer": "knowledge",
+      "source": "governance"
+    },
+    {
+      "noteId": "568329e745bd756cbd221a3608543d2d545f20cb",
+      "question": "Why did the always-on bot first answer a headless check with a 404 about fable?",
+      "acceptable": [],
+      "category": "historical",
+      "layer": "knowledge",
+      "source": "transcript"
+    },
+    {
+      "noteId": "f6f2a85028d359031da1b018ef7965ad562ebb46",
+      "question": "Which pair of yes/no requests did the always-on bot put to the owner during the evening broadcast round?",
+      "acceptable": [],
+      "category": "recent",
+      "layer": "knowledge",
+      "source": "transcript"
+    },
+    {
+      "noteId": "3d292f156abea4f34634d5934871d9536db5ac43",
+      "question": "Which collector module works out the message telling a website visitor how long they will wait for a person?",
+      "acceptable": [],
+      "category": "systems",
+      "layer": "systems",
+      "source": "code"
+    },
+    {
+      "noteId": "fc32241cfc74781f1cb347b60b498fb3ed48d498",
+      "question": "Where does the search-ranking warehouse hold spending reservations and hand out queued work?",
+      "acceptable": [],
+      "category": "systems",
+      "layer": "systems",
+      "source": "code"
+    },
+    {
+      "noteId": "334dd33bbbe57dd424a2333f88ccfb116f2adaad",
+      "question": "When did chat agents start being given today's date and the person's local time zone on every reply?",
+      "acceptable": [],
+      "category": "systems",
+      "layer": "systems",
+      "source": "commit"
+    },
+    {
+      "noteId": "0aa987a66f82e223ce554693afa6b628b595d4db",
+      "question": "How did we stop the screenshot capture container from piling up dead browser processes?",
+      "acceptable": [],
+      "category": "systems",
+      "layer": "systems",
+      "source": "commit"
+    },
+    {
+      "noteId": "06771e4890f76e736296ad0742868e6b19aa2e26",
+      "question": "The idea of triaging chatbot handoffs from a phone group depends on a relay; what kept knocking that relay out, and how is it revived?",
+      "acceptable": [
+        "599159d3dd26bb4f05f7ce753c5fd936ab58adb9"
+      ],
+      "category": "cross-note",
+      "layer": "knowledge",
+      "source": "quoxplan"
+    },
+    {
+      "noteId": "21543ec43a14a38181d603be1a767baf424ba840",
+      "question": "Which pieces in the demo team's notebook lean on the conversation with the shipping-named client, and what did each take from it?",
+      "acceptable": [
+        "6e25f78bc8f7520a06aac9a0b8f3350b3bfcd012",
+        "8b41fbe8647e0c427154b4250431011d904e7ec4"
+      ],
+      "category": "cross-note",
+      "layer": "knowledge",
+      "source": "notesq"
+    }
+  ],
+  "nearMisses": [
+    {
+      "query": "What exact monthly amount per team did the demo notebook company settle on in its October pricing call?",
+      "topic": "pricing"
+    },
+    {
+      "query": "What is the name of the operations lead we interviewed at the twelve-person customer?",
+      "topic": "customer research"
+    },
+    {
+      "query": "How many views did the two-minute product walkthrough get in its first week out?",
+      "topic": "launch"
+    },
+    {
+      "query": "What registration number was issued once the Qortex trademark was granted?",
+      "topic": "qortex rename"
+    },
+    {
+      "query": "Which edge function on the CDN performs the redirect from the old Brain2 solutions page?",
+      "topic": "qortex rename"
+    },
+    {
+      "query": "Who is on the on-call rotation for the collector this week?",
+      "topic": "operations"
+    },
+    {
+      "query": "Which AWS Fargate cluster runs the production collector containers?",
+      "topic": "infrastructure"
+    },
+    {
+      "query": "Which outside penetration testing firm signed off the chat widget before it went public?",
+      "topic": "security"
+    },
+    {
+      "query": "What is the Grafana dashboard ID that tracks host sidecar binary versions across the fleet?",
+      "topic": "fleet"
+    },
+    {
+      "query": "What was the most requested feature in the September design partner survey?",
+      "topic": "customer research"
+    }
+  ]
+}

@@ -82,8 +82,9 @@ function syntheticNoBaselineCoverage(orgId, workday, timezone, nowMs) {
  * plain counts of operations already persisted in the trust-critical
  * calendarq_operations store, so by construction they can never drift from
  * what the operations table says happened. */
-function receiptCounts(orgId) {
-  const ops = store.listOperations(orgId).filter((op) => op.kind === 'create_event');
+function receiptCounts(orgId, connectionIds = null) {
+  const ops = store.listOperations(orgId).filter((op) => op.kind === 'create_event')
+    .filter((op) => !Array.isArray(connectionIds) || connectionIds.includes(op.proposal && op.proposal.connectionId));
   const counts = { proposed: 0, confirmed: 0, outcomeUnknown: 0 };
   for (const op of ops) {
     const field = RECEIPT_STATE_FIELDS[op.state];
@@ -105,11 +106,11 @@ function withinDay(occ, dayStartMs, dayEndMs) {
  * a synthetic internal_events/team_schedules/workflow_cron layer, which has
  * no generation for getPrep to resolve, so it throws occurrence_not_found)
  * never fails the brief or any other occurrence's prep. */
-function buildUpcomingPrep(orgId, occurrenceKeys, nowMs) {
+function buildUpcomingPrep(orgId, occurrenceKeys, nowMs, access = null) {
   const out = [];
   for (const occurrenceKey of occurrenceKeys || []) {
     try {
-      const prep = getPrep(orgId, { occurrenceKey, nowMs });
+      const prep = getPrep(orgId, { occurrenceKey, nowMs, access });
       out.push({ occurrenceKey, prep: { ...prep, references: prep.references.slice(0, MAX_REFS_PER_UPCOMING) }, error: null });
     } catch (e) {
       out.push({ occurrenceKey, prep: null, error: e.message });
@@ -123,23 +124,38 @@ function buildUpcomingPrep(orgId, occurrenceKeys, nowMs) {
  * @param {object} opts { workday 'YYYY-MM-DD', timezone, nowMs, fetchImpl, force }
  * @returns {Promise<{brief: object, upcomingPrep: object[], created: boolean}>}
  */
-async function buildBriefInput(orgId, { workday, timezone = 'UTC', nowMs = Date.now(), fetchImpl = fetch, force = false } = {}) {
+async function buildBriefInput(orgId, { workday, timezone = 'UTC', nowMs = Date.now(), fetchImpl = fetch, force = false, access = null } = {}) {
   if (!orgId) throw new Error('buildBriefInput requires orgId');
   if (!workday) throw new Error('buildBriefInput requires workday');
 
-  const existing = store.getLatestBriefForWorkday(orgId, workday);
+  // AQ-1C: a PERSON's brief input (access = { principal, connectionIds, accountIds } from
+  // lib/connectionOwnership.js) is built only from calendars and mailboxes that person owns
+  // or reads, and persisted PER PERSON (calendarq_briefs.principal_user_id), so the same
+  // contract holds per person: the first build for a workday is created:true, a repeat
+  // returns that persisted brief (created:false) unless force, and `changes` diff against
+  // that person's own previous brief. It never reads or writes the org-level rows
+  // (principal ''). A scoped call with NO person (service caller) gets no personal content:
+  // computed from nothing readable, never persisted. access omitted = the internal
+  // org-level build.
+  const scoped = Boolean(access && typeof access === 'object');
+  const connectionIds = scoped ? (Array.isArray(access.connectionIds) ? access.connectionIds : []) : null;
+  const principalUserId = scoped ? (access.principal || null) : '';
+  const persist = principalUserId !== null;
+  const byPrincipal = { principalUserId: principalUserId || '' };
+
+  const existing = persist ? store.getLatestBriefForWorkday(orgId, workday, byPrincipal) : null;
   if (existing && !force) {
-    return { brief: existing.payload, upcomingPrep: buildUpcomingPrep(orgId, existing.payload.upcoming, nowMs), created: false };
+    return { brief: existing.payload, upcomingPrep: buildUpcomingPrep(orgId, existing.payload.upcoming, nowMs, scoped ? access : null), created: false };
   }
 
   // The previous brief this build diffs `changes` against — the most
   // recently created brief for this ORG overall (any workday), never
   // assumed to be for the same workday. On a force rebuild this is, in
   // practice, the very brief being superseded.
-  const previous = store.getLatestBriefOverall(orgId);
+  const previous = persist ? store.getLatestBriefOverall(orgId, byPrincipal) : null;
 
   const windowEndExclusive = addDays(workday, FORWARD_WINDOW_DAYS);
-  const overlay = await getOverlay(orgId, { userId: null, windowStartLocalDate: workday, windowEndLocalDateExclusive: windowEndExclusive, timezone, fetchImpl, nowMs });
+  const overlay = await getOverlay(orgId, { userId: null, connectionIds, windowStartLocalDate: workday, windowEndLocalDateExclusive: windowEndExclusive, timezone, fetchImpl, nowMs });
   const coverage = overlay.layers.map((l) => l.coverage);
 
   const workdayStartMs = new Date(localDateStartToUtcIso(workday, timezone)).getTime();
@@ -192,7 +208,7 @@ async function buildBriefInput(orgId, { workday, timezone = 'UTC', nowMs = Date.
   }
 
   // --- receipts: counts by op state, receipt-backed by construction -------
-  const receipts = receiptCounts(orgId);
+  const receipts = receiptCounts(orgId, connectionIds);
 
   // --- generation watermarks the NEXT brief will diff against -------------
   const generationWatermarks = {};
@@ -212,9 +228,13 @@ async function buildBriefInput(orgId, { workday, timezone = 'UTC', nowMs = Date.
     throw new Error(`buildBriefInput produced an invalid CalendarBriefInputV1: ${validated.errors.join('; ')}`);
   }
 
-  store.createBrief({ orgId, workday, scheduleVersion, payload: brief, generationWatermarks });
+  if (!persist) {
+    return { brief, upcomingPrep: buildUpcomingPrep(orgId, upcoming, nowMs, access), created: false, persisted: false };
+  }
 
-  return { brief, upcomingPrep: buildUpcomingPrep(orgId, upcoming, nowMs), created: true };
+  store.createBrief({ orgId, workday, scheduleVersion, payload: brief, generationWatermarks, ...byPrincipal });
+
+  return { brief, upcomingPrep: buildUpcomingPrep(orgId, upcoming, nowMs, scoped ? access : null), created: true };
 }
 
 module.exports = { buildBriefInput };

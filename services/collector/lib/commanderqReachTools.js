@@ -29,6 +29,8 @@ const FETCH_TIMEOUT_MS = 15000;
 // caller/LLM-supplied input.org_id. These compliance tools were added after the
 // F1 fix (toolExecuteOrgScope) and reintroduced the banned inverted precedence.
 const { resolveToolOrgId } = require('./toolExecuteOrgScope.js');
+// QINTEL-P1: quoxlens_read action=lens falls back to the org's own lens library through lens_library_show's path.
+const { showLens: showLibraryLens } = require('./lensLibraryReadTools.js');
 
 /** Self-fetch helper: GET or POST the collector's own routes on loopback.
  * Returns { ok, status, data } — `ok` mirrors res.ok, `data` is the parsed
@@ -60,6 +62,13 @@ async function readCollector(path, ctx, { method = 'GET', body } = {}) {
     return { ok: false, status: 0, data: { error: `Collector unreachable (${err.message}). Is it running on ${COLLECTOR_URL}?` } };
   }
 }
+
+// The AGH wait (agh_chain_leaderboard): at most this long across retries of a 202 "computing" read.
+const AGH_WAIT_BUDGET_MS = 30000;
+const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let _aghSleep = realSleep;
+// TEST-ONLY seam: nothing in lib/ may call this.
+function _setAghSleep(fn) { _aghSleep = typeof fn === 'function' ? fn : realSleep; }
 
 function qs(params) {
   const usp = new URLSearchParams();
@@ -107,8 +116,22 @@ const COMMANDERQ_REACH_TOOLS = {
         } else {
           return { success: false, error: `Unknown action "${action}"` };
         }
-        const { ok, status, data } = await readCollector(path, ctx);
+        // A cold read answers 202 "computing" while the rollup builds it in the background (the route never computes
+        // inline). Wait retry_after_ms and ask again, within AGH_WAIT_BUDGET_MS, so chat gets the numbers rather than
+        // stopping at the first 202 (ENGINE-AUDITOR 2026-11-16, mon-honesty-main-agent ev_mwjbaivw_b073c1).
+        let { ok, status, data } = await readCollector(path, ctx);
+        for (let waited = 0; ok && status === 202 && data && data.status === 'computing';) {
+          const ms = Math.min(Math.max(Number(data.retry_after_ms) || 2000, 500), 5000);
+          if (waited + ms > AGH_WAIT_BUDGET_MS) break;
+          await _aghSleep(ms);
+          waited += ms;
+          ({ ok, status, data } = await readCollector(path, ctx));
+        }
         if (!ok) return { success: false, error: `AGH-Chain returned ${status}`, status, data };
+        // 202: the leaderboard is computing in the background. An empty list then is NOT "no agents".
+        if (status === 202 && data && data.status === 'computing') {
+          return { success: true, action, ...data, note: 'The leaderboard is still computing; there is no answer yet (not an empty board). Try again in a few seconds.' };
+        }
         return { success: true, action, ...data };
       } catch (err) {
         return { success: false, error: err.message };
@@ -139,7 +162,9 @@ const COMMANDERQ_REACH_TOOLS = {
       if (stats && !input.window) input = { ...input, window: '7d' };
       if (!stats && !(Number(input.limit) > 0)) input = { ...input, limit: 50 };
       try {
-        const orgId = input.orgId || (ctx && ctx.orgId) || undefined;
+        // VULCAN FND_01M7930AQNEZRDS5SV3DQ13MVM: the org is the turn's, never the model's.
+        const orgId = ctx && ctx.orgId ? String(ctx.orgId) : null;
+        if (!orgId) return { success: false, error: 'org context required: tool outcomes are read for the signed-in org only' };
         const path = stats
           ? `/noc/tool-outcomes/stats${qs({ window: input.window, tool: input.tool, agent: input.agent, orgId })}`
           : `/noc/tool-outcomes${qs({ tool: input.tool, agent: input.agent, orgId, success: input.success, since: input.since, limit: input.limit, offset: input.offset })}`;
@@ -154,18 +179,30 @@ const COMMANDERQ_REACH_TOOLS = {
 
   doneengine_readiness: {
     name: 'doneengine_readiness',
-    description: 'Read DoneEngine readiness (the "quox done" instrument). action=board: the ESTATE BOARD, every surface with its score and gate counts (use it for any per-surface score or for how many surfaces there are; pass surface=<NAME> for one row). action=latest / list: per-pack readiness SNAPSHOTS (launch-spine, dev-suite). All of these are recorded readings, not a live measurement: always tell the user when it was taken (taken_at / age_days), and say so when stale=true. For a live reading the user runs refresh_command or live_command. Never suggest gauge.mjs. Absence of a reading is absence of evidence, not proof of readiness or unreadiness, and is reported honestly, not as an error.',
+    description: 'Read DoneEngine readiness (the "quox done" instrument). It is not the go-live check for a QuoxChat website chat widget: for "is our website chat ready / cleared to go live" run quox_cli `quoxchat readiness <widgetId>`. action=packs: every rule pack (checklist) DoneEngine can measure against, with version and subject count; use it for which or how many packs exist, since snapshots only cover packs someone has measured. action=board: the ESTATE BOARD, every surface with its score and gate counts (use it for any per-surface score or for how many surfaces there are; pass surface=<NAME> for one row). action=latest / list: per-pack readiness SNAPSHOTS (launch-spine, dev-suite). All of these are recorded readings, not a live measurement: always tell the user when it was taken (taken_at / age_days), and say so when stale=true. For a live reading the user runs refresh_command or live_command. Never suggest gauge.mjs. Absence of a reading is absence of evidence, not proof of readiness or unreadiness, and is reported honestly, not as an error.',
     input_schema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['board', 'list', 'latest'], description: 'board (estate board: every surface and its score), list (all pack snapshots) or latest (default: newest pack snapshot)' },
+        action: { type: 'string', enum: ['board', 'list', 'latest', 'packs'], description: 'board (estate board: every surface and its score), list (all pack snapshots), latest (default: newest pack snapshot) or packs (every rule pack DoneEngine can measure against, snapshot or not)' },
         pack: { type: 'string', description: 'Pack name filter for action=latest' },
         surface: { type: 'string', description: 'For action=board: one surface name (e.g. COLLECTOR_AUTH)' },
       },
       required: [],
     },
     execute: async (input, ctx) => {
+      // VULCAN follow-up to FND_01M84PW537A5RA1C43ZBX7C2GY: the routes scope a service call by the org it
+      // asserts (x-org-id from ctx.orgId); without one they would serve every org, so refuse instead.
+      if (!(ctx && ctx.orgId)) return { success: false, error: 'org_required', detail: 'DoneEngine readings are read for your organisation; no organisation in this context.' };
       const action = input.action || 'latest';
+      if (action === 'packs') {
+        try {
+          const { ok, status, data } = await readCollector('/api/v1/doneengine/packs', ctx);
+          if (!ok) return { success: false, error: `DoneEngine packs returned ${status}`, status, data };
+          return { success: true, action, ...data };
+        } catch (err) {
+          return { success: false, error: err.message };
+        }
+      }
       if (action === 'board') {
         try {
           const { ok, status, data } = await readCollector(`/api/v1/doneengine/board${qs({ surface: input.surface })}`, ctx);
@@ -202,7 +239,7 @@ const COMMANDERQ_REACH_TOOLS = {
 
   quoxlens_read: {
     name: 'quoxlens_read',
-    description: 'Read QuoxLens: available lenses, one lens by id, all drift findings scopes, or one findings scope in full (findings, lifecycle state, evidence quotes). Requires the org to hold the quoxlens plugin entitlement — an unentitled org gets a clear error instead of a raw 403.',
+    description: 'Read QuoxLens: available lenses, one lens by id, all drift findings scopes, or one findings scope in full (findings, lifecycle state, evidence quotes). Requires the org to hold the quoxlens plugin entitlement — an unentitled org gets a clear error instead of a raw 403. For the org\'s own lenses (a name plus one question), prefer lens_library_show.',
     input_schema: {
       type: 'object',
       properties: {
@@ -232,7 +269,15 @@ const COMMANDERQ_REACH_TOOLS = {
         const { ok, status, data } = await readCollector(path, ctx);
         if (!ok) {
           if (status === 403) return { success: false, error: 'quoxlens not entitled for this org' };
-          return { success: false, error: `QuoxLens returned ${status}`, status, data };
+          const houseFailure = { success: false, error: `QuoxLens returned ${status}`, status, data };
+          // QINTEL-P1 (proof ev_mwtj35m1_4fe564): no house lens by that id, so try the caller org's own lens library
+          // through lens_library_show's exact path (turn org, live membership, inert data fence). A house lens wins.
+          if (action === 'lens' && status === 404) {
+            const lib = await showLibraryLens({ lens: String(input.id) }, ctx);
+            if (lib.out && lib.out.success) return { ...lib.out, library_lens: true };
+            if (!lib.notFound && lib.out && lib.out.error) return { ...houseFailure, lens_library: lib.out.error };
+          }
+          return houseFailure;
         }
         return { success: true, action, ...data };
       } catch (err) {
@@ -294,7 +339,9 @@ const COMMANDERQ_REACH_TOOLS = {
     },
     execute: async (input, ctx) => {
       if (!input.action) return { success: false, error: 'action is required' };
-      const orgId = resolveToolOrgId(ctx, input);
+      // VULCAN FND_01M78AWNX1AM3DREQQWVYMM715: a turn with no org reads nothing, never the model's org_id.
+      const orgId = ctx && ctx.orgId ? String(ctx.orgId) : null;
+      if (!orgId) return { success: false, error: 'org context required: governance is read for the signed-in org only' };
       try {
         let result;
         if (input.action === 'pending_approvals') {
@@ -325,4 +372,4 @@ const COMMANDERQ_REACH_TOOLS = {
   },
 };
 
-module.exports = { COMMANDERQ_REACH_TOOLS };
+module.exports = { COMMANDERQ_REACH_TOOLS, _setAghSleep };

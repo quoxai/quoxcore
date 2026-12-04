@@ -11,6 +11,10 @@ import { emitProgress } from './progress.js'
 import { createTaskEnvelope, TASK_INTENTS } from './envelopes.js'
 import { updateTeamInstanceStatus, getTeamDefinition, appendTaskSummary } from './teamLoader.js'
 import { notifyScheduledCompletion } from './teamScheduler.js'
+import { notifyObjectiveFinished } from './objectiveNotify.js'
+import { scheduleFallback } from './objectiveFallback.js'
+import { taskResultText } from './taskResultText.js'
+import { objectiveNeedsStaging } from './dagGates.js'
 import { recordOutcome as recordObjectiveOutcome } from './wisdomStore.js'
 import { recordCleanCompletion, resolveTaskClass } from './agentStanding.js'
 import { reflectOnOutcome } from './dreamCycle.js'
@@ -80,9 +84,13 @@ export function buildDependencyResultsBlock(depTasks, opts = {}) {
   const sections = depTasks
     .filter(t => t && t.status === 'completed' && t.result)
     .map(t => {
-      const result = String(t.result)
-      const truncated = result.length > maxResultLength
-        ? `${result.slice(0, maxResultLength)}... [truncated]`
+      // A node output carries the step's text inside JSON: hand over the text, and let it be longer (an article is not 1500 chars).
+      const text = taskResultText(t.result)
+      const structured = text !== String(t.result)
+      const limit = structured ? Math.max(maxResultLength, 12000) : maxResultLength
+      const result = text
+      const truncated = result.length > limit
+        ? `${result.slice(0, limit)}... [truncated]`
         : result
       return `### ${t.title} (${t.agent_id})\n${truncated}`
     })
@@ -183,6 +191,7 @@ export async function checkObjectiveCompletion(objectiveId, opts = {}) {
         WHERE id = ?
       `).run(task.id)
       task.status = 'skipped'
+      task.result = 'Dependencies failed'
       emitProgress(objectiveId, { type: 'task_skipped', task_id: task.id, title: task.title, reason: 'Dependencies failed' })
     }
   }
@@ -197,9 +206,28 @@ export async function checkObjectiveCompletion(objectiveId, opts = {}) {
   const anyFailed = tasks.some(t => t.status === 'failed')
   const anyCompleted = tasks.some(t => t.status === 'completed')
   const allSkipped = tasks.every(t => t.status === 'skipped')
+  const anySkipped = tasks.some(t => t.status === 'skipped')
+  // OBJECTIVES (2026-10-25): a run with a skipped or failed step is not
+  // 'completed'. completed_with_errors is the existing partial status.
   const newStatus = allSkipped ? 'failed'
-    : anyFailed ? 'completed_with_errors'
+    : (anyFailed || anySkipped) ? 'completed_with_errors'
     : 'completed'
+  const incompleteSummary = newStatus === 'completed' ? null : tasks
+    .filter(t => t.status === 'skipped' || t.status === 'failed')
+    .map(t => `step "${t.title}" ${t.status}: ${String(t.result || 'no reason recorded').replace(/\s+/g, ' ').slice(0, 200)}`)
+    .join('; ')
+
+  // on_failure (owner 2026-10-26: "if something goes wrong, save the draft"): a run ending with a failed or skipped step runs
+  // the fallback the ask named BEFORE it finalises. Scheduled once; the objective stays running until it has run.
+  if (newStatus !== 'completed') {
+    const wasStaged = objectiveNeedsStaging(objective, tasks)
+    const fb = await scheduleFallback(objective, tasks, { capabilities: opts.fallbackCapabilities })
+    if (fb.scheduled) {
+      // A staged objective's own stage follow-up dispatches it; an unstaged one has no follow-up, so start the fallback stage here.
+      if (!wasStaged) setImmediate(() => { import('./dagGates.js').then(g => g.afterStageSettled(objectiveId)).catch(e => console.warn(`[Fallback] stage start failed for ${objectiveId}: ${e.message}`)) })
+      return false
+    }
+  }
 
   // STUDY-REV R3.3: re-observe loop. If goal_condition is set and we
   // would otherwise be marking this 'completed', consult the goal
@@ -399,9 +427,10 @@ export async function checkObjectiveCompletion(objectiveId, opts = {}) {
   // VOLT bundle
   const bundleId = `VOLT_${ulid()}`
   db.prepare(`
-    UPDATE objectives SET status = ?, completed_at = datetime('now'), volt_bundle_id = ?
+    UPDATE objectives SET status = ?, completed_at = datetime('now'), volt_bundle_id = ?,
+      error_message = COALESCE(?, error_message)
     WHERE id = ?
-  `).run(newStatus, bundleId, objectiveId)
+  `).run(newStatus, bundleId, incompleteSummary ? `Not every step completed: ${incompleteSummary}`.slice(0, 2000) : null, objectiveId)
 
   emitProgress(objectiveId, { type: 'volt_bundle_created', bundle_id: bundleId })
 
@@ -501,6 +530,9 @@ export async function checkObjectiveCompletion(objectiveId, opts = {}) {
   } catch (err) {
     console.warn('[LearningObserver] objective observe failed (non-fatal):', err.message)
   }
+
+  // OBJECTIVES (2026-10-25): tell the creator it ended (best effort).
+  notifyObjectiveFinished(objectiveId).catch(() => {})
 
   return true
 }

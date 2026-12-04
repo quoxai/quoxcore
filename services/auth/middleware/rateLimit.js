@@ -6,6 +6,7 @@ import rateLimit from 'express-rate-limit';
 import { getDb } from '../db/index.js';
 import { generateId } from '../utils/crypto.js';
 import { hasValidInternalServiceKey } from '../utils/internalServiceAuth.js';
+import { hasValidScopedServiceKey } from '../utils/scopedServiceKey.js';
 
 // ============================================================================
 // SQLite-backed Store for Rate Limiting
@@ -143,7 +144,8 @@ function createLimiter(options = {}) {
         // false authorization errors downstream (2026-09-21: identity/verify
         // 429s made the collector report an org member as not a member).
         // The compare is timing-safe; absent or wrong keys stay limited.
-        skip: (req) => hasValidInternalServiceKey(req),
+        // #447: a valid DECISION/CREDENTIAL scoped key is our backend too.
+        skip: (req) => hasValidInternalServiceKey(req) || hasValidScopedServiceKey(req),
         keyGenerator: keyGenerator || ((req) => {
             // Use user ID if authenticated, otherwise IP
             return req.user?.id || req.serviceAccount?.id || req.ip;

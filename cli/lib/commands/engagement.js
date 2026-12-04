@@ -4,6 +4,7 @@
  * quox engagement create <name> --environment-tier <tier> [--risk-ceiling <tier>]
  * quox engagement list
  * quox engagement show <id>
+ * quox engagement verify <id>
  * quox engagement add-target <id> <type> <value> [--verification-method <method>]
  * quox engagement verify-target <id> <targetId>
  *
@@ -20,6 +21,7 @@ import { writeFileSync } from 'node:fs';
 import { formatOutput, formatDetail, printSuccess, printInfo } from '../core/output.js';
 import { events, printEvent, line as glyphLine } from '../core/quoxglyph.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { gatherEvidence, evidenceChanged } from '../core/findingReconcile.js';
 
 export function registerEngagementCommands(program, ctx) {
   const { client, auth } = ctx;
@@ -78,6 +80,31 @@ export function registerEngagementCommands(program, ctx) {
         headers: ['ID', 'Type', 'Value', 'Verification', 'Verified At'],
         rows: data.targets || [],
       }, { format: program.opts().output, emptyMessage: 'No targets added yet.' });
+    });
+
+  engagement
+    .command('verify <id>')
+    .description('Verify the WARD witness for an engagement (recompute receipt + Ed25519 tip signature)')
+    .action(async (id) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('engagement.verify', { id });
+      const data = await client.get(ep.path, { service: ep.service });
+      if (program.opts().output === 'json') {
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      const ok = data.pass === true;
+      console.log(ok ? '✓ WITNESS VERIFIED' : '✗ NOT VERIFIED');
+      console.log(`  engagement   ${data.engagement_id || id}`);
+      console.log(`  witnessed    ${data.witnessed ? 'yes' : 'no'}`);
+      console.log(`  chain        ${data.chainId || '-'}`);
+      if (data.seq != null) console.log(`  entry        #${data.seq}`);
+      if (data.chainHash) console.log(`  chain hash   ${String(data.chainHash).slice(0, 40)}`);
+      console.log(`  chain recompute  ${data.chainHashRecomputed ? 'ok' : 'FAILED'}`);
+      const sig = data.signature || {};
+      console.log(`  tip signature    ${sig.status}${sig.keyId ? ` (key ${String(sig.keyId).slice(0, 16)})` : ''}`);
+      if (data.signedTip && data.signedTip.tipId) console.log(`  signed tip   ${data.signedTip.tipId} (seq ${data.signedTip.tipSeq})`);
+      if (!ok && data.reason) console.log(`  reason       ${data.reason}`);
     });
 
   engagement
@@ -573,6 +600,69 @@ export function registerEngagementCommands(program, ctx) {
       const ep = resolveEndpoint('engagement.schedule.delete', { scheduleId });
       await client.delete(ep.path, { service: ep.service });
       printSuccess(`Schedule "${scheduleId}" deleted.`);
+    });
+
+  // SITREP-FINDINGS: reconcile open findings against their issue and fix. Evidence is gathered
+  // here (git + gh on this host); the collector decides and keeps the audit trail. Resolves only
+  // on a closed issue AND a fix in the running build; a critical is never auto-resolved.
+  engagement
+    .command('reconcile [findingId]')
+    .description('Reconcile open findings against their linked issue and fix commit (landed on main, deployed in the running build). Resolves only when the issue is closed AND the fix is deployed; a critical never auto-resolves. Every change is audited')
+    .option('--link <ref...>', 'link evidence: <findingId>=<owner/repo#N | #N | commit-sha> (repeatable)')
+    .option('--repo-dir <dir>', 'git checkout to read origin/main from (default: ~/quox-dashboard)')
+    .option('--build-dir <dir>', 'the tree the running build was built from (default: ~/.quox-build/quox-dashboard)')
+    .option('--issue-repo <owner/repo>', 'repo a bare #N refers to', 'quoxai/quox')
+    .option('--no-fetch', 'do not fetch origin/main first')
+    .option('--dry-run', 'show the evidence without recording anything')
+    .action(async (findingId, options) => {
+      auth.requireAuth();
+      const { spawnSync } = await import('node:child_process');
+      const run = (cmd, args) => {
+        const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 30000 });
+        return { ok: r.status === 0, out: String(r.stdout || '') };
+      };
+      const home = (await import('node:os')).homedir();
+      options.repoDir = options.repoDir || `${home}/quox-dashboard`;
+      options.buildDir = options.buildDir || `${home}/.quox-build/quox-dashboard`;
+      const links = {};
+      for (const l of options.link || []) {
+        const m = /^(FND_[0-9A-Z]+)=(.+)$/.exec(String(l));
+        if (!m) throw new Error(`--link must look like FND_...=<issue or sha>, got "${l}"`);
+        const v = m[2].trim();
+        links[m[1]] = { ...(links[m[1]] || {}), ...(/^[0-9a-f]{7,40}$/i.test(v) ? { commit: v } : { issue: v }) };
+      }
+      if (options.fetch !== false) run('git', ['-C', options.repoDir, 'fetch', '--quiet', 'origin', 'main']);
+      const ep = resolveEndpoint('engagement.findings.open', {});
+      const all = (await client.get(ep.path, { service: ep.service })).findings || [];
+      const findings = findingId ? all.filter((f) => f.id === findingId) : all;
+      if (findingId && !findings.length) throw new Error(`Finding "${findingId}" is not open in this org`);
+      const rows = [];
+      for (const f of findings) {
+        const ev = gatherEvidence(f, links[f.id] || {}, { repoDir: options.repoDir, buildDir: options.buildDir, issueRepo: options.issueRepo, run });
+        const row = { id: f.id, severity: f.severity, status: f.status, issue: ev.issue_ref ? `${ev.issue_ref}${ev.issue_state ? ` (${ev.issue_state})` : ''}` : '',
+          fix: ev.fix_commit ? `${ev.fix_commit.slice(0, 9)} ${ev.fix_state}` : '', outcome: '' };
+        if (!Object.keys(ev).length) { row.outcome = 'no evidence'; rows.push(row); continue; }
+        if (!evidenceChanged(f, ev)) { row.outcome = 'unchanged'; rows.push(row); continue; }
+        if (options.dryRun) { row.outcome = 'would record'; rows.push(row); continue; }
+        const rep = resolveEndpoint('engagement.findings.reconcile', { findingId: f.id });
+        const data = await client.post(rep.path, { service: rep.service, body: ev });
+        row.outcome = `${data.outcome}: ${data.reason}`;
+        row.status = data.finding?.status || row.status;
+        rows.push(row);
+      }
+      formatOutput({ columns: ['id', 'severity', 'status', 'issue', 'fix', 'outcome'], headers: ['Finding', 'Severity', 'Status', 'Issue', 'Fix', 'Outcome'], rows },
+        { format: program.opts().output, emptyMessage: 'No open findings.' });
+    });
+
+  engagement
+    .command('reconciliations <findingId>')
+    .description('Show the reconciliation audit trail of one finding (what evidence was recorded, when, by whom, and the outcome)')
+    .action(async (findingId) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('engagement.findings.reconciliations', { findingId });
+      const data = await client.get(ep.path, { service: ep.service });
+      formatOutput({ columns: ['created_at', 'outcome', 'reason', 'actor', 'evidence'], headers: ['When', 'Outcome', 'Reason', 'Actor', 'Evidence'], rows: data.reconciliations || [] },
+        { format: program.opts().output, emptyMessage: 'No reconciliations recorded.' });
     });
 
   engagement

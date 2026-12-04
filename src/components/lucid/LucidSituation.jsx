@@ -5,12 +5,17 @@
  * sidebar (compact + `sidebar`). Data is the server-side situation; the
  * interval only re-fetches (display-only, advance=false). The cursor moves
  * ONLY on the explicit "Mark seen" click.
+ *
+ * Live like the terminal deck (lucidLive.js): refreshes every 10s while visible and not at all
+ * while hidden, Needs you leads, a failed refresh keeps the last good picture marked STALE,
+ * arrivals are counted, and needs changed since your server-side cursor carry a marker.
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import { getSituation, getTold, ack, fmtWhen, listLessons, deleteLesson, dur } from '../../services/lucid'
 import { REFRESH_MS, Btn, Note, Section, Svg, UrgencyPill, sub } from './lucidUi'
+import { LIVE_MS, useVisibleInterval, applyResult, arrivals, sinceLooked } from './lucidLive'
 import LucidAreaRow from './LucidAreaRow'
 import LucidItemCard from './LucidItemCard'
 import LucidBlindSpots from './LucidBlindSpots'
@@ -153,7 +158,9 @@ function Lessons({ authFetch }) {
 
 export default function LucidSituation({ compact = false, showOpenLink = false, refreshKey = 0 }) {
   const { authFetch } = useAuth()
-  const [state, setState] = useState({ loading: true, ok: false, situation: null, error: null })
+  const [state, setState] = useState({ loading: true, ok: false, situation: null, error: null, stale: false, fetchedAt: null })
+  const [arrived, setArrived] = useState(0)
+  const prevNeeds = useRef(null)
   const [area, setArea] = useState(null)
   const [acking, setAcking] = useState(false)
   const [ackError, setAckError] = useState(null)
@@ -173,20 +180,18 @@ export default function LucidSituation({ compact = false, showOpenLink = false, 
 
   const load = useCallback(async () => {
     const r = await getSituation({ surface: 'panel', advance: false, authFetch: stableFetch })
-    if (r.ok) setState({ loading: false, ok: true, situation: r.situation, error: null })
-    else setState({ loading: false, ok: false, situation: null, error: String(r.status || r.error) })
+    if (r.ok) {
+      const cur = r.situation.needs_you || []
+      const fresh = arrivals(prevNeeds.current, cur)
+      prevNeeds.current = cur
+      if (fresh.length) setArrived((n) => n + fresh.length)
+    }
+    setState((prev) => applyResult(prev, r, Date.now()))
   }, [stableFetch])
 
-  useEffect(() => {
-    let cancelled = false
-    // Display refresh only, and only while someone can see it: a hidden tab never polls.
-    const run = () => { if (!cancelled && !document.hidden) { load(); if (!compact) loadTold() } }
-    run()
-    const id = setInterval(run, REFRESH_MS)
-    const onVis = () => { if (!document.hidden) run() }
-    document.addEventListener('visibilitychange', onVis)
-    return () => { cancelled = true; clearInterval(id); document.removeEventListener('visibilitychange', onVis) }
-  }, [load, loadTold, compact])
+  // Display refresh only, and only while someone can see it: a hidden tab has no timer at all.
+  // The full page runs on the deck cadence; the compact embeds keep the slower one.
+  useVisibleInterval(() => { load(); if (!compact) loadTold() }, compact ? REFRESH_MS : LIVE_MS)
 
   useEffect(() => { if (refreshKey) { load(); if (!compact) loadTold() } }, [refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -204,7 +209,7 @@ export default function LucidSituation({ compact = false, showOpenLink = false, 
   if (state.loading) {
     return <div className="qx-skeleton qx-skeleton--line-lg" aria-label="Loading situation" />
   }
-  if (!state.ok) {
+  if (!state.situation) {
     return (
       <div role="alert" style={{ fontSize: 13 }}>
         LUCID unreachable: {state.error}{' '}
@@ -217,6 +222,7 @@ export default function LucidSituation({ compact = false, showOpenLink = false, 
 
   const sit = state.situation
   const now = sit.generated_at || Date.now()
+  const since = sinceLooked(sit)
   const inArea = (x) => !area || x.area === area
   const needs = (sit.needs_you || []).filter(inArea)
   const shownNeeds = compact ? needs.slice(0, MAX_NEEDS_COMPACT) : needs
@@ -234,9 +240,14 @@ export default function LucidSituation({ compact = false, showOpenLink = false, 
   const needsSection = (
     <Section title="Needs you" count={(sit.needs_you || []).length}>
       {needs.length === 0 && <Note>Nothing waiting on you that I can see{area ? ' in this area' : ''}.</Note>}
-      {shownNeeds.map((it) => (
+      {shownNeeds.map((it) => (since.has(it.ref) ? (
+        <div key={it.ref} data-since={it.ref} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span className="qx-pill qx-pill--xs qx-pill--info" style={{ alignSelf: 'flex-start' }}>{since.get(it.ref)}</span>
+          <LucidItemCard item={it} authFetch={stableFetch} now={now} compact={compact} onChanged={load} />
+        </div>
+      ) : (
         <LucidItemCard key={it.ref} item={it} authFetch={stableFetch} now={now} compact={compact} onChanged={load} />
-      ))}
+      )))}
       {compact && needs.length > MAX_NEEDS_COMPACT && <Note>...and {needs.length - MAX_NEEDS_COMPACT} more</Note>}
     </Section>
   )
@@ -268,26 +279,28 @@ export default function LucidSituation({ compact = false, showOpenLink = false, 
     )
   }
 
+  const liveLine = (
+    <>
+      {state.stale && (
+        <div role="alert" style={{ ...sub, color: 'var(--status-amber)' }}>
+          STALE: LUCID unreachable ({state.error}), retrying. Showing the last good picture from {state.fetchedAt ? `${dur(Date.now() - state.fetchedAt)} ago` : 'earlier'}.
+        </div>
+      )}
+      {arrived > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span className="qx-pill qx-pill--xs qx-pill--warn">+{arrived} new while you watched</span>
+          <Btn label="Clear" withText={false} onClick={() => setArrived(0)}>
+            <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+          </Btn>
+        </div>
+      )}
+    </>
+  )
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      {briefing}
-
-      <Section title="At a glance" action={area ? (
-        <Btn label="Show all areas" onClick={() => setArea(null)}>
-          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-        </Btn>
-      ) : null}>
-        <div className="qx-grid-auto qx-grid-auto--start" style={{ '--qx-grid-min': '260px', gap: 12 }}>
-          {areas.map((a) => (
-            <LucidAreaRow key={a.area} area={a} now={now} selected={area === a.area}
-              onSelect={() => setArea(area === a.area ? null : a.area)} />
-          ))}
-        </div>
-      </Section>
-
+      {liveLine}
       {needsSection}
-
-      <DoesntAddUp items={sit.doesnt_add_up || []} />
 
       <Section title="Since you looked" action={changed.length > 0 ? (
         <Btn label="Mark seen" onClick={markSeen} disabled={acking}><polyline points="20 6 9 17 4 12" /></Btn>
@@ -305,6 +318,23 @@ export default function LucidSituation({ compact = false, showOpenLink = false, 
           </div>
         ))}
       </Section>
+
+      {briefing}
+
+      <Section title="At a glance" action={area ? (
+        <Btn label="Show all areas" onClick={() => setArea(null)}>
+          <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+        </Btn>
+      ) : null}>
+        <div className="qx-grid-auto qx-grid-auto--start" style={{ '--qx-grid-min': '260px', gap: 12 }}>
+          {areas.map((a) => (
+            <LucidAreaRow key={a.area} area={a} now={now} selected={area === a.area}
+              onSelect={() => setArea(area === a.area ? null : a.area)} />
+          ))}
+        </div>
+      </Section>
+
+      <DoesntAddUp items={sit.doesnt_add_up || []} />
 
       <Section title="In motion" count={motion.length}>
         {motion.length === 0 && <Note>Nothing in motion that I can see.</Note>}

@@ -70,6 +70,8 @@ function failure(res, extra = {}) {
   const s = res.status;
   const e = (res.json && res.json.error) || `request failed (${s})`;
   if (s === 402) return { success: false, notLicensed: true, error: 'NotesQ is not licensed for this org.' };
+  // ENQRYPT-NOTES: the sealed-note guard lives once, in the NotesQ write path; pass its plain refusal through.
+  if (s === 423 && res.json && res.json.error === 'sealed_note') return { success: false, sealed: true, error: res.json.message || 'This note is sealed with ENQRYPT; Quox cannot change it.' };
   if (s === 409) return { success: false, conflict: true, error: 'The note changed since it was read. Nothing was written. Re-read it and decide how to merge.', currentHash: res.json && res.json.current_hash, ...extra };
   if (s === 403) return { success: false, forbidden: true, error: 'You are not allowed to change this note (only its author or an admin can).' };
   if (s === 404) return { success: false, notFound: true, error: 'Note not found (or not visible to you).' };
@@ -114,6 +116,12 @@ async function listOrSearch(input, ctx, withQ) {
   return { success: true, total: res.json.total ?? notes.length, count: notes.length, notes };
 }
 
+// A sealed note carries the ENQRYPT property set by the seal verbs (cli notesSeal.js), or the envelope fence.
+function isSealedNote(note) {
+  const p = note.properties || {};
+  return p.enqrypt === 'enqrypt-sealed-note' || /```enqrypt-envelope/.test(note.markdown || '');
+}
+
 async function readNote(ctx, id) {
   const res = await call(ctx, { method: 'GET', path: `/notesq/notes/${encodeURIComponent(id)}`, noteId: id });
   if (res.status !== 200) return { res };
@@ -127,6 +135,20 @@ function titles(list) {
 function stripProps(props) {
   // frontmatter replace-all semantics on the brain: always send the full set.
   return { ...(props || {}) };
+}
+
+const wl = (t) => `[[${t}]]`;
+function suggestSummary(linked, unresolved, mentions, related) {
+  const parts = [];
+  if (linked === null) parts.push('Existing links: not reported here; read the note (notesq_read) before saying anything about its links.');
+  else if (linked.length) parts.push(`Already linked (${linked.length}): ${linked.map((l) => wl(l.title)).join(', ')}.`);
+  else parts.push('Already linked: none.');
+  if (unresolved.length) parts.push(`Broken links, pointing at no note (${unresolved.length}): ${unresolved.map(wl).join(', ')}.`);
+  parts.push(mentions.length
+    ? `Unlinked mentions (${mentions.length}): ${mentions.map((m) => m.title).join(', ')}.`
+    : 'Unlinked mentions: none (no other note title appears as plain text that is not already linked).');
+  parts.push(related.length ? `Related notes (${related.length}): ${related.map((r) => r.title).join(', ')}.` : 'Related notes: none.');
+  return parts.join(' ');
 }
 
 const NOTESQ_TOOLS = {
@@ -198,6 +220,11 @@ const NOTESQ_TOOLS = {
         // Pass this back as base_hash when replacing, so a newer edit is never overwritten.
         base_hash: note.content_hash,
         link: link(note.id),
+        // ENQRYPT E5: say what a sealed note is in words that stay true (chat once called it "end-to-end").
+        ...(isSealedNote(note) ? {
+          sealed: true,
+          sealed_describe_as: `This note is sealed with ENQRYPT: it was encrypted on the owner's own device, and the server and every agent hold only the encrypted envelope, so nobody here can read it. ENQRYPT is a prototype that has not had an independent security review; never call it end-to-end encrypted. To read it, the owner runs \`quox notes seal open ${note.id}\` on a device that holds their key.`,
+        } : {}),
       };
     },
   },
@@ -383,7 +410,7 @@ const NOTESQ_TOOLS = {
 
   notesq_suggest_links: {
     name: 'notesq_suggest_links',
-    description: 'Suggest links for a note: other notes whose titles are mentioned in its text (wrap the mention in [[Title]] to link it) and related notes by similarity. Read-only.',
+    description: 'Link state and link suggestions for a note. already_linked lists the notes it ALREADY links to with [[wikilinks]]; mentions lists other note titles that appear as plain text and are NOT yet linked (wrap one in [[Title]] to link it); related lists similar notes. An empty mentions list means no unlinked mentions, NOT that the note has no links: read already_linked and the summary line. Read-only.',
     input_schema: { type: 'object', properties: { id: { type: 'string' }, limit: { type: 'number', description: 'Max 20, default 8.' } }, required: ['id'] },
     execute: async (input, ctx) => {
       const id = input && input.id;
@@ -394,49 +421,75 @@ const NOTESQ_TOOLS = {
       const j = res.json || {};
       const mentions = (j.mentions || []).map((m) => ({ id: m.id, title: m.title, count: m.count, snippet: m.snippet || '', link: link(m.id) }));
       const related = (j.related || []).map((r) => ({ id: r.id, title: r.title, score: r.score, link: link(r.id) }));
-      return { success: true, mode: j.mode, mentions, related };
+      // Link state is explicit (SULLY finding ev_mwdfu5oy_d52cbb: a model read
+      // "0 mentions" as "nothing is linked" while the note held two wikilinks).
+      const known = Array.isArray(j.linked);
+      const already_linked = known ? j.linked.map((l) => ({ id: l.id, title: l.title, link: link(l.id) })) : null;
+      const unresolved_links = Array.isArray(j.unresolved) ? j.unresolved.map(String) : [];
+      return { success: true, mode: j.mode, summary: suggestSummary(already_linked, unresolved_links, mentions, related), already_linked, unresolved_links, mentions, related };
     },
   },
 
   notesq_health: {
     name: 'notesq_health',
-    description: 'Notebook health report: duplicate groups, stale notes still linked from others, and broken [[links]]. Read-only. Each section is trimmed to 20 items with a total.',
+    description: "Notebook health report: duplicate groups, stale notes still linked from others, and broken [[links]]. Read-only. Each section is trimmed to 20 items with a total. scope 'all' (or 'both') checks shared org notes AND personal notes in one call and returns each under scopes.org / scopes.user.",
     input_schema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', enum: ['org', 'user'], description: 'org (shared notes, default) or user (personal notes).' },
+        scope: { type: 'string', enum: ['org', 'user', 'all', 'both'], description: "org (shared notes, default when omitted), user (personal notes), or all / both (checks org and user together in one call; use this for 'is my notebook healthy' when both may hold notes)." },
         stale_days: { type: 'number', description: 'Age in days before a note counts as stale, 30 to 3650, default 180.' },
       },
     },
     execute: async (input, ctx) => {
-      const scope = input && input.scope !== undefined ? input.scope : 'org';
-      if (scope !== 'org' && scope !== 'user') return { success: false, error: "scope must be 'org' or 'user'" };
-      const query = { scope };
+      const raw = input && input.scope !== undefined ? input.scope : 'org';
+      const scope = typeof raw === 'string' ? raw.trim().toLowerCase() : raw;
+      const both = scope === 'all' || scope === 'both';
+      if (!both && scope !== 'org' && scope !== 'user') return { success: false, error: "scope must be 'org', 'user', or 'all' (both)" };
+      let staleDays;
       if (input && input.stale_days !== undefined) {
         const d = Number(input.stale_days);
         if (!Number.isFinite(d) || d < 30 || d > 3650) return { success: false, error: 'stale_days must be between 30 and 3650' };
-        query.stale_days = Math.round(d);
+        staleDays = Math.round(d);
       }
-      const res = await call(ctx, { method: 'GET', path: '/notesq/health', query, scope });
-      if (res.status !== 200) return failure(res);
-      const j = res.json || {};
-      const ref = (n) => (n && n.id ? { ...n, link: link(n.id) } : n);
-      const trim = (arr, map) => {
-        const a = Array.isArray(arr) ? arr : [];
-        return { total: a.length, items: a.slice(0, HEALTH_ITEM_CAP).map(map), more: Math.max(0, a.length - HEALTH_ITEM_CAP) };
+      const one = async (s) => {
+        const query = { scope: s };
+        if (staleDays !== undefined) query.stale_days = staleDays;
+        const res = await call(ctx, { method: 'GET', path: '/notesq/health', query, scope: s });
+        if (res.status !== 200) return failure(res);
+        return shape(res.json || {}, s);
       };
+      if (!both) return one(scope);
+      const [org, user] = await Promise.all([one('org'), one('user')]);
+      if (!org.success) return org;
+      if (!user.success) return user;
+      const strip = ({ success, ...rest }) => rest;
       return {
         success: true,
-        scope: j.scope || scope,
-        scanned: j.scanned,
-        truncated: Boolean(j.truncated),
-        duplicates: trim(j.duplicates, (g) => ({ ...g, notes: (g.notes || []).map(ref) })),
-        stale: trim(j.stale, ref),
-        broken_links: trim(j.broken_links, (b) => ({ ...b, source: ref(b.source) })),
+        scope: 'all',
+        scanned: (Number(org.scanned) || 0) + (Number(user.scanned) || 0),
+        truncated: org.truncated || user.truncated,
+        scopes: { org: strip(org), user: strip(user) },
       };
     },
   },
 };
+
+function shape(j, scope) {
+  const ref = (n) => (n && n.id ? { ...n, link: link(n.id) } : n);
+  const trim = (arr, map) => {
+    const a = Array.isArray(arr) ? arr : [];
+    return { total: a.length, items: a.slice(0, HEALTH_ITEM_CAP).map(map), more: Math.max(0, a.length - HEALTH_ITEM_CAP) };
+  };
+  return {
+    success: true,
+    scope: j.scope || scope,
+    scanned: j.scanned,
+    truncated: Boolean(j.truncated),
+    duplicates: trim(j.duplicates, (g) => ({ ...g, notes: (g.notes || []).map(ref) })),
+    stale: trim(j.stale, ref),
+    broken_links: trim(j.broken_links, (b) => ({ ...b, source: ref(b.source) })),
+  };
+}
 
 // ---- AQ-9D P3 approval mode ------------------------------------------------
 // NOTESQ_AGENT_EDIT_POLICY = 'propose': an agent write files an approval card

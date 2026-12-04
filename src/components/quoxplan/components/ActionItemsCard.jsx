@@ -44,7 +44,7 @@ function ActionItemRow({ item, editMode, onToggleDone, onCancel }) {
             <span className="qx-checkbox__box" />
           </label>
           <div className="qxp-menu-anchor" ref={anchorRef}>
-            <button type="button" className="qx-row-action" onClick={() => setMenuOpen((o) => !o)} aria-label="Action item options">
+            <button type="button" className="qx-row-action" onClick={() => setMenuOpen((o) => !o)} aria-label="Follow-up options">
               &#8942;
             </button>
             <PortalMenu open={menuOpen} onClose={() => setMenuOpen(false)} anchorRef={anchorRef} minWidth={140}>
@@ -94,7 +94,7 @@ export default function ActionItemsCard({ streamId, editMode }) {
       setNewTitle('');
       await retry();
     } catch (err) {
-      toastApiError(err, 'Could not add action item');
+      toastApiError(err, 'Could not add follow-up');
     } finally {
       setBusy(false);
     }
@@ -105,7 +105,7 @@ export default function ActionItemsCard({ streamId, editMode }) {
       await api.patchActionItem(streamId, item.id, { status: item.status === 'DONE' ? 'OPEN' : 'DONE' });
       await retry();
     } catch (err) {
-      toastApiError(err, 'Could not update action item');
+      toastApiError(err, 'Could not update follow-up');
     }
   }
 
@@ -114,15 +114,15 @@ export default function ActionItemsCard({ streamId, editMode }) {
       await api.patchActionItem(streamId, item.id, { status: 'CANCELLED' });
       await retry();
     } catch (err) {
-      toastApiError(err, 'Could not cancel action item');
+      toastApiError(err, 'Could not cancel follow-up');
     }
   }
 
   return (
     <div className="qx-card">
-      <h3 style={{ marginTop: 0 }}>Action items</h3>
+      <h3 style={{ marginTop: 0 }}>Follow-ups</h3>
       <AsyncBoundary loading={loading} error={error} onRetry={retry} skeletonLines={2}>
-        {ordered.length === 0 && !editMode && <span className="qx-hint">No action items for this stream.</span>}
+        {ordered.length === 0 && !editMode && <span className="qx-hint">No follow-ups for this stream.</span>}
         {ordered.length > 0 && (
           <ul className="qxp-phase-list">
             {ordered.map((item) => (
@@ -134,7 +134,7 @@ export default function ActionItemsCard({ streamId, editMode }) {
           <div className="qxp-phase-list__add" style={{ marginTop: ordered.length > 0 ? 10 : 0 }}>
             <input
               className="qx-input qxp-input--sm"
-              placeholder="Add action item…"
+              placeholder="Add follow-up…"
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
               onKeyDown={(e) => {

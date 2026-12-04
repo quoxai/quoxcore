@@ -37,6 +37,27 @@ export function initDatabase(dbPath) {
   return db
 }
 
+// Worker-thread attach: open the SAME db file with the same pragmas but skip
+// migrations/backfill (the main thread owns schema). Sets the module singleton.
+export function attachDatabase(dbPath) {
+  if (db) return db
+  db = new Database(dbPath)
+  db.pragma('journal_mode = WAL')
+  db.pragma('foreign_keys = ON')
+  db.pragma('busy_timeout = 5000')
+  return db
+}
+
+// Read-pool worker attach (QORTEX-VNEXT): a READ-ONLY connection to the same
+// WAL file, so a heavy graph/sources read runs off the main event loop and can
+// never write. No pragma that changes the file (journal_mode is already WAL).
+export function attachReadonlyDatabase(dbPath) {
+  if (db) return db
+  db = new Database(dbPath, { readonly: true, fileMustExist: true })
+  db.pragma('busy_timeout = 5000')
+  return db
+}
+
 export function getDatabase() {
   if (!db) {
     throw new Error('Database not initialized. Call initDatabase first.')

@@ -63,6 +63,7 @@ async function dispatchClaudeMessages(opts, deps) {
     userAccessToken,
     jwtOrgId,
     jwtUserId,
+    jwtOrgRole, // VULCAN MCP-02: the verified login JWT's org role (lib/roleToolCap.js)
     conversation_history,
     memory_context,
     quox_context,
@@ -74,7 +75,10 @@ async function dispatchClaudeMessages(opts, deps) {
     aoclCtx,
     hatManifest, // QUOXHAT P2: arms the executeTool membership gate when enforced
     nativeWebSearch, // research turns: Anthropic server-side web search tool
+    delegationInvocation, // Q-ORCH GW-P0: the verified hop's trusted invocation (lib/delegationInvocation.js)
   } = opts;
+  // Q-ORCH GW-P0: one key per dispatched turn, so every delegation this turn makes draws on one shared budget.
+  const delegationRootKey = `DRK_${require('crypto').randomBytes(8).toString('hex')}`;
 
   const {
     fetchFn = (typeof fetch === 'function' ? fetch : null),
@@ -162,7 +166,7 @@ Delegation guidelines:
     if (memorySystemPrompt) sysPrompt += memorySystemPrompt;
     // Same note-capture rule as the CLI paths, after the memory guidance (failover leg, 2026-10-08).
     if (wantsCaptureOverride(false, agentTools)) sysPrompt += captureOverride(false);
-    if (actionSystemPrompt) sysPrompt += actionSystemPrompt;
+    if (actionSystemPrompt) sysPrompt += require('./actionTools.js').actionSystemPromptFor((Array.isArray(agentTools) ? agentTools : []).map((t) => t && t.name).filter(Boolean), actionSystemPrompt);
   }
 
   // Add host inventory so the agent knows what's available
@@ -259,6 +263,14 @@ Agent: ${selected_agent}`;
     }
     return null;
   };
+
+  // QUOXON 2026-11-04: a delegated sub-turn's identical READS answer from the first result instead of
+  // re-running (lib/delegationReadMemo.js). One key per dispatch; writes always run.
+  let delegationMemoKey;
+  if (Number(delegationDepth) > 0) {
+    delegationMemoKey = `deleg_msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    require('./delegationReadMemo.js').beginDelegation(delegationMemoKey);
+  }
 
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
     const apiBody = {
@@ -639,8 +651,10 @@ Agent: ${selected_agent}`;
       agentId: selected_agent,
       userId: userId || jwtUserId || undefined,
       orgId: orgId || jwtOrgId || undefined,
+      orgRole: jwtOrgRole || undefined, // VULCAN MCP-02: viewer/runner run read tools only
       token: userAccessToken || undefined,
       _delegationDepth: delegationDepth || 0,
+      delegationMemoKey,
       memory_context: memory_context || undefined,
       quox_context: quox_context || undefined,
       conversation_history: conversation_history || undefined,
@@ -651,6 +665,8 @@ Agent: ${selected_agent}`;
       conversationId: effectiveSessionId || session_id || undefined,
       voice_mode: voiceMode || 'hal',
       hatManifest: hatManifest || undefined, // QUOXHAT P2 membership gate context
+      delegationInvocation: delegationInvocation || undefined, // Q-ORCH GW-P0 attenuation (executeTool)
+      delegationRootKey,
     };
     for (const toolBlock of toolUseBlocks) {
       toolsUsed.push(toolBlock.name);
@@ -819,7 +835,9 @@ Agent: ${selected_agent}`;
             org_id: screenshotOrgId,
           };
         } else if (toolBlock.name.startsWith('browser_extract') && toolResult.success !== false) {
-          const extData = toolResult.tables || toolResult.links || toolResult.data || toolResult.metadata || toolResult.items || null;
+          // BROWSERQ-P2 S6: extracted page content arrives under the untrusted boundary (lib/browserBoundary.js).
+          const extSrc = (toolResult.untrusted && toolResult.untrusted.fields) || toolResult;
+          const extData = extSrc.tables || extSrc.links || extSrc.data || extSrc.metadata || extSrc.items || null;
           if (extData) {
             richContent = {
               type: 'browser_extraction',
@@ -897,7 +915,7 @@ Agent: ${selected_agent}`;
           note: 'Images generated successfully and displayed inline for the user.',
         });
       } else {
-        resultContent = JSON.stringify(toolResult, null, 2).substring(0, 10000);
+        resultContent = JSON.stringify(toolResult, require('./openaiInvokeDispatcher.js').withoutBufferBytes, 2).substring(0, 10000);
       }
 
       toolResults.push({

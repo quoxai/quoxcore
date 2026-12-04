@@ -153,6 +153,17 @@
     }
   },
   "category": "Monitoring",
+  "aware": {
+    "feed": "wazuh",
+    "subjects": [
+      {
+        "prefix": "wazuh:",
+        "area": "security",
+        "kind": "wazuh"
+      }
+    ],
+    "heartbeat_s": 900
+  },
   "nocIntegration": {
     "tab": {
       "label": "Wazuh",
@@ -193,7 +204,7 @@
         "from": "sentinel",
         "to": "dockeragent",
         "trigger": "critical_threat_detected",
-        "description": "WARDEN detects critical threat \u2192 DOCKERAGENT isolates affected container"
+        "description": "WARDEN detects critical threat \u2192 DOCKULA isolates affected container"
       },
       {
         "from": "sentinel",

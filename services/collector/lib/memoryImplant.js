@@ -23,6 +23,7 @@
  * swallowed, and never allowed to fail the chat turn.
  */
 
+const { withholdOpsIncidents, isOpsIncidentItem, asksAboutOps } = require('./opsIncidentRecallGate.js');
 const MEMORY_URL_DEFAULT = `http://${process.env.MEMORY_HOST || 'memory'}:${process.env.MEMORY_PORT || '3103'}`;
 const SERVICE_KEY_DEFAULT = process.env.INTERNAL_SERVICE_KEY || '';
 const AUTH_URL_DEFAULT = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
@@ -362,8 +363,10 @@ async function buildMemoryImplant({
     ]);
     // Core: pinned/auto org core set first, then the agent's own core rows.
     // Recall: cross-agent org hits first (cited), then the agent's own hits.
-    const allCore = [...coreSet, ...core];
-    const allHits = [...recall, ...hits];
+    // quox#1560: internal ops incident memories never feed an answer unless the user asks about
+    // ops. Recall hits and auto-promoted core rows are gated; a row a person pinned stays.
+    const allCore = [...coreSet, ...core].filter(m => !m || m.pinned || !isOpsIncidentItem(m) || asksAboutOps(prompt));
+    const allHits = withholdOpsIncidents(prompt, [...recall, ...hits]).kept;
     const block = formatMemoryContextBlock({ core: allCore, hits: allHits });
     if (block) {
       const ids = new Set();

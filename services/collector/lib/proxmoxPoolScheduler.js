@@ -1,5 +1,7 @@
 'use strict';
 
+const { runAttributed } = require('./jobs/defaultRunner.js');
+
 /**
  * Proxmox VM pool scheduler (DEVFLEET-P10). One tick per 5 minutes for every org
  * with the pool enabled: reap expired leases, then warm to target.
@@ -47,7 +49,7 @@ function createProxmoxPoolScheduler({ pool, store, tickMs = TICK_MS, logger, max
     }
     let r;
     try {
-      r = await pool.maintain(orgId);
+      r = await runAttributed('proxmox-pool-maintain', () => pool.maintain(orgId), { org: orgId });
     } catch (e) {
       r = { reaped: 0, built: 0, failed: 1, errors: [e && e.message ? e.message : String(e)], noop: false };
     }

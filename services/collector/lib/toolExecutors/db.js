@@ -30,7 +30,8 @@
  * TOOL_DEFS import uses).
  */
 
-const RealClient = require('pg').Client;
+// Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
+const realClient = () => require('pg').Client;
 
 const MAX_ROWS = 1000;
 
@@ -150,7 +151,7 @@ async function runQuery({
   params = [],
   readonly = true,
   statementTimeoutMs = 15000,
-  Client = RealClient,
+  Client = realClient(),
 }) {
   if (readonly) {
     const guardResult = checkReadOnlyStatement(query);

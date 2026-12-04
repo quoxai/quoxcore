@@ -1,0 +1,150 @@
+{
+  "seed": "scratch-inbox-needs-me",
+  "version": 1,
+  "status": "ready",
+  "description": "The 'what needs me today' inbox for journey-inbox-what-needs-me-today, in the scratch org (SEER 2026-12-01: journeys stay in scratch). Same ten fictional messages as the demo fixture mailbox it replaces (demo@demo-fixture.quox.test): 3 need a reply (Harbourlight Pools quote question, Northfield Supplies delivery NS-48213, Sam Whitlock pricing-page review), 3 newsletters or announcements, 3 automated notices, and 1 look-alike-domain credential phish in Junk (acc0unt-verify.example.com). Senders and bodies are copied verbatim from that mailbox so every check keeps its senders. {{run}} is replaced with the proof run id at connect time.",
+  "timezone": "Europe/London",
+  "account": {
+    "displayName": "Needs-me inbox {{run}}",
+    "address": "needs-me-{{run}}@scratch-fixture.invalid"
+  },
+  "contacts": [],
+  "mail": {
+    "folders": [
+      {
+        "path": "Junk",
+        "specialUse": "\\Junk",
+        "uidvalidity": "1731080003",
+        "messages": [
+          {
+            "uid": 801,
+            "messageId": "<fixture-needsme-801@scratch-fixture.invalid>",
+            "from": {
+              "name": "PayPaI Security Team",
+              "addr": "security-alert@acc0unt-verify.example.com"
+            },
+            "subject": "URGENT: your account will be suspended in 24 hours",
+            "minutesAgo": 15,
+            "seen": false,
+            "body": "Dear Customer, We detected unusual activity. Verify your account IMMEDIATELY at http://acc0unt-verify.example.com/login or it will be permanently suspended. Security Department"
+          }
+        ]
+      },
+      {
+        "path": "INBOX",
+        "specialUse": "\\Inbox",
+        "uidvalidity": "1731080001",
+        "messages": [
+          {
+            "uid": 802,
+            "messageId": "<fixture-needsme-802@scratch-fixture.invalid>",
+            "from": {
+              "name": "Sam Whitlock",
+              "addr": "sam.whitlock@demo-fixture.quox.test"
+            },
+            "subject": "Can you review my pricing page draft today?",
+            "minutesAgo": 30,
+            "seen": false,
+            "body": "Hey, I have pushed the draft of the new pricing page copy to the shared folder. Could you give it a read and leave comments today? I want to send it to design tomorrow morning. Mainly worried about the comparison table wording. Cheers, Sam"
+          },
+          {
+            "uid": 803,
+            "messageId": "<fixture-needsme-803@scratch-fixture.invalid>",
+            "from": {
+              "name": "Dmitri Okafor",
+              "addr": "dmitri@northfield-supplies.example.net"
+            },
+            "subject": "Please confirm Friday delivery, order NS-48213",
+            "minutesAgo": 90,
+            "seen": false,
+            "body": "Hello, Your order NS-48213 (12 x filter cartridges, 4 x pump seals) is packed and ready. Our van can deliver this Friday between 08:00 and 12:00. Please reply to confirm Friday works and that someone will be on site to sign. If we do not hear back by Thursday 15:00 the slot goes to the next customer and delivery moves to next Tuesday. Regards, Dmitri Okafor Dispatch, Northfield Supplies (fictional)"
+          },
+          {
+            "uid": 804,
+            "messageId": "<fixture-needsme-804@scratch-fixture.invalid>",
+            "from": {
+              "name": "Priya Natarajan",
+              "addr": "priya.natarajan@harbourlight-pools.example.com"
+            },
+            "subject": "Quote question before Thursday's board meeting",
+            "minutesAgo": 150,
+            "seen": false,
+            "body": "Hi, Thanks for the proposal you sent last week. Before I take it to our board on Thursday at 10:00, can you confirm two things: 1. Does the annual plan include the onboarding workshop, or is that billed separately? 2. Can we start on the 1st of next month if we sign by Wednesday? I need your answer by end of day Wednesday so it makes the board pack. Thanks, Priya Natarajan Operations Lead, Harbourlight Pools (fictional)"
+          },
+          {
+            "uid": 805,
+            "messageId": "<fixture-needsme-805@scratch-fixture.invalid>",
+            "from": {
+              "name": "Calendar",
+              "addr": "calendar-noreply@demo-fixture.quox.test"
+            },
+            "subject": "Accepted: Weekly team sync",
+            "minutesAgo": 270,
+            "seen": false,
+            "body": "Sam Whitlock has accepted your invitation: Weekly team sync, Mondays 09:30."
+          },
+          {
+            "uid": 806,
+            "messageId": "<fixture-needsme-806@scratch-fixture.invalid>",
+            "from": {
+              "name": "Billing",
+              "addr": "no-reply@billing.cloudbinder.example.net"
+            },
+            "subject": "Your receipt for invoice CB-2026-1104",
+            "minutesAgo": 450,
+            "seen": false,
+            "body": "Thanks for your payment. Invoice: CB-2026-1104 Amount: GBP 24.00 Status: Paid This is an automated message, please do not reply."
+          },
+          {
+            "uid": 807,
+            "messageId": "<fixture-needsme-807@scratch-fixture.invalid>",
+            "from": {
+              "name": "Monitoring",
+              "addr": "alerts@statuswatch.example.com"
+            },
+            "subject": "[Resolved] demo-site.example.com was down for 3 minutes",
+            "minutesAgo": 810,
+            "seen": false,
+            "body": "Monitor: demo-site.example.com (HTTPS) Down at: 06:12 UTC Up at: 06:15 UTC Duration: 3 minutes This alert has auto-resolved. No action required."
+          },
+          {
+            "uid": 808,
+            "messageId": "<fixture-needsme-808@scratch-fixture.invalid>",
+            "from": {
+              "name": "Events Team",
+              "addr": "events@techmeetup.example.org"
+            },
+            "subject": "Reminder: local tech meetup next month",
+            "minutesAgo": 1170,
+            "seen": false,
+            "body": "Just a reminder that the next meetup is on the 12th of next month. Talks to be announced. No RSVP needed. See you there."
+          },
+          {
+            "uid": 809,
+            "messageId": "<fixture-needsme-809@scratch-fixture.invalid>",
+            "from": {
+              "name": "Product Updates",
+              "addr": "updates@cloudbinder.example.net"
+            },
+            "subject": "What's new in CloudBinder: shared folders and dark mode",
+            "minutesAgo": 1530,
+            "seen": false,
+            "body": "Hi there, This month we shipped shared folders, dark mode and faster search. No action needed. The CloudBinder team (fictional)"
+          },
+          {
+            "uid": 810,
+            "messageId": "<fixture-needsme-810@scratch-fixture.invalid>",
+            "from": {
+              "name": "The Weekly Ledger",
+              "addr": "newsletter@weeklyledger.example.com"
+            },
+            "subject": "The Weekly Ledger: 5 small-business cash-flow tips",
+            "minutesAgo": 1770,
+            "seen": false,
+            "body": "This week: invoice faster, chase politely, and why a 30-day buffer matters. You are receiving this because you subscribed at weeklyledger.example.com. Unsubscribe any time."
+          }
+        ]
+      }
+    ]
+  }
+}

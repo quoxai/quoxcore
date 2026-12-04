@@ -1172,12 +1172,16 @@
 .matrix-comms-theme .mc-bubble--media .mc-bubble-ts {
   margin: 4px 4px 0 10px;
 }
+/* quox#1989: the left margin is the gap between the last word and the time
+   when they share a line (the float reserves it; the shrink-to-fit bubble
+   width includes it). 10px read as touching at this size; 14px gives a clear
+   gap on own and other bubbles alike (neither overrides it). */
 .matrix-comms-theme .mc-bubble-ts {
   float: right;
   font-size: 9.5px;
   line-height: 1;
   opacity: 0.5;
-  margin: 8px -4px 0 10px;
+  margin: 8px -4px 0 14px;
   user-select: none;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

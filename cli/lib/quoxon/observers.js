@@ -3,13 +3,13 @@
  * reflect / learn / insight counters). No model-generated text: every line is a stored field
  * or a count of them. Pure: takes api.observers() output, returns [[text, tone]].
  */
-import { clip } from './theme.js';
+import { whole } from './theme.js';
 
 const why = (p) => (p.unavailable ? 'no endpoint on this server' : `unreadable (${p.error})`);
 
 export function observerLines(o, cols = 80) {
   const out = [];
-  const add = (t, tone) => out.push([clip(t, cols - 4), tone]);
+  const add = (t, tone) => out.push([whole(t), tone]);
   const sit = o.situation;
   if (!sit?.ok) add(`◉ LUCID situation: ${why(sit || { error: 'no answer' })}`, 'warn');
   else {

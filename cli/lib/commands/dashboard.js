@@ -9,6 +9,7 @@ import { runDashboard, dashboardLines, PAGES } from '../quoxon/slash/dashboard.j
 import { supportsHyperlinks } from '../quoxon/markdown.js';
 import { resolveDashboardBase, detectLanIp } from '../quoxon/hostUrls.js';
 import { loadJourney } from '../quoxon/onboarding/journey.js';
+import { SIGNIN_LINK_WARNING } from '../core/signinLinkWarning.js';
 
 /**
  * Z2H-R4: the address to print, resolved exactly like /dashboard in the Quox client (api.js
@@ -34,7 +35,7 @@ export function registerDashboardCommands(program, ctx) {
       const baseUrl = await commandDashboardBase({ client, config, journey, lanIp: lanIp() });
       const r = await runDashboard({ page, baseUrl, mint: () => { const ep = resolveEndpoint('auth.login-link'); return client.post(ep.path, { service: ep.service, body: {}, retries: 0 }); } });
       if (program.opts().output === 'json') {
-        console.log(JSON.stringify({ kind: r.kind, url: r.url ?? null, opened: Boolean(r.opened), remote: Boolean(r.remote), error: r.error ?? null }, null, 2));
+        console.log(JSON.stringify({ kind: r.kind, url: r.url ?? null, ...(r.kind === 'link' ? { warning: SIGNIN_LINK_WARNING } : {}), opened: Boolean(r.opened), remote: Boolean(r.remote), error: r.error ?? null }, null, 2));
       } else {
         for (const l of dashboardLines(r, { hyperlinks: supportsHyperlinks() })) console.log(l.text);
       }

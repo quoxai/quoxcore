@@ -11,7 +11,7 @@ const SUGGESTIONS = [
   'Is there an update available?',
   'Create a full system backup',
   'Walk me through restoring from a backup',
-  'Set up a daily backup schedule',
+  'Show my backup schedules',
   'Show the maintenance audit log',
   'Check system version',
 ]

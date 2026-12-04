@@ -1,5 +1,7 @@
 'use strict';
 
+const { runAttributed } = require('./jobs/defaultRunner.js');
+
 /**
  * brainSubscriptionScheduler.js - ONE-BRAIN CX6 "tell my slot when new notes
  * about X land".
@@ -138,7 +140,7 @@ function createBrainSubscriptionScheduler({
         const left = skipTicks.get(sub.id) || 0;
         if (left > 0) { skipTicks.set(sub.id, left - 1); stats.backedOff++; continue; }
         try {
-          const r = await processOne(sub, tickStartIso);
+          const r = await runAttributed('brain-subscriptions', () => processOne(sub, tickStartIso), { org: sub.orgId });
           skipTicks.delete(sub.id);
           if (r.kind === 'posted') stats.posted++;
           else if (r.kind === 'baseline') stats.baselines++;

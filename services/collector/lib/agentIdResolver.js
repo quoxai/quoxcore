@@ -359,5 +359,6 @@ module.exports = {
   isKnownCustomOrgAgent,
   isUserMadeOrgAgent,
   isKnownResidentAgent,
+  fetchResidentIdentityOrgScoped,
   clearCustomAgentCache,
 };

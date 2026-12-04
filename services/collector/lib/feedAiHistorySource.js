@@ -33,12 +33,20 @@
  * against. Re-running the same export (the user re-uploads the same file,
  * or uploads an export that overlaps a previous one) is guarded instead by
  * an in-batch dedup key (conversation id, or title+createTime if the
- * source didn't supply a stable id) — see dedupeConversations(). This
- * catches re-imports of the SAME file within a single call; it does not
- * catch a re-import of the same file in a LATER call (no persistent
- * watermark/seen-set is kept). If that guarantee is needed later, add a
- * seen-conversation-id store the way feedWatermark.js does for the other
- * sources — out of scope for this ingest-library slice.
+ * source didn't supply a stable id) — see dedupeConversations() — and, across
+ * calls, by the brain itself: each conversation lands at a stable relPath
+ * (ai_history/<source>/<id>.md), so a re-import in a LATER call updates the
+ * same note in place (quoxbrain upsertNote ON CONFLICT) rather than adding a
+ * copy. An identical re-import is skipped; one whose content changed stamps
+ * notes.revised_at, while notes.ingested_at keeps the first arrival
+ * (QORTEX-VNEXT P3). A conversation whose export carried no stable id can
+ * still land twice: the browser parser then generates a fresh id per parse
+ * (importShared.generateId), so each upload gets a new relPath.
+ *
+ * SOURCE URL (QORTEX-VNEXT P3): conversationSourceUrl() passes the export's own
+ * http(s) url/link as the note's sourceUrl, or builds https://chatgpt.com/c/<id>
+ * from a ChatGPT conversation id the export carried. A parser-generated id, any
+ * other source without a link, or no id leaves it out; no URL is invented.
  */
 
 'use strict';
@@ -124,10 +132,29 @@ function containsSecret(text) {
  * turns, one per line-pair, secrets already redacted per-message so a
  * redaction never bleeds across message boundaries.
  */
+function renderMessage(m) {
+  return `${m.role || 'unknown'}: ${redactSecrets(m.content)}`;
+}
+
 function renderMessages(messages) {
-  return (Array.isArray(messages) ? messages : [])
-    .map((m) => `${m.role || 'unknown'}: ${redactSecrets(m.content)}`)
-    .join('\n\n');
+  return (Array.isArray(messages) ? messages : []).map(renderMessage).join('\n\n');
+}
+
+// QORTEX-VNEXT P3: the export's speaker labels mapped to the brain's author roles. The person who made the export
+// is the human; the chat model is the assistant; anything else (system prompts, tools, odd labels) stays unknown.
+const HUMAN_LABELS = new Set(['user', 'human', 'me']);
+const ASSISTANT_LABELS = new Set(['assistant', 'model', 'ai', 'bot', 'chatgpt', 'claude', 'gemini', 'perplexity']);
+function authorRole(label) {
+  const l = String(label || '').trim().toLowerCase();
+  if (HUMAN_LABELS.has(l)) return 'human';
+  if (ASSISTANT_LABELS.has(l)) return 'assistant';
+  return 'unknown';
+}
+const validTime = (t) => (typeof t === 'string' && t && Number.isFinite(Date.parse(t)) ? t : null);
+
+// One segment per message: the exact rendered text (so the brain can match it against the body), its speaker and time.
+function renderSegments(messages) {
+  return (Array.isArray(messages) ? messages : []).map((m) => ({ role: authorRole(m.role), saidAt: validTime(m.timestamp), text: renderMessage(m) }));
 }
 
 /**
@@ -195,23 +222,68 @@ function dedupeConversations(conversations) {
  *
  * @returns {{doc: object, hadSecret: boolean}}
  */
-function renderConversationDoc(conversation, source) {
+// QORTEX-VNEXT P3 import gate (VULCAN FND_01M7N5K0FVDYSJZV8H3965DCXG): the person who imported the export, as the
+// collector knows them (passed in by the route from the signed-in caller, never read from the export). One line, no
+// control characters, so it can never break out of the metadata block it is written into.
+const SOURCE_LABELS = { chatgpt: 'ChatGPT', claude: 'Claude', gemini: 'Gemini', perplexity: 'Perplexity' };
+function cleanImporter(value) {
+  // eslint-disable-next-line no-control-regex
+  const s = String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return s.slice(0, 200);
+}
+
+// Frontmatter (stored by the brain as note metadata) plus a readable header line. The speaker segments only cover
+// the transcript at the end of the body, so this prefix never changes how speakers are chunked.
+function provenancePrefix(source, importedBy) {
+  const by = cleanImporter(importedBy);
+  if (!by) return '';
+  const label = SOURCE_LABELS[source] || source;
+  return `---\nimported_from: ${JSON.stringify(source)}\nimported_by: ${JSON.stringify(by)}\n---\n`
+    + `_Imported from ${label} by ${by}._\n\n`;
+}
+
+// ChatGPT conversation ids in an export are UUIDs; the browser parser's fallback (importShared.generateId) is
+// "import_<time><rand>", which names no real conversation, so it never becomes a link.
+const CHATGPT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function httpUrl(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 2048) return null;
+  try {
+    const u = new URL(value.trim());
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
+  } catch { return null; }
+}
+
+function conversationSourceUrl(conversation, source) {
+  const given = httpUrl(conversation?.url) || httpUrl(conversation?.link) || httpUrl(conversation?.metadata?.url);
+  if (given) return given;
+  const id = typeof conversation?.id === 'string' ? conversation.id : '';
+  if (source === 'chatgpt' && CHATGPT_ID_RE.test(id)) return `https://chatgpt.com/c/${id}`;
+  return null;
+}
+
+function renderConversationDoc(conversation, source, { importedBy } = {}) {
   const body = renderMessages(conversation.messages);
   const rawTitle = conversation.title || conversation.id || 'Untitled conversation';
   // BRAIN2-W5 047: the title lands in note metadata and body, so it is
   // redacted like every message.
   const title = redactSecrets(rawTitle);
   const hadSecret = (conversation.messages || []).some((m) => containsSecret(m.content)) || containsSecret(rawTitle);
-  const createTime = conversation?.metadata?.createTime || null;
+  // QORTEX-VNEXT P3: no export time falls back to the earliest message time, then to nothing (never "now").
+  const msgTimes = (conversation.messages || []).map((m) => validTime(m && m.timestamp)).filter(Boolean).sort();
+  const createTime = conversation?.metadata?.createTime || msgTimes[0] || null;
+  const sourceUrl = conversationSourceUrl(conversation, source);
 
   const doc = {
     relPath: `ai_history/${source}/${conversation.id || conversationKey(conversation)}.md`,
-    content: `# ${title}\n\n${body}`,
+    content: `${provenancePrefix(source, importedBy)}# ${title}\n\n${body}`,
     title,
     kind: 'ai_history_conversation',
     sourceType: SOURCE_TYPE,
-    occurredAt: createTime || new Date().toISOString(),
+    ...(createTime ? { occurredAt: createTime } : {}),
+    ...(sourceUrl ? { sourceUrl } : {}),
     tags: [source, 'ai_history'],
+    segments: renderSegments(conversation.messages),
   };
 
   return { doc, hadSecret };
@@ -231,6 +303,7 @@ function renderConversationDoc(conversation, source) {
  *   userId?: string,
  *   maxItems?: number,
  *   vaultScope?: string,
+ *   importedBy?: string,           // the signed-in person importing (route-supplied), stamped on every doc
  * }} opts
  * @param {{
  *   ensurePushVaultFn?: Function,   // defaults to brainFeedClient.ensurePushVault
@@ -254,6 +327,7 @@ async function ingestAiHistory(orgId, opts = {}, deps = {}) {
     userId,
     maxItems = DEFAULT_MAX_ITEMS,
     vaultScope = 'user',
+    importedBy,
   } = opts;
 
   if (!VALID_SOURCES.includes(source)) {
@@ -281,7 +355,7 @@ async function ingestAiHistory(orgId, opts = {}, deps = {}) {
     const docs = [];
     let redacted = 0;
     for (const conversation of bounded) {
-      const { doc, hadSecret } = renderConversationDoc(conversation, source);
+      const { doc, hadSecret } = renderConversationDoc(conversation, source, { importedBy });
       docs.push(doc);
       if (hadSecret) redacted++;
     }

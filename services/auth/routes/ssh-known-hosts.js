@@ -17,7 +17,7 @@
 
 import { Router } from 'express';
 import { getDb } from '../db/index.js';
-import { authorizeInternalServiceRequest } from '../utils/internalServiceAuth.js';
+import { authorizeInternalServiceRequest, sendInternalAuthDenied } from '../utils/internalServiceAuth.js';
 import { verifyOrRecordHostKey, getKnownHost, deleteKnownHost } from '../db/sshKnownHosts.js';
 
 const router = Router();
@@ -26,7 +26,7 @@ function requireInternal(req, res) {
     const auth = authorizeInternalServiceRequest(req);
     if (!auth.authorized) {
         console.warn(`[Security] Rejected ssh-known-host request from: ${auth.clientIp} (${auth.reason})`);
-        res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+        sendInternalAuthDenied(res, auth);
         return null;
     }
     return auth;

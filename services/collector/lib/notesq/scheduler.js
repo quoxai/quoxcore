@@ -11,6 +11,7 @@
  * governed notesqCall so licence, author kind and evidence stay in one place.
  */
 
+const { runAttributed } = require('../jobs/defaultRunner.js');
 const { varsFor, renderTemplate, resolveTemplate } = require('./templates.js');
 
 const MAX_BACKOFF_MS = 10 * 60 * 1000;
@@ -26,7 +27,7 @@ function createNotesqScheduler(deps) {
   }
   const fetchImpl = deps.fetchImpl || fetch;
   const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
-  const brainUrl = String(deps.brainUrl || process.env.QUOXBRAIN_URL || 'http://quoxbrain:3106').replace(/\/$/, '');
+  const brainUrl = String(deps.brainUrl || require('../brainAddress.js').brainUrl()).replace(/\/$/, '');
   const serviceKey = deps.serviceKey !== undefined ? deps.serviceKey : (process.env.INTERNAL_SERVICE_KEY || '');
   const log = deps.log || ((m) => console.log(m));
   const logErr = deps.logErr || ((m) => console.error(m));
@@ -120,7 +121,7 @@ function createNotesqScheduler(deps) {
       let created = 0; let skipped = 0; let failed = 0;
       for (const s of due) {
         try {
-          const o = await runOne(s);
+          const o = await runAttributed('notesq-schedule', () => runOne(s), { org: s && s.org_id });
           if (o === 'created') created += 1; else if (o === 'skipped') skipped += 1; else failed += 1;
         } catch (e) {
           failed += 1;

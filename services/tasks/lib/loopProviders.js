@@ -98,6 +98,19 @@ function scopeAllowsShell(scope) {
 
 // ---- cli adapters ---------------------------------------------------------
 
+// Built-in tools the model may reach for. The collector's claude CLI (2.1.x) has --allowedTools and --disallowedTools but
+// NO --tools flag, so "only the scope" is expressed as: disallow every built-in the scope does not name.
+export const CLAUDE_BUILTIN_TOOLS = ['Bash', 'Edit', 'Write', 'NotebookEdit', 'Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Monitor', 'Task', 'Agent']
+
+/** Built-ins NOT named by the scope (a pattern like 'Bash(git *)' counts as naming Bash), comma-joined for --disallowedTools. */
+export function disallowedBuiltinsFromScope(scope) {
+  const named = new Set()
+  for (const raw of Array.isArray(scope) ? scope : []) {
+    if (typeof raw === 'string') named.add(raw.trim().replace(/\(.*$/, ''))
+  }
+  return CLAUDE_BUILTIN_TOOLS.filter(t => !named.has(t)).join(',')
+}
+
 registerLoopProvider({
   id: 'claude',
   displayName: 'Claude Code',
@@ -112,7 +125,13 @@ registerLoopProvider({
   buildArgs(scoped, prompt) {
     const args = []
     if (prompt) args.push('--append-system-prompt', prompt)
-    if (scoped) args.push('--allowedTools', scoped.join(','))
+    if (scoped) {
+      args.push('--allowedTools', scoped.join(','))
+      // --allowedTools only PRE-APPROVES; the model is still offered (and reaches for) every built-in, and the post-hoc
+      // backstop then kills the loop. Take the out-of-scope built-ins away at launch so it adapts instead.
+      const out = disallowedBuiltinsFromScope(scoped)
+      if (out) args.push('--disallowedTools', out)
+    }
     return { args: args.length > 0 ? args : undefined, systemPromptText: null }
   },
   canonicalToolName: rawTool => rawTool,

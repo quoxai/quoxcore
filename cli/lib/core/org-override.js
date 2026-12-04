@@ -20,6 +20,15 @@ import { QuoxValidationError } from './errors.js';
 // Commands where --org legitimately means something other than "act in".
 export const EXEMPT = new Set(['login', 'logout', 'signup', 'org switch', 'invites list', 'invites accept']);
 
+// Verbs that mint a same-user token for the named org themselves (core/crossOrgApprovals.clientForTarget), so --org
+// naming another org is honoured on that org, not refused. Membership is enforced server-side by the mint.
+export const CROSS_ORG = new Set(['approvals list', 'approvals approve', 'approvals deny', 'approvals walkthrough']);
+
+// Reads where --org names the organisation the INSTANCE OPERATOR looks at and the server decides: the collector
+// answers 403 other_org to an org admin naming a different org and 403 to a member, so the client guard would only
+// stop the one caller the route is for (COLLECTOR-RES 2026-12-01: quox collector read-model corr).
+export const OPERATOR_SCOPED = new Set(['collector read-model corr']);
+
 export function commandPath(cmd) {
   const parts = [];
   for (let c = cmd; c && c.parent; c = c.parent) parts.unshift(c.name());
@@ -35,7 +44,7 @@ export function commandPath(cmd) {
  * @throws {QuoxValidationError} when the override differs from the session org
  */
 export function assertOrgOverrideSafe({ override, authData, hasUserToken, command = '' }) {
-  if (!override || !hasUserToken || EXEMPT.has(command)) return;
+  if (!override || !hasUserToken || EXEMPT.has(command) || CROSS_ORG.has(command) || OPERATOR_SCOPED.has(command)) return;
   const want = String(override).toLowerCase();
   const sid = authData?.org_id || null;
   const known = [sid, authData?.org_slug, authData?.org_name]

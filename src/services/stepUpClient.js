@@ -6,6 +6,10 @@
  * person for their PIN once (askPin), trades it for a token at POST /api/auth/me/step-up, and retries the same
  * request with `X-Step-Up-Token`. Tokens are cached per org+scope until they expire (10 min), so a bulk action
  * across items asks once. The PIN is passed straight into the request body: never stored, never logged.
+ *
+ * VULCAN: `bind` ('<kind>:<id>', e.g. 'skill_review:<qid>') asks auth for a token bound to ONE item (the
+ * token's `subject` claim). A bound token is cached under its binding only, so it is never sent for another
+ * item or for an unbound call. (`subject` stays the human-readable line shown on the PIN card.)
  */
 export const STEP_UP_HEADER = 'X-Step-Up-Token';
 
@@ -16,8 +20,8 @@ export function createStepUpClient({ authFetch, askPin, settle = () => {}, now =
     const orgOf = (url) => (/\/orgs\/([^/]+)\//.exec(String(url)) || [])[1] || null;
     const live = (key) => { const t = tokens.get(key); if (t && t.until > now()) return t.token; tokens.delete(key); return null; };
 
-    async function mint(orgId, scope, subject, info) {
-        const key = `${orgId}|${scope}`;
+    async function mint(orgId, scope, subject, info, bind = null) {
+        const key = `${orgId}|${scope}|${bind || ''}`;
         if (live(key)) return live(key);
         if (inflight.has(key)) return inflight.get(key);
         const p = (async () => {
@@ -28,7 +32,7 @@ export function createStepUpClient({ authFetch, askPin, settle = () => {}, now =
                 if (pin == null) return null;
                 const res = await authFetch('/api/auth/me/step-up', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pin, org_id: orgId || undefined, scopes: [scope] }),
+                    body: JSON.stringify({ pin, org_id: orgId || undefined, scopes: [scope], ...(bind ? { subject: bind } : {}) }),
                 });
                 const data = await res.json().catch(() => ({}));
                 if (res.ok && data.step_up_token) {
@@ -46,8 +50,8 @@ export function createStepUpClient({ authFetch, askPin, settle = () => {}, now =
         return p;
     }
 
-    return async function stepUpFetch(url, init = {}, { scope = 'approve', subject = null } = {}) {
-        const key = `${orgOf(url)}|${scope}`;
+    return async function stepUpFetch(url, init = {}, { scope = 'approve', subject = null, bind = null } = {}) {
+        const key = `${orgOf(url)}|${scope}|${bind || ''}`;
         const pre = live(key);
         const withTok = (tok) => ({ ...init, headers: { ...(init.headers || {}), ...(tok ? { [STEP_UP_HEADER]: tok } : {}) } });
         let res = await authFetch(url, withTok(pre));
@@ -55,7 +59,7 @@ export function createStepUpClient({ authFetch, askPin, settle = () => {}, now =
         const body = await res.clone().json().catch(() => ({}));
         if (body?.error !== 'step_up_required') return res;
         tokens.delete(key);
-        const tok = await mint(orgOf(url), scope, subject, { pinSet: body.pin_set !== false });
+        const tok = await mint(orgOf(url), scope, subject, { pinSet: body.pin_set !== false }, bind);
         if (!tok) return res; // cancelled or impossible: hand back the original 403
         res = await authFetch(url, withTok(tok));
         return res;

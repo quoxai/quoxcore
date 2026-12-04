@@ -19,25 +19,36 @@
  * down brain was indistinguishable from an empty one.
  */
 
+const { withholdOpsIncidents } = require('../opsIncidentRecallGate.js');
 const { registerRetrieval, lookupHandles, getEntailFn } = require('../brainCitationTrace.js');
 const { lexicalSupport } = require('../citationSupport.js');
 const { BRAIN_CITE_INSTRUCTION } = require('../brainCiteInstruction.js');
 
-const BRAIN_URL = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const { brainUrl } = require('../brainAddress.js');
+const brainBase = () => brainUrl(); // CX-1: single registry-aware address, call-time so a `server roles set brain` repoint is live
 const SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 // BRAIN2-PRODUCT P3c (2026-08-26): 10s aborted real agent searches the
 // moment hybrid retrieval went live — a cold hybrid /brain/search (query
 // embed round-trip + first-fill of the dense vector cache over a 45k-chunk
-// org) measured 8-10s+. 25s keeps the call bounded while letting the cold
-// path complete; warm-path queries are 1-2s.
-const TIMEOUT_MS = 25000;
+// org) measured 8-10s+; warm-path queries are 1-2s.
+// CX-1 (HYPERION): the old 25s hard cap stalls an interactive turn (a voice call especially). Default lowered to
+// 12000ms, env-configurable: the FIRST search per org after a restart is cold by design (BRAIN2 lazy warm) and on a
+// large org measures 8-10s+, so a lower default would routinely answer chat without the brain post-restart; 12s keeps
+// that first query while staying under nginx's 15s read ceiling. Read at call time so the knob is live. On timeout the
+// tool degrades to UNAVAILABLE (never hangs), so a clipped query is a miss, not a stall.
+function searchTimeoutMs() {
+  const v = Number(process.env.QUOXBRAIN_SEARCH_TIMEOUT_MS);
+  return v > 0 ? v : 12000;
+}
 // BRAIN2-V3 A3: per-hit snippet budget (~80 tokens at ~4 chars/token). The
 // brain's FTS snippet is ~64 tokens; dense-only hits carry up to 240 chars.
 const SNIPPET_MAX_CHARS = 320;
 const READ_DEFAULT_CHARS = 4000;
 const READ_MAX_CHARS = 20000;
 const NOTHING_RELEVANT_MSG = 'Nothing relevant in the knowledge brain for this question.';
-const UNAVAILABLE_MSG = 'Knowledge brain unavailable — proceeding without it.';
+// QUOXON 2026-11-07 (ev_mw6e3t2a_338ab2): the model fell back to notes and never said the brain had not answered.
+// The failure text now tells it to; the chat paths also append a deterministic line (brainCitationTrace).
+const UNAVAILABLE_MSG = 'Knowledge brain unavailable, proceeding without it. If you answer from another source (notes, files, memory), say plainly in your answer that the knowledge brain did not answer, for example: "The knowledge brain didn\'t answer in time, so this is from your notes."';
 
 // ============================================================================
 // AEE Audit Envelope — injected by server.js via setAuditFn(), same DI
@@ -166,9 +177,9 @@ async function quoxbrainSearch(input, ctx) {
 
   let res;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
   try {
-    res = await fetch(`${BRAIN_URL}/brain/search`, {
+    res = await fetch(`${brainBase()}/brain/search`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -186,7 +197,7 @@ async function quoxbrainSearch(input, ctx) {
     });
   } catch (err) {
     // An abort surfaces as AbortError (our AbortController firing at
-    // TIMEOUT_MS) or TimeoutError; anything else is a transport failure. The
+    // searchTimeoutMs()) or TimeoutError; anything else is a transport failure. The
     // two are separated because they mean different things operationally: a
     // timeout is a slow/overloaded brain, fetch_failed is one that is not
     // listening at all.
@@ -194,7 +205,7 @@ async function quoxbrainSearch(input, ctx) {
     const reason = aborted ? 'timeout' : 'fetch_failed';
     console.warn(`[QuoxBrain] search failed (org=${orgId}, reason=${reason}): ${err?.message}`);
     emitBrainUnavailableAudit(ctx, orgId, reason);
-    registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'unavailable', reason, refs: [] });
+    registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'unavailable', reason, refs: [], searchOutcome: 'failed' });
     clearTimeout(timer);
     return UNAVAILABLE_MSG;
   }
@@ -209,7 +220,7 @@ async function quoxbrainSearch(input, ctx) {
     const reason = res ? `http_${res.status}` : 'fetch_failed';
     console.warn(`[QuoxBrain] search returned ${res ? res.status : 'no response'} (org=${orgId})`);
     emitBrainUnavailableAudit(ctx, orgId, reason);
-    registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'unavailable', reason, refs: [] });
+    registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'unavailable', reason, refs: [], searchOutcome: 'failed' });
     clearTimeout(timer);
     return UNAVAILABLE_MSG;
   }
@@ -227,10 +238,11 @@ async function quoxbrainSearch(input, ctx) {
     // NO refs/handles are registered, so nothing irrelevant becomes citable.
     const insufficient = data.insufficient === true || data.relevance?.insufficient === true;
     if (insufficient) {
-      registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'empty', refs: [] });
+      registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'empty', refs: [], searchOutcome: 'ok' });
       return NOTHING_RELEVANT_MSG;
     }
-    const results = data.results || [];
+    // quox#1560: internal ops incident notes never feed an answer unless the user asks about ops.
+    const results = withholdOpsIncidents(query, data.results || []).kept;
     resultCount = results.length;
 
     if (results.length === 0) {
@@ -238,7 +250,7 @@ async function quoxbrainSearch(input, ctx) {
       // — a future dock read (getLive/getFinalized) must be able to tell "we
       // searched and found nothing" apart from "this turn never searched".
       // refs:[] with a real status is a no-op for the LLM-facing string.
-      registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'empty', refs: [] });
+      registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'empty', refs: [], searchOutcome: 'ok' });
       return `No knowledge brain results found for: "${query}"`;
     }
 
@@ -269,6 +281,7 @@ async function quoxbrainSearch(input, ctx) {
       status: 'hits',
       handlePrefix: 'B',
       refs: shownRefs,
+      searchOutcome: 'ok',
     });
     // [B1].. citation handles (continue across calls in one turn). Empty when
     // this path has no correlation key (no tracing, so no handle either).
@@ -315,7 +328,7 @@ async function quoxbrainSearch(input, ctx) {
     // comment above — the AEE distinction is deliberately "never got a 2xx"),
     // so there is no pre-existing reason to reuse. 'unreadable_body' is a
     // status-view-only label; it does not touch the AEE envelope above.
-    registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'unavailable', reason: 'unreadable_body', refs: [] });
+    registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'unavailable', reason: 'unreadable_body', refs: [], searchOutcome: 'failed' });
     return UNAVAILABLE_MSG;
   } finally {
     clearTimeout(timer);
@@ -336,9 +349,9 @@ function entityMissLine(missing) {
 /** Shared GET against the brain with the same scoping headers as search. Resolves { res } or { err }. */
 async function brainGet(path, ctx, orgId) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
   try {
-    const res = await fetch(`${BRAIN_URL}${path}`, {
+    const res = await fetch(`${brainBase()}${path}`, {
       method: 'GET',
       headers: {
         'X-Service-Key': SERVICE_KEY,
@@ -456,7 +469,7 @@ async function brainSuggestions(input, ctx) {
     const list = Array.isArray(data.suggestions) ? data.suggestions : [];
     if (list.length === 0) return data.message || 'No suggestions available yet.';
     const texts = list.map((s) => (typeof s === 'string' ? s : (s?.question || s?.text || s?.title || JSON.stringify(s))));
-    return ['Suggested questions from the brain:', ...texts.map((t, i) => `${i + 1}. ${t}`)].join('\n');
+    return ['Suggested questions from the brain. When you offer any of them, quote it exactly as written (word for word, no added or dropped words) so the user can ask it as is:', ...texts.map((t, i) => `${i + 1}. ${t}`)].join('\n');
   } catch (_) {
     return UNAVAILABLE_MSG;
   }
@@ -505,6 +518,8 @@ async function brainBrief(input, ctx) {
     if (Array.isArray(d.openQuestions) && d.openQuestions.length) {
       lines.push('Open questions worth asking:', ...d.openQuestions.map((q) => `- ${q.question}`));
     }
+    // Proof qortex/chatgen-brain-status: the brief alone read as the whole status, so chat stopped here.
+    lines.push("This brief does not list the brain's Feed sources or their state. For those, or the brain status, call quox_command_lookup and run `quox brain status` or `quox brain sources` through quox_cli.");
     return lines.join('\n');
   } catch (_) {
     return UNAVAILABLE_MSG;
@@ -530,12 +545,12 @@ async function brainContext(input, ctx, { fetchImpl = fetch } = {}) {
   if (typeof input?.since === 'string' && input.since.trim()) ctxBody.since = input.since.trim();
   if (typeof input?.until === 'string' && input.until.trim()) ctxBody.until = input.until.trim();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
   try {
     let res;
     let data;
     try {
-      res = await fetchImpl(`${BRAIN_URL}/brain/context`, {
+      res = await fetchImpl(`${brainBase()}/brain/context`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -558,7 +573,8 @@ async function brainContext(input, ctx, { fetchImpl = fetch } = {}) {
       emitBrainUnavailableAudit(ctx, orgId, reason);
       return { success: false, error: reason, output: `Knowledge brain context pack failed (${reason}). This is a failure, not an empty result.` };
     }
-    const passages = Array.isArray(data?.passages) ? data.passages : [];
+    // quox#1560: internal ops incident notes never feed an answer unless the user asks about ops.
+    const passages = withholdOpsIncidents(query, Array.isArray(data?.passages) ? data.passages : []).kept;
     emitBrainSearchAudit(ctx, orgId, query.length, passages.length);
     if (data?.insufficient === true || passages.length === 0) {
       const ungrounded = data?.relevance?.ungrounded;
@@ -611,6 +627,76 @@ async function brainContext(input, ctx, { fetchImpl = fetch } = {}) {
   }
 }
 
+/**
+ * brain_first (QORTEX-VNEXT P3): "who first said / came up with X, a person or the AI", over quoxbrain
+ * GET /brain/first (the same read as `quox brain first`). Read-only. Org and user come from ctx only, the same
+ * scoping the route applies to the verified caller. The route answers from dated passages a PERSON said
+ * (author_role human), earliest first; when the only matches have no known speaker it abstains with a reason.
+ * Always resolves to { success, output, ... }; never throws. A non-2xx is a failure, never "nothing found".
+ */
+const FIRST_TEXT_MAX_CHARS = 300;
+async function brainFirst(input, ctx, { fetchImpl = fetch } = {}) {
+  const idea = typeof input?.idea === 'string' ? input.idea.trim().slice(0, 300) : '';
+  if (!idea) return { success: false, error: 'missing_idea', output: 'Missing required parameter: idea' };
+  if (!ctx?.orgId) return { success: false, error: 'no_org_context', output: NO_ORG_MSG };
+  const by = input?.by === 'me' ? 'me' : 'anyone';
+  if (by === 'me' && !ctx.userId) return { success: false, error: 'no_user_context', output: 'No user identity, so "first said by me" cannot be resolved.' };
+  const orgId = ctx.orgId;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
+  let data;
+  try {
+    let res;
+    try {
+      res = await fetchImpl(`${brainBase()}/brain/first?q=${encodeURIComponent(idea)}&by=${by}`, {
+        method: 'GET',
+        headers: {
+          'X-Service-Key': SERVICE_KEY,
+          'X-Org-Id': orgId,
+          'X-Quox-Source': 'agent',
+          ...(ctx.userId ? { 'X-User-Id': ctx.userId } : {}),
+        },
+        signal: controller.signal,
+      });
+      if (!res || !res.ok) {
+        const reason = res ? `http_${res.status}` : 'fetch_failed';
+        emitBrainUnavailableAudit(ctx, orgId, reason);
+        return { success: false, error: reason, output: `Knowledge brain first-mention lookup failed (${reason}). This is a failure, not an empty result.` };
+      }
+      data = await res.json();
+    } catch (err) {
+      const reason = err?.name === 'AbortError' || err?.name === 'TimeoutError' ? 'timeout' : 'fetch_failed';
+      emitBrainUnavailableAudit(ctx, orgId, reason);
+      return { success: false, error: reason, output: `Knowledge brain first-mention lookup failed (${reason}). This is a failure, not an empty result.` };
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  const first = data?.first || null;
+  const mentions = Array.isArray(data?.mentions) ? data.mentions : [];
+  const abstained = data?.abstained === true;
+  const reason = typeof data?.reason === 'string' ? data.reason : null;
+  const unknownRoleMatches = Number.isFinite(data?.unknown_role_matches) ? data.unknown_role_matches : 0;
+  const out = { success: true, query: data?.query ?? idea, by: data?.by || by, first, mentions, unknown_role_matches: unknownRoleMatches, abstained, reason };
+  const who = by === 'me' ? 'you' : 'anyone';
+  if (abstained) {
+    return { ...out, output: `Who first said "${idea}" cannot be told from the knowledge brain: ${reason || 'the matching passages have no known speaker.'} Tell the user plainly that who said it first cannot be told, and why. Do not guess a person, the AI or a date.` };
+  }
+  if (!first) {
+    return { ...out, output: `No dated passage said by ${who} in the knowledge brain mentions "${idea}". Say that the brain holds no dated record of who first said it; do not guess.` };
+  }
+  const speaker = (r) => (r.author_role === 'human' ? 'a person' : r.author_role === 'agent' || r.author_role === 'assistant' ? 'the AI' : `an unknown speaker (${r.author_role || 'unrecorded'})`);
+  const clip = (t) => { const s = String(t || '').replace(/\s+/g, ' ').trim(); return s.length > FIRST_TEXT_MAX_CHARS ? `${s.slice(0, FIRST_TEXT_MAX_CHARS).trimEnd()}...` : s; };
+  const lines = [`First mention of "${idea}" (by ${who}): said by ${speaker(first)} on ${first.said_at} in "${first.title || 'Untitled'}".`, `   ${clip(first.text)}`, `   (noteId: ${first.note_id})`];
+  const later = mentions.slice(1, 6).filter(Boolean); // mentions[0] is first (earliest first)
+  if (later.length) {
+    lines.push('', 'Later mentions:');
+    for (const m of later) lines.push(`- ${m.said_at}, ${speaker(m)}, "${m.title || 'Untitled'}" (noteId: ${m.note_id})`);
+  }
+  lines.push('', 'Only dated passages a person said are counted; passages the AI wrote are not, so this cannot show that the AI raised it earlier.');
+  return { ...out, output: lines.join('\n') };
+}
+
 const CHECK_MAX_CLAIM_CHARS = 500;
 const CHECK_HEURISTIC_NOTE = 'The source shares the claim\'s words; not checked for meaning. Read the cited note before relying on it.';
 
@@ -634,12 +720,12 @@ async function brainCheck(input, ctx, { fetchImpl = fetch, entailFn } = {}) {
   if (!ctx?.orgId) return { success: false, error: 'no_org_context', output: 'No organisation context for this call, so the knowledge brain was not queried.' };
   const orgId = ctx.orgId;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
   let data;
   try {
     let res;
     try {
-      res = await fetchImpl(`${BRAIN_URL}/brain/search`, {
+      res = await fetchImpl(`${brainBase()}/brain/search`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -800,9 +886,9 @@ async function brainProvenance(input, ctx, { fetchImpl = fetch } = {}) {
   };
   const search = async (query, kinds) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
     try {
-      const res = await fetchImpl(`${BRAIN_URL}/brain/search`, {
+      const res = await fetchImpl(`${brainBase()}/brain/search`, {
         method: 'POST', headers, signal: controller.signal,
         body: JSON.stringify({ query, limit: 20, kinds, includeText: true, embedTimeoutMs: 4000 }),
       });
@@ -884,11 +970,11 @@ async function brainWhy(input, ctx, { fetchImpl = fetch } = {}) {
   if (!ctx?.orgId) return { success: false, error: 'no_org_context', output: 'No organisation context for this call, so the knowledge brain was not queried.' };
   const orgId = ctx.orgId;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), searchTimeoutMs());
   try {
     let res;
     try {
-      res = await fetchImpl(`${BRAIN_URL}/brain/search`, {
+      res = await fetchImpl(`${brainBase()}/brain/search`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -915,4 +1001,4 @@ async function brainWhy(input, ctx, { fetchImpl = fetch } = {}) {
   }
 }
 
-module.exports = { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainProvenance, explainSentence, setAuditFn, UNAVAILABLE_MSG, NOTHING_RELEVANT_MSG };
+module.exports = { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainFirst, brainProvenance, explainSentence, setAuditFn, UNAVAILABLE_MSG, NOTHING_RELEVANT_MSG, _searchTimeoutMsForTest: searchTimeoutMs };

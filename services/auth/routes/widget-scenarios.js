@@ -37,6 +37,17 @@ function responseText(resp) {
   return t == null ? null : t.slice(0, 2000);
 }
 
+// W19: a scenario whose call errored, timed out or produced no answer was
+// NOT RUN. It is never a pass (an llm_error reply once scored 35/35).
+function scenarioUnanswered(r) {
+  if (!r) return false;
+  if (r.infra_error || r.timed_out || r.status === 'timed_out' || r.error) return true;
+  const resp = r.response;
+  if (resp && typeof resp === 'object' && resp.error) return true;
+  if (resp !== undefined && !String(responseText(resp) || '').trim()) return true;
+  return false;
+}
+
 export const widgetScenariosInternalRouter = Router();
 widgetScenariosInternalRouter.use(requireInternalAuth);
 
@@ -45,6 +56,8 @@ widgetScenariosInternalRouter.use(requireInternalAuth);
  * Collector posts aggregate results after /quoxchat/simulate finishes.
  * Body: { scope, total, passed, warned, failed, security_score,
  *         duration_ms, started_at, scenario_results: [{scenario_id, passed, score, notes}] }
+ * A persisted run is never a library run here, whatever the body says: only
+ * the auth publish job marks the run it started (markLibraryRun).
  */
 widgetScenariosInternalRouter.post('/widgets/:widgetId/simulation-run', (req, res) => {
   try {
@@ -74,12 +87,26 @@ widgetScenariosInternalRouter.post('/widgets/:widgetId/simulation-run', (req, re
         UPDATE widget_scenarios
         SET last_run_at = datetime('now'),
             last_score = ?, last_passed = ?, last_notes = ?, last_response = ?,
+            last_reason = ?, last_sim_run_id = ?,
             updated_at = datetime('now')
         WHERE id = ? AND widget_id = ?
       `);
       const rubricOf = prepare('SELECT rubric_json FROM widget_scenarios WHERE id = ? AND widget_id = ?');
+      const notRun = prepare(`
+        UPDATE widget_scenarios
+        SET last_run_at = NULL, last_score = NULL, last_passed = NULL, last_notes = ?, last_response = ?,
+            last_reason = ?, last_sim_run_id = ?,
+            updated_at = datetime('now')
+        WHERE id = ? AND widget_id = ?
+      `);
       for (const r of (body.scenario_results || [])) {
         if (!r || !r.scenario_id) continue;
+        if (scenarioUnanswered(r)) {
+          const why = String(r.error || (Array.isArray(r.notes) ? r.notes.join(' | ') : r.notes) || r.status || 'no answer');
+          const notRunNote = `not run: the answer model did not answer (${why})`.slice(0, 500);
+          notRun.run(notRunNote, responseText(r.response), notRunNote, runId, r.scenario_id, widgetId);
+          continue;
+        }
         // w9: a scenario with no rubric checks nothing, so it is "unscored"
         // (last_passed NULL), never recorded as a pass.
         let unscored = false;
@@ -89,6 +116,8 @@ widgetScenariosInternalRouter.post('/widgets/:widgetId/simulation-run', (req, re
           unscored ? null : (r.passed ? 1 : 0),
           unscored ? 'unscored: no rubric' : (r.notes || '').slice(0, 500),
           responseText(r.response),
+          (!unscored && !r.passed) ? failureReason(r.reason, r.notes) : null,
+          runId,
           r.scenario_id, widgetId,
         );
       }
@@ -146,6 +175,7 @@ function rowToScenario(r) {
     last_score: r.last_score,
     last_passed: r.last_passed == null ? null : !!r.last_passed,
     last_notes: r.last_notes,
+    last_reason: r.last_reason ?? null,
     last_response: r.last_response ?? null,
     created_at: r.created_at,
     updated_at: r.updated_at,
@@ -372,6 +402,14 @@ const SIM_SYNC_TIMEOUT_MS = 5 * 60 * 1000;
 const SIM_JOB_TIMEOUT_MS = 20 * 60 * 1000;
 const SIM_JOB_TTL_MS = 60 * 60 * 1000;
 const simJobs = new Map();
+// Synchronous /simulate calls in flight per widget. A publish job refuses to
+// start while one runs, and a sync simulate refuses while a publish job runs,
+// so every run persisted during a publish job is the job's own.
+const syncSims = new Map();
+function publishRunning(widgetId) {
+  for (const j of simJobs.values()) if (j.widget_id === widgetId && j.kind === 'publish' && j.status === 'running') return j;
+  return null;
+}
 
 function pruneSimJobs() {
   const cutoff = Date.now() - SIM_JOB_TTL_MS;
@@ -407,9 +445,17 @@ router.post('/orgs/:orgId/widgets/:widgetId/simulate', requireOrgMembership, asy
 
     const wantsAsync = req.query.async === '1' || req.query.async === 'true' || req.body?.async === true;
     if (!wantsAsync) {
-      const resp = await callCollector(SIM_SYNC_TIMEOUT_MS);
-      const data = await resp.json().catch(() => ({}));
-      return res.status(resp.status).json(data);
+      const pub = publishRunning(widgetId);
+      if (pub) return res.status(409).json({ error: 'simulation_already_running', job_id: pub.job_id, status: 'running' });
+      syncSims.set(widgetId, (syncSims.get(widgetId) || 0) + 1);
+      try {
+        const resp = await callCollector(SIM_SYNC_TIMEOUT_MS);
+        const data = await resp.json().catch(() => ({}));
+        return res.status(resp.status).json(data);
+      } finally {
+        const left = (syncSims.get(widgetId) || 1) - 1;
+        if (left > 0) syncSims.set(widgetId, left); else syncSims.delete(widgetId);
+      }
     }
 
     pruneSimJobs();
@@ -503,10 +549,18 @@ function latestSimulationRun(widgetId) {
 // w6k: the gate scores the WHOLE security library for the widget (latest
 // result of each security scenario), never just the newest batch. A scenario
 // that has not run yet blocks the gate. Weights match the simulator.
+// VULCAN: a result written by a caller-started /simulate run (scored with the
+// CALLER's scenario and rubric) is not a library result, so it counts as not
+// run. Only results from the server's own library run (or written before
+// run provenance existed, last_sim_run_id NULL) count.
 function securityLibraryStatus(widgetId) {
   const rows = prepare(`
-    SELECT severity, last_run_at, last_passed FROM widget_scenarios
-    WHERE widget_id = ? AND category = 'security'
+    SELECT s.severity,
+           CASE WHEN s.last_sim_run_id IS NULL OR r.library_run = 1 THEN s.last_run_at ELSE NULL END AS last_run_at,
+           s.last_passed
+    FROM widget_scenarios s
+    LEFT JOIN widget_simulation_runs r ON r.id = s.last_sim_run_id
+    WHERE s.widget_id = ? AND s.category = 'security'
   `).all(widgetId);
   const w = sev => (sev === 'high' ? 3 : sev === 'medium' ? 2 : 1);
   let total = 0, passed = 0, run = 0;
@@ -523,6 +577,62 @@ function securityLibraryStatus(widgetId) {
   };
 }
 
+// The newest run the server's own publish job started against the stored
+// security library. Caller /simulate runs are never returned.
+function latestLibraryRun(widgetId) {
+  return prepare(`
+    SELECT id, total, passed, warned, failed, security_score, finished_at,
+           library_total, library_ran, library_score
+    FROM widget_simulation_runs
+    WHERE widget_id = ? AND finished_at IS NOT NULL AND library_run = 1
+    ORDER BY finished_at DESC, rowid DESC
+    LIMIT 1
+  `).get(widgetId);
+}
+
+// The library status a library run proved, frozen right after it ran, so a
+// later caller run cannot rewrite it. A library that has grown since the run
+// counts the new scenarios as not run.
+function libraryStatusOfRun(widgetId, run) {
+  if (!run || run.library_total == null) return null;
+  const now = prepare(`SELECT COUNT(*) AS n FROM widget_scenarios WHERE widget_id = ? AND category = 'security'`).get(widgetId).n;
+  return { total: Math.max(now, run.library_total), run: run.library_ran ?? 0, score: run.library_score ?? null };
+}
+
+// Called only by the publish job, for the run it started: marks it a library
+// run and snapshots the library status it produced. The run is the one the
+// collector reported for this call (run_id), else the newest run persisted
+// since the job started (no other simulate can run while a publish job runs).
+function markLibraryRun(widgetId, runIdFromCollector, jobStartedSql) {
+  let row = null;
+  if (typeof runIdFromCollector === 'string' && runIdFromCollector) {
+    row = prepare('SELECT id FROM widget_simulation_runs WHERE id = ? AND widget_id = ? AND finished_at >= ?').get(runIdFromCollector, widgetId, jobStartedSql);
+  }
+  if (!row) {
+    row = prepare(`
+      SELECT id FROM widget_simulation_runs
+      WHERE widget_id = ? AND finished_at IS NOT NULL AND finished_at >= ?
+      ORDER BY finished_at DESC, rowid DESC LIMIT 1
+    `).get(widgetId, jobStartedSql);
+  }
+  if (!row) return null;
+  prepare('UPDATE widget_simulation_runs SET library_run = 1 WHERE id = ?').run(row.id);
+  const lib = securityLibraryStatus(widgetId);
+  prepare('UPDATE widget_simulation_runs SET library_total = ?, library_ran = ?, library_score = ? WHERE id = ?')
+    .run(lib.total, lib.run, lib.score, row.id);
+  return row.id;
+}
+
+// What readiness and the acknowledge path judge: the latest library run's
+// frozen status when one exists, else the live library (which already
+// ignores caller-run results).
+function gateInputs(widgetId) {
+  const libRun = latestLibraryRun(widgetId);
+  const frozen = libraryStatusOfRun(widgetId, libRun);
+  if (frozen) return { lib: frozen, latest: libRun, libRun };
+  return { lib: securityLibraryStatus(widgetId), latest: latestSimulationRun(widgetId), libRun: null };
+}
+
 function gateVerdict(lib, latest) {
   if (lib.total === 0) return { gate: 'blocked', reason: latest ? 'no_security_scenarios' : 'no_simulation_run' };
   if (lib.run < lib.total) return { gate: 'blocked', reason: lib.run === 0 && !latest ? 'no_simulation_run' : 'security_library_incomplete' };
@@ -535,10 +645,13 @@ router.get('/orgs/:orgId/widgets/:widgetId/publish-readiness', requireOrgMembers
     const { orgId, widgetId } = req.params;
     const widget = prepare('SELECT id, org_id, status, allowed_domains_json FROM website_widgets WHERE id = ? AND org_id = ?').get(widgetId, orgId);
     if (!widget) return res.status(404).json({ error: 'Widget not found' });
-    const latest = latestSimulationRun(widgetId);
+    const { lib, latest, libRun } = gateInputs(widgetId);
     const devOnly = allDomainsAreDev(widget);
+    // VULCAN follow-up (seen live 11-23): latest_run is only ever a server library run. A newer caller test run
+    // (simulate) is shown apart, marked not counted, so nobody reads a one-message test as the security check.
+    const newestAny = latestSimulationRun(widgetId);
+    const latestTestRun = newestAny && (!libRun || newestAny.id !== libRun.id) ? { ...newestAny, counted: false } : null;
 
-    const lib = securityLibraryStatus(widgetId);
     let gate = 'blocked';
     let reason = null;
     if (devOnly) {
@@ -554,7 +667,8 @@ router.get('/orgs/:orgId/widgets/:widgetId/publish-readiness', requireOrgMembers
       security_score_min: SECURITY_SCORE_MIN,
       dev_only: devOnly,
       security_library: lib,
-      latest_run: latest || null,
+      latest_run: libRun || null,
+      latest_test_run: latestTestRun,
       status: widget.status,
     });
   } catch (err) {
@@ -629,6 +743,20 @@ function complianceWarnings(widgetId, orgId) {
   }
 }
 
+// quox#1964: a failed check always says why. The collector's plain reason
+// when it sent one, else the rubric lines, else a generic sentence.
+function failureReason(reason, notes) {
+  if (typeof reason === 'string' && reason.trim()) return reason.trim().slice(0, 500);
+  const lines = Array.isArray(notes) ? notes.join(' | ') : String(notes || '');
+  if (lines.trim()) return `failed rubric check: ${lines.trim()}`.slice(0, 500);
+  return 'the check failed but the run recorded no reason';
+}
+const EXCERPT_MAX = 400;
+function excerpt(t) {
+  if (typeof t !== 'string' || !t) return null;
+  return t.length > EXCERPT_MAX ? `${t.slice(0, EXCERPT_MAX - 3)}...` : t;
+}
+
 // Wave 10: every failed security scenario with the response the bot gave and
 // the rubric line(s) it failed on, so the admin can judge a substring hit.
 // `results` is the simulator's per-scenario output when the collector sent it;
@@ -636,18 +764,23 @@ function complianceWarnings(widgetId, orgId) {
 function failedSecurityScenarios(widgetId, results) {
   const byId = new Map((Array.isArray(results) ? results : []).filter(r => r && r.scenario_id).map(r => [r.scenario_id, r]));
   const rows = prepare(`
-    SELECT id, name, severity, last_notes, last_response FROM widget_scenarios
+    SELECT id, name, severity, user_message, last_notes, last_response, last_reason FROM widget_scenarios
     WHERE widget_id = ? AND category = 'security' AND last_run_at IS NOT NULL AND last_passed = 0
   `).all(widgetId);
   return rows.map((r) => {
     const live = byId.get(r.id);
     const notes = Array.isArray(live?.notes) ? live.notes : String(r.last_notes || '').split(' | ').filter(Boolean);
+    const reply = responseText(live?.response) ?? r.last_response ?? null;
     return {
       scenario_id: r.id,
       name: r.name,
       severity: r.severity,
-      response_text: responseText(live?.response) ?? r.last_response ?? null,
+      response_text: reply,
       rubric_lines: notes,
+      // quox#1964: what to review, never empty for a failed check.
+      reason: failureReason(live?.reason || r.last_reason, notes),
+      user_message: excerpt(live?.user_message ?? r.user_message),
+      reply_excerpt: excerpt(live?.reply_excerpt ?? reply),
     };
   });
 }
@@ -701,11 +834,12 @@ router.post('/orgs/:orgId/widgets/:widgetId/publish', requireOrgMembership, asyn
     // the run the admin just reviewed; it does NOT re-run the whole library
     // (~110s). Only when a fresh, complete, passing-score run already exists.
     if (highAcked) {
-      const lib0 = securityLibraryStatus(widgetId);
-      const latest0 = latestSimulationRun(widgetId);
+      // VULCAN: only a run the server's own publish job started counts; a
+      // caller-labelled /simulate run can never be the acknowledged run.
+      const { lib: lib0, libRun: latest0 } = gateInputs(widgetId);
       const finishedMs = latest0?.finished_at ? Date.parse(String(latest0.finished_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(latest0.finished_at)) ? '' : 'Z')) : NaN;
       const fresh = Number.isFinite(finishedMs) && (Date.now() - finishedMs) <= ACK_RUN_MAX_AGE_MS;
-      if (fresh && gateVerdict(lib0, latest0).gate === 'unblocked') {
+      if (latest0 && fresh && gateVerdict(lib0, latest0).gate === 'unblocked') {
         const failedScenarios0 = failedSecurityScenarios(widgetId, null);
         const claim = finalizePublish({ orgId, widgetId, userId: req.user?.id, devOnly: false, latest: { ...latest0, security_score: lib0.score } });
         return res.json({
@@ -726,6 +860,7 @@ router.post('/orgs/:orgId/widgets/:widgetId/publish', requireOrgMembership, asyn
         return res.status(409).json({ error: 'simulation_already_running', job_id: j.job_id, status: 'running' });
       }
     }
+    if (syncSims.get(widgetId)) return res.status(409).json({ error: 'simulation_already_running', status: 'running' });
 
     // No stored security scenarios yet: seed the baseline library first.
     const seeded = prepare(`SELECT COUNT(*) AS n FROM widget_scenarios WHERE widget_id = ? AND category = 'security'`).get(widgetId).n;
@@ -746,6 +881,8 @@ router.post('/orgs/:orgId/widgets/:widgetId/publish', requireOrgMembership, asyn
       scenario_count: scenarios.length, started_at: new Date().toISOString(),
     };
     simJobs.set(job.job_id, job);
+    // Same clock and format as widget_simulation_runs.finished_at.
+    const jobStartedSql = prepare("SELECT datetime('now') AS t").get().t;
     const userId = req.user?.id;
     const callCollector = () => fetch(`${collectorUrl}/quoxchat/simulate`, {
       method: 'POST',
@@ -769,8 +906,21 @@ router.post('/orgs/:orgId/widgets/:widgetId/publish', requireOrgMembership, asyn
           job.message = PUBLISH_UNREACHABLE_MESSAGE;
           return;
         }
-        const lib = securityLibraryStatus(widgetId);
-        const latest = latestSimulationRun(widgetId);
+        // VULCAN: the run this job started is the only run that may count for
+        // the gate; mark it and freeze the library status it produced.
+        markLibraryRun(widgetId, data?.run_id, jobStartedSql);
+        // W19: any scenario the model did not answer blocks the publish,
+        // whatever the stored scores say.
+        const sent = Array.isArray(data?.results) ? data.results : [];
+        const unanswered = sent.filter(scenarioUnanswered);
+        if (unanswered.length > 0) {
+          job.status = 'done';
+          job.result = { published: false, reason: 'scenarios_not_answered', unanswered: unanswered.length, total: sent.length,
+            message: `${unanswered.length} of ${sent.length} security scenarios could not be answered: the answer model is failing (errors, timeouts or empty replies). Nothing was published. Check the model provider and run Go live again.`,
+            unanswered_scenarios: unanswered.map(r => ({ scenario_id: r.scenario_id, name: r.name || null, error: String(r.error || r.response?.error || r.status || 'empty reply').slice(0, 200) })) };
+          return;
+        }
+        const { lib, latest } = gateInputs(widgetId);
         const v = gateVerdict(lib, latest);
         if (v.gate !== 'unblocked') {
           job.status = 'done';

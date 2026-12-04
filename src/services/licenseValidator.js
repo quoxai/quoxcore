@@ -90,7 +90,6 @@ const PLUGIN_TIERS = {
   'backup-restore': 'tier_a',
   'core-comms': 'tier_a',
   'mikrotik-routeros': 'tier_b',
-  'web-terminal': 'tier_b',
   'action-tracker': 'tier_a',
   'wazuh': 'tier_b',
   'uptime-kuma': 'tier_a',

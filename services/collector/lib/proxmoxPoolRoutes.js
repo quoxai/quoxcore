@@ -42,31 +42,34 @@ function fail(res, e) {
   return res.status(503).json({ error: 'pool_unavailable' });
 }
 
-function registerProxmoxPoolRoutes(app, { auth, requireHumanAdmin, requireHumanActor, getPool = () => require('./proxmoxPool.js').getPool(), getRehearsals = () => require('./proxmoxRehearseStore.js'), getDoctor = () => require('./proxmoxDoctor.js'), getDoctorStore = () => require('./proxmoxDoctorStore.js') }) {
+function registerProxmoxPoolRoutes(app, { auth, requireHumanAdmin, requireHumanActor, getPool = () => require('./proxmoxPool.js').getPool(), getRehearsals = () => require('./proxmoxRehearseStore.js'), getDoctor = () => require('./proxmoxDoctor.js'), getDoctorStore = () => require('./proxmoxDoctorStore.js'), operatorGate = null }) {
+  // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the pool, rehearsals and the VM Doctor run on the instance operator's
+  // cluster. server.js passes operatorOnlyTools.instanceProxmoxRouteGate(): a foreign org gets 403 not_fleet_operator.
+  const gate = operatorGate || ((_req, _res, next) => next());
   const orgOr400 = (req, res) => {
     const o = userOrg(req);
     if (!o) { res.status(400).json({ error: 'org_required' }); return null; }
     return o;
   };
 
-  app.get('/api/v1/proxmox/pool/config', auth(), (req, res) => {
+  app.get('/api/v1/proxmox/pool/config', auth(), gate, (req, res) => {
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     try { return res.json({ config: getPool().store.getConfig(orgId) }); } catch (e) { return fail(res, e); }
   });
 
-  app.put('/api/v1/proxmox/pool/config', auth(), (req, res) => {
+  app.put('/api/v1/proxmox/pool/config', auth(), gate, (req, res) => {
     if (!requireHumanAdmin(req, res, 'Only a human org admin can change the VM pool settings')) return undefined;
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     try { return res.json({ config: getPool().configure(orgId, req.body || {}, actor(req)) }); } catch (e) { return fail(res, e); }
   });
 
-  app.get('/api/v1/proxmox/pool', auth(), async (req, res) => {
+  app.get('/api/v1/proxmox/pool', auth(), gate, async (req, res) => {
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     try { return res.json(await getPool().statusFresh(orgId)); } catch (e) { return fail(res, e); }
   });
 
   // DEVFLEET-P15: a rehearsal record (verdict, health diff, output tail). Org from the verified caller only.
-  app.get('/api/v1/proxmox/rehearsals/:id', auth(), (req, res) => {
+  app.get('/api/v1/proxmox/rehearsals/:id', auth(), gate, (req, res) => {
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     const id = String(req.params.id || '');
     if (!/^RH_[0-9A-F]{16}$/.test(id)) return res.status(400).json({ error: 'bad_request', message: 'rehearsal id must look like RH_ followed by 16 hex characters' });
@@ -78,7 +81,7 @@ function registerProxmoxPoolRoutes(app, { auth, requireHumanAdmin, requireHumanA
 
   // DEVFLEET-DOCTOR: VM Doctor. Read only. Org from the verified caller only; a stored report is only
   // ever returned to the org that owns it. Registered before /doctor/:target (different depth, but explicit).
-  app.get('/api/v1/proxmox/doctor/reports/:id', auth(), (req, res) => {
+  app.get('/api/v1/proxmox/doctor/reports/:id', auth(), gate, (req, res) => {
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     const id = String(req.params.id || '');
     if (!/^DR_[0-9A-F]{16}$/.test(id)) return res.status(400).json({ error: 'bad_request', message: 'report id must look like DR_ followed by 16 hex characters' });
@@ -88,7 +91,7 @@ function registerProxmoxPoolRoutes(app, { auth, requireHumanAdmin, requireHumanA
     } catch (e) { return fail(res, e); }
   });
 
-  app.get('/api/v1/proxmox/doctor/:target', auth(), async (req, res) => {
+  app.get('/api/v1/proxmox/doctor/:target', auth(), gate, async (req, res) => {
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     const target = String(req.params.target || '').trim();
     if (!target || target.length > 128) return res.status(400).json({ error: 'bad_request', message: 'target (VM name or vmid) is required' });
@@ -100,7 +103,7 @@ function registerProxmoxPoolRoutes(app, { auth, requireHumanAdmin, requireHumanA
     } catch (e) { return fail(res, e); }
   });
 
-  app.post('/api/v1/proxmox/pool/lease', auth(), async (req, res) => {
+  app.post('/api/v1/proxmox/pool/lease', auth(), gate, async (req, res) => {
     if (!requireHumanActor(req, res, 'Leasing a pool VM requires a human caller')) return undefined;
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     try {
@@ -111,7 +114,7 @@ function registerProxmoxPoolRoutes(app, { auth, requireHumanAdmin, requireHumanA
     } catch (e) { return fail(res, e); }
   });
 
-  app.post('/api/v1/proxmox/pool/:vmid/release', auth(), async (req, res) => {
+  app.post('/api/v1/proxmox/pool/:vmid/release', auth(), gate, async (req, res) => {
     if (!requireHumanActor(req, res, 'Releasing a pool VM requires a human caller')) return undefined;
     const orgId = orgOr400(req, res); if (!orgId) return undefined;
     const vmid = /^\d{1,9}$/.test(String(req.params.vmid)) ? Number(req.params.vmid) : NaN;

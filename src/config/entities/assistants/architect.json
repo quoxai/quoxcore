@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "development",
   "identity": {
     "name": "ARCHITECT",
     "shortName": "AR",
@@ -82,6 +83,10 @@
       "quoxplan_roadmaps",
       "quoxplan_streams",
       "quoxplan_stream_brief",
+      "quoxplan_brief",
+      "quoxplan_search",
+      "quoxplan_followups",
+      "quoxplan_read_plan",
       "quoxplan_notes",
       "quoxplan_add_note",
       "quoxplan_add_phase",

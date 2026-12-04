@@ -251,7 +251,7 @@ export function UptimePanel({ compact = false, onAddPage, onReconfigure }) {
                     <span className="uptime-item-name">{monitor.name || `Monitor ${monitor.id}`}</span>
                     <span className="uptime-item-message">{monitor.message || 'Service unavailable'}</span>
                   </div>
-                  <span className="uptime-item-uptime">{monitor.uptime24h}%</span>
+                  <span className="uptime-item-uptime">{monitor.uptime24h == null ? 'n/a' : `${monitor.uptime24h}%`}</span>
                 </div>
               ))}
             </div>
@@ -274,7 +274,7 @@ export function UptimePanel({ compact = false, onAddPage, onReconfigure }) {
                 </div>
                 <div className="uptime-item-stats">
                   <span className="uptime-item-ping">{formatPing(monitor.ping)}</span>
-                  <span className="uptime-item-uptime">{monitor.uptime24h}%</span>
+                  <span className="uptime-item-uptime">{monitor.uptime24h == null ? 'n/a' : `${monitor.uptime24h}%`}</span>
                   <span className={`uptime-item-badge ${getStatusLabel(monitor.status).toLowerCase()}`}>
                     {getStatusLabel(monitor.status)}
                   </span>

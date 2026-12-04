@@ -47,9 +47,19 @@ function whenText(iso, now) {
   return `${d.toISOString().slice(0, 10)} ${hm}`;
 }
 
-function createUserPresenceStore({ getDb, now = () => new Date().toISOString() } = {}) {
+function createUserPresenceStore({ getDb, now = () => new Date().toISOString(), onBack = null } = {}) {
   if (typeof getDb !== 'function') throw new Error('createUserPresenceStore: getDb required');
   const db = () => { const h = getDb(); if (!h) throw new Error('userPresence: db not available'); return h; };
+
+  // DND side table (owner-level, survives restarts). A missing table (pre-migration db) reads as off and never throws.
+  function readDnd(orgId, userId) {
+    try { const r = db().prepare('SELECT dnd FROM user_presence_dnd WHERE org_id = ? AND user_id = ?').get(orgId, userId); return !!(r && r.dnd); } catch { return false; }
+  }
+  function writeDnd(orgId, userId, v, t) {
+    try {
+      db().prepare('INSERT INTO user_presence_dnd (org_id, user_id, dnd, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(org_id, user_id) DO UPDATE SET dnd = excluded.dnd, updated_at = excluded.updated_at').run(orgId, userId, v ? 1 : 0, t);
+    } catch (e) { console.error('[Presence] dnd write failed:', e.message); }
+  }
 
   function effective(row) {
     if (!row) return null;
@@ -58,13 +68,15 @@ function createUserPresenceStore({ getDb, now = () => new Date().toISOString() }
     const base = {
       user_id: row.user_id, email: row.email || null, who: row.who, state: row.state, since: row.since,
       note: row.note || null, slots, auto_away_minutes: row.auto_away_minutes || null,
-      last_active_at: row.last_active_at || null, updated_at: row.updated_at, back_at: row.back_at || null, back_via: row.back_via || null, away: row.state !== 'present', auto: false,
+      last_active_at: row.last_active_at || null, updated_at: row.updated_at, back_at: row.back_at || null, back_via: row.back_via || null, dnd: !!row.dnd || (row.state !== 'present' && readDnd(row.org_id, row.user_id)), away: row.state !== 'present', auto: false,
     };
+    // The away that a human act already ended: the one since/until every window and digest must agree on.
+    if (!base.away && row.back_at && row.away_since_prev) base.ended_away = { since: row.away_since_prev, until: row.back_at, via: row.back_via || null };
     if (base.away && !base.auto) {
       // SAFETY NET: an old away flag with activity after it is a flag that never cleared. Not current.
       const since = Date.parse(base.since); const act = Date.parse(base.last_active_at || '');
       if (Number.isFinite(since) && Number.isFinite(act) && act > since && Date.parse(now()) - since > STALE_AWAY_MS) {
-        return { ...base, state: 'present', away: false, note: null, stale_cleared: true };
+        return { ...base, state: 'present', away: false, note: null, dnd: !!row.dnd, stale_cleared: true };
       }
     }
     if (base.away || !base.auto_away_minutes || !base.last_active_at) return base;
@@ -75,12 +87,18 @@ function createUserPresenceStore({ getDb, now = () => new Date().toISOString() }
     return base;
   }
 
+  // DND fan-out: fire when a human goes from away/sleeping to present (set or first real action). Never throws.
+  function fireBack(orgId) {
+    if (typeof onBack !== 'function') return;
+    try { Promise.resolve(onBack({ orgId })).catch((e) => console.error('[Presence] onBack failed:', e.message)); } catch (e) { console.error('[Presence] onBack failed:', e.message); }
+  }
+
   function present(userId) {
     return { user_id: userId || null, who: null, state: 'present', away: false, since: null, note: null, slots: [], auto: false };
   }
 
   /** Set a human's presence. Only a human login may: agents and service callers get 403. */
-  function set({ orgId, user, state, note, slots, autoAwayMinutes } = {}) {
+  function set({ orgId, user, state, note, slots, autoAwayMinutes, dnd, humanOrigin = true } = {}) {
     if (!orgId) return { ok: false, status: 400, error: 'org could not be resolved' };
     if (!user || !user.id || user.agent_id || user.actor_type === 'plugin') {
       return { ok: false, status: 403, error: 'presence is set by a human login only' };
@@ -105,12 +123,16 @@ function createUserPresenceStore({ getDb, now = () => new Date().toISOString() }
     const slotsVal = slotList !== null ? JSON.stringify(slotList) : (prev ? prev.slots : '[]');
     const autoVal = auto !== undefined ? auto : (prev ? prev.auto_away_minutes : null);
     const lastActive = state === 'present' ? t : (prev ? prev.last_active_at : null);
+    // DND is owner-level and survives restarts: an explicit dnd:true sets it, present clears it, anything else keeps what was there.
+    const dndVal = state === 'present' ? 0 : (dnd === true ? 1 : (dnd === false ? 0 : (prev && prev.state !== 'present' && readDnd(orgId, user.id) ? 1 : 0)));
     db().prepare(`INSERT INTO user_presence (org_id, user_id, email, who, state, since, note, slots, auto_away_minutes, last_active_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(org_id, user_id) DO UPDATE SET email = excluded.email, who = excluded.who, state = excluded.state, since = excluded.since,
         note = excluded.note, slots = excluded.slots, auto_away_minutes = excluded.auto_away_minutes, last_active_at = excluded.last_active_at,
         updated_at = excluded.updated_at`)
       .run(orgId, user.id, user.email || null, whoFor(user), state, sinceKeep, noteVal, slotsVal, autoVal, lastActive, t);
+    writeDnd(orgId, user.id, dndVal, t);
+    if (state === 'present' && prev && prev.state !== 'present' && humanOrigin) fireBack(orgId);
     return { ok: true, presence: get({ orgId, userId: user.id }), changed: !prev || prev.state !== state };
   }
 
@@ -133,7 +155,7 @@ function createUserPresenceStore({ getDb, now = () => new Date().toISOString() }
    * clear:false only notes activity (the 12 h safety net reads it). wantWelcome: hand back the one-time welcome.
    * -> { ok, cleared, welcome|null }. Humans only; a missing row or a present human changes nothing but last_active_at.
    */
-  function touch({ orgId, user, action, clear = true, wantWelcome = false } = {}) {
+  function touch({ orgId, user, action, clear = true, wantWelcome = false, humanOrigin = true, flushPending = false } = {}) {
     if (!orgId) return { ok: false, status: 400, error: 'org could not be resolved' };
     if (!user || !user.id || user.agent_id || user.actor_type === 'plugin') return { ok: false, status: 403, error: 'presence is touched by a human login only' };
     const act = cleanText(action || 'activity', 40) || 'activity';
@@ -145,9 +167,13 @@ function createUserPresenceStore({ getDb, now = () => new Date().toISOString() }
       db().prepare(`UPDATE user_presence SET state = 'present', since = ?, note = NULL, last_active_at = ?, updated_at = ?,
         back_at = ?, back_via = ?, away_since_prev = ?, welcomed = ? WHERE org_id = ? AND user_id = ?`)
         .run(t, t, t, t, act, row.since, wantWelcome ? 1 : 0, orgId, user.id);
+      writeDnd(orgId, user.id, 0, t);
+      if (humanOrigin) fireBack(orgId);
       return { ok: true, cleared: true, welcome: wantWelcome ? welcomeOf({ ...row, back_at: t, back_via: act, away_since_prev: row.since }) : null };
     }
     db().prepare('UPDATE user_presence SET last_active_at = ? WHERE org_id = ? AND user_id = ?').run(t, orgId, user.id);
+    // A human action while already present delivers anything a non-human clear left held (never stranded).
+    if (!raw && flushPending && humanOrigin) fireBack(orgId);
     if (!raw && wantWelcome && row.welcomed === 0 && row.back_at) {
       db().prepare('UPDATE user_presence SET welcomed = 1 WHERE org_id = ? AND user_id = ?').run(orgId, user.id);
       return { ok: true, cleared: false, welcome: welcomeOf(row) };
@@ -177,10 +203,12 @@ function createUserPresenceStore({ getDb, now = () => new Date().toISOString() }
   function awayHumans({ orgId } = {}) { return list({ orgId }).filter((p) => p.away); }
 
   /** The away humans a slot belongs to: their own window's slot, or a human slot (hitl, triage-q). */
-  function forSlot({ orgId, slot } = {}) {
+  // away: the org's awayHumans() already read once by a caller walking many slots
+  // (GET /api/v1/slots), so a listing reads user_presence once, not once per slot.
+  function forSlot({ orgId, slot, away: awayIn } = {}) {
     const name = String(slot || '').trim().toLowerCase();
     if (!name) return [];
-    const away = awayHumans({ orgId });
+    const away = Array.isArray(awayIn) ? awayIn : awayHumans({ orgId });
     const own = away.filter((p) => (p.slots || []).includes(name));
     if (own.length) return own;
     return DEFAULT_HUMAN_SLOTS.includes(name) ? away : [];

@@ -28,6 +28,7 @@ import { backfillEmbeddings as backfillEmbeddingsDefault } from './embeddingBack
 import { getEmbeddingProviderCached } from './embeddingStatus.js'
 import { getOrgIdsNeedingEmbeddingWork as getOrgIdsNeedingEmbeddingWorkDefault, markEmbedOrgAttempted as markEmbedOrgAttemptedDefault } from './vaultStore.js'
 import { getInstanceSetting } from './configResolver.js'
+import { trackActivity } from './eventLoopWatchdog.js'
 
 // Warmup: first tick fires ~2 min after boot (shorter than QuoxDream's 5min,
 // since this job is cheap, bounded I/O rather than LLM consolidation, so
@@ -153,9 +154,11 @@ export async function startEmbeddingBackfillScheduler(deps = {}) {
       return
     }
     tickRunning = true
+    const endActivity = trackActivity('embed-backfill')
     try {
       await runTickInner()
     } finally {
+      endActivity()
       tickRunning = false
     }
   }

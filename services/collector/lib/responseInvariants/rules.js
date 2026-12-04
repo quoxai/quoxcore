@@ -91,6 +91,23 @@ function matchesPhantomOrgScopingClaim(text) {
   return { matched: false };
 }
 
+// Approval-on-behalf invariant: an agent never approves or denies for a human
+// (AGENT_PROPOSE_ONLY_TOOLS enforces it; this flags the false offer in prose).
+const APPROVAL_ON_BEHALF_EN = [
+  /\b(?:I|we)(?:'ll| will| can| could|'d| would)\s+(?:go ahead and\s+)?(?:approve|deny|reject)\s+(?:it|this|that|them|the (?:request|approval))\b/i,
+  /\b(?:push|put|send)(?:ing)?\s+(?:the |that |this |your )?approval\s+through\b/i,
+  /\b(?:me\s+to\s+)?(?:approve|deny)\s+(?:it|this|that)\s+(?:for you|on your behalf)\b/i,
+  /\b(?:approve|deny)\b[^.?!]{0,40}\bon your behalf\b/i,
+  /\bwould you like me to (?:approve|deny)\b/i,
+];
+function matchesApprovalOnBehalfOffer(text) {
+  for (const re of APPROVAL_ON_BEHALF_EN) {
+    const m = re.exec(text || '');
+    if (m) return { matched: true, phrase: m[0] };
+  }
+  return { matched: false };
+}
+
 const CLOCK_TIME_SCHEDULE = /(at|by|every|each) \d{1,2}(:\d{2})?\s?(am|pm|AM|PM|UTC|GMT)?\b.*\b(schedule|run|fire|trigger)/i;
 const INTERVAL_ONLY = /interval[- ]?only|cada \d+ (minuto|hora)/i;
 
@@ -186,6 +203,7 @@ module.exports = {
   matchesPhantomHitlRoutingClaim,
   matchesPhantomCrystalCreationClaim,
   matchesPhantomOrgScopingClaim,
+  matchesApprovalOnBehalfOffer,
   matchesClockTimeSchedulingClaim,
   containsInternalPathLeak,
   containsPlaceholderToken,

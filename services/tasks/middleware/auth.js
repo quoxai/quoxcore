@@ -1,7 +1,7 @@
 // JWT authentication middleware — mirrors memory service pattern
 import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
-import { verifyStepUpHeader, stepUpEnforced } from '../lib/stepUpToken.js'
+import { verifyStepUpHeader, stepUpEnforcedFor } from '../lib/stepUpToken.js'
 
 // MCPB-HARDEN-1b: constant-time string compare to prevent timing attacks on
 // the service key comparison.
@@ -62,6 +62,17 @@ export function authenticate(req, res, next) {
     // tasks verifier and the auth signer agree on exactly one algorithm rather
     // than accepting any of jsonwebtoken's default HMAC algorithms.
     const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] })
+    // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: an audience-bearing token (the
+    // collector's per-turn tools token, aud 'quox:tools-execute') is never a
+    // login here; the collector reaches tasks with the service key. And only an
+    // access token (or a legacy token with no type) is a login: step_up and
+    // refresh JWTs are refused, same rule as quoxbrain and memory.
+    if (decoded.aud !== undefined) {
+      return res.status(401).json({ error: 'Invalid token' })
+    }
+    if (decoded.type !== undefined && decoded.type !== 'access') {
+      return res.status(401).json({ error: 'Invalid token type' })
+    }
     req.user = decoded
     req.user_id = decoded.sub || decoded.user_id || decoded.userId
     // TRUST-GATE-MT: org-less user tokens get a personal per-user bucket,
@@ -137,12 +148,14 @@ export function requireStepUpApprove(req, res, next) {
         secret: JWT_SECRET,
       })
       if (chk.ok) return next()
-      if (!stepUpEnforced()) { console.warn(`[StepUp] would require step-up (not enforced): tasks approve, reason=${chk.reason}`); return next() }
-      return res.status(403).json({
-        error: 'step_up_required',
-        reason: chk.reason,
-        scope: 'approve',
-        message: 'A person must confirm this approval with their step-up PIN',
+      return stepUpEnforcedFor(req.user?.org_id || req.user?.orgId || null).then((enforced) => {
+        if (!enforced) { console.warn(`[StepUp] would require step-up (not enforced): tasks approve, reason=${chk.reason}`); return next() }
+        return res.status(403).json({
+          error: 'step_up_required',
+          reason: chk.reason,
+          scope: 'approve',
+          message: 'A person must confirm this approval with their step-up PIN',
+        })
       })
     })
 }

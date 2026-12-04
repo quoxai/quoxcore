@@ -19,6 +19,7 @@
  */
 
 import { getLoopProvider } from './loopProviders.js'
+import { checkCoreLocalAllowed } from './coreLocalGuard.js'
 import { canExecuteResource, recordResourceFailure, recordResourceSuccess, CircuitBreakerOpenError } from './resourceBreaker.js'
 
 const COLLECTOR_URL = process.env.COLLECTOR_URL || 'http://collector:9848'
@@ -47,8 +48,20 @@ async function resolveDevServer(fetchFn, orgId) {
     headers: authHeaders({ 'X-Org-Id': orgId }),
     signal: AbortSignal.timeout(10000),
   })
+  if (resp.status === 403) {
+    // QLOOP (2026-10-25): the collector 403s this list with "Dev Servers is not
+    // licensed for this organisation" when the org holds no dev-servers seat.
+    // That is a fleet-host entitlement, not a loop one: QLoop itself is
+    // licensed, and a core-local spawn (host-less) needs no dev server. Treat
+    // it exactly like "no registered dev server" instead of failing an
+    // already-approved loop. Any other 403 reason stays a hard, plain error.
+    let body = null
+    try { body = await resp.json() } catch { /* body optional */ }
+    if (body && /not licensed/i.test(String(body.error || ''))) return null
+    throw new Error('This workspace is not permitted to look up its dev servers, so the loop could not be placed. Ask a workspace owner or admin to check your access, then start it again.')
+  }
   if (!resp.ok) {
-    throw new Error(`fleetLoopSpawner: dev-servers lookup returned ${resp.status}`)
+    throw new Error(`The loop could not start: could not look up this workspace's dev servers (collector answered ${resp.status}). Nothing ran. Try again shortly; if it keeps happening, check \`quox dev doctor\`.`)
   }
   const data = await resp.json()
   const servers = Array.isArray(data) ? data : (data.dev_servers || data.servers || [])
@@ -83,15 +96,30 @@ async function resolveDevServer(fetchFn, orgId) {
  * objective failed rather than polling forever).
  */
 // POLL-RETRY (2026-08-15): one aborted or failed event poll must never kill a
-// healthy live loop — obj 01M01EFJN8 (30 real events, mid-work on .131) was
-// marked failed by a single 'operation was aborted due to timeout' poll. Only
-// this many CONSECUTIVE failures is terminal; any success resets the count.
-const MAX_CONSECUTIVE_POLL_FAILURES = 5
+// healthy live loop — obj 01M01EFJN8 (30 real events, mid-work) was
+// marked failed by a single 'operation was aborted due to timeout' poll.
+// LOOP-DURABLE (2026-10-26, ladder round 2): five quick misses (a deploy blip
+// on a loaded box) still killed 20-turn loops. The poll now backs off (capped)
+// and keeps going through an outage for a bounded window; only an outage that
+// outlasts it fails the loop, and then as an INFRASTRUCTURE failure (named,
+// retryable), never as a task failure. Any success resets the outage clock.
+export const POLL_OUTAGE_WINDOW_MS = 5 * 60 * 1000
+const POLL_BACKOFF_CAP_MS = 15000
+
+function pollOutageError(consecutiveFailures, outageMs, lastMessage) {
+  const mins = Math.max(1, Math.round(outageMs / 60000))
+  const err = new Error(`fleetLoopSpawner: event poll failed ${consecutiveFailures} consecutive times over ${mins} min, last: ${lastMessage}. This is an infrastructure outage (the service that stores the loop's events was unreachable for more than ${Math.round(POLL_OUTAGE_WINDOW_MS / 60000)} minutes), not a failure of the task itself: the loop is retryable.`)
+  err.infrastructure = true
+  err.retryable = true
+  return err
+}
 
 async function* pollEvents(fetchFn, sessionId, { maxDurationMs, sleep }) {
   const deadline = Date.now() + (maxDurationMs > 0 ? maxDurationMs : 30 * 60 * 1000) + 60000
   let since = 0
   let consecutiveFailures = 0
+  let outageStartedAt = 0
+  let outageSleptMs = 0
 
   while (Date.now() < deadline) {
     let page
@@ -105,13 +133,16 @@ async function* pollEvents(fetchFn, sessionId, { maxDurationMs, sleep }) {
       }
       page = await resp.json()
     } catch (err) {
+      if (consecutiveFailures === 0) { outageStartedAt = Date.now(); outageSleptMs = 0 }
       consecutiveFailures += 1
-      if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
-        throw new Error(`fleetLoopSpawner: event poll failed ${consecutiveFailures} consecutive times, last: ${err.message}`)
-      }
-      // Linear backoff, then keep polling — the loop on the host is unaffected
-      // by our read-side blip and its events remain resumable by since_seq.
-      await sleep(POLL_INTERVAL_MS * consecutiveFailures)
+      // wall clock or the backoff we have actually waited, whichever is larger (a fake sleep in tests still counts)
+      const outageMs = Math.max(Date.now() - outageStartedAt, outageSleptMs)
+      if (outageMs >= POLL_OUTAGE_WINDOW_MS) throw pollOutageError(consecutiveFailures, outageMs, err.message)
+      // Capped exponential backoff, then keep polling: the loop on the host is unaffected by our read-side blip and
+      // its events remain resumable by since_seq.
+      const delay = Math.min(POLL_INTERVAL_MS * 2 ** (consecutiveFailures - 1), POLL_BACKOFF_CAP_MS)
+      outageSleptMs += delay
+      await sleep(delay)
       continue
     }
     consecutiveFailures = 0
@@ -136,7 +167,7 @@ async function* pollEvents(fetchFn, sessionId, { maxDurationMs, sleep }) {
  * injectable for tests.
  */
 function createFleetLoopSpawner({ fetchFn, sleep = (ms) => new Promise(r => setTimeout(r, ms)) } = {}) {
-  return async function fleetLoopSpawner({ objective, backend, payload, args, capabilityScope, toolAccess, maxDurationMs, maxTurns, orgId, approvalItemId }) {
+  return async function fleetLoopSpawner({ objective, backend, payload, args, capabilityScope, toolAccess, maxDurationMs, maxTurns, orgId, approvalItemId, approvedHostId }) {
     // Resolve fetch at CALL time (not a module-load default), so a
     // globalThis.fetch swap in tests takes effect and no stale reference
     // is held.
@@ -163,7 +194,20 @@ function createFleetLoopSpawner({ fetchFn, sleep = (ms) => new Promise(r => setT
     try {
       // api-kind backends (openai) never run on a fleet host: the collector
       // runs them in-process, so skip the dev-server lookup (host-less spawn).
-      const hostId = getLoopProvider(backend)?.kind === 'api' ? null : await resolveDevServer(doFetch, orgId)
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: an approved before_start card named the host
+      // (auth mints the spawn grant only there), so run on it rather than re-picking.
+      const hostId = getLoopProvider(backend)?.kind === 'api'
+        ? null
+        : ((typeof approvedHostId === 'string' && approvedHostId) ? approvedHostId : await resolveDevServer(doFetch, orgId))
+
+      // SECURITY containment (2026-10-26): no fleet host means core-local (in the collector container); only
+      // allowlisted orgs may. Last line of defence behind the create/start refusals.
+      const cl = hostId ? { allowed: true } : await checkCoreLocalAllowed({ orgId, backend, fetchFn: doFetch, hostId })
+      if (!cl.allowed) {
+        const refused = new Error(cl.message)
+        refused.code = 'CORE_LOCAL_REFUSED'
+        throw refused
+      }
 
       const resp = await doFetch(`${COLLECTOR_URL}/api/v1/dev-sessions/spawn`, {
         method: 'POST',
@@ -175,6 +219,9 @@ function createFleetLoopSpawner({ fetchFn, sleep = (ms) => new Promise(r => setT
           // before_start item and bound to this objective.
           objective_id: objective?.id,
           approval_item_id: approvalItemId || null,
+          // QLOOP (2026-10-26): ONE durable workspace per loop, shared by its turns and restarts (the collector's
+          // core-local runner; a fleet host ignores it). A user-named key lets a follow-up loop reach the same files.
+          workspace_key: objective?.loop_workspace_key || objective?.id || null,
           host_id: hostId,
           backend,
           payload,
@@ -203,10 +250,14 @@ function createFleetLoopSpawner({ fetchFn, sleep = (ms) => new Promise(r => setT
 
       return {
         sessionId: spawned.session_id,
+        // QLOOP-LIVE: where it runs, for the loop.started event (null host = the collector's own core-local runner)
+        host: hostId || 'core-local',
+        workspace: spawned.workspace || null,
         events: pollEvents(doFetch, spawned.session_id, { maxDurationMs, sleep }),
       }
     } catch (err) {
-      recordResourceFailure('ssh')
+      // A policy refusal is not a substrate failure: never count it toward tripping the ssh breaker.
+      if (err?.code !== 'CORE_LOCAL_REFUSED') recordResourceFailure('ssh')
       throw err
     }
   }

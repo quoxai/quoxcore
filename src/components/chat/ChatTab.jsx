@@ -216,7 +216,7 @@ const ChatTab = forwardRef(function ChatTab({
         specialistLock: isLlmPolicyLocked(currentAssistantData?.llmPolicy) ? currentAssistantData?.llm : null,
         systemDefault: DEFAULT_LLM_CONFIG,
     });
-    const sendResolvedSelection = shouldSendResolvedLlmSelection(executionPlan);
+    const sendResolvedSelection = shouldSendResolvedLlmSelection(executionPlan, { policyEnabled: routingPolicy?.enabled !== false });
 
     // Load scope/user assistant persona (skip if core or plugin)
     useEffect(() => {

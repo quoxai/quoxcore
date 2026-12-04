@@ -4,7 +4,7 @@
  */
 import React from 'react';
 import { Box, Text } from 'ink';
-import { c, clip } from './theme.js';
+import { c, whole } from './theme.js';
 import { Rule, AskCard } from './render.js';
 
 const h = React.createElement;
@@ -19,27 +19,27 @@ export function ConnectCard({ card, mask, cols }) {
   if (card.phase === 'private') return h(AskCard, { text: card.question, cols });
   if (card.phase === 'saving' && card.privateOffer) {
     return h(Box, { flexDirection: 'column', width: cols, marginTop: 1 },
-      h(Text, { color: c('dim') }, clip(`  ◐ checking ${card.privateOffer.host} answers as Ollama, then saving…`, cols)));
+      h(Text, { color: c('dim') }, whole(`  ◐ checking ${card.privateOffer.host} answers as Ollama, then saving…`)));
   }
   if (card.phase === 'saving' && card.consentType) {
     return h(Box, { flexDirection: 'column', width: cols, marginTop: 1 },
       h(Rule, { cols, color: 'sky' }),
-      h(Text, { color: c('sky'), bold: true }, clip(`Ⓠ ${p.name} is connected · one question`, cols)),
+      h(Text, { color: c('sky'), bold: true }, whole(`Ⓠ ${p.name} is connected · one question`)),
       h(Text, { color: c('text'), wrap: 'wrap' }, `  Your messages and any tool results go to ${p.name}, a third party, when it answers. Nothing is sent until you say yes. You can withdraw this any time (Settings > Privacy).`),
-      h(Text, { color: c('warn'), bold: true }, clip(`  ${card.question}`, cols)),
-      h(Text, { color: c('text') }, card.phase === 'saving' ? clip('  ◐ recording your OK…', cols) : clip('  y yes · n or Enter no · Esc no', cols)),
+      h(Text, { color: c('warn'), bold: true }, whole(`  ${card.question}`)),
+      h(Text, { color: c('text') }, card.phase === 'saving' ? whole('  ◐ recording your OK…') : whole('  y yes · n or Enter no · Esc no')),
       h(Rule, { cols, color: 'sky' }));
   }
   return h(Box, { flexDirection: 'column', width: cols, marginTop: 1 },
     h(Rule, { cols, color: 'sky' }),
-    h(Text, { color: c('sky'), bold: true }, clip(`Ⓠ Connect ${p.name}${card.subtitle ? ` · ${card.subtitle}` : ''} · goes straight to your org vault, never into chat`, cols)),
-    h(Text, { color: c('text') }, clip(`  ${p.why}`, cols)),
+    h(Text, { color: c('sky'), bold: true }, whole(`Ⓠ Connect ${p.name}${card.subtitle ? ` · ${card.subtitle}` : ''} · goes straight to your org vault, never into chat`)),
+    h(Text, { color: c('text') }, whole(`  ${p.why}`)),
     p.disclosure ? h(Text, { color: c('warn'), wrap: 'wrap' }, `  ${p.disclosure}`) : null,
-    h(Text, { color: c('text') }, clip(`  Get a key: ${p.keyUrl}`, cols)),
-    h(Text, { color: c('text') }, clip(`  key    ${mask || ''}${card.phase === 'input' ? '▏' : ''}`, cols)),
-    card.error ? h(Text, { color: c('warn') }, clip(`  ${card.error}`, w + 2)) : null,
+    h(Text, { color: c('text') }, whole(`  Get a key: ${p.keyUrl}`)),
+    h(Text, { color: c('text') }, whole(`  key    ${mask || ''}${card.phase === 'input' ? '▏' : ''}`)),
+    card.error ? h(Text, { color: c('warn') }, whole(`  ${card.error}`)) : null,
     h(Text, { color: c('dim') }, card.phase === 'saving'
-      ? clip(`  ◐ testing with ${p.name}, then saving…`, cols)
-      : clip('  paste your key · Enter test and save · Esc cancel · keys typed here stay in this card', cols)),
+      ? whole(`  ◐ testing with ${p.name}, then saving…`)
+      : whole('  paste your key · Enter test and save · Esc cancel · keys typed here stay in this card')),
     h(Rule, { cols, color: 'sky' }));
 }

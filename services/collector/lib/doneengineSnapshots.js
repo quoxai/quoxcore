@@ -36,6 +36,7 @@ const path = require('path');
 const { resolveQuoxplanOwnerOrgId } = require('./quoxplanTools.js');
 
 const DEFAULT_DIR = hostPath('quox-gauge', 'snapshots');
+const DEFAULT_PACKS_DIR = hostPath('quox-gauge', 'packs');
 const STALE_AFTER_DAYS = 7;
 const LIVE_COMMAND = 'quox done board';
 
@@ -108,7 +109,13 @@ function latestSnapshot(dir = DEFAULT_DIR, { pack, now = Date.now(), callerOrg, 
 /** Resolve the caller's scope, or answer the request outright (403).
  * Returns null after responding, else { callerOrg, ownerOrg }. */
 async function resolveScope(req, res, resolveOwnerOrgId) {
-  if (req.service) return { callerOrg: undefined, ownerOrg: undefined };
+  if (req.service) {
+    // FND_01M84PW537A5RA1C43ZBX7C2GY: a service caller acting FOR an org (chat's doneengine_readiness
+    // sends x-org-id) is scoped like a user of that org. Only a bare service call stays unrestricted.
+    const asserted = (req.headers && req.headers['x-org-id']) || (req.query && req.query.org_id) || null;
+    if (!asserted) return { callerOrg: undefined, ownerOrg: undefined };
+    return { callerOrg: asserted, ownerOrg: (await resolveOwnerOrgId()) || null };
+  }
   if (!(req.user && req.user.org_id)) {
     res.status(403).json({
       error: 'doneengine_org_gate',
@@ -213,8 +220,88 @@ function createBoardHandler({ dir = DEFAULT_DIR, resolveOwnerOrgId = resolveQuox
   };
 }
 
+/** The engine's rule packs (quox-gauge/packs/*.json): the same fields as `quox done packs --json` (quox#1738). */
+function listPacks(packsDir = DEFAULT_PACKS_DIR) {
+  return fs.readdirSync(packsDir).filter((f) => f.endsWith('.json')).sort().map((f) => {
+    try {
+      const p = JSON.parse(fs.readFileSync(path.join(packsDir, f), 'utf8'));
+      return { id: p.id || f.replace(/\.json$/, ''), version: p.version || null, name: p.name || null, subjects: Array.isArray(p.subjects) ? p.subjects.length : null };
+    } catch {
+      return { id: f.replace(/\.json$/, ''), unreadable: true };
+    }
+  });
+}
+
+/** GET /api/v1/doneengine/packs. Packs are rule definitions, not org data, but the route keeps the org gate. */
+function createPacksHandler({ packsDir = DEFAULT_PACKS_DIR } = {}) {
+  return async (req, res) => {
+    if (!req.service && !(req.user && req.user.org_id)) {
+      return res.status(403).json({ error: 'doneengine_org_gate', message: 'DoneEngine needs an organisation-scoped session; log in to an organisation first.' });
+    }
+    if (!fs.existsSync(packsDir)) {
+      return res.status(404).json({ error: 'no_packs', message: 'No DoneEngine packs directory on this host.', live_command: 'quox done packs' });
+    }
+    const packs = listPacks(packsDir);
+    return res.json({ count: packs.length, packs });
+  };
+}
+
+/**
+ * One pack file's own fields (DEVSUITE-TERMINAL P12): the finish bar, the subjects and their exemptions, so the
+ * Dev Suite tab can show the same can-ship gate `quox done check` gives. Read only, the file as authored; gates
+ * inherited through `extends` are not resolved here (the board carries every gate's id and label per surface).
+ * Returns null when the file is absent, { unreadable: true } when it cannot be parsed.
+ */
+const PACK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+function readPack(id, packsDir = DEFAULT_PACKS_DIR) {
+  if (!PACK_ID_RE.test(String(id || ''))) return { bad_id: true };
+  const file = path.join(packsDir, `${id}.json`);
+  if (!fs.existsSync(file)) return null;
+  let p;
+  try { p = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return { unreadable: true }; }
+  if (!p || typeof p !== 'object') return { unreadable: true };
+  return {
+    id: p.id || id,
+    version: p.version || null,
+    name: p.name || null,
+    extends: p.extends || null,
+    target: p.target || null,
+    bar: p.bar || null,
+    finish_gates: Array.isArray(p.finish_gates) ? p.finish_gates : [],
+    exemptions: Array.isArray(p.exemptions) ? p.exemptions : [],
+    subjects: Array.isArray(p.subjects) ? p.subjects : [],
+    deliberately_out: Array.isArray(p.deliberately_out) ? p.deliberately_out : [],
+  };
+}
+
+/**
+ * GET /api/v1/doneengine/packs/:id. The pack files are the instance owner's dev-box files, so this is held to the
+ * board route's rule exactly (resolveScope + the owner-org match an unstamped board reading gets): a service, or a
+ * user in the instance owner's org. Another org is 403; an owner org that cannot be resolved fails closed.
+ */
+function createPackDetailHandler({ packsDir = DEFAULT_PACKS_DIR, resolveOwnerOrgId = resolveQuoxplanOwnerOrgId } = {}) {
+  return async (req, res) => {
+    const scope = await resolveScope(req, res, resolveOwnerOrgId);
+    if (!scope) return undefined;
+    if (!orgMayView({}, scope.callerOrg, scope.ownerOrg)) {
+      return res.status(403).json({ error: 'doneengine_owner_only', message: 'DoneEngine rule packs on this host belong to the instance owner\'s organisation.' });
+    }
+    const id = req.params && req.params.id;
+    const p = readPack(id, packsDir);
+    if (p && p.bad_id) return res.status(400).json({ error: 'bad_pack_id', message: 'A pack id is lower case letters, digits, hyphens and underscores.' });
+    if (!p) return res.status(404).json({ error: 'no_such_pack', message: `No DoneEngine pack named ${id} on this host. \`quox done packs\` lists them.`, live_command: 'quox done packs' });
+    if (p.unreadable) return res.status(503).json({ error: 'pack_unreadable', message: `The DoneEngine pack ${id} exists but could not be read.` });
+    return res.json({ pack: p });
+  };
+}
+
 module.exports = {
   DEFAULT_DIR,
+  DEFAULT_PACKS_DIR,
+  listPacks,
+  createPacksHandler,
+  readPack,
+  createPackDetailHandler,
   listSnapshots,
   latestSnapshot,
   createSnapshotsListHandler,

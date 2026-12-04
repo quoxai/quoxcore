@@ -12,7 +12,7 @@
 //
 // Never throws — malformed frontmatter/HTML/whatever degrades to best-effort.
 
-import matter from 'gray-matter'
+import matter from './safeMatter.js'
 
 const WIKI_EMBED_RE = /!\[\[([^\]]+)\]\]/g
 const WIKI_LINK_RE = /\[\[([^\]]+)\]\]/g

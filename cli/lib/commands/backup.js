@@ -37,12 +37,19 @@ export function registerBackupCommands(program, ctx) {
       auth.requireAuth();
       const orgId = resolveOrgId(auth, program);
       const data = await client.get(resolveEndpoint('backups.list', { orgId }).path, { service: resolveEndpoint('backups.list', { orgId }).service, query: { limit: options.limit } });
+      const items = data.items || data.backups || data;
+      // Name leads (ids are for scripting: --json, -q). A failed row says why, clipped.
+      const clip = (t, n = 60) => { const x = String(t).replace(/\s+/g, ' ').trim(); return x.length > n ? `${x.slice(0, n - 1)}…` : x; };
+      const rows = (Array.isArray(items) ? items : []).map((b) => ({
+        ...b,
+        status: b.status === 'failed' && b.error_message ? `failed: ${clip(b.error_message)}` : b.status,
+      }));
       formatOutput({
         // fleet #392: backups has name/backup_type/archive_size_bytes.
-        columns: ['id', 'name', 'backup_type', 'archive_size_bytes', 'status', 'created_at'],
-        headers: ['ID', 'Name', 'Type', 'Size (bytes)', 'Status', 'Created'],
-        rows: data.items || data.backups || data,
-      }, { format: program.opts().output });
+        columns: ['name', 'backup_type', 'archive_size_bytes', 'status', 'created_at', 'id'],
+        headers: ['Name', 'Type', 'Size (bytes)', 'Status', 'Created', 'ID'],
+        rows,
+      }, { format: program.opts().output, raw: Array.isArray(items) ? items : undefined, quietColumn: 'id' });
     });
 
   backup

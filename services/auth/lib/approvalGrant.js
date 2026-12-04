@@ -62,7 +62,7 @@ export function hashParams(params) {
 /**
  * Build the canonical field-ordered grant object (WITHOUT signature). Field
  * order and omission-when-empty MUST match Go's Grant struct declaration
- * order exactly: grant_id, org_id, action, command_sha256?, tool_id?,
+ * order exactly: grant_id, org_id, action, command_sha256?, stdin_sha256?, tool_id?,
  * params_sha256?, targets, nonce, issued_at, expires_at.
  */
 export function canonicalGrant(g) {
@@ -71,6 +71,7 @@ export function canonicalGrant(g) {
     out.org_id = g.org_id;
     out.action = g.action;
     if (g.command_sha256) out.command_sha256 = g.command_sha256;
+    if (g.stdin_sha256) out.stdin_sha256 = g.stdin_sha256;
     if (g.tool_id) out.tool_id = g.tool_id;
     if (g.params_sha256) out.params_sha256 = g.params_sha256;
     out.targets = g.targets;
@@ -99,13 +100,14 @@ export function signedBytes(g) {
  * @param {string} opts.orgId
  * @param {string} opts.action - 'exec' | 'tool'
  * @param {string} [opts.command] - raw command string (exec grants)
+ * @param {string} [opts.stdinSha256] - hex sha256 of the exec's stdin (exec grants carrying stdin)
  * @param {string} [opts.toolId] - bastion tool id (tool grants)
  * @param {object} [opts.params] - tool params, stringified values (tool grants)
  * @param {string[]} opts.targets - host ids/aliases, or "group:<name>"
  * @param {number} [opts.ttlSeconds] - default 300, capped at 900
  * @returns {object} unsigned canonical grant fields (no signature)
  */
-export function buildUnsignedGrant({ orgId, action, command, toolId, params, targets, ttlSeconds } = {}) {
+export function buildUnsignedGrant({ orgId, action, command, stdinSha256, toolId, params, targets, ttlSeconds } = {}) {
     const ttl = Math.min(Math.max(parseInt(ttlSeconds, 10) || DEFAULT_TTL_SECONDS, 1), MAX_TTL_SECONDS);
     const issuedAtDate = new Date();
     const expiresAtDate = new Date(issuedAtDate.getTime() + ttl * 1000);
@@ -114,6 +116,8 @@ export function buildUnsignedGrant({ orgId, action, command, toolId, params, tar
         org_id: orgId,
         action,
         ...(command ? { command_sha256: hashCommand(command) } : {}),
+        // exec stdin binding (WAZ-1): hex sha256 only, never the stdin itself. Absent = the grant covers empty stdin only.
+        ...(command && stdinSha256 ? { stdin_sha256: stdinSha256 } : {}),
         ...(toolId ? { tool_id: toolId } : {}),
         ...(params ? { params_sha256: hashParams(params) } : {}),
         targets: Array.isArray(targets) ? targets : [targets].filter(Boolean),

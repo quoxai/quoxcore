@@ -18,6 +18,9 @@ const {
 } = require('./suggestionDismissals');
 
 const TOP_N = 3;
+const SUGGESTIONS_CACHE_TTL_MS = 60 * 1000;
+const suggestionsCache = new Map();
+function _clearSuggestionsCache() { suggestionsCache.clear(); }
 
 /**
  * Initialize the dismissals table. Call once at server startup with the
@@ -68,10 +71,10 @@ function buildContext(db, orgId, tier) {
       json_extract(payload, '$.workflow_name') AS workflow_name,
       json_extract(payload, '$.status')        AS status,
       ts AS started_at
-    FROM envelopes
+    FROM envelopes INDEXED BY idx_envelopes_org_intent_ts
     WHERE org_id = ?
       AND ts >= ?
-      AND (intent = 'quox.workflow.completed' OR intent = 'quox.workflow.failed' OR intent = 'quox.workflow.run')
+      AND intent IN ('quox.workflow.completed', 'quox.workflow.failed', 'quox.workflow.run')
     ORDER BY ts DESC
     LIMIT 200
   `, [orgId, sevenDaysAgo]);
@@ -93,6 +96,7 @@ function buildContext(db, orgId, tier) {
       json_extract(payload, '$.agent_name') AS name
     FROM envelopes
     WHERE org_id = ?
+      AND intent >= 'quox.agent.' AND intent < 'quox.agent/'
       AND json_extract(payload, '$.agent_id') IS NOT NULL
   `, [orgId]);
   const agents = agentRows.filter((a) => a.id);
@@ -102,11 +106,12 @@ function buildContext(db, orgId, tier) {
     SELECT
       json_extract(payload, '$.agent_id') AS agent_id,
       ts AS invoked_at
-    FROM envelopes
+    FROM envelopes INDEXED BY idx_envelopes_org_intent_ts
     WHERE org_id = ?
+      AND intent >= 'quox.agent.' AND intent < 'quox.agent/'
       AND ts >= ?
       AND json_extract(payload, '$.agent_id') IS NOT NULL
-      AND intent LIKE 'quox.agent.%'
+      AND intent >= 'quox.agent.' AND intent < 'quox.agent/'
   `, [orgId, thirtyDaysAgo]);
 
   // --- objectives (open objectives) ---
@@ -142,10 +147,10 @@ function buildContext(db, orgId, tier) {
     SELECT
       json_extract(payload, '$.id') AS objective_id,
       ts
-    FROM envelopes
+    FROM envelopes INDEXED BY idx_envelopes_org_intent_ts
     WHERE org_id = ?
+      AND intent >= 'quox.objective.' AND intent < 'quox.objective/'
       AND ts >= ?
-      AND intent LIKE 'quox.objective.%'
   `, [orgId, fortyEightHoursAgo]);
 
   // --- toolCosts (tool cost tracking from envelopes) ---
@@ -233,8 +238,18 @@ function handleListSuggestions(db) {
     }
 
     try {
-      const ctx = buildContext(db, orgId, tier);
-      const allSuggestions = runAllRules(ctx);
+      // PERF 2026-10-23: buildContext is sync SQLite over a multi-million-row
+      // envelopes table; cache per org+tier so polling never re-blocks the loop.
+      const key = `${orgId}|${tier}`;
+      const hit = suggestionsCache.get(key);
+      let allSuggestions;
+      if (hit && Date.now() - hit.at < SUGGESTIONS_CACHE_TTL_MS) {
+        allSuggestions = hit.value;
+      } else {
+        allSuggestions = runAllRules(buildContext(db, orgId, tier));
+        suggestionsCache.set(key, { at: Date.now(), value: allSuggestions });
+        if (suggestionsCache.size > 500) suggestionsCache.delete(suggestionsCache.keys().next().value);
+      }
       const active = filterDismissed(db, orgId, allSuggestions);
       const top = active.slice(0, TOP_N);
 
@@ -296,6 +311,7 @@ module.exports = {
   initSuggestionsApi,
   mountSuggestionsRoutes,
   buildContext,         // exported for testing
+  _clearSuggestionsCache, // exported for testing
   handleListSuggestions,
   handleDismissSuggestion,
 };

@@ -12,6 +12,13 @@
  *   body names a pre-registered target; the collector signs the envelope
  *   and the host-side executor does the rest. The terminal label on the
  *   receipt is derived server-side from the authenticated caller.
+ *
+ * Live queue (DEVSUITE-TERMINAL P12, mirrors `quox build queue`):
+ *   GET  /collector/api/v1/build-queue/live  this instance's local build
+ *   daemon, read from its status mirror: what is building now and for how
+ *   long, what is queued, and honest not-reporting / stale states. Polled
+ *   only while the page is visible; an operator admin/owner route, so any
+ *   other caller gets one quiet note and no further requests.
  */
 
 import { useState, useEffect, useCallback } from 'react'
@@ -78,6 +85,141 @@ function agoLabel(iso) {
   return `${Math.floor(s / 86400)}d ago`
 }
 
+function elapsedLabel(sec) {
+  const n = Number(sec)
+  if (sec === null || sec === undefined || !Number.isFinite(n)) return ''
+  const s = Math.max(0, Math.floor(n))
+  const m = Math.floor(s / 60)
+  if (m === 0) return `${s}s`
+  const h = Math.floor(m / 60)
+  return h > 0 ? `${h}h ${String(m % 60).padStart(2, '0')}m` : `${m}m ${String(s % 60).padStart(2, '0')}s`
+}
+
+const LIVE_POLL_MS = 5000
+
+function pageVisible() {
+  return typeof document === 'undefined' || document.visibilityState !== 'hidden'
+}
+
+/**
+ * The live local build queue: polls while the page is visible, stops when it
+ * is hidden, and stops for good once the route refuses this caller.
+ */
+function useLiveBuildQueue() {
+  const [live, setLive] = useState(null)
+  const [refused, setRefused] = useState(null)
+  const [visible, setVisible] = useState(pageVisible)
+
+  useEffect(() => {
+    const onVis = () => setVisible(pageVisible())
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
+
+  const loadLive = useCallback(async () => {
+    try {
+      const res = await fetch('/collector/api/v1/build-queue/live')
+      const data = await res.json().catch(() => ({}))
+      if (res.status === 401 || res.status === 403) {
+        setRefused(data.error || 'The live build queue is for an admin or owner of the operator organisation.')
+        return
+      }
+      if (!res.ok) {
+        setLive({ reporting: false, state: 'unavailable', message: data.error || `Live queue unavailable (${res.status}).` })
+        return
+      }
+      setLive(data)
+    } catch (e) {
+      setLive({ reporting: false, state: 'unavailable', message: `Live queue unavailable: ${e.message}` })
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!visible || refused) return undefined
+    loadLive()
+    const t = setInterval(loadLive, LIVE_POLL_MS)
+    return () => clearInterval(t)
+  }, [visible, refused, loadLive])
+
+  return { live, refused }
+}
+
+function LiveQueueSection({ live, refused }) {
+  let body
+  if (refused) {
+    body = <div className="capability-panel-row qx-hint qx-hint--sm" data-testid="dev-build-live-refused">{refused}</div>
+  } else if (live === null) {
+    body = <div className="capability-panel-row qx-hint qx-hint--sm">Reading the build daemon…</div>
+  } else if (live.reporting !== true) {
+    body = (
+      <div className="capability-panel-row" data-testid="dev-build-live-not-reporting">
+        <span className="qx-pill qx-pill--sm qx-pill--warn">{live.state === 'not_reporting' ? 'not reporting' : (live.state || 'unavailable').replace(/_/g, ' ')}</span>
+        <span className="qx-hint qx-hint--sm">{live.message || 'The build daemon is not reporting.'}</span>
+      </div>
+    )
+  } else {
+    const c = live.state === 'building' ? live.current : null
+    const queue = Array.isArray(live.queue) ? live.queue : []
+    const batch = Array.isArray(live.in_batch) ? live.in_batch : []
+    const statePill = live.state === 'building' ? 'qx-pill--info' : live.state === 'idle' ? 'qx-pill--ghost' : 'qx-pill--warn'
+    body = (
+      <>
+        <div className="capability-panel-row">
+          <span className={`qx-pill qx-pill--sm ${statePill}`} data-testid="dev-build-live-state">
+            {live.state}{live.state === 'idle' && live.last_outcome ? ` · last ${live.last_outcome}` : ''}
+          </span>
+          {live.stale && <span className="qx-pill qx-pill--sm qx-pill--warn">stale</span>}
+          {live.host && <span className="qx-hint qx-hint--sm">{live.host}</span>}
+        </div>
+        {(live.stale || (live.state === 'stopped' && live.message)) && (
+          <div className="capability-panel-row qx-hint qx-hint--warn" data-testid={live.stale ? 'dev-build-live-stale' : 'dev-build-live-stopped'}>
+            {live.message || `Last heartbeat ${live.heartbeat_age_seconds ?? '?'}s ago, so this may not be live.`}
+          </div>
+        )}
+        {c && (
+          <div className="capability-panel-row" data-testid="dev-build-live-current">
+            <span className="qx-pill qx-pill--sm qx-pill--info">building</span>
+            <code className="qx-code">{c.target}</code>
+            <span className="qx-hint qx-hint--sm">for {elapsedLabel(c.elapsed_seconds)}</span>
+            {Array.isArray(c.terminals) && c.terminals.length > 0 && (
+              <span className="qx-hint qx-hint--sm">from {c.terminals.join(' ')}</span>
+            )}
+            {(c.stream || c.phase) && (
+              <span className="qx-pill qx-pill--sm qx-pill--ghost">{[c.stream, c.phase].filter(Boolean).join('/')}</span>
+            )}
+            {c.msg && <span className="qx-hint qx-hint--sm">{c.msg}</span>}
+          </div>
+        )}
+        {batch.length > 0 && (
+          <div className="capability-panel-row qx-hint qx-hint--sm" data-testid="dev-build-live-batch">
+            next in this run: {batch.join(', ')}
+          </div>
+        )}
+        {queue.length === 0 ? (
+          <div className="capability-panel-row qx-hint qx-hint--sm" data-testid="dev-build-live-empty">Nothing queued.</div>
+        ) : queue.map((q, i) => (
+          <div className="capability-panel-row" data-testid={`dev-build-live-queued-${i}`} key={`${q.target}-${i}`}>
+            <span className="qx-pill qx-pill--sm qx-pill--ghost">queued</span>
+            <code className="qx-code">{q.target}</code>
+            <span className="qx-hint qx-hint--sm">from {q.terminal || 'anon'}</span>
+            {(q.stream || q.phase) && (
+              <span className="qx-pill qx-pill--sm qx-pill--ghost">{[q.stream, q.phase].filter(Boolean).join('/')}</span>
+            )}
+            {q.not_before && <span className="qx-hint qx-hint--sm" title={q.not_before}>not before {new Date(q.not_before).toLocaleTimeString()}</span>}
+            {q.msg && <span className="qx-hint qx-hint--sm">{q.msg}</span>}
+          </div>
+        ))}
+      </>
+    )
+  }
+  return (
+    <div data-testid="dev-build-live">
+      <div className="capability-panel-label">Live queue</div>
+      {body}
+    </div>
+  )
+}
+
 export default function DevBuildPanel({ server }) {
   const hostId = server?.host_id
   const receiptHost = server?.hostname || server?.host_id
@@ -87,6 +229,7 @@ export default function DevBuildPanel({ server }) {
   const [error, setError] = useState(null)
   const [dispatching, setDispatching] = useState(null)
   const [dispatchNote, setDispatchNote] = useState(null)
+  const { live, refused } = useLiveBuildQueue()
 
   const load = useCallback(async () => {
     if (!hostId) return
@@ -160,11 +303,23 @@ export default function DevBuildPanel({ server }) {
     }
   }, [hostId, load])
 
+  // The local live queue is independent of the remote dev-build executor, so it renders even when that
+  // call fails or is still loading. The shared key keeps it mounted (and its rows in place) across those states.
   if (error) {
-    return <div className="capability-panel-row" data-testid="dev-build-error">Build queue unavailable: {error}</div>
+    return (
+      <div className="capability-panel-dev-build" data-testid="capability-panel-dev-build">
+        <div className="capability-panel-row" data-testid="dev-build-error">Build queue unavailable: {error}</div>
+        <LiveQueueSection key="live-queue" live={live} refused={refused} />
+      </div>
+    )
   }
   if (status === null || targets === null) {
-    return <div className="capability-panel-row" data-testid="dev-build-loading">Loading build queue…</div>
+    return (
+      <div className="capability-panel-dev-build" data-testid="capability-panel-dev-build">
+        <div className="capability-panel-row" data-testid="dev-build-loading">Loading build queue…</div>
+        <LiveQueueSection key="live-queue" live={live} refused={refused} />
+      </div>
+    )
   }
 
   const prereqs = status.prereqs || {}
@@ -237,6 +392,8 @@ export default function DevBuildPanel({ server }) {
           </div>
         )
       })}
+
+      <LiveQueueSection key="live-queue" live={live} refused={refused} />
 
       {receipts.length > 0 && (
         <>

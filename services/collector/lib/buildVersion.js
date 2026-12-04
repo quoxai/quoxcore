@@ -10,12 +10,15 @@
  *      `quox server update` use.
  *   3. /app/VERSION (semver), so a deploy is never silently "version zero".
  *   4. '0.0.0', unstamped, and said so.
- * `commit` is the full SHA when one is known (BUILD_COMMIT, or a full-length hex env stamp), else null, so a
- * proof check can match a running instance to the exact commit it was built from.
+ * `commit` is the full SHA when one is known (BUILD_COMMIT, or a full-length hex env stamp), else the env stamp
+ * itself when it is a hex commit (the build daemon stamps the 9-char short SHA and the private tree has no
+ * BUILD_COMMIT; QUOXON 2026-11-05 it answered commit:null), else null, so a proof check can match a running
+ * instance to the commit it was built from. A non-hex stamp (a semver, a label) is never reported as a commit.
  */
 const fs = require('fs');
 
 const HEX40 = /^[0-9a-f]{40}$/;
+const HEX_SHA = /^[0-9a-f]{7,40}$/;
 const SHORT_LEN = 9;
 
 function readTrim(readFile, p) {
@@ -25,7 +28,7 @@ function readTrim(readFile, p) {
 function resolveBuildVersion({ env = process.env, readFile = fs.readFileSync, appDir = '/app' } = {}) {
   const envVer = (env.QUOXCORE_VERSION || '').trim();
   const fileCommit = readTrim(readFile, `${appDir}/BUILD_COMMIT`).toLowerCase();
-  const commit = HEX40.test(fileCommit) ? fileCommit : (HEX40.test(envVer.toLowerCase()) ? envVer.toLowerCase() : null);
+  const commit = HEX40.test(fileCommit) ? fileCommit : (HEX_SHA.test(envVer.toLowerCase()) ? envVer.toLowerCase() : null);
   const fileVer = readTrim(readFile, `${appDir}/VERSION`);
   const release = /^\d+\.\d+\.\d+$/.test(fileVer) ? fileVer : null;
 

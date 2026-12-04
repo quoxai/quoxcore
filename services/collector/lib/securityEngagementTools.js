@@ -39,6 +39,21 @@ function actorFromCtx(ctx) {
   return ctx && ctx.agentId ? `agent:${ctx.agentId}` : null;
 }
 
+// #1036: users name engagements; an id-only lookup made a name miss read as "not visible to this org". Match the
+// name ONLY among the calling org's own engagements (the same org-scoped list security_list_engagements uses), so
+// another org's engagement can never resolve by name. -> { engagement } | { engagement:null, matches?, note }.
+function resolveEngagement(engagementId, orgId, db) {
+  let engagement = securityEngagement.getEngagement(engagementId, orgId, db);
+  if (!engagement && typeof engagementId === 'string' && engagementId.trim()) {
+    const want = engagementId.trim().toLowerCase();
+    const hits = securityEngagement.listEngagements(orgId, db).filter((e) => String(e.name || '').trim().toLowerCase() === want);
+    if (hits.length > 1) return { engagement: null, matches: hits.map((e) => ({ id: e.id, name: e.name, status: e.status })), note: `${hits.length} engagements in this org share that name; ask again with one of these ids.` };
+    if (hits.length === 1) engagement = securityEngagement.getEngagement(hits[0].id, orgId, db);
+  }
+  if (!engagement) return { engagement: null, note: 'No engagement in this org matches that id or name. Run security_list_engagements to see the ones that exist.' };
+  return { engagement };
+}
+
 const SECURITY_ENGAGEMENT_TOOLS = {
 
   security_create_engagement: {
@@ -84,19 +99,9 @@ const SECURITY_ENGAGEMENT_TOOLS = {
     execute: async ({ engagement_id }, ctx) => {
       try {
         if (!ctx || !ctx.orgId) return { success: false, error: 'org_id could not be derived from the calling context (ctx.orgId missing)' };
-        const db = requireDb();
-        let engagement = securityEngagement.getEngagement(engagement_id, ctx.orgId, db);
-        if (!engagement && typeof engagement_id === 'string' && engagement_id.trim()) {
-          // #1036: users name engagements; an id-only lookup made a name miss read as "not visible to this
-          // org". Match the name ONLY among the calling org's own engagements (the same org-scoped list
-          // security_list_engagements uses), so another org's engagement can never resolve by name.
-          const want = engagement_id.trim().toLowerCase();
-          const hits = securityEngagement.listEngagements(ctx.orgId, db).filter((e) => String(e.name || '').trim().toLowerCase() === want);
-          if (hits.length > 1) return { success: true, engagement: null, matches: hits.map((e) => ({ id: e.id, name: e.name, status: e.status })), note: `${hits.length} engagements in this org share that name; ask again with one of these ids.` };
-          if (hits.length === 1) engagement = securityEngagement.getEngagement(hits[0].id, ctx.orgId, db);
-        }
-        if (!engagement) return { success: true, engagement: null, note: 'No engagement in this org matches that id or name. Run security_list_engagements to see the ones that exist.' };
-        return { success: true, engagement };
+        const r = resolveEngagement(engagement_id, ctx.orgId, requireDb());
+        if (!r.engagement) return { success: true, engagement: null, ...(r.matches ? { matches: r.matches } : {}), note: r.note };
+        return { success: true, engagement: r.engagement };
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -158,7 +163,16 @@ const SECURITY_ENGAGEMENT_TOOLS = {
     execute: async ({ target_id }, ctx) => {
       try {
         if (!ctx || !ctx.orgId) return { success: false, error: 'org_id could not be derived from the calling context (ctx.orgId missing)' };
-        const target = await securityEngagement.verifyTarget(target_id, ctx.orgId, requireDb());
+        // QUOXON 2026-11-05: boot configures only db + checkFleetMembership, so chat verifies of dns_txt /
+        // well_known_file targets threw "lookupDnsTxt dependency is required". Fall back to the same shared
+        // implementations the HTTP verify-target route injects (egress guard included) when none is configured.
+        const deps = requireDb();
+        const dv = require('./securityDomainVerification.js');
+        const target = await securityEngagement.verifyTarget(target_id, ctx.orgId, {
+          ...deps,
+          lookupDnsTxt: deps.lookupDnsTxt || ((domain) => dv.lookupDnsTxt(domain)),
+          fetchWellKnown: deps.fetchWellKnown || ((domain) => dv.fetchWellKnown(domain)),
+        });
         return { success: true, target };
       } catch (err) {
         return { success: false, error: err.message };
@@ -209,6 +223,7 @@ async function executeSecurityEngagementTool(name, input, ctx) {
 
 module.exports = {
   SECURITY_ENGAGEMENT_TOOLS,
+  resolveEngagement,
   configure,
   getSecurityEngagementToolDefinitions,
   executeSecurityEngagementTool,

@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "devops",
   "identity": {
     "name": "DAEDALUS",
     "shortName": "N",

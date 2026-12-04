@@ -17,13 +17,223 @@
  * logs it, never includes it in a thrown error, never returns it.
  */
 
-const RealImapFlow = require('imapflow').ImapFlow;
-const realSimpleParser = require('mailparser').simpleParser;
+// Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
+const realImapFlow = () => require('imapflow').ImapFlow;
+// VAULT-OAUTH P6: a Google-connected mailbox signs in with XOAUTH2 (lib/inboxq/xoauth2.js).
+const { imapAuth } = require('./xoauth2');
+const realSimpleParser = () => require('mailparser').simpleParser;
+const tls = require('tls');
+const net = require('net');
+const crypto = require('crypto');
+
+// ---------------------------------------------------------------------------
+// quox#1504: per-account TLS trust + honest connect errors.
+//
+// Default (no pin): ImapFlow's normal Node verification (system CAs + host
+// name). There is NO global or per-account "skip verification" anywhere.
+//
+// Pinned account: an admin set a SHA-256 fingerprint of the server's leaf
+// certificate. Node never calls checkServerIdentity when the chain fails to
+// verify, so a self-signed server cannot be pinned with checkServerIdentity
+// alone. Instead:
+//   1. probePeerCertificate opens a TLS socket that WRITES NOTHING (no IMAP
+//      command, no credential), reads the presented leaf, and closes. This
+//      probe is the only place chain verification is deferred, and nothing
+//      is trusted from it unless its SHA-256 equals the pin.
+//   2. The real IMAP connection then verifies normally (rejectUnauthorized
+//      stays at its default true) against the system roots PLUS that one
+//      pinned certificate, and checkServerIdentity accepts ONLY a leaf whose
+//      SHA-256 equals the pin. A different cert, a swapped cert, or a wrong
+//      pin fails before LOGIN is ever sent.
+// ---------------------------------------------------------------------------
+
+const PIN_RE = /^[0-9A-F]{64}$/;
+const PIN_CACHE_TTL_MS = 5 * 60 * 1000;
+const pinnedCertCache = new Map(); // `${host}:${port}:${pin}` -> { pem, at }
+
+function codedError(message, code) {
+  return Object.assign(new Error(message), { code });
+}
+
+/** Normalize an admin-supplied SHA-256 fingerprint to 64 uppercase hex chars.
+ * Accepts colons, any case, and the raw `openssl x509 -fingerprint -sha256`
+ * output line. Empty/null => null (clears the pin). Anything else throws. */
+function normalizeTlsPin(input) {
+  if (input == null) return null;
+  const raw = String(input).trim();
+  if (!raw) return null;
+  const s = raw.replace(/^sha-?256\s*(fingerprint)?\s*[=:]?\s*/i, '').replace(/[:\s]/g, '').toUpperCase();
+  if (!PIN_RE.test(s)) throw codedError('invalid SHA-256 fingerprint: expected 64 hex characters (colons optional)', 'INVALID_TLS_PIN');
+  return s;
+}
+
+function sha256Hex(der) {
+  return crypto.createHash('sha256').update(der).digest('hex').toUpperCase();
+}
+
+function derToPem(der) {
+  const b64 = Buffer.from(der).toString('base64').match(/.{1,64}/g).join('\n');
+  return `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
+}
+
+function pinMismatchError() {
+  return codedError('TLS certificate does not match the pinned SHA-256 fingerprint', 'QUOX_TLS_PIN_MISMATCH');
+}
+
+/** Read the server's leaf certificate (DER). Writes nothing on the socket. */
+function probePeerCertificate({ host, port, timeoutMs = 15000 }) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let sock = null;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (sock) sock.destroy(); } catch { /* closing a probe */ }
+      if (err) reject(err); else resolve(val);
+    };
+    const timer = setTimeout(() => finish(codedError('TLS probe timed out', 'ETIMEDOUT')), timeoutMs);
+    try {
+      sock = tls.connect({
+        host, port,
+        servername: net.isIP(host) ? undefined : host,
+        // PROBE ONLY (see block comment): verification is the caller's pin
+        // comparison, and the real connection verifies against the pin alone.
+        rejectUnauthorized: false,
+      });
+    } catch (e) { finish(e); return; }
+    sock.once('secureConnect', () => {
+      const cert = sock.getPeerCertificate(false);
+      if (!cert || !cert.raw) return finish(codedError('server presented no certificate', 'QUOX_TLS_NO_PEER_CERT'));
+      return finish(null, cert.raw);
+    });
+    sock.once('error', (e) => finish(e));
+  });
+}
+
+/**
+ * ImapFlow `tls` options for an account. No pin => undefined (default
+ * verification). Pin => the pinned-trust options above, or a thrown
+ * QUOX_TLS_PIN_MISMATCH before any IMAP connection is opened.
+ */
+async function tlsOptionsFor({ host, port, tlsPin, probe = probePeerCertificate, now = Date.now() }) {
+  if (!tlsPin) return undefined;
+  const pin = normalizeTlsPin(tlsPin);
+  const p = Number(port) || 993;
+  const key = `${host}:${p}:${pin}`;
+  let entry = pinnedCertCache.get(key);
+  if (!entry || now - entry.at > PIN_CACHE_TTL_MS) {
+    const der = await probe({ host, port: p });
+    if (sha256Hex(der) !== pin) { pinnedCertCache.delete(key); throw pinMismatchError(); }
+    entry = { pem: derToPem(der), at: now };
+    pinnedCertCache.set(key, entry);
+  }
+  return {
+    ca: [...tls.rootCertificates, entry.pem],
+    // Lets a pinned leaf issued by a private CA verify as its own anchor; the
+    // only extra anchor in this store is the pinned certificate itself.
+    allowPartialTrustChain: true,
+    checkServerIdentity: (_hostname, cert) => {
+      if (!cert || !cert.raw || sha256Hex(cert.raw) !== pin) {
+        pinnedCertCache.delete(key);
+        return pinMismatchError();
+      }
+      return undefined;
+    },
+  };
+}
+
+function _clearPinnedCertCache() { pinnedCertCache.clear(); }
+
+const TLS_ERROR_TEXT = {
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'self-signed certificate',
+  SELF_SIGNED_CERT_IN_CHAIN: 'self-signed certificate in the chain',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'certificate issuer is not trusted',
+  UNABLE_TO_GET_ISSUER_CERT: 'certificate issuer is not trusted',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'certificate issuer is not trusted',
+  CERT_HAS_EXPIRED: 'certificate has expired',
+  CERT_NOT_YET_VALID: 'certificate is not yet valid',
+  CERT_REVOKED: 'certificate has been revoked',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'certificate does not match the host name',
+  QUOX_TLS_PIN_MISMATCH: 'certificate does not match the pinned SHA-256 fingerprint',
+  QUOX_TLS_NO_PEER_CERT: 'server presented no certificate',
+  INVALID_TLS_PIN: 'the pinned fingerprint is not a valid SHA-256',
+  ERR_SSL_WRONG_VERSION_NUMBER: 'server did not speak TLS on this port',
+  EPROTO: 'TLS handshake failed',
+};
+const NET_ERROR_TEXT = {
+  ECONNREFUSED: 'connection refused',
+  ENOTFOUND: 'host not found',
+  EAI_AGAIN: 'DNS lookup failed',
+  ETIMEDOUT: 'connection timed out',
+  ETIMEOUT: 'connection timed out',
+  ECONNRESET: 'connection reset by the server',
+  EHOSTUNREACH: 'host unreachable',
+  ENETUNREACH: 'network unreachable',
+  EPIPE: 'connection closed by the server',
+  NoConnection: 'connection closed before the mailbox opened',
+};
+const SAFE_TOKEN = /^[A-Za-z0-9_.-]{1,48}$/;
+
+/**
+ * Turn an IMAP connect/TLS/auth failure into a human cause safe to store and
+ * show: a FIXED vocabulary plus the error code. Never echoes a raw message
+ * (which can carry server text or account detail). Unclassifiable => fallback
+ * (the existing error code), so "code only" stays true.
+ */
+function describeImapError(e, fallback = 'fetch_failed') {
+  if (!e || typeof e !== 'object') return fallback;
+  const code = typeof e.code === 'string' && SAFE_TOKEN.test(e.code) ? e.code : null;
+  if (code && TLS_ERROR_TEXT[code]) return `TLS: ${TLS_ERROR_TEXT[code]} (${code})`;
+  if (e.authenticationFailed) {
+    const src = typeof e.serverResponseCode === 'string' && SAFE_TOKEN.test(e.serverResponseCode) ? e.serverResponseCode : 'AUTHENTICATIONFAILED';
+    return `auth: login rejected by the server (${src})`;
+  }
+  if (code && NET_ERROR_TEXT[code]) return `connect: ${NET_ERROR_TEXT[code]} (${code})`;
+  if (code && /^(ERR_SSL_|ERR_TLS_)|CERT/.test(code)) return `TLS: certificate or handshake rejected (${code})`;
+  return fallback;
+}
+
+/** Post-connect 'error' guard (codex F02) that keeps the REAL error, so its
+ * code survives to describeImapError instead of a generic label. */
+function connectionError(err) {
+  return err instanceof Error ? err : new Error('imap_connection_error');
+}
 
 function parseAddress(envFrom) {
   const f = envFrom && envFrom[0];
   if (!f) return { fromAddr: '', fromName: '' };
   return { fromAddr: f.address || '', fromName: f.name || '' };
+}
+
+/**
+ * AQ-9E-12 (waiting on reply): the threading fields of one message.
+ *  - toAddrs: envelope.to addresses, lowercased, empties dropped
+ *  - inReplyTo: envelope.inReplyTo (one message-id), trimmed, null when absent
+ *  - references: the References header as parsed by mailparser (a string or an
+ *    array of message-ids), split into <...> tokens; [] when absent. The
+ *    envelope carries no References, so this is only known where the source is
+ *    parsed (fetchSince); the envelope-only backfill (indexOlder) passes null.
+ */
+function messageIdTokens(value) {
+  if (value == null) return [];
+  const parts = Array.isArray(value) ? value : [value];
+  const out = [];
+  for (const p of parts) {
+    const str = String(p || '');
+    const tokens = str.match(/<[^<>\s]+>/g);
+    if (tokens) out.push(...tokens);
+    else if (str.trim()) out.push(...str.trim().split(/\s+/).map((t) => `<${t.replace(/^<|>$/g, '')}>`));
+  }
+  return out;
+}
+function parseThreadingFields(envelope, references) {
+  const env = envelope || {};
+  const toAddrs = (Array.isArray(env.to) ? env.to : [])
+    .map((a) => (a && typeof a.address === 'string' ? a.address.trim().toLowerCase() : ''))
+    .filter(Boolean);
+  const irt = typeof env.inReplyTo === 'string' && env.inReplyTo.trim() ? env.inReplyTo.trim() : null;
+  return { toAddrs, inReplyTo: irt, references: messageIdTokens(references) };
 }
 
 // codex F06: never parse an unbounded blob. Attachments are materialised by
@@ -231,7 +441,7 @@ function computeSecurity(parsed) {
  * than paying for a second parse.
  */
 async function parseMessageSource(source, simpleParser) {
-  const empty = { snippet: '', hasListUnsub: false, bodyHtml: null, bodyText: null, attachments: [], security: DEFAULT_SECURITY, phishingRisk: 0 };
+  const empty = { snippet: '', hasListUnsub: false, bodyHtml: null, bodyText: null, attachments: [], security: DEFAULT_SECURITY, phishingRisk: 0, references: null };
   if (!source) return empty;
   if (source.length > MAX_PARSE_BYTES) return empty; // F06: bounded — do not parse
   try {
@@ -248,7 +458,9 @@ async function parseMessageSource(source, simpleParser) {
     // doc comments on computeSecurity/computePhishingRisk above.
     const security = computeSecurity(parsed);
     const phishingRisk = computePhishingRisk(security);
-    return { snippet, hasListUnsub, bodyHtml, bodyText, attachments, security, phishingRisk };
+    // AQ-9E-12: the References header from the SAME parse (no extra fetch).
+    const references = parsed?.references ?? null;
+    return { snippet, hasListUnsub, bodyHtml, bodyText, attachments, security, phishingRisk, references };
   } catch {
     return empty;
   }
@@ -272,13 +484,13 @@ async function parseMessageSource(source, simpleParser) {
 async function fetchSince({
   host, port, user, pass, folder = 'INBOX', sinceUid = 0,
   expectedUidvalidity = null, limit = 200,
-  ImapFlow = RealImapFlow, simpleParser = realSimpleParser,
+  ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined, simpleParser = realSimpleParser(),
 }) {
   const client = new ImapFlow({
     host,
     port: Number(port) || 993,
-    secure: true,
-    auth: { user, pass },
+    secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }),
+    auth: imapAuth(user, pass),
     logger: false,
     socketTimeout: 20000,
   });
@@ -291,7 +503,7 @@ async function fetchSince({
   // instead of hanging to socketTimeout.
   let onError;
   const errorPromise = new Promise((_resolve, reject) => {
-    onError = () => reject(new Error('imap_connection_error'));
+    onError = (err) => reject(connectionError(err));
   });
   client.on('error', onError);
 
@@ -336,8 +548,9 @@ async function fetchSince({
       // (Inbox/Sent/custom) and `emailId` is the stable X-GM-MSGID.
       const fetchOptions = { envelope: true, source: true, uid: true, labels: true, emailId: true, flags: true };
       for await (const msg of client.fetch(targetUids.join(','), fetchOptions, { uid: true })) {
-        const { snippet, hasListUnsub, bodyHtml, bodyText, attachments, security, phishingRisk } = await parseMessageSource(msg.source, simpleParser);
+        const { snippet, hasListUnsub, bodyHtml, bodyText, attachments, security, phishingRisk, references } = await parseMessageSource(msg.source, simpleParser);
         const { fromAddr, fromName } = parseAddress(msg.envelope?.from);
+        const { toAddrs, inReplyTo, references: refs } = parseThreadingFields(msg.envelope, references);
         const dateObj = msg.envelope?.date ? new Date(msg.envelope.date) : null;
         messages.push({
           uid: Number(msg.uid),
@@ -356,6 +569,9 @@ async function fetchSince({
           labels: msg.labels ? [...msg.labels] : null,
           gmailId: msg.emailId || null,
           seen: Boolean(msg.flags && msg.flags.has('\\Seen')),
+          toAddrs,
+          inReplyTo,
+          references: refs,
         });
         if (Number(msg.uid) > highestUid) highestUid = Number(msg.uid);
       }
@@ -399,7 +615,7 @@ const MAX_BACKFILL_UIDS = 100;
  */
 async function fetchByUids({
   host, port, user, pass, folder = 'INBOX', uids = [],
-  ImapFlow = RealImapFlow, simpleParser = realSimpleParser,
+  ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined, simpleParser = realSimpleParser(),
 }) {
   const targetUids = (Array.isArray(uids) ? uids : [])
     .map((u) => Number(u))
@@ -410,8 +626,8 @@ async function fetchByUids({
   const client = new ImapFlow({
     host,
     port: Number(port) || 993,
-    secure: true,
-    auth: { user, pass },
+    secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }),
+    auth: imapAuth(user, pass),
     logger: false,
     socketTimeout: 20000,
   });
@@ -420,7 +636,7 @@ async function fetchByUids({
   // crashing the process; race the operation against it.
   let onError;
   const errorPromise = new Promise((_resolve, reject) => {
-    onError = () => reject(new Error('imap_connection_error'));
+    onError = (err) => reject(connectionError(err));
   });
   client.on('error', onError);
 
@@ -474,14 +690,14 @@ async function fetchByUids({
  */
 async function fetchByMessageId({
   host, port, user, pass, folder = 'INBOX', messageId,
-  ImapFlow = RealImapFlow, simpleParser = realSimpleParser,
+  ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined, simpleParser = realSimpleParser(),
 }) {
   if (!messageId) return [];
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass }, logger: false, socketTimeout: 20000,
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass), logger: false, socketTimeout: 20000,
   });
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
   let lock = null;
   const operation = (async () => {
@@ -506,13 +722,13 @@ async function fetchByMessageId({
 }
 
 /** List the folders/mailboxes available on an account (for connect/setup). */
-async function listFolders({ host, port, user, pass, ImapFlow = RealImapFlow }) {
+async function listFolders({ host, port, user, pass, ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined }) {
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass }, logger: false, socketTimeout: 20000,
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass), logger: false, socketTimeout: 20000,
   });
   // codex F02: same post-connect 'error' crash guard as fetchSince.
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
   const operation = (async () => {
     await client.connect();
@@ -541,13 +757,13 @@ async function listFolders({ host, port, user, pass, ImapFlow = RealImapFlow }) 
  * @param {Function} [opts.ImapFlow]
  * @returns {Promise<{created:boolean, path:string}>}
  */
-async function createImapFolder({ host, port, user, pass, path, ImapFlow = RealImapFlow }) {
+async function createImapFolder({ host, port, user, pass, path, ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined }) {
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass }, logger: false, socketTimeout: 20000,
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass), logger: false, socketTimeout: 20000,
   });
   // codex F02 pattern: guard against a post-connect 'error' crashing the process.
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
   const operation = (async () => {
     await client.connect();
@@ -579,12 +795,12 @@ async function createImapFolder({ host, port, user, pass, path, ImapFlow = RealI
  * so existing listFolders consumers are untouched. Returns
  * [{ path, delimiter, specialUse, subscribed }].
  */
-async function listFoldersDetailed({ host, port, user, pass, ImapFlow = RealImapFlow }) {
+async function listFoldersDetailed({ host, port, user, pass, ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined }) {
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass }, logger: false, socketTimeout: 20000,
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass), logger: false, socketTimeout: 20000,
   });
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
   const operation = (async () => {
     await client.connect();
@@ -635,15 +851,15 @@ async function listFoldersDetailed({ host, port, user, pass, ImapFlow = RealImap
  *   mailbox, and silently keeping it would point at the WRONG message there.
  */
 async function moveMessages({
-  host, port, user, pass, folder = 'INBOX', uids, targetPath, ImapFlow = RealImapFlow,
+  host, port, user, pass, folder = 'INBOX', uids, targetPath, ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined,
 }) {
   if (!Array.isArray(uids) || uids.length === 0) return { moved: 0, uidMap: null, destUidValidity: null };
   if (!targetPath) throw new Error('moveMessages requires targetPath');
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass }, logger: false, socketTimeout: 20000,
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass), logger: false, socketTimeout: 20000,
   });
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
   let lock = null;
   const operation = (async () => {
@@ -680,6 +896,40 @@ async function moveMessages({
   }
 }
 
+/**
+ * Add and/or remove IMAP flags (e.g. \\Seen) on specific UIDs. First INBOXQ
+ * flag WRITE: opens the folder with getMailboxLock (imapflow's default is a
+ * writable SELECT, not EXAMINE), applies messageFlagsAdd / messageFlagsRemove
+ * by UID, and always releases the lock and logs out in finally.
+ * @returns {Promise<{ok:boolean, changed:number}>}
+ */
+async function setMessageFlags({
+  host, port, user, pass, folder = 'INBOX', uids, add = [], remove = [], ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined,
+}) {
+  if (!Array.isArray(uids) || uids.length === 0) return { ok: true, changed: 0 };
+  const client = new ImapFlow({
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass), logger: false, socketTimeout: 20000,
+  });
+  let onError;
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
+  client.on('error', onError);
+  let lock = null;
+  const operation = (async () => {
+    await client.connect();
+    lock = await client.getMailboxLock(folder);
+    if (Array.isArray(add) && add.length) await client.messageFlagsAdd(uids, add, { uid: true });
+    if (Array.isArray(remove) && remove.length) await client.messageFlagsRemove(uids, remove, { uid: true });
+    return { ok: true, changed: uids.length };
+  })();
+  try {
+    return await Promise.race([operation, errorPromise]);
+  } finally {
+    client.off('error', onError);
+    try { if (lock) lock.release(); } catch { /* non-fatal */ }
+    try { await client.logout(); } catch { /* non-fatal */ }
+  }
+}
+
 // INBOXQ full-import (owner 2026-10-05): the COLD_START_LIMIT cap meant a large
 // existing mailbox (e.g. 57k messages) only ever surfaced its newest 500 — the
 // mailbox never mirrored reality the way a normal mail client does. indexOlder
@@ -692,19 +942,19 @@ async function moveMessages({
 const INDEX_BATCH = 1000;
 async function indexOlder({
   host, port, user, pass, folder = 'INBOX', belowUid, limit = INDEX_BATCH,
-  ImapFlow = RealImapFlow,
+  ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined,
 }) {
   const floor = Number(belowUid);
   if (!Number.isFinite(floor) || floor <= 1) {
     return { uidvalidity: null, messages: [], newFloor: 1, reachedBottom: true };
   }
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass },
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass),
     logger: false, socketTimeout: 30000,
   });
   // codex F02 pattern: a post-connect 'error' must reject, not crash the process.
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
 
   let lock = null;
@@ -725,6 +975,8 @@ async function indexOlder({
     // backfill reads [Gmail]/All Mail, so each row carries its Gmail labels.
     for await (const msg of client.fetch(batch.join(','), { envelope: true, uid: true, labels: true, emailId: true }, { uid: true })) {
       const { fromAddr, fromName } = parseAddress(msg.envelope?.from);
+      // AQ-9E-12: envelope-only, so To + In-Reply-To are known, References is not.
+      const { toAddrs, inReplyTo } = parseThreadingFields(msg.envelope, null);
       const d = msg.envelope?.date ? new Date(msg.envelope.date) : null;
       messages.push({
         uid: Number(msg.uid),
@@ -735,6 +987,8 @@ async function indexOlder({
         snippet: null,
         labels: msg.labels ? [...msg.labels] : null,
         gmailId: msg.emailId || null,
+        toAddrs,
+        inReplyTo,
       });
     }
     const newFloor = batch[0]; // lowest UID indexed this pass
@@ -757,13 +1011,13 @@ async function indexOlder({
 // messages the user deleted/moved away in another client, and (b) mirror read/unread.
 // FETCH FLAGS is cheap (uid + a short flag set per message), so one call reflects a
 // whole folder.
-async function fetchFolderState({ host, port, user, pass, folder = 'INBOX', ImapFlow = RealImapFlow }) {
+async function fetchFolderState({ host, port, user, pass, folder = 'INBOX', ImapFlow = realImapFlow(), tlsPin = null, tlsProbe = undefined }) {
   const client = new ImapFlow({
-    host, port: Number(port) || 993, secure: true, auth: { user, pass },
+    host, port: Number(port) || 993, secure: true, tls: await tlsOptionsFor({ host, port, tlsPin, probe: tlsProbe }), auth: imapAuth(user, pass),
     logger: false, socketTimeout: 30000,
   });
   let onError;
-  const errorPromise = new Promise((_resolve, reject) => { onError = () => reject(new Error('imap_connection_error')); });
+  const errorPromise = new Promise((_resolve, reject) => { onError = (err) => reject(connectionError(err)); });
   client.on('error', onError);
   let lock = null;
   const operation = (async () => {
@@ -788,9 +1042,11 @@ async function fetchFolderState({ host, port, user, pass, folder = 'INBOX', Imap
 }
 
 module.exports = {
-  fetchSince, fetchByUids, fetchByMessageId, listFolders, listFoldersDetailed, createImapFolder, moveMessages,
+  // quox#1504: per-account TLS pin + honest connect errors.
+  normalizeTlsPin, describeImapError, tlsOptionsFor, probePeerCertificate, _clearPinnedCertCache,
+  fetchSince, fetchByUids, fetchByMessageId, listFolders, listFoldersDetailed, createImapFolder, moveMessages, setMessageFlags,
   indexOlder, INDEX_BATCH, fetchFolderState,
-  parseMessageSource, MAX_BODY_BYTES, MAX_BACKFILL_UIDS, MAX_ATTACHMENTS,
+  parseMessageSource, parseThreadingFields, MAX_BODY_BYTES, MAX_BACKFILL_UIDS, MAX_ATTACHMENTS,
   // phishing-help signals (owner ask): exported for unit tests.
   computeSecurity, computePhishingRisk, parseAuthenticationResults, parseReceivedSpf,
 };

@@ -20,6 +20,9 @@ const HANDOFF_TARGET = 'quox';
 const HANDOFF_REFUSAL_NOTE = "The user will be offered a one-key handoff to CommanderQ after your answer. Say plainly what you could not do; don't ask them to detach, switch, or pick an agent.";
 // QUOXON 2026-10-17 22:42: TRIAGE-Q then offered "Run /vm list?" as a workaround and that card took the handoff's place.
 const HANDOFF_NO_COMMAND_NOTE = "Don't suggest a terminal or slash command as a workaround either; the handoff answers the question.";
+// QUOXCHAT-BRUTALOOP (owner, overnight 2026-11-20): pinned to BROWSER-Q, the specialist told him "the system blocked the
+// handover". A pinned specialist asked for something outside its job now hands the chat back to Quox (release_pin).
+const HANDOFF_BACK_NOTE = "If the person attached you to this chat, the chat goes back to Quox after this answer and they ask again there. Say it plainly in these words: \"This isn't mine, handing you back to Quox.\" Never say the system blocked a handover or that anything was blocked.";
 
 // Role-scope refusals recorded during a turn (conversation -> {orgId, agent, tools, at}); the turn's end takes them.
 const _refused = new Map();
@@ -60,7 +63,7 @@ function noteScopeRefusal(ctx, toolName) {
   const e = _refused.get(key);
   if (e && e.orgId === String(orgId) && e.agent === agent) { if (!e.tools.includes(toolName)) e.tools.push(toolName); e.at = now; }
   else _refused.set(key, { orgId: String(orgId), agent, tools: [toolName], at: now });
-  return `${HANDOFF_REFUSAL_NOTE} ${HANDOFF_NO_COMMAND_NOTE}`;
+  return `${HANDOFF_REFUSAL_NOTE} ${HANDOFF_NO_COMMAND_NOTE} ${HANDOFF_BACK_NOTE}`;
 }
 
 /** The role-scope refusals recorded for this conversation, org and agent (taken once). */
@@ -82,6 +85,10 @@ const FAMILY_WORDS = {
   routeros: 'read the router', mikrotik: 'read the router', vault: 'read the vault', alerts: 'read alerts', ssh: 'run host commands',
 };
 
+// A bare "targets" (kuma targets, monitor targets) is not a build ask: these tools need build wording in the message.
+const BUILD_WORDING = /\b(?:build|builds|bob|make|makefile|quox-build|dispatch)\b/i;
+const NEEDS_BUILD_WORDING = new Set(['bob_build_targets']);
+
 const family = (tool) => String(tool || '').split('_')[0].toLowerCase();
 
 function displayName(id) {
@@ -93,7 +100,7 @@ function displayName(id) {
   } catch { return String(id).toUpperCase(); }
 }
 
-// QUOXON first-text (2026-10-19): an ask that names a fleet host ("whats wrong with hostnode01?") ranks no tool by
+// QUOXON first-text (2026-10-19): an ask that names a fleet host ("whats wrong with host-01?") ranks no tool by
 // name, so TRIAGE-Q reached for fleet_status anyway and paid a refused call plus a second model hop (~10 s). A named
 // host is a fleet read: the gap when the agent holds no host-reading family. Whole words only.
 const HOST_READ_FAMILIES = new Set(['fleet', 'docker', 'system', 'ssh', 'metrics', 'proxmox', 'host', 'pve', 'vm']);
@@ -107,7 +114,7 @@ function namesHost(message, hosts) {
 }
 
 /** -> null | { agent, name, from, from_name, reason, tools } */
-function suggestHandoff({ agent = '', message = '', orgId = 'guard', refused = [], hosts = null } = {}) {
+function suggestHandoff({ agent = '', message = '', orgId = 'guard', refused = [], hosts = null, anyReach = false } = {}) {
   const id = String(agent || '').toLowerCase().trim();
   const refusedTools = (Array.isArray(refused) ? refused : []).filter((t) => typeof t === 'string' && t);
   if (!id || id === HANDOFF_TARGET || id === 'commanderq' || (!String(message || '').trim() && !refusedTools.length)) return null;
@@ -120,9 +127,11 @@ function suggestHandoff({ agent = '', message = '', orgId = 'guard', refused = [
     const pool = at.getToolsForAgent(id, { orgId });
     gaps = require('./turnToolSelection.js').selectTurnTools({ pool, message: String(message), agent: id, withUnheld: true }).unheldHints || [];
   } catch { gaps = []; }
+  gaps = gaps.filter((g) => !(g && NEEDS_BUILD_WORDING.has(g.tool)) || BUILD_WORDING.test(String(message)));
   const heldFamilies = new Set(held.map(family));
   const target = (at.AGENT_TOOLS || {})[HANDOFF_TARGET] || [];
-  const reach = (tool) => target.includes(tool) || target.includes('delegate_to_agent');
+  // anyReach (objective offer): an objective's plan routes each step to whichever agent holds the tool, so CommanderQ need not.
+  const reach = (tool) => anyReach || target.includes(tool) || target.includes('delegate_to_agent');
   gaps = gaps.filter((g) => g && g.tool && !heldFamilies.has(family(g.tool)) && reach(g.tool));
   if (!gaps.length && namesHost(message, hosts) && ![...heldFamilies].some((f) => HOST_READ_FAMILIES.has(f)) && reach(HOST_GAP_TOOL)) {
     gaps = [{ tool: HOST_GAP_TOOL }];
@@ -162,7 +171,22 @@ function notePredictedGap(conv, orgId, agent, tools) {
 /** The prompt note for a predicted gap: skip the tools (they would be refused) and answer in one hop. '' when none. */
 function gapPromptNote(suggestion) {
   if (!suggestion || !Array.isArray(suggestion.tools) || !suggestion.tools.length) return '';
-  return `\n\n## Outside your role this turn\nThis ask needs ${suggestion.tools.join(', ')}, which your role does not hold. Do not call them: they will be refused. ${HANDOFF_REFUSAL_NOTE} ${HANDOFF_NO_COMMAND_NOTE}`;
+  return `\n\n## Outside your role this turn\nThis ask needs ${suggestion.tools.join(', ')}, which your role does not hold. Do not call them: they will be refused. ${HANDOFF_REFUSAL_NOTE} ${HANDOFF_NO_COMMAND_NOTE} ${HANDOFF_BACK_NOTE}`;
 }
 
-module.exports = { suggestHandoff, noteScopeRefusal, takeScopeRefusal, notePredictedGap, gapPromptNote, HANDOFF_REFUSAL_NOTE, HANDOFF_NO_COMMAND_NOTE, FAMILY_WORDS };
+/**
+ * QUOXCHAT-BRUTALOOP hand-back: a handoff to Quox suggested on a turn run by a specialist (the request's agent is not
+ * Quox, so it came from an attach pin) is marked release_pin, and the TUI ends the pin as /detach does. It carries no
+ * task authority: nothing is re-sent or run; the person's next message is a fresh Quox turn on their own grant.
+ * Anything else (no suggestion, Quox's own turn, another target, another agent's suggestion) is returned unchanged.
+ */
+function handBack(suggestion, agent) {
+  if (!suggestion || typeof suggestion !== 'object') return suggestion || null;
+  const id = String(agent || '').toLowerCase().trim();
+  if (!id || id === HANDOFF_TARGET || id === 'commanderq') return suggestion;
+  if (String(suggestion.agent || '').toLowerCase() !== HANDOFF_TARGET) return suggestion;
+  if (String(suggestion.from || '').toLowerCase() !== id) return suggestion;
+  return { ...suggestion, release_pin: true };
+}
+
+module.exports = { suggestHandoff, handBack, HANDOFF_BACK_NOTE, noteScopeRefusal, takeScopeRefusal, notePredictedGap, gapPromptNote, HANDOFF_REFUSAL_NOTE, HANDOFF_NO_COMMAND_NOTE, FAMILY_WORDS };

@@ -48,7 +48,7 @@ const age = (ms) => {
 };
 
 /** A line the user cannot have meant as a command they want repeated (PIN-bearing verbs): name only. */
-const PIN_VERBS = /^\/(authenticate|authorise|authorize|pin|login|connect|key)\b/i;
+const PIN_VERBS = /^\/(authenticate|authorise|authorize|pin|login|connect|key|verify-email)\b/i;
 
 function whoSection(w) {
   const bits = [];

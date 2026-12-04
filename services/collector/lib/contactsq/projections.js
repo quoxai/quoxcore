@@ -70,6 +70,9 @@ function toCard(orgId, row) {
     // Owner 2026-10-15: raw numbers and emails are shown to humans only, on this ContactsQ page.
     open_in: `/contacts?contact=${encodeURIComponent(row.id)}`,
     last_touchpoint_at: row.last_touchpoint_at || null,
+    // Article 14 notice clock (dates only; the evidence ref stays in the DSAR bundle), so a notice-sent can be read back.
+    notice_due_at: row.notice_due_at || null,
+    notice_sent_at: row.notice_sent_at || null,
     // Photo presence only (the bytes are served by the human-only GET /contacts/:id/photo); photo_v busts the browser cache.
     has_photo: Boolean(row.photo_at),
     photo_v: row.photo_at || null,

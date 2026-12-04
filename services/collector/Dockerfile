@@ -70,18 +70,13 @@ RUN npm ci --only=production
 
 # Install Claude CLI globally for /chat/claude endpoint
 # This allows the collector to proxy Claude CLI calls without n8n sandbox restrictions
-# QUOXTRUST v1.4 T-ART: pin the version (siblings gemini/codex are pinned) so a
+# QUOXTRUST v1.4 T-ART: pin the version (the sibling codex is pinned) so a
 # release image build cannot silently pull an unverified newer dependency.
 # Z2H-IMAGES: the Claude CLI subscription path is dev-only and the binary is proprietary, so PUBLIC
 # images are built with INCLUDE_CLAUDE_CLI=false and never contain it. Default true: dev box unchanged.
 # Without it the collector reports claude_cli_missing and the subscription provider as unavailable.
 ARG INCLUDE_CLAUDE_CLI=true
 RUN if [ "$INCLUDE_CLAUDE_CLI" = "true" ]; then npm install -g @anthropic-ai/claude-code@2.1.303; else echo "INCLUDE_CLAUDE_CLI=false: claude CLI not installed"; fi
-
-# Install Gemini CLI globally for the GEMINI agent's gemini_review/analyze/generate tools
-# (services/collector/lib/toolExecutors/geminiCli.js shells out to `gemini`).
-# Requires GEMINI_API_KEY in the container env at runtime to authenticate.
-RUN npm install -g @google/gemini-cli@0.35.3
 
 # DEVSUITE-DEVMODE 5c: Codex CLI for the Settings web-terminal device-auth
 # flow (/terminal/ws?app=codex spawns `codex login --device-auth`) and as the
@@ -118,6 +113,12 @@ COPY services/ward /app/ward
 COPY src/lib/volt /app/src/lib/volt
 COPY src/lib/aee/ulid.js /app/src/lib/aee/ulid.js
 RUN printf '{"type":"module"}\n' > /app/src/lib/package.json
+# QUOXON 2026-11-06: compliance_generate_report builds the real framework report server-side
+# with the SAME pure core the dashboard exporter uses (lib/complianceReportBuilder.js imports
+# src/services/compliance/reportCore.js and its formatters, ESM).
+COPY src/services/compliance/reportCore.js /app/src/services/compliance/reportCore.js
+COPY src/services/compliance/formatters /app/src/services/compliance/formatters
+RUN printf '{"type":"module"}\n' > /app/src/services/compliance/package.json
 # TOOLSMITH-E-fix-3: sandbox seccomp profiles must be readable by scriptExecutor
 # at runtime. Without this, /api/internal/toolsmith/sandbox/run fails in the live
 # container even though D-1's host-side tests pass. Per feedback_container_path_resolution_2026_05_14.md.
@@ -131,7 +132,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # -G node adds quox to gid 1000 (matches host 'control' group for /opt/quoxcore:ro mount)
 RUN groupadd -g 1001 quox && \
     useradd -u 1001 -g quox -G node -d /home/quox -s /sbin/nologin quox && \
-    mkdir -p /var/lib/quox /home/quox/.claude /home/quox/.codex /home/quox/.ssh && \
+    mkdir -p /var/lib/quox /var/lib/qlarity-key /home/quox/.claude /home/quox/.codex /home/quox/.ssh && \
     chmod 700 /home/quox/.ssh && \
     echo '{"hasCompletedOnboarding":true}' > /home/quox/.claude.json && \
     printf '%s\n' \
@@ -147,7 +148,8 @@ RUN groupadd -g 1001 quox && \
       > /home/quox/.profile && \
     chown quox:quox /app && \
     find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec chown -R quox:quox {} + && \
-    chown -R quox:quox /var/lib/quox /home/quox
+    chown -R quox:quox /var/lib/quox /home/quox && \
+    chown quox:node /var/lib/qlarity-key && chmod 0750 /var/lib/qlarity-key
 
 # BUILD-TIME FIX 2026-08-18: the line above used to be a flat
 # `chown -R quox:quox /app ...`, which walked node_modules (319MB) on every
@@ -183,8 +185,8 @@ ENV DISABLE_AUTOUPDATER=1
 EXPOSE 9848
 
 # Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD node -e "fetch('http://127.0.0.1:9848/health').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"
+HEALTHCHECK --interval=15s --timeout=8s --start-period=60s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:9848/health',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["node", "server.js"]

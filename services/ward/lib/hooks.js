@@ -15,15 +15,15 @@
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { payloadHash } from './crypto.js';
-import { initWardStore, closeWardStore, updateTipReceipt } from './store.js';
-import { configure, enable, disable, isEnabled, witness, witnessAEE, witnessAOCL, witnessVOLT } from './witness.js';
-import { createTip, shouldCreateTip, witnessTipInMetaChain } from './tips.js';
+import { initWardStore, closeWardStore, flushPendingEntries, discardPendingEntries, getAppendQueueStats } from './store.js';
+import { configure, enable, disable, isEnabled, witness, witnessAEE, witnessAOCL, witnessVOLT, setChainHashVersionResolver } from './witness.js';
+import { createTip, buildTip, signAndInsertTip, shouldCreateTip, witnessTipInMetaChain } from './tips.js';
 import { voltBundleDigest } from './voltDigest.js';
 import { ensureKeypair } from './signing.js';
 import { getDb } from './store.js';
+import { publishTipAndStore, stopTipPublishBackfill, startTipPublishBackfill, getTipPublishBackfillStatus } from './tipPublish.js';
 
 let hookChainId = null;
-let sinkModule = null; // Lazy-loaded CJS module
 let metaChainId = null;
 let tipInterval = 100;
 let keypair = null;
@@ -34,8 +34,39 @@ let initialized = false;
 // getWitnessErrorCount() -> wardHooksStatus() -> /health. (The whole-subsystem-down case is
 // covered separately by isWardActive() now gating wardHooksStatus().ready.)
 let witnessErrors = 0;
+// TRUST-LAYER P2 signer mode. signerModeResolver returns 'local' (default, today's behaviour) or 'signer' (the
+// governed trust.signer_mode). In signer mode this process holds NO private key: getHookKeypair() returns the
+// injected signer facade ({ mode:'signer', publicKey, keyId, signTip, ... }, no privateKey), tips are signed by
+// the signer OFF the append path (queued, signed, then persisted), and no local or ephemeral key ever signs.
+let signerModeResolver = null;
+let signerFacade = null;
+let keyPaths = null;          // the local key file paths from init (TRUST-LAYER P2: reloaded after a signer-mode flip)
+let localKeyPaths = null;     // set when the local key is not in memory because of signer mode (load on next local use)
+const pendingSignerTips = new Set(); // chain ids with a tip waiting on the signer
+const signerTipStats = { queued: 0, signed: 0, unsigned: 0, lastError: null };
 export function getWitnessErrorCount() { return witnessErrors; }
-export function isSigningEnabled() { return keypair !== null; }
+export function isSigningEnabled() {
+  if (isSignerMode()) return !!(signerFacade && signerFacade.keyId);
+  return keypair !== null;
+}
+
+/** 'signer' when the governed trust.signer_mode says so; 'local' otherwise (and whenever it cannot be read). */
+export function getSignerMode() {
+  if (typeof signerModeResolver !== 'function') return 'local';
+  try { return signerModeResolver() === 'signer' ? 'signer' : 'local'; } catch { return 'local'; }
+}
+function isSignerMode() { return getSignerMode() === 'signer'; }
+/** Signer mode: forget the in-memory local key (reloaded from its file on the next local-mode use). */
+function dropLocalKey() {
+  if (keypair) { keypair = null; localKeyPaths = keyPaths; }
+}
+
+/** Signer-mode tip accounting for /health and `quox trust signer status`. */
+export function getSignerTipStats() {
+  return { mode: getSignerMode(), pending: pendingSignerTips.size, ...signerTipStats };
+}
+/** Group commit: queue depth + flush failures (store.js), for /health. Null before init. */
+export function getAppendQueueStatus() { return initialized ? getAppendQueueStats() : null; }
 
 /**
  * Initialise WARD hooks. Call once at service startup.
@@ -48,6 +79,10 @@ export function isSigningEnabled() { return keypair !== null; }
  * @param {string} [opts.keyPubPath] - Path to Ed25519 public key PEM (enables signed tips)
  * @param {string} [opts.keyPrivPath] - Path to Ed25519 private key PEM
  * @param {string} [opts.metaChainId] - Meta-chain ID for cross-chain witnessing (e.g. "ward:meta/quox-global")
+ * @param {function} [opts.chainHashVersion] - TRUST-LAYER P1: returns the configured chain-hash
+ *   version ('0.1' | '0.2', the governed instance setting WARD_CHAIN_HASH_VERSION). Absent = 0.1.
+ * @param {function} [opts.signerMode] - TRUST-LAYER P2: returns 'local' | 'signer' (trust.signer_mode). Absent = local.
+ * @param {object} [opts.signer] - TRUST-LAYER P2: the signer facade used in signer mode (collector lib/trust/signerClient.js).
  */
 export function initWardHooks(opts) {
   if (initialized) return;
@@ -55,12 +90,20 @@ export function initWardHooks(opts) {
   try {
     initWardStore(opts.dbPath);
     configure({ issuerId: opts.issuerId || 'ward:collector' });
+    setChainHashVersionResolver(typeof opts.chainHashVersion === 'function' ? opts.chainHashVersion : null);
     hookChainId = opts.chainId;
     tipInterval = opts.tipInterval || 100;
     metaChainId = opts.metaChainId || null;
+    signerModeResolver = typeof opts.signerMode === 'function' ? opts.signerMode : null;
+    signerFacade = opts.signer || null;
+    keyPaths = opts.keyPubPath && opts.keyPrivPath ? { pub: opts.keyPubPath, priv: opts.keyPrivPath } : null;
 
-    // Load or generate signing keypair if paths provided
-    if (opts.keyPubPath && opts.keyPrivPath) {
+    // TRUST-LAYER P2: in signer mode the private key is never loaded into this process.
+    if (opts.keyPubPath && opts.keyPrivPath && isSignerMode()) {
+      localKeyPaths = keyPaths;
+      console.log('[WARD] trust.signer_mode=signer: no local signing key loaded; tips are signed by quox-signer');
+    } else if (opts.keyPubPath && opts.keyPrivPath) {
+      // Load or generate signing keypair if paths provided
       try {
         // Ensure key directory exists
         mkdirSync(dirname(opts.keyPubPath), { recursive: true });
@@ -86,16 +129,34 @@ export function initWardHooks(opts) {
 export function closeWardHooks() {
   if (!initialized) return;
   try {
+    stopTipPublishBackfill();
     disable();
     closeWardStore();
+    setChainHashVersionResolver(null);
     initialized = false;
     keypair = null;
     metaChainId = null;
     hookChainId = null;
+    signerModeResolver = null;
+    signerFacade = null;
+    keyPaths = null;
+    localKeyPaths = null;
+    pendingSignerTips.clear();
+    Object.assign(signerTipStats, { queued: 0, signed: 0, unsigned: 0, lastError: null });
   } catch (err) {
     console.error('[WARD] Failed to close hooks:', err.message);
   }
 }
+
+/**
+ * FND_01M85RQW698NNFTKPZFB4V3TRC: start the tip publish backfill (lib/tipPublish.js) once the store is open.
+ * The collector calls this after initWardHooks with a post-boot settle as firstDelayMs. null when not initialised.
+ */
+export function startWardTipPublishBackfill(opts = {}) {
+  if (!initialized) return null;
+  return startTipPublishBackfill(opts);
+}
+export { getTipPublishBackfillStatus };
 
 /**
  * Check if WARD hooks are active.
@@ -106,8 +167,27 @@ export function isWardActive() {
 
 /**
  * Get the current signing keypair (for API use). Returns null if not configured.
+ * TRUST-LAYER P2: in signer mode returns the signer facade (publicKey, keyId, signTip, signer typed calls) and
+ * NEVER a private key; any local key already in memory is dropped. Back in local mode a key that init skipped
+ * (because it booted in signer mode) is loaded on first use, exactly as init would have.
  */
 export function getHookKeypair() {
+  if (isSignerMode()) {
+    dropLocalKey();
+    return signerFacade;
+  }
+  if (!keypair && localKeyPaths) {
+    const paths = localKeyPaths;
+    localKeyPaths = null;
+    try {
+      mkdirSync(dirname(paths.pub), { recursive: true });
+      keypair = ensureKeypair(paths.pub, paths.priv);
+      console.log(`[WARD] trust.signer_mode=local: signing keypair loaded, keyId=${keypair.keyId}`);
+    } catch (err) {
+      console.warn('[WARD] Keypair load failed (tips will be unsigned):', err.message);
+      keypair = null;
+    }
+  }
   return keypair;
 }
 
@@ -137,6 +217,7 @@ function shouldAutoTip() {
  * Called after each successful witness when shouldAutoTip() returns true.
  */
 function signedAutoTip(chainId) {
+  if (isSignerMode()) { dropLocalKey(); return queueSignerTip(chainId); }
   try {
     const opts = { notes: `Auto-tip at interval ${tipInterval}` };
     if (keypair) opts.keypair = keypair;
@@ -156,46 +237,50 @@ function signedAutoTip(chainId) {
 }
 
 /**
+ * TRUST-LAYER P2 signer mode: queue the tip, ask the signer, then persist (signed, or unsigned with the reason).
+ * Never awaited by the append path: the witness call that triggered it has already returned. One tip per chain
+ * in flight; appends meanwhile skip the auto-tip until it lands.
+ */
+function queueSignerTip(chainId) {
+  if (pendingSignerTips.has(chainId)) return;
+  let tip;
+  try {
+    tip = buildTip(chainId, { notes: `Auto-tip at interval ${tipInterval}` });
+  } catch (err) {
+    console.warn('[WARD] Auto-tip error (non-fatal):', err.message);
+    return;
+  }
+  if (!tip) return;
+  pendingSignerTips.add(chainId);
+  signerTipStats.queued += 1;
+  const facade = signerFacade;
+  const meta = metaChainId;
+  Promise.resolve()
+    .then(() => signAndInsertTip(tip, facade))
+    .then((r) => {
+      if (r.signed) signerTipStats.signed += 1;
+      else { signerTipStats.unsigned += 1; signerTipStats.lastError = r.error; console.warn(`[WARD] tip ${chainId}::${tip.tip_seq} left unsigned: ${r.error}`); }
+      if (!initialized) return;
+      if (meta) witnessTipInMetaChain(meta, r.tip);
+      publishTipToSinks(r.tip);
+    })
+    .catch((err) => {
+      witnessErrors++;
+      signerTipStats.lastError = String((err && err.message) || err);
+      console.warn('[WARD] Signer tip error (non-fatal):', err && err.message);
+    })
+    .finally(() => { pendingSignerTips.delete(chainId); });
+}
+
+/**
  * WARD-EXT: Publish a tip to all configured external sinks.
- * Async fire-and-forget — errors are logged, never thrown.
+ * Async fire-and-forget: errors are logged, never thrown. The publish-and-store (sink_ref + the TSA receipt,
+ * and on failure the per-tip attempt accounting the backfill retries from) is lib/tipPublish.js, shared with
+ * the backfill and POST /ward/tips/publish-all.
  */
 async function publishTipToSinks(tip) {
   try {
-    // Lazy-load sinks module — retry on each call if previous import failed
-    if (!sinkModule) {
-      try {
-        sinkModule = await import('./sinks.js');
-      } catch (importErr) {
-        console.warn('[WARD] Sinks module import failed (will retry next tip):', importErr.message);
-        sinkModule = null; // Ensure retry on next call
-        return;
-      }
-    }
-    if (!sinkModule?.publishToAllSinks) return;
-
-    const results = await sinkModule.publishToAllSinks(tip);
-    const successRefs = results.filter(r => r.success).map(r => r.sink_ref);
-
-    if (successRefs.length > 0) {
-      try {
-        getDb().prepare('UPDATE ward_tips SET sink_ref = ? WHERE tip_id = ?')
-          .run(successRefs.join(','), tip.tip_id);
-      } catch { /* non-fatal — tip published, just couldn't update local record */ }
-    }
-
-    // AUDIT-REAL #3: persist the RFC 3161 receipt DER from the `tsa` sink.
-    // publishToAllSinks() previously discarded tsr_base64 and kept only the
-    // sink_ref string — the receipt was requested, briefly held in memory,
-    // and then dropped, making it impossible to re-verify the timestamp
-    // later. tsa.js is the only sink that returns tsr_base64.
-    const tsaResult = results.find(r => r.type === 'tsa' && r.success && r.tsr_base64);
-    if (tsaResult) {
-      try {
-        updateTipReceipt(tip.tip_id, tsaResult.tsr_base64);
-      } catch (err) {
-        console.warn('[WARD] Failed to persist TSA receipt (non-fatal):', err.message);
-      }
-    }
+    await publishTipAndStore(tip);
   } catch (err) {
     console.warn('[WARD] Sink publish error (non-fatal):', err.message);
   }
@@ -219,19 +304,31 @@ async function publishTipToSinks(tip) {
  */
 export function wardBatch(fn) {
   if (!initialized) return fn();
+  // Group commit (store.js): witness calls queue their rows. getDb() flushes anything queued
+  // before the batch, so inside the transaction the queue holds only this batch's entries and a
+  // rollback can drop exactly those. If that pre-flush failed (queue still held, backing off),
+  // run fn unwrapped: its entries join the queue in order and the retry writes them.
+  const d = getDb();
+  if (getAppendQueueStats().pending > 0) return fn();
   let fnErr = null;
   try {
-    return getDb().transaction(() => {
-      try { return fn(); } catch (e) { fnErr = e; throw e; }
+    return d.transaction(() => {
+      let out;
+      try { out = fn(); } catch (e) { fnErr = e; throw e; }
+      flushPendingEntries({ force: true, throwOnError: true });
+      return out;
     })();
   } catch (err) {
+    // Rolled back: rows flushed inside the batch are undone by SQLite; drop the batch's queued
+    // rows and the in-memory heads with them (heads re-seed from ward_chains).
+    discardPendingEntries();
     if (fnErr) throw fnErr;
     console.warn('[WARD] batch commit failed, witnessing item by item:', err.message);
     return fn();
   }
 }
 
-export function wardHookAEE(envelope) {
+export function wardHookAEE(envelope, opts = {}) {
   if (!initialized) return null;
 
   try {
@@ -257,7 +354,12 @@ export function wardHookAEE(envelope) {
       intent: envelope.intent,
       corr: envelope.corr,
       reply_to: envelope.reply_to || null,
-      payload_commit: envelope.payload != null ? payloadHash(envelope.payload) : null,
+      // VULCAN 2026-11-16: commit to the payload AS STORED (JSON), not the in-memory object. canonicalize() keeps an
+      // undefined value as "key":null and a Date as {}, while the stored envelope drops undefined keys and holds an
+      // ISO string, so ~20% of receipts could never verify from source. A plain JSON payload hashes exactly as before.
+      // A top-level payload with no JSON form (a function) stringifies to undefined and is not stored at all, so it
+      // commits null like a missing payload (QORTEX LOW on 971331eb2).
+      payload_commit: (() => { const j = envelope.payload != null ? JSON.stringify(envelope.payload) : undefined; return j === undefined ? null : payloadHash(JSON.parse(j)); })(),
       // QUOXTRUST F10 (re-scoped from the HITL premise — HITL/AOCL data lives in
       // envelope.payload and is already covered by payload_commit): bind org_id
       // into the content commitment. org_id is otherwise a BARE ward_entries
@@ -328,7 +430,8 @@ export function wardHookAEE(envelope) {
     // ORG-VIEW-SCOPE: tag the row with the source envelope's org_id (set by
     // the collector's deriveEnvelopeOrgId()/req.user.org_id choke point) —
     // additive, never fabricated; null when the caller has none.
-    const entry = witnessAEE(hookChainId, envelopeId, hash, envelope.ts, envelope.org_id || null, tags);
+    // opts.durable: a receipt caller (store.js group commit) gets a committed row.
+    const entry = witnessAEE(hookChainId, envelopeId, hash, envelope.ts, envelope.org_id || null, tags, { durable: !!opts.durable });
 
     // Auto-tip check (signed if keypair configured, meta-chain witnessed if configured)
     if (entry && shouldAutoTip()) {
@@ -352,7 +455,7 @@ export function wardHookAEE(envelope) {
  * @param {object} envelope - The AOCL layer event envelope
  * @returns {object|null} The ward entry, or null
  */
-export function wardHookAOCL(envelope) {
+export function wardHookAOCL(envelope, opts = {}) {
   if (!initialized) return null;
 
   try {
@@ -364,7 +467,7 @@ export function wardHookAOCL(envelope) {
     // dropped here, so `ward verify --envelope` said SOURCE_NOT_FOUND. Witness
     // them as AEE (keyed by envelope id) like every sibling envelope.
     if (!intent.startsWith('aocl.layer.') && !intent.startsWith('aocl.run.')) {
-      return wardHookAEE(envelope);
+      return wardHookAEE(envelope, opts);
     }
 
     const decisionId = envelope.id;
@@ -408,7 +511,7 @@ export function wardHookAOCL(envelope) {
       : undefined;
 
     // ORG-VIEW-SCOPE: same source as wardHookAEE above — additive, null-safe.
-    const entry = witnessAOCL(hookChainId, decisionId, hash, envelope.ts, tags, envelope.org_id || null);
+    const entry = witnessAOCL(hookChainId, decisionId, hash, envelope.ts, tags, envelope.org_id || null, { durable: !!opts.durable });
 
     if (entry && shouldAutoTip()) {
       signedAutoTip(hookChainId);
@@ -481,7 +584,7 @@ export function wardHookVOLT(event) {
  * @param {string} [params.ts] - ISO timestamp
  * @returns {object|null} The ward entry, or null
  */
-export function wardHookApproval({ eventId, eventHash, ts } = {}) {
+export function wardHookApproval({ eventId, eventHash, ts } = {}, opts = {}) {
   if (!initialized) return null;
   if (!eventId || !eventHash) return null;
 
@@ -493,6 +596,7 @@ export function wardHookApproval({ eventId, eventHash, ts } = {}) {
       payloadHash: eventHash,
       sourceTs: ts,
       tags: ['approval'],
+      durable: !!opts.durable,
     });
 
     if (entry && shouldAutoTip()) signedAutoTip(hookChainId);

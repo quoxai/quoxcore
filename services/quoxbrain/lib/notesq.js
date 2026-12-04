@@ -17,8 +17,10 @@ import { ulid } from 'ulid'
 import { getDatabase } from './db.js'
 import * as store from './vaultStore.js'
 import { ingestDocuments } from './ingest.js'
-import matter from 'gray-matter'
-import { drainNote } from './retractionOutbox.js'
+import matter from './safeMatter.js'
+import { isSealedContent, splitContent, hasSealedEnvelopeShape } from './sealedNote.js'
+import { drainNote, NO_CUTOFF } from './retractionOutbox.js'
+import * as ann from './annIndex.js'
 import { isHybridEnabled, tryHybridFusion } from './contextAssembler.js'
 import { getSetting } from './configResolver.js'
 
@@ -66,6 +68,63 @@ function publicVault(v) {
 function validateContent(content) {
   if (typeof content !== 'string') throw new NotesqError(400, 'content_must_be_string')
   if (Buffer.byteLength(content, 'utf8') > MAX_CONTENT_BYTES) throw new NotesqError(400, 'content_too_large')
+}
+
+// -----------------------------------------------------------------------------
+// ENQRYPT SEALED NOTES (ENQRYPT-NOTES). A sealed note (`quox notes seal new|convert`,
+// cli/lib/commands/notesSeal.js) holds only an ```enqrypt-envelope block; only the owner's device holds the key.
+// THE one governed check: every NotesQ writer (collector routes, agent tools, brain_* executors, capture) reaches
+// updateNote / restoreRevision below, so a non-human writer is refused here, once, instead of in each tool. A
+// non-human write may only change organisation properties (tags, collection, pin, archive) and must keep the body
+// and every enqrypt* property byte for byte. Humans keep full control (seal edit, unseal). Detection fails toward
+// protection: the seal mark OR a well-formed envelope block in the body (not a mere mention, RT-05).
+// -----------------------------------------------------------------------------
+// Detection (RT-05): the seal mark, or a well-formed envelope block, in lib/sealedNote.js (shared with Dream).
+export { SEAL_MARK, ENVELOPE_FENCE, isSealedContent } from './sealedNote.js'
+const SEAL_PROP_RE = /^enqrypt(_|$)/
+
+function sealFields(props) {
+  return JSON.stringify(Object.keys(props || {}).filter((k) => SEAL_PROP_RE.test(k)).sort().map((k) => [k, props[k]]))
+}
+
+function sealedWriteError(id) {
+  return new NotesqError(423, 'sealed_note', {
+    note_id: id,
+    message: `Note ${id} is sealed with ENQRYPT. Quox and agents cannot change its text or its seal, delete it, restore an earlier version over it, or unseal it (they have no key, and a write would corrupt the note). Its owner can edit it on their own device: \`quox notes seal edit ${id}\`. Nothing was changed.`
+  })
+}
+
+// RT-01: a sealed note (live, or soft deleted with a sealed newest revision) is only ever restored to its newest
+// envelope, by anyone. Restoring an earlier revision would bring back pre-seal plaintext (re-indexed into search,
+// embeddings and Dream) or an older envelope (the owner's device then refuses it as a rollback).
+function sealedRestoreError(id) {
+  return new NotesqError(423, 'sealed_note', {
+    note_id: id,
+    message: `Note ${id} is sealed with ENQRYPT. Restoring an earlier version would bring back text from before it was sealed or an older sealed version, so only its newest sealed version can be restored. To change it, open and edit it on your own device: \`quox notes seal open ${id}\`, \`quox notes seal edit ${id}\`. Nothing was changed.`
+  })
+}
+
+/** The one check. cur = the live note's raw content; next = the raw content about to be written (null for restore). */
+// RT-04: only a person seals a note. A non-human write that would turn a plaintext note into a sealed-looking one
+// (the seal mark, or an envelope block) is refused: it would lock other agents out, and a human's seal purge of
+// that note would then erase its real history.
+function sealAddError(id) {
+  return new NotesqError(423, 'sealed_note', {
+    note_id: id,
+    message: `Note ${id} is not sealed, and Quox and agents cannot seal it: only its owner can, on their own device (\`quox notes seal convert ${id}\`). A write that adds an ENQRYPT envelope or the seal mark is refused. Nothing was changed.`
+  })
+}
+
+export function assertSealedWriteAllowed({ id, curContent, nextContent, authorKind, restore = false }) {
+  if (authorKind === 'human') return
+  if (!isSealedContent(curContent)) {
+    if (!restore && isSealedContent(nextContent)) throw sealAddError(id)
+    return
+  }
+  if (restore) throw sealedWriteError(id)
+  const cur = splitContent(curContent)
+  const next = splitContent(nextContent)
+  if (next.body !== cur.body || sealFields(next.props) !== sealFields(cur.props)) throw sealedWriteError(id)
 }
 
 function validateKind(kind) {
@@ -245,6 +304,10 @@ export function getNote({ orgId, userId, id }) {
     ...shapeSummary(full),
     body: full.body,
     markdown,
+    // QORTEX-VNEXT P3: when the note arrived, when its content last changed, and where it came from.
+    ingested_at: full.ingested_at ?? null,
+    revised_at: full.revised_at ?? null,
+    source_url: full.source_url ?? null,
     tags: full.tags,
     backlinks: full.backlinks,
     outlinks: full.outlinks
@@ -296,15 +359,17 @@ async function pruneRevisions(orgId, noteId) {
   }
 }
 
-async function ingestOne(vault, relPath, content) {
-  await ingestDocuments(vault, [{ relPath, content }])
+async function ingestOne(vault, relPath, content, { sourceUrl } = {}) {
+  await ingestDocuments(vault, [{ relPath, content, ...(sourceUrl ? { sourceUrl } : {}) }])
 }
 
 function requireWritable(vault, { orgId, userId, isAdmin }) {
   if (!store.canWriteVault(vault, { orgId, userId, isAdmin })) throw new NotesqError(403, 'forbidden')
 }
 
-export async function createNote({ orgId, userId, scope, content, markdown, properties, authorKind }) {
+// sourceUrl (QORTEX-VNEXT P3): an importer that fetched the note from a URL (capture) passes it so it lands in
+// notes.source_url; NotesQ edits without one keep the known URL.
+export async function createNote({ orgId, userId, scope, content, markdown, properties, authorKind, sourceUrl }) {
   if (scope !== 'org' && scope !== 'user') throw new NotesqError(400, 'invalid_scope')
   validateKind(authorKind)
   content = composeContent({ content, markdown, properties })
@@ -313,7 +378,7 @@ export async function createNote({ orgId, userId, scope, content, markdown, prop
   const relPath = `notes/${randomUUID()}.md`
   const id = store.noteId(vault.id, relPath)
   return withLock(id, async () => {
-    await ingestOne(vault, relPath, content)
+    await ingestOne(vault, relPath, content, { sourceUrl })
     const hash = sha1(content)
     // BRAIN2-W5 059: ingest and revision are one logical write. If the
     // revision insert fails, undo the ingest so the failed request leaves no
@@ -331,7 +396,7 @@ export async function createNote({ orgId, userId, scope, content, markdown, prop
   })
 }
 
-export async function updateNote({ orgId, userId, isAdmin = false, id, content, markdown, properties, baseHash, authorKind }) {
+export async function updateNote({ orgId, userId, isAdmin = false, id, content, markdown, properties, baseHash, authorKind, sourceUrl }) {
   validateKind(authorKind)
   content = composeContent({ content, markdown, properties })
   validateContent(content)
@@ -343,9 +408,10 @@ export async function updateNote({ orgId, userId, isAdmin = false, id, content, 
     const cur = visibleNoteRow(orgId, userId, id)
     if (!cur) throw new NotesqError(404, 'not_found')
     if (baseHash !== cur.content_hash) throw new NotesqError(409, 'conflict', { current_hash: cur.content_hash })
+    assertSealedWriteAllowed({ id, curContent: cur.body, nextContent: content, authorKind })
     const hash = sha1(content)
     if (hash === cur.content_hash) return { note: getNote({ orgId, userId, id }), revision: null, unchanged: true }
-    await ingestOne(vault, cur.rel_path, content)
+    await ingestOne(vault, cur.rel_path, content, { sourceUrl })
     // BRAIN2-W5 059: restore the previous body if the revision write fails, so
     // the saved document and its audit history cannot disagree.
     let revision
@@ -379,6 +445,21 @@ export async function deleteNote({ orgId, userId, isAdmin = false, id, authorKin
   return withLock(id, async () => {
     const db = getDatabase()
     let revision = null
+    // RT-01: agents cannot delete a sealed note (a soft delete is the first half of the delete-then-restore bypass).
+    // quox#1700: the one exception is a soft delete of a sealed note the agent wrote in its OWN personal notebook
+    // that no person has ever written to; otherwise nobody could ever remove it (it is private to the agent). It
+    // needs no key, keeps history, and restore stays guarded. Purge stays refused.
+    if (authorKind !== 'human') {
+      const live = visibleNoteRow(orgId, userId, id)
+      if (live && isSealedContent(live.body)) {
+        const hist = getDatabase().prepare("SELECT COUNT(*) AS n, MAX(rev) AS max, SUM(author_kind = 'human') AS human FROM note_revisions WHERE note_id = ?").get(id)
+        // Retention pruning (pruneRevisions) can delete a person's revision, so a gap in the history counts as
+        // touched: only a complete, all-agent history qualifies (review of quox#1700, F1).
+        const humanTouched = !hist || hist.human > 0 || hist.n !== hist.max
+        const ownSealed = !purge && isAuthor && isUserOwner && !humanTouched
+        if (!ownSealed) throw sealedWriteError(id)
+      }
+    }
     db.transaction(() => {
       // expectedHash is checked in the SAME synchronous transaction as the
       // mutation (re-reading the live row), so no concurrent edit can slip between.
@@ -409,6 +490,27 @@ function revisionAccess(orgId, userId, id) {
   return { vault, relPath: first.rel_path }
 }
 
+// QORTEX-VNEXT (VULCAN): a shared vault is INSTANCE-wide. Every NotesQ call arrives on the service key acting for a
+// user, and its isAdmin is the ORG role (X-User-Is-Admin), never instance authority, so NotesQ restores nothing there.
+function requireRestorable(vault, who) {
+  if (vault.scope === 'shared') throw new NotesqError(403, 'forbidden')
+  requireWritable(vault, who)
+}
+
+/** Whether the caller, as themselves (no admin lent), may restore this note: null when hidden or missing. */
+export function canRestoreAsSelf({ orgId, userId, id }) {
+  const access = revisionAccess(orgId, userId, id)
+  if (!access) return null
+  return access.vault.scope !== 'shared' && store.canWriteVault(access.vault, { orgId, userId, isAdmin: false })
+}
+
+/** The note's scope as the server decides it (from its vault), for a caller who can read it; null otherwise. */
+export function revisionScope({ orgId, userId, id }) {
+  const access = revisionAccess(orgId, userId, id)
+  if (!access) return null
+  return access.vault.scope
+}
+
 export function listRevisions({ orgId, userId, id }) {
   if (!revisionAccess(orgId, userId, id)) return null
   return getDatabase().prepare(`
@@ -435,20 +537,103 @@ export async function restoreRevision({ orgId, userId, isAdmin = false, id, rev,
   if (!Number.isInteger(rev) || rev < 1) throw new NotesqError(400, 'invalid_rev')
   const access = revisionAccess(orgId, userId, id)
   if (!access) throw new NotesqError(404, 'not_found')
-  requireWritable(access.vault, { orgId, userId, isAdmin })
+  requireRestorable(access.vault, { orgId, userId, isAdmin })
   const target = getDatabase().prepare('SELECT content FROM note_revisions WHERE note_id = ? AND rev = ?').get(id, rev)
   if (!target) throw new NotesqError(404, 'revision_not_found')
   return withLock(id, async () => {
     const hash = sha1(target.content)
     const live = visibleNoteRow(orgId, userId, id)
-    if (expectedHash !== undefined && expectedHash !== null && expectedHash !== '' && (!live || live.content_hash !== expectedHash)) {
-      throw new NotesqError(409, 'conflict', { currentHash: live ? live.content_hash : null, current_hash: live ? live.content_hash : null })
+    // RT-01: the note's current content is the live body, or (soft deleted) its newest revision, so a delete never
+    // turns a sealed note into an unguarded one. Agents restore nothing that is or would become sealed.
+    const newest = live ? null : (getDatabase().prepare('SELECT content, content_hash FROM note_revisions WHERE note_id = ? ORDER BY rev DESC LIMIT 1').get(id) || {})
+    // A soft-deleted note's current hash is the one recorded on its newest (delete) revision, so a restore guarded by
+    // expected_hash works on a deleted note the same as on a live one (live bug 2026-11-23).
+    const currentHash = live ? live.content_hash : (newest.content_hash ?? null)
+    if (expectedHash !== undefined && expectedHash !== null && expectedHash !== '' && currentHash !== expectedHash) {
+      throw new NotesqError(409, 'conflict', { currentHash, current_hash: currentHash })
     }
+    const current = live ? live.body : newest.content
+    const currentSealed = isSealedContent(current)
+    if (authorKind !== 'human' && (currentSealed || isSealedContent(target.content))) throw sealedWriteError(id)
+    if (target.content === PURGED_REVISION) {
+      throw new NotesqError(410, 'revision_purged', {
+        note_id: id,
+        message: `Revision ${rev} of note ${id} cannot be restored: its text was removed when this note was sealed with ENQRYPT, on purpose, so nothing is left to bring back. The newest sealed version is the note; read it on your own device with \`quox notes seal open ${id}\`. Nothing was changed.`
+      })
+    }
+    if (currentSealed && target.content !== current) throw sealedRestoreError(id)
     if (live && live.content_hash === hash) return { note: getNote({ orgId, userId, id }), revision: null, unchanged: true }
     await ingestOne(access.vault, access.relPath, target.content)
     const revision = writeRevision({ vault: access.vault, noteId: id, relPath: access.relPath, action: 'restore', content: target.content, hash, userId, kind: authorKind })
     await pruneRevisions(orgId, id)
     return { note: getNote({ orgId, userId, id }), revision, unchanged: false }
+  })
+}
+
+// -----------------------------------------------------------------------------
+// SEAL PURGE (ENQRYPT-NOTES). When a note becomes sealed (`quox notes seal convert`), its earlier plaintext still
+// sits in note_revisions, and derived beliefs may quote it. This removes that residue for ONE note, once its live
+// body is sealed: every revision other than the live sealed one keeps its row (history shape and the rev 1 author
+// anchor that deleteNote relies on) but loses its text and its hash (a hash of a short secret is guessable);
+// embeddings on the note's chunks are deleted (and their ANN points through the durable delete outbox), so nothing
+// derived from earlier text can be carried forward; Dream beliefs derived from the note are queued for retraction
+// through the durable outbox and tried now. The live chunks and FTS rows already hold only ciphertext (ingest
+// replaced them when the sealed body was written). Destructive, so HUMAN only (same rule as purge delete) and the
+// same author/admin/owner authority. Not covered: backups taken before the purge, and freed SQLite pages, until
+// those expire or are overwritten.
+// -----------------------------------------------------------------------------
+export const PURGED_REVISION = '[text removed when this note was sealed with ENQRYPT]'
+export const SEAL_PURGE_BACKUPS_NOTE = 'Backups taken before this purge still hold the old plaintext until they expire.'
+let _purgeDrainOpts = {}
+export function _setSealPurgeDrainOptsForTest(opts) { _purgeDrainOpts = opts || {} }
+
+export async function sealPurge({ orgId, userId, isAdmin = false, id, authorKind, expectedHash }) {
+  if (authorKind !== 'human') throw new NotesqError(403, 'purge_requires_human')
+  const row = visibleNoteRow(orgId, userId, id)
+  if (!row) throw new NotesqError(404, 'not_found')
+  const vault = store.getVault(orgId, userId, row.vault_id)
+  requireWritable(vault, { orgId, userId, isAdmin })
+  const first = getDatabase().prepare('SELECT author_user_id FROM note_revisions WHERE note_id = ? AND rev = 1').get(id)
+  const isAuthor = Boolean(first && first.author_user_id && first.author_user_id === userId)
+  const isUserOwner = vault.scope === 'user' && vault.owner_user_id === userId
+  if (!(isAuthor || isAdmin || isUserOwner)) throw new NotesqError(403, 'forbidden')
+  return withLock(id, async () => {
+    const db = getDatabase()
+    const live = visibleNoteRow(orgId, userId, id)
+    if (!live) throw new NotesqError(404, 'not_found')
+    if (expectedHash && live.content_hash !== expectedHash) throw new NotesqError(409, 'conflict', { current_hash: live.content_hash })
+    // RT-04: the live body must have the full sealed shape (the seal mark and exactly one well-formed envelope
+    // block). The server cannot open it; the CLI opens it with the owner's key before it calls this.
+    if (!hasSealedEnvelopeShape(live.body)) throw new NotesqError(409, 'not_sealed')
+    const markerHash = sha1(PURGED_REVISION)
+    let revisions = 0
+    let embeddings = 0
+    let chunkIds = []
+    db.transaction(() => {
+      revisions = db.prepare('UPDATE note_revisions SET content = ?, content_hash = ? WHERE note_id = ? AND content_hash != ? AND content != ?')
+        .run(PURGED_REVISION, markerHash, id, live.content_hash, PURGED_REVISION).changes
+      chunkIds = db.prepare('SELECT id FROM note_chunks WHERE note_id = ?').all(id).map((r) => r.id)
+      embeddings = db.prepare('DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT id FROM note_chunks WHERE note_id = ?)').run(id).changes
+      const now = nowIso()
+      db.prepare(`INSERT INTO belief_retraction_outbox (note_id, org_id, owner_user_id, queued_at, deleted_at, next_attempt_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(note_id) DO UPDATE SET deleted_at = excluded.deleted_at, attempts = 0, last_error = NULL, retired_at = NULL, next_attempt_at = excluded.next_attempt_at`)
+        .run(id, live.org_id, live.scope === 'user' ? live.owner_user_id : null, now, NO_CUTOFF, now) // RT-09: no time cutoff
+    })()
+    ann.deleteChunksBestEffort(chunkIds, db)
+    store.invalidateDenseCache(live.org_id)
+    const ret = await drainNote(id, _purgeDrainOpts)
+    return {
+      sealed: true,
+      purged: {
+        revisions,
+        embeddings,
+        ann_points_queued: ann.annEnabled() ? chunkIds.length : 0,
+        beliefs_retracted: ret.retracted,
+        ...(ret.error ? { belief_retract_error: ret.error, belief_retract_queued: true } : {})
+      },
+      backups: SEAL_PURGE_BACKUPS_NOTE
+    }
   })
 }
 

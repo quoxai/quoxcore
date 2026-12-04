@@ -33,6 +33,7 @@ import { checkPatchEntitlements } from '../lib/widgetEntitlementGate.js';
 import { detectSupersededSignal, isStrongSupersededSignal } from '../lib/knowledgeSupersededSignal.js';
 import { extractPriceInfo, sourcesChangedByNotice } from '../lib/priceChangeNotice.js';
 import { hasRoleLevel } from '../utils/policy.js';
+import { publicPurgeReason, enqueueWidgetKnowledgePurge, listWidgetKnowledgePurges } from '../lib/widgetKnowledgePurgeSweeper.js';
 import { checkPrivateEndpointChange } from '../lib/widgetPrivateEndpointGate.js';
 import { seedDefaultWidgetTools, DEFAULT_TOOL_POLICIES } from '../lib/widgetDefaultTools.js';
 // QUOXCHAT-EMAIL P2 — captcha_secret is encrypted at rest. Legacy plaintext
@@ -100,7 +101,7 @@ function redactWidgetSecrets(w) {
 // collection via the collector's internal endpoint. Never throws — callers
 // (widget delete) must remain able to delete the DB row even when this
 // fails; the caller is responsible for surfacing/auditing a failure loudly.
-async function purgeWidgetKnowledge(widgetId) {
+export async function purgeWidgetKnowledge(widgetId) {
   const serviceKey = process.env.INTERNAL_SERVICE_KEY;
   if (!serviceKey) {
     return { ok: false, collection: null, reason: 'INTERNAL_SERVICE_KEY not configured' };
@@ -125,6 +126,10 @@ async function purgeWidgetKnowledge(widgetId) {
     return { ok: false, collection: null, reason: `fetch failed: ${err.message}` };
   }
 }
+
+// quox#1963: the public purge reason (plain words, every address shape
+// masked) now lives with the purge queue; re-exported here for callers.
+export { publicPurgeReason };
 
 // QCL-SECURITY P0-1 — collector's KB/admin endpoints (/quoxchat/knowledge/*,
 // /quoxchat/teach/propose) now require x-service-key (Phase 2, mirrors the
@@ -1548,6 +1553,26 @@ router.get('/orgs/:orgId/widgets', requireOrgMembership, async (req, res) => {
 });
 
 /**
+ * GET /orgs/:orgId/widgets/knowledge-purges (FND_01M85A96)
+ * Org admin view of deleted widgets whose stored knowledge has not been
+ * cleared yet: queued rows (the sweeper is still retrying) and retired rows
+ * (retries exhausted, manual cleanup needed). Scoped to :orgId; admin or
+ * owner role required. Registered before /widgets/:widgetId so the literal
+ * segment is never read as a widget id.
+ */
+router.get('/orgs/:orgId/widgets/knowledge-purges', requireOrgMembership, (req, res) => {
+  try {
+    if (!hasRoleLevel(req.orgMembership?.role, 'admin')) {
+      return res.status(403).json({ error: 'insufficient_role', message: 'Reading the knowledge purge queue requires the organisation admin role.' });
+    }
+    res.json({ purges: listWidgetKnowledgePurges(req.params.orgId) });
+  } catch (err) {
+    console.error('Error listing widget knowledge purges:', err);
+    res.status(500).json({ error: 'Failed to list widget knowledge purges' });
+  }
+});
+
+/**
  * GET /orgs/:orgId/widgets/:widgetId
  * Get a single widget
  */
@@ -2049,9 +2074,22 @@ router.delete('/orgs/:orgId/widgets/:widgetId', requireOrgMembership, async (req
         status: 'failure',
         metadata: { collection: purgeResult.collection || null, reason: purgeResult.reason },
       });
+      // FND_01M85A96: queue the purge so the auth sweeper retries it (backoff,
+      // then retirement with an admin alert). A queue write failure is logged,
+      // never allowed to turn a completed delete into a 500.
+      try {
+        enqueueWidgetKnowledgePurge({ orgId, widgetId, collection: purgeResult.collection || null, reason: purgeResult.reason });
+      } catch (qErr) {
+        console.error(`[widgets] could not queue the knowledge purge retry for widget=${widgetId}: ${qErr.message}`);
+      }
     }
 
-    res.json({ success: true });
+    // quox#1963: tell the caller whether the knowledge was really cleared,
+    // so a CLI or UI never claims "deleted with its knowledge" when it was not.
+    if (purgeResult.ok) {
+      return res.json({ success: true, knowledge_purged: true });
+    }
+    res.json({ success: true, knowledge_purged: false, purge_reason: publicPurgeReason(purgeResult.reason) });
   } catch (err) {
     console.error('Error deleting widget:', err);
     res.status(500).json({ error: 'Failed to delete widget' });
@@ -2154,12 +2192,31 @@ router.delete('/orgs/:orgId/widgets/:widgetId/knowledge/sources/:sourceId', requ
  */
 function reevaluatePriceChange(widgetId) {
   const flagged = [];
+  const upcoming = [];
   try {
     const rows = prepare(`SELECT id, name, config_json FROM widget_knowledge_sources WHERE widget_id = ? AND source_type = 'file'`).all(widgetId);
     const hit = new Map(sourcesChangedByNotice(rows).map((h) => [String(h.id), h]));
     for (const r of rows) {
       const cfg = safeJsonParse(r.config_json, {}) || {};
       const h = hit.get(String(r.id));
+      // W19: effective date still ahead -> the list is current until then. Record
+      // "changes on <date>"; never suggest superseded for it.
+      if (h && h.future && cfg.superseded !== true) {
+        const want = { notice: h.notice, effective: h.effective };
+        const reasons = (Array.isArray(cfg.superseded_reasons) ? cfg.superseded_reasons : []).filter((x) => x !== 'price_change_notice');
+        const cur = cfg.changes_on_notice || {};
+        if (cur.notice !== want.notice || cur.effective !== want.effective || cfg.changed_by_notice) {
+          const next = { ...cfg, changes_on_notice: want, superseded_reasons: reasons };
+          if (cfg.changed_by_notice) { delete next.changed_by_notice; if (reasons.length === 0) next.suggest_superseded = false; }
+          prepare('UPDATE widget_knowledge_sources SET config_json = ? WHERE id = ? AND widget_id = ?').run(JSON.stringify(next), r.id, widgetId);
+        }
+        upcoming.push({ name: r.name, notice: h.notice, effective: h.effective });
+        continue;
+      }
+      if (cfg.changes_on_notice && !(h && h.future)) {
+        delete cfg.changes_on_notice;
+        prepare('UPDATE widget_knowledge_sources SET config_json = ? WHERE id = ? AND widget_id = ?').run(JSON.stringify(cfg), r.id, widgetId);
+      }
       if (h && cfg.manual_superseded === undefined && cfg.superseded !== true) {
         const reasons = Array.isArray(cfg.superseded_reasons) ? cfg.superseded_reasons : [];
         if (!cfg.changed_by_notice || cfg.suggest_superseded !== true || !reasons.includes('price_change_notice')) {
@@ -2175,6 +2232,7 @@ function reevaluatePriceChange(widgetId) {
       }
     }
   } catch (e) { console.warn('[widgets] price-change re-evaluation failed (non-fatal):', e?.message); }
+  flagged.upcoming = upcoming;
   return flagged;
 }
 
@@ -2540,8 +2598,10 @@ router.post('/orgs/:orgId/widgets/:widgetId/knowledge/upload', requireOrgMembers
           if (fr) prepare('UPDATE widget_knowledge_sources SET config_json = ? WHERE id = ? AND widget_id = ?').run(JSON.stringify({ ...(safeJsonParse(fr.config_json, {}) || {}), first_line: String(firstLine).slice(0, 300), last_lines: lastLines }), String(data.source_id), widgetId);
         }
         // W18: keep the price digest / price-change notice so the check is order independent.
-        if (textish && data.source_id) {
-          const pi = extractPriceInfo({ filename: req.file.originalname, text: req.file.buffer.toString('utf8') });
+        // W19: binary documents (DOCX letter, XLSX list) use the collector's extracted text.
+        const priceText = textish ? req.file.buffer.toString('utf8') : (typeof data.price_text === 'string' ? data.price_text : null);
+        if (priceText && data.source_id) {
+          const pi = extractPriceInfo({ filename: req.file.originalname, text: priceText });
           if (pi.price_notice || pi.price_digest) {
             const pr0 = prepare('SELECT config_json FROM widget_knowledge_sources WHERE id = ? AND widget_id = ?').get(String(data.source_id), widgetId);
             if (pr0) prepare('UPDATE widget_knowledge_sources SET config_json = ? WHERE id = ? AND widget_id = ?').run(JSON.stringify({ ...(safeJsonParse(pr0.config_json, {}) || {}), ...(pi.price_notice ? { price_notice: pi.price_notice } : {}), ...(pi.price_digest ? { price_digest: pi.price_digest } : {}) }), String(data.source_id), widgetId);
@@ -2573,6 +2633,11 @@ router.post('/orgs/:orgId/widgets/:widgetId/knowledge/upload', requireOrgMembers
       } catch (e) { console.warn('[widgets] superseded signal failed (non-fatal):', e?.message); }
       // W14: a newer file can make OLDER sources strong-signal; order must not matter.
       const priceFlagged = reevaluatePriceChange(widgetId);
+      if (priceFlagged.upcoming && priceFlagged.upcoming.length) {
+        data.price_change_upcoming = priceFlagged.upcoming;
+        const mine = priceFlagged.upcoming.find((u) => u.name === req.file.originalname);
+        if (data.source_id && mine) data.changes_on = { notice: mine.notice, effective: mine.effective };
+      }
       if (priceFlagged.length) {
         data.price_change_flagged = priceFlagged;
         if (data.source_id && priceFlagged.includes(req.file.originalname)) {
@@ -2583,6 +2648,7 @@ router.post('/orgs/:orgId/widgets/:widgetId/knowledge/upload', requireOrgMembers
       const promoted = await reevaluateSuperseded(widgetId, data.source_id ? String(data.source_id) : null);
       if (promoted.length) data.auto_superseded_others = promoted;
     }
+    if (data && typeof data === 'object') delete data.price_text; // internal to the price-change check
     if (replacedIds.length > 0 && data && typeof data === 'object') {
       data.replaced = replacedIds;
       data.replaced_note = `Replaced the earlier upload of ${req.file.originalname}.`;
@@ -2689,6 +2755,15 @@ router.get('/orgs/:orgId/widgets/:widgetId/conversations', requireOrgMembership,
           WHERE wm.widget_id = widget_conversations.widget_id
             AND wm.conversation_id = widget_conversations.id
           ORDER BY wm.created_at DESC, wm.rowid DESC LIMIT 1) AS last_message_role,
+        -- QUOXCHAT-BRUTALOOP W19: a turn no model answered (the collector's
+        -- persistFailedTurn) carries context_json.error_outcome on the
+        -- latest assistant row; the desk shows it as needing a person.
+        (SELECT CASE WHEN json_valid(wm.context_json)
+                     THEN json_extract(wm.context_json, '$.error_outcome') END
+           FROM widget_messages wm
+          WHERE wm.widget_id = widget_conversations.widget_id
+            AND wm.conversation_id = widget_conversations.id
+          ORDER BY wm.created_at DESC, wm.rowid DESC LIMIT 1) AS last_message_error_outcome,
         (SELECT substr(content, 1, 140) FROM widget_messages wm
           WHERE wm.widget_id = widget_conversations.widget_id
             AND wm.conversation_id = widget_conversations.id

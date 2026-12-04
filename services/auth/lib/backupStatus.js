@@ -52,3 +52,15 @@ export function emptyArchiveMessage(code, stdout, stderr) {
 export function hasArchive(sizeBytes) {
     return Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) > 0;
 }
+
+/**
+ * ENQRYPT-SEC (FND_01M6XXGZ337BJ4T0GMBJ050M1P): the archive backup-quox.sh reports on its
+ * `Created archive: <path>` line. With age recipients configured that path ends .tar.gz.age;
+ * matching only .tar.gz would record the plaintext name of a file that does not exist.
+ */
+export const ARCHIVE_LINE_RE = /Created archive: (\S+\.tar\.gz(?:\.age)?)(?!\S)/;
+
+export function parseArchivePath(stdout) {
+    const m = ARCHIVE_LINE_RE.exec(String(stdout || ''));
+    return m ? m[1] : null;
+}

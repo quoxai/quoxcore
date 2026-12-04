@@ -17,6 +17,33 @@ const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
 // Only positive validations are cached; negatives are never cached.
 const _mcpTokenCache = new Map();
 const _MCP_TOKEN_TTL_MS = 60_000;
+// MCP-07 (FND_01M6V4Q4PX374N2SGA477X4EZY): the map was never pruned and a revoke waited out the TTL.
+const MCP_TOKEN_CACHE_MAX = 1000;
+
+/** Drop cached validations: one token id, or everything when none is given. -> number of entries dropped. */
+function invalidateMcpTokenCache({ tokenId } = {}) {
+  if (!tokenId) { const n = _mcpTokenCache.size; _mcpTokenCache.clear(); return n; }
+  let n = 0;
+  for (const [k, v] of _mcpTokenCache) if (v && v.token_id === tokenId) { _mcpTokenCache.delete(k); n += 1; }
+  return n;
+}
+
+function _cacheExpiry(expiresAt) {
+  const ttl = Date.now() + _MCP_TOKEN_TTL_MS;
+  if (!expiresAt) return ttl;
+  const iso = String(expiresAt).includes('T') ? String(expiresAt) : `${String(expiresAt).replace(' ', 'T')}Z`;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? Math.min(ttl, t) : ttl;
+}
+
+function _cacheMcpToken(key, entry) {
+  if (_mcpTokenCache.size >= MCP_TOKEN_CACHE_MAX) {
+    const now = Date.now();
+    for (const [k, v] of _mcpTokenCache) if (!v || v.expires <= now) _mcpTokenCache.delete(k);
+    while (_mcpTokenCache.size >= MCP_TOKEN_CACHE_MAX) _mcpTokenCache.delete(_mcpTokenCache.keys().next().value);
+  }
+  _mcpTokenCache.set(key, entry);
+}
 
 /**
  * Validate a qmcp_* token against the auth service.
@@ -67,9 +94,13 @@ async function _validateMcpToken(token) {
         // P2: token-bound agent identity; must survive the cache or the
         // preference over the request body only works on cache misses.
         agent_id: data.agent_id ?? null,
-        expires: Date.now() + _MCP_TOKEN_TTL_MS,
+        // MCP-02 2a: the token user's org role (auth validate), so a viewer's or runner's token is capped to read
+        // tools on every call, cache hit or miss (lib/roleToolCap.js).
+        role: typeof data.role === 'string' && data.role ? data.role.toLowerCase() : null,
+        // MCP-07 3a: never cache a token past its own expiry (auth returns expires_at; null = no expiry).
+        expires: _cacheExpiry(data.expires_at),
       };
-      _mcpTokenCache.set(cacheKey, entry);
+      _cacheMcpToken(cacheKey, entry);
       return entry;
     }
 
@@ -203,6 +234,9 @@ function requireAuth(options = {}) {
       // the responsible human into the AEE envelope, not just the agent's own
       // service identity.
       holder_user_id: result.payload.holder_user_id || null,
+      // QUOXIDENTITY AS-10(e): step-up tokens bind to the login session, as the optional-auth variant below already
+      // surfaces; without this every session-bound step-up behind requireAuth failed wrong_session.
+      session_id: result.payload.session_id || null,
       // QUOXIDENTITY P9: splinter label (S1, S2...) of the attach lease. Only
       // present when the claim is; the single extraction point for evidence.
       ...(result.payload.splinter ? { splinter: result.payload.splinter } : {})
@@ -402,6 +436,9 @@ function requireServiceOrUserAuth(options = {}) {
           // any token holder could set to wear another agent's tool grants.
           // Ordinary user tokens (agent_id null) keep the body/default path.
           agent_id: result.agent_id || req.body?.agent_id || 'quox',
+          // MCP-02 2a: the token user's org role caps the tools it runs (lib/roleToolCap.js). Deliberately NOT
+          // dashboardRole: the admin gates read that, and a qmcp token must not start passing admin-only routes.
+          org_role: result.role || null,
         };
         req.mcpToken = { id: result.token_id, label: result.label };
         return next();
@@ -469,7 +506,7 @@ function requireServiceOrUserAuth(options = {}) {
           holder_user_id: result.payload.holder_user_id || null,
           exp: result.payload.exp || null,
           // QUOXON-IDENTITY: per-turn tools/execute credential claims.
-          ...(result.payload.aud ? { aud: result.payload.aud, turn_id: result.payload.turn_id || null, conversation_id: result.payload.conversation_id || null, turn_intent: result.payload.turn_intent || null, turn_deadline_at: result.payload.turn_deadline_at || null, turn_mode: result.payload.turn_mode === 'plan' ? 'plan' : null, no_shell: result.payload.no_shell === true, tools_gated: result.payload.tools_gated === true } : {}),
+          ...(result.payload.aud ? { aud: result.payload.aud, turn_id: result.payload.turn_id || null, conversation_id: result.payload.conversation_id || null, turn_intent: result.payload.turn_intent || null, turn_deadline_at: result.payload.turn_deadline_at || null, turn_mode: result.payload.turn_mode === 'plan' ? 'plan' : null, org_role: typeof result.payload.org_role === 'string' && result.payload.org_role ? result.payload.org_role.toLowerCase() : null, no_shell: result.payload.no_shell === true, tools_gated: result.payload.tools_gated === true, delegated_hop: result.payload.delegated_hop === true } : {}),
           // QUOXIDENTITY P9: see requireAuth() above.
           ...(result.payload.splinter ? { splinter: result.payload.splinter } : {})
         };
@@ -611,6 +648,43 @@ function deriveAeeFrom(req, bodyFrom) {
 }
 
 /**
+ * AS-6 (VULCAN 2026-11-13): the `from` an /aee/store envelope is kept with.
+ * quox.session.* envelopes are evidence of WHO went into, resumed or stopped a
+ * live session, so their `from` is ALWAYS derived from the authenticated caller
+ * (human.<id> or agent.<id>), even with AEE_ENDPOINT_AUTH_ENFORCE off, and a
+ * caller with no user identity is refused. Every other intent keeps the
+ * existing rule (plugin, attach lease, or enforcement on).
+ * -> { from } | { refuse }
+ */
+function resolveStoreFrom(req, envelope, enforced) {
+  const intent = envelope && typeof envelope.intent === 'string' ? envelope.intent : '';
+  if (intent.startsWith('quox.session.')) {
+    const actor = deriveActorType(req);
+    if (actor !== 'human' && actor !== 'agent') return { refuse: 'session_witness_needs_user' };
+    return { from: deriveAeeFrom(req, envelope.from) };
+  }
+  if (req.pluginAuth || req.user?.attach_lease_id || (enforced && req.aeeAuthenticated)) {
+    return { from: deriveAeeFrom(req, envelope.from) };
+  }
+  return { from: envelope.from };
+}
+
+/**
+ * AS-6: the /aee/sync batch with every quox.session.* envelope stamped from the
+ * caller, and any such envelope from a caller with no user identity DROPPED,
+ * so it is neither stored nor witnessed. Other envelopes pass through untouched.
+ */
+function filterSessionWitnesses(req, envelopes, enforced) {
+  return (Array.isArray(envelopes) ? envelopes : []).filter((e) => {
+    if (!e || typeof e.intent !== 'string' || !e.intent.startsWith('quox.session.')) return true;
+    const sf = resolveStoreFrom(req, e, enforced);
+    if (sf.refuse) return false;
+    e.from = sf.from;
+    return true;
+  });
+}
+
+/**
  * SEC (2026-08-11) — admin-role gate, reading the field that is actually
  * populated.
  *
@@ -705,6 +779,8 @@ module.exports = {
   isAeeAuthEnforced,
   requireAeeAuth,
   deriveAeeFrom,
+  resolveStoreFrom,
+  filterSessionWitnesses,
   __clearPluginCredentialCache,
   isAdminUser,
   requireAdminRole,
@@ -712,6 +788,10 @@ module.exports = {
   isHumanAdmin,
   deriveActorType,
   requireHumanActor,
+  invalidateMcpTokenCache,
+  MCP_TOKEN_CACHE_MAX,
   // Exposed for tests only — clears the in-process MCP token cache
   __clearMcpTokenCache: () => _mcpTokenCache.clear(),
+  __mcpTokenCacheSize: () => _mcpTokenCache.size,
+  __validateMcpToken: (token) => _validateMcpToken(token),
 };

@@ -40,6 +40,14 @@ export const quoxplan = {
     path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/streams`,
     tags: ['live-safe'],
   },
+  // One-screen roadmap brief (QUOXPLAN-TERMINAL): top priorities, needs-you,
+  // unblockers, recent movers, stale count. Query: top (1..25), days (1..60).
+  'quoxplan.roadmap.brief.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/brief`,
+    tags: ['live-safe'],
+  },
   'quoxplan.roadmap.timeline.get': {
     method: 'GET',
     service: 'collector',
@@ -56,6 +64,21 @@ export const quoxplan = {
     method: 'POST',
     service: 'collector',
     path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/streams`,
+    tags: ['live-write'],
+  },
+  // Archive / unarchive a roadmap (QUOXPLAN-TERMINAL, gripe quoxai/quox#1586):
+  // hides it from GET /roadmaps and /search and refuses writes to its streams;
+  // reads by id keep working. Both idempotent server-side.
+  'quoxplan.roadmap.archive': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/archive`,
+    tags: ['live-write'],
+  },
+  'quoxplan.roadmap.unarchive': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/unarchive`,
     tags: ['live-write'],
   },
   'quoxplan.roadmap.export.get': {
@@ -117,5 +140,33 @@ export const quoxplan = {
     service: 'collector',
     path: ({ id }) => `/api/v1/quoxplan/streams/${id}/plan/versions`,
     tags: ['live-safe'],
+  },
+  // Action items (QUOXPLAN-TERMINAL: the dashboard's action-item panel had no
+  // CLI counterpart). Server: quoxplan/server/src/api/actionItems.js. Auto
+  // items (kind blocked/decision) are raised by stream status transitions;
+  // manual items are added here. Statuses: OPEN | DONE | CANCELLED.
+  'quoxplan.roadmap.actionItems.list': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/action-items`,
+    tags: ['live-safe'],
+  },
+  'quoxplan.stream.actionItems.list': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/quoxplan/streams/${id}/action-items`,
+    tags: ['live-safe'],
+  },
+  'quoxplan.stream.actionItems.create': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/quoxplan/streams/${id}/action-items`,
+    tags: ['live-write'],
+  },
+  'quoxplan.actionItem.update': {
+    method: 'PATCH',
+    service: 'collector',
+    path: ({ actionId }) => `/api/v1/quoxplan/action-items/${actionId}`,
+    tags: ['live-write'],
   },
 };

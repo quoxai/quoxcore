@@ -3,7 +3,7 @@
  * and leads (notification settings null/empty, or no enabled event with a
  * delivery channel). Mirrors the Widget Room banner's rule.
  */
-import { sourcesChangedByNotice, priceChangeMessage } from './priceChangeNotice.js';
+import { sourcesChangedByNotice, priceChangeMessage, futurePriceChangeMessage } from './priceChangeNotice.js';
 
 export const ALERTS_NOT_CONFIGURED = {
   id: 'alerts_not_configured',
@@ -27,7 +27,7 @@ export function goLiveWarnings(widgetRow) {
 // Flag lives in widget_knowledge_sources.config_json: `suggest_superseded: true`
 // (possibly outdated, set at upload, cleared by PATCH superseded) and
 // `quarantined: true` (injection scan, excluded from answers).
-export function knowledgeSourceWarnings(rows) {
+export function knowledgeSourceWarnings(rows, { now = new Date() } = {}) {
   const out = [];
   const names = (pred) => (rows || []).filter((r) => {
     let cfg = r?.config_json;
@@ -35,12 +35,24 @@ export function knowledgeSourceWarnings(rows) {
     return cfg && typeof cfg === 'object' && pred(cfg);
   }).map((r) => r.name);
   // W18: price lists a later price-change notice modifies (detected live from the stored digests, plus the persisted flag).
+  // W19: a notice whose effective date is still ahead changes the list ON that date; it stays current until then.
   const changed = new Map();
-  for (const h of sourcesChangedByNotice(rows)) changed.set(h.name, h.notice);
+  const upcoming = new Map();
+  for (const h of sourcesChangedByNotice(rows, { now })) {
+    if (h.future) upcoming.set(h.name, { notice: h.notice, effective: h.effective });
+    else changed.set(h.name, h.notice);
+  }
+  const d = now instanceof Date ? now : new Date(now);
+  const today = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
   for (const r of rows || []) {
     let cfg = r?.config_json;
     if (typeof cfg === 'string') { try { cfg = JSON.parse(cfg); } catch { cfg = null; } }
-    if (cfg && cfg.changed_by_notice && cfg.superseded !== true && !changed.has(r.name)) changed.set(r.name, cfg.changed_by_notice.notice || 'a price-change notice');
+    if (!cfg || cfg.superseded === true || changed.has(r.name) || upcoming.has(r.name)) continue;
+    if (cfg.changed_by_notice) changed.set(r.name, cfg.changed_by_notice.notice || 'a price-change notice');
+    else if (cfg.changes_on_notice && typeof cfg.changes_on_notice.effective === 'string') {
+      if (cfg.changes_on_notice.effective > today) upcoming.set(r.name, { notice: cfg.changes_on_notice.notice || 'a price-change notice', effective: cfg.changes_on_notice.effective });
+      else changed.set(r.name, cfg.changes_on_notice.notice || 'a price-change notice');
+    }
   }
   const outdated = names((c) => c.suggest_superseded === true && c.superseded !== true && !c.changed_by_notice);
   if (outdated.length > 0) {
@@ -55,6 +67,13 @@ export function knowledgeSourceWarnings(rows) {
       id: 'knowledge_changed_by_notice',
       message: [...changed].slice(0, 5).map(([n, notice]) => `${priceChangeMessage(n, notice)}.`).join(' '),
       fix: 'Open Knowledge and either upload the current price list (with its effective date) or mark the old file "Treat as reference only".',
+    });
+  }
+  if (upcoming.size > 0) {
+    out.push({
+      id: 'knowledge_changes_on_notice',
+      message: [...upcoming].slice(0, 5).map(([n, u]) => `${futurePriceChangeMessage(n, u.notice, u.effective)}.`).join(' '),
+      fix: 'Open Knowledge and upload the new price list with its start date (or check answers name both the current and the new figures). Do not mark the current list reference-only before that date.',
     });
   }
   const auto = names((c) => c.auto_superseded === true && c.superseded === true);

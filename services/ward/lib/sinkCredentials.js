@@ -44,7 +44,11 @@ const WARD_AGENT_ID = 'ward';
  */
 async function resolveSinkCredential(toolType, deps = {}) {
   const authBaseUrl = deps.authBaseUrl || process.env.AUTH_SERVICE_URL || 'http://auth:3101';
-  const serviceKey = deps.serviceKey !== undefined ? deps.serviceKey : (process.env.INTERNAL_SERVICE_KEY || null);
+  // VULCAN #447 slice 1: resolve-for-agent is a CREDENTIAL route; send
+  // CREDENTIAL_SERVICE_KEY when this process holds it, else INTERNAL.
+  const serviceKey = deps.serviceKey !== undefined
+    ? deps.serviceKey
+    : (process.env.CREDENTIAL_SERVICE_KEY || process.env.INTERNAL_SERVICE_KEY || null);
   const doFetch = deps.fetchImpl || fetch;
 
   if (!serviceKey || !toolType) return null;

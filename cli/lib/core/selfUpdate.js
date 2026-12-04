@@ -20,6 +20,7 @@ import os from 'node:os';
 import { RUNNING_ROOT, findOnPath } from '../quoxon/slash/restart.js';
 import { cmpSemver } from '../server/install.js';
 import { askText } from '../quoxon/ask.js';
+import { isWebPty, SHELL_REFUSED } from '../quoxon/webPty.js';
 
 export const NPM_PACKAGE = 'quoxcli';
 export const NOTES_MAX = 5;
@@ -146,6 +147,7 @@ export async function checkUpdate(info, { deps = {} } = {}) {
 
 /** Run the update with the terminal handed over (prompts, sudo). -> { ok, code } or { ok:false, error } */
 export function runUpdate(plan, { spawn = spawnSync, env = process.env } = {}) {
+  if (isWebPty(env)) return { ok: false, error: SHELL_REFUSED }; // QUOXON web PTY: no npm/sudo on the server
   const r = spawn(plan.command.cmd, plan.command.args, { stdio: 'inherit', env });
   if (r.error) return { ok: false, error: `${r.error.code || 'failed'}: ${r.error.message}` };
   const code = r.status ?? (r.signal ? 128 + (os.constants.signals[r.signal] || 0) : 1);

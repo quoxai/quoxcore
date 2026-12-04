@@ -25,7 +25,6 @@ import telegramPro from './telegram-pro.json'
 import promptsLibrary from './prompts-library.json'
 import mikrotik from './mikrotik.json'
 import workflowLibrary from './workflow-library.json'
-import webTerminal from './web-terminal.json'
 import actionTracker from './action-tracker.json'
 import codebaseMirror from './codebase-mirror.json'
 import opsdeck from './opsdeck.json'
@@ -80,6 +79,10 @@ import qloop from './qloop.json'
 import quoxslots from './quoxslots.json'
 import quoxbuild from './quoxbuild.json'
 import gripe from './gripe.json'
+// CO-P0 ContentOps: BrandQ + ContentQ, and the bundle that includes both.
+import brandq from './brandq.json'
+import contentq from './contentq.json'
+import contentops from './contentops.json'
 
 /**
  * All available plugins
@@ -105,7 +108,6 @@ export const PLUGINS = {
   'system-maintenance': systemMaintenance,
   'mikrotik-routeros': mikrotik,
   'workflow-library': workflowLibrary,
-  'web-terminal': webTerminal,
   'action-tracker': actionTracker,
   'codebase-mirror': codebaseMirror,
   'opsdeck': opsdeck,
@@ -151,7 +153,10 @@ export const PLUGINS = {
   qloop,
   quoxslots,
   quoxbuild,
-  gripe
+  gripe,
+  brandq,
+  contentq,
+  contentops
 }
 
 /**

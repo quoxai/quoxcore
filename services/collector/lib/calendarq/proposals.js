@@ -93,6 +93,18 @@ function dateOnlyToTs(dateOnly) {
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+// AQ-9H CALENDAR-Q (2026-11-16): a time is epoch ms, or an ISO 8601 time carrying Z or an offset (unambiguous).
+// A bare local time ('2026-10-05T10:00:00') is refused: which zone it means is a guess.
+const ISO_WITH_OFFSET_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+function toTs(v) {
+  if (Number.isFinite(v)) return v;
+  if (typeof v === 'string' && ISO_WITH_OFFSET_RE.test(v)) {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return t;
+  }
+  return null;
+}
+
 /**
  * Validate `input` against the propose contract and, if valid, resolve it
  * into the {startTs, endTs, allDay} triple the stored effect carries.
@@ -119,12 +131,16 @@ function validateAndResolveEffect(input) {
       endTs = startTs + 24 * 60 * 60 * 1000;
     }
   } else {
-    if (!Number.isFinite(input.startTs)) errors.push('startTs is required (or allDay + dateOnly)');
-    if (!Number.isFinite(input.endTs)) errors.push('endTs is required (or allDay + dateOnly)');
-    if (Number.isFinite(input.startTs) && Number.isFinite(input.endTs)) {
-      if (input.endTs <= input.startTs) errors.push('endTs must be after startTs');
-      startTs = input.startTs;
-      endTs = input.endTs;
+    const s = toTs(input.startTs);
+    const e = toTs(input.endTs);
+    for (const [k, v, t] of [['startTs', input.startTs, s], ['endTs', input.endTs, e]]) {
+      if (v === undefined || v === null || v === '') errors.push(`${k} is required (or allDay + dateOnly)`);
+      else if (t === null) errors.push(`${k} must be epoch ms or an ISO 8601 time with an offset (e.g. 2026-11-17T10:00:00Z)`);
+    }
+    if (s !== null && e !== null) {
+      if (e <= s) errors.push('endTs must be after startTs');
+      startTs = s;
+      endTs = e;
     }
   }
 

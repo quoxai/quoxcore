@@ -52,9 +52,23 @@ function signReport(report, options = {}) {
   const manifest_hash = computeManifestHash(report);
   const data = Buffer.from(manifest_hash, 'utf-8');
 
+  let kp = null;
+  let kpErr = null;
+  try { kp = getHookKeypair(); } catch (err) { kpErr = err; }
+
+  // TRUST-LAYER P2 signer mode: no private key here and no typed signer request for PDF manifests yet, so the
+  // manifest is left unsigned and says why. Never the ephemeral stand-in below.
+  if (kp && kp.mode === 'signer' && !kp.privateKey) {
+    return {
+      manifest_hash, sig_type: 'none', signature: null, public_key: null, key_id: null, signer_id: 'quox-signer',
+      signed_at: new Date().toISOString(), warning: 'unsigned',
+      unsigned_reason: 'signer did not sign (signer_mode_artifact_unsupported: no typed signer request for PDF manifests)',
+    };
+  }
+
   // Primary — persistent WARD keypair
   try {
-    const kp = getHookKeypair();
+    if (kpErr) throw kpErr;
     if (kp && kp.privateKey && kp.publicKey && kp.keyId) {
       const sigBuf = crypto.sign(null, data, kp.privateKey);
       const pubDer = kp.publicKey.export({ type: 'spki', format: 'der' });
@@ -110,7 +124,13 @@ function signReport(report, options = {}) {
  *
  * Returns { valid, reason? }.
  */
-function verifyManifest(report, manifest) {
+function verifyManifest(report, manifest, opts = {}) {
+  const r = verifyManifestInner(report, manifest, opts);
+  const label = require('../trust/keysetSource.js').keysetLabel(opts.trust);
+  return label ? { ...r, keyset: label } : r;
+}
+
+function verifyManifestInner(report, manifest, opts = {}) {
   if (!manifest || typeof manifest !== 'object') {
     return { valid: false, reason: 'manifest missing' };
   }
@@ -120,6 +140,19 @@ function verifyManifest(report, manifest) {
   }
   if (manifest.sig_type !== 'ed25519') {
     return { valid: false, reason: `unsupported_sig_type: ${manifest.sig_type}` };
+  }
+  // TRUST-LAYER P1: with a key set configured the signer is resolved by key_id in the set
+  // (purpose report); the embedded key alone no longer verifies anything, it must equal the
+  // listed key. Without a key set this verifier still trusts the embedded key (pre-P1
+  // behaviour, unchanged; its result says keyset: not configured).
+  if (opts.trust && opts.trust.configured) {
+    if (!manifest.signature) return { valid: false, reason: 'missing_signature_or_key' };
+    const ks = require('../trust/keysetSource.js');
+    const r = ks.verifyWithKeyset(opts.trust, {
+      keyId: manifest.key_id, purpose: 'report', sig: manifest.signature,
+      signedBytes: Buffer.from(String(manifest.manifest_hash), 'utf-8'), claimedTime: manifest.signed_at, embeddedPublicKey: manifest.public_key,
+    });
+    return r.result === 'VALID' ? { valid: true, ...ks.trustFields(r) } : { valid: false, reason: r.result, ...ks.trustFields(r) };
   }
   if (!manifest.signature || !manifest.public_key) {
     return { valid: false, reason: 'missing_signature_or_key' };

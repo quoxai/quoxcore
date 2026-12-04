@@ -26,8 +26,17 @@
  * token secret is never logged, echoed, put in an error message or returned.
  * Egress: https only; loopback, link-local, metadata and reserved ranges are
  * always blocked; RFC1918/CGNAT LAN targets are allowed (a Proxmox host is a LAN
- * box by nature, like the vault's lanAllowed types). Residual (same as the other
- * egress guards): DNS rebinding between resolve and connect is not pinned.
+ * box by nature, like the vault's lanAllowed types).
+ * Org egress policy (HYPERION-NEXT P12, VULCAN FND_01M84BENW7502ADPTHA2A33C5G):
+ * for a NON-operator org, the cert step and the test step (and the re-test in
+ * save) also pass lib/proxmoxEgressPolicy.js assertOrgProxmoxEgress, the same
+ * policy as the vault read path: https only, port 8006 or the written port, no
+ * compose / internal names, nothing inside PROXMOX_ORG_INFRA_CIDRS unless the
+ * org holds an exception, DNS resolved once and the socket pinned to a checked
+ * address. Every test request is checked and pinned again inside proxmoxApi
+ * (redirects are never followed there). A refusal is OnboardError
+ * egress_refused (400), never the token. The instance operator org is exempt,
+ * exactly like the read path.
  */
 
 'use strict';
@@ -38,6 +47,7 @@ const tls = require('node:tls');
 const { classifyIp } = require('./quoxchatCompatLlm.js');
 const { isLoopbackIp } = require('./ollamaProvider.js');
 const proxmoxApi = require('./proxmoxApi.js');
+const { assertOrgProxmoxEgress } = require('./proxmoxEgressPolicy.js');
 
 const AGENT_ID = 'atlas';
 const TOOL_TYPE = 'proxmox';
@@ -121,6 +131,29 @@ async function assertProxmoxEgress(origin, { resolver = dnsPromises, allowLoopba
   return { host, port, ips };
 }
 
+/**
+ * FND_01M84BENW7502ADPTHA2A33C5G: the org egress policy for credentials still being typed in.
+ * opts.orgId is the verified caller's org (no org = an internal collector caller, exempt like the
+ * read path). opts.isOperator(orgId) overrides the operator check (tests); a check that throws is
+ * "not the operator" (fail closed). opts.orgEgressDeps reaches assertOrgProxmoxEgress (tests).
+ * @returns {Promise<{ operator: boolean, pinned: object|null }>}
+ * @throws {OnboardError} egress_refused (400)
+ */
+async function assertOnboardOrgEgress(origin, opts = {}) {
+  const orgId = opts.orgId || null;
+  const check = opts.isOperator || ((id) => proxmoxApi.callerIsOperator(id));
+  let operator;
+  try { operator = (await check(orgId)) === true; } catch { operator = false; }
+  if (operator) return { operator: true, pinned: null };
+  try {
+    const pinned = await assertOrgProxmoxEgress({ targetUrl: `${origin}/api2/json/version`, baseUrl: origin, orgId }, opts.orgEgressDeps || {});
+    return { operator: false, pinned };
+  } catch (e) {
+    const reason = e && e.code === 'egress_refused' && e.reason ? e.reason : 'the target could not be checked';
+    throw new OnboardError('egress_refused', `That Proxmox URL is not allowed: ${reason}.`, 400);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Step 3: certificate (never writes a byte)
 // ---------------------------------------------------------------------------
@@ -132,6 +165,7 @@ function nameToString(n) {
 async function fetchCertificate(baseUrl, opts = {}) {
   const origin = parseBaseUrl(baseUrl);
   const { host, port, ips } = await assertProxmoxEgress(origin, opts);
+  const { pinned } = await assertOnboardOrgEgress(origin, opts);
   const tlsConnect = opts.tlsConnect || tls.connect;
   const timeoutMs = opts.timeoutMs || CERT_TIMEOUT_MS;
 
@@ -146,7 +180,7 @@ async function fetchCertificate(baseUrl, opts = {}) {
     };
     try {
       sock = tlsConnect({
-        host: ips[0],
+        host: pinned ? pinned.address : ips[0],
         port,
         servername: net.isIP(host) ? undefined : host,
         rejectUnauthorized: false,
@@ -215,6 +249,9 @@ function mapPveError(err) {
   if (code === 'tls_fingerprint_mismatch') {
     return new OnboardError('tls_fingerprint_mismatch', 'The certificate on that host does not match the fingerprint you confirmed. Fetch it again and re-check it on the node.', 409);
   }
+  if (code === 'egress_refused') {
+    return new OnboardError('egress_refused', `That Proxmox URL is not allowed: ${(err && err.reason) || 'refused by the egress policy'}.`, 400);
+  }
   if (code === 'timeout') return new OnboardError('timeout', 'The Proxmox host did not answer in time', 504);
   if (code === 'network_error') return new OnboardError('network_error', 'Could not reach the Proxmox host', 502);
   if (code === 'bad_response') return new OnboardError('bad_response', 'The host answered, but it does not look like a Proxmox API', 502);
@@ -224,8 +261,12 @@ function mapPveError(err) {
 async function runTest(input, deps = {}) {
   const c = parseCredentialInput(input);
   await assertProxmoxEgress(c.baseUrl, { resolver: deps.resolver, ...(deps.egressOpts || {}) });
+  const { operator } = await assertOnboardOrgEgress(c.baseUrl, deps);
   const pveGet = deps.pveGet || proxmoxApi.pveGet;
   const o = { connection: { url: c.baseUrl, token: `${c.tokenId}=${c.tokenSecret}`, tlsFingerprint: c.tlsFingerprint } };
+  // A non-operator's every request is checked and pinned again inside proxmoxApi (orgId + operator false).
+  if (deps.orgId) Object.assign(o, { orgId: deps.orgId, operator, egressDeps: deps.orgEgressDeps || {} });
+  if (deps.requestImpl) o.requestImpl = deps.requestImpl;
   let version; let status; let perms;
   try {
     version = await pveGet('/version', undefined, o);
@@ -306,7 +347,7 @@ function createVaultClient({ authBaseUrl, fetchImpl = fetch, timeoutMs = 10000 }
 
 async function saveCredential({ orgId, token, actor, input, allowWrite }, deps) {
   const c = parseCredentialInput(input);
-  const result = await runTest(input, deps);
+  const result = await runTest(input, { ...deps, orgId });
   if (!result.read_only && !allowWrite) {
     throw new OnboardError('write_privileges', 'This token can change things in Proxmox. Tick "use anyway" to save it, or create the read-only token from step 1.', 409, { write_privileges: result.privileges.write });
   }
@@ -376,9 +417,9 @@ function bearer(req) {
   return m ? decodeURIComponent(m[1]) : '';
 }
 
-function registerProxmoxOnboardRoutes(app, { auth, requireHumanAdmin, limiter, emit, vault, pveGet, resolver, tlsConnect, egressOpts }) {
+function registerProxmoxOnboardRoutes(app, { auth, requireHumanAdmin, limiter, emit, vault, pveGet, resolver, tlsConnect, egressOpts, isOperator, orgEgressDeps, requestImpl }) {
   const limit = limiter || ((_req, _res, next) => next());
-  const deps = { vault, pveGet, resolver, emit, egressOpts };
+  const deps = { vault, pveGet, resolver, emit, egressOpts, isOperator, orgEgressDeps, requestImpl };
 
   function guard(req, res) {
     if (!requireHumanAdmin(req, res, 'Only a human org admin can connect Proxmox')) return null;
@@ -400,17 +441,19 @@ function registerProxmoxOnboardRoutes(app, { auth, requireHumanAdmin, limiter, e
   const actorOf = (req) => String((req.user && (req.user.id || req.user.sub)) || 'unknown');
 
   app.post('/api/v1/proxmox/onboard/cert', auth(), limit, async (req, res) => {
-    if (!guard(req, res)) return undefined;
+    const orgId = guard(req, res);
+    if (!orgId) return undefined;
     try {
-      const cert = await fetchCertificate((req.body || {}).base_url, { resolver, tlsConnect, ...(egressOpts || {}) });
+      const cert = await fetchCertificate((req.body || {}).base_url, { resolver, tlsConnect, ...(egressOpts || {}), orgId, isOperator, orgEgressDeps });
       return res.json(cert);
     } catch (e) { return fail(res, e); }
   });
 
   app.post('/api/v1/proxmox/onboard/test', auth(), limit, async (req, res) => {
-    if (!guard(req, res)) return undefined;
+    const orgId = guard(req, res);
+    if (!orgId) return undefined;
     try {
-      return res.json({ ok: true, ...(await runTest(req.body || {}, deps)) });
+      return res.json({ ok: true, ...(await runTest(req.body || {}, { ...deps, orgId })) });
     } catch (e) { return fail(res, e); }
   });
 

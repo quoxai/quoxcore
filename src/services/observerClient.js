@@ -5,13 +5,15 @@
  * to read-only terminal observer streams.
  */
 
+import { buildObserverWsUrl as buildTerminalObserverWsUrl } from '../components/terminal/terminalWsUrl';
+
 const COLLECTOR_BASE = '/collector';
 
 /**
  * Create an observer URL for a session (owner only).
  * POST /terminal/shell/sessions/:sessionId/observe
  * @param {string} sessionId — The shell session ID to share
- * @returns {Promise<{observeUrl: string, sessionId: string, observerCount: number, maxObservers: number}>}
+ * @returns {Promise<{observeUrl: string, observeToken: string, expiresAt: string, sessionId: string, observerCount: number, maxObservers: number}>}
  */
 export async function createObserveUrl(sessionId) {
   const res = await fetch(`${COLLECTOR_BASE}/terminal/shell/sessions/${encodeURIComponent(sessionId)}/observe`, {
@@ -29,9 +31,9 @@ export async function createObserveUrl(sessionId) {
 /**
  * Build a WebSocket URL for the observer endpoint.
  * @param {string} sessionId — The shell session to observe
+ * @param {string} [observeToken] — The token the session owner minted (the link's observe_token)
  * @returns {string} Full WebSocket URL
  */
-export function buildObserverWsUrl(sessionId) {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}${COLLECTOR_BASE}/terminal/shell/observe?session=${encodeURIComponent(sessionId)}`;
+export function buildObserverWsUrl(sessionId, observeToken) {
+  return buildTerminalObserverWsUrl(window.location, sessionId, observeToken);
 }

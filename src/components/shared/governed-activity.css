@@ -1,0 +1,126 @@
+/* GovernedActivityPanel: shared ledger styling. Brand colour arrives via the
+   --ga-accent custom property set inline by the component. */
+
+.ga-panel {
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 20, 30, 0.6);
+  border: 1px solid var(--ga-accent-soft, rgba(255, 255, 255, 0.12));
+  border-radius: 12px;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.ga-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0.35)), var(--m-bg-base);
+  flex-shrink: 0;
+}
+
+.ga-panel__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.ga-panel__meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.ga-panel__action {
+  background: none;
+  border: none;
+  color: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+  font-size: 16px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.ga-panel__action:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.ga-panel__body {
+  padding: 16px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.ga-empty,
+.ga-loading {
+  margin: 8px 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.ga-error {
+  margin: 8px 0;
+  font-size: 13px;
+  color: rgba(248, 113, 113, 0.95);
+}
+
+.ga-row {
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.ga-row__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.ga-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ga-chip__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ga-row__kind {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.ga-row__title {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.9);
+  white-space: pre-wrap;
+}
+
+.ga-row__line {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.ga-row__error {
+  font-size: 12px;
+  color: rgba(248, 113, 113, 0.95);
+  margin-top: 2px;
+}
+
+.ga-row__link {
+  font-size: 12px;
+  color: var(--ga-accent, rgba(255, 255, 255, 0.9));
+  text-decoration: underline;
+}

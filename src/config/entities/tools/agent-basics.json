@@ -4,7 +4,7 @@
   "type": "tool",
   "id": "agent-basics",
   "name": "Agent Basics",
-  "description": "Built-in tools a user can give their own agent (quox agent create): save a memory in its own org, post into the slot an admin bound it to, read a URL an org admin allowlisted, and (operator org only) read the proof board. quox#1171.",
+  "description": "Built-in tools a user can give their own agent (quox agent create): save a memory in its own org, post into the slot an admin bound it to, read a URL an org admin allowlisted, search and count this org's ContactsQ address book (read-only, masked cards), and (operator org only) read the proof board. quox#1171, quox#1802.",
   "category": "agents",
   "subcategory": "basics",
   "provider": "quox",
@@ -65,6 +65,46 @@
           "type": "string",
           "required": true,
           "description": "Absolute http(s) URL inside an allowlisted prefix"
+        }
+      }
+    },
+    {
+      "id": "contacts.search",
+      "name": "Search Contacts",
+      "description": "Read-only ranked search of this org's ContactsQ address book by name (nicknames and sound-alikes too). This org only: the org comes from the agent's own session, never from the request. Returns masked cards, never a phone number, email or address; ambiguous=true means ask the human which one. quox#1802.",
+      "accessLevel": "all",
+      "defconLevel": "GREEN",
+      "requiresApproval": false,
+      "parameters": {
+        "q": {
+          "type": "string",
+          "required": true,
+          "description": "Name as the human said it"
+        },
+        "org_hint": {
+          "type": "string",
+          "required": false,
+          "description": "Organisation name to prefer people from"
+        },
+        "limit": {
+          "type": "number",
+          "required": false,
+          "description": "Max 25, default 5"
+        }
+      }
+    },
+    {
+      "id": "contacts.count",
+      "name": "Count Contacts",
+      "description": "Read-only count of this org's ContactsQ address book: total, plus counts by kind, status and relationship. This org only: the org comes from the agent's own session, never from the request. Counts only, no names, numbers, emails or addresses. quox#1802.",
+      "accessLevel": "all",
+      "defconLevel": "GREEN",
+      "requiresApproval": false,
+      "parameters": {
+        "kind": {
+          "type": "string",
+          "required": false,
+          "description": "person or organisation; omit for every contact"
         }
       }
     },

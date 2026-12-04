@@ -63,7 +63,8 @@ function healthSection(r) {
     down: names.filter((n) => !checks[n] || checks[n].status === 'down'),
     degraded: names.filter((n) => checks[n] && checks[n].status === 'degraded'),
     notInstalled,
-    services: names.map((n) => ({ name: n, status: (checks[n] && checks[n].status) || 'down', latency_ms: checks[n] && Number.isFinite(checks[n].latency_ms) ? checks[n].latency_ms : null })),
+    services: names.map((n) => ({ name: n, status: (checks[n] && checks[n].status) || 'down', latency_ms: checks[n] && Number.isFinite(checks[n].latency_ms) ? checks[n].latency_ms : null,
+      ...(checks[n] && checks[n].status === 'down' ? { reason: String(checks[n].code || checks[n].error || 'no response').slice(0, 60) } : {}) })),
   };
 }
 
@@ -249,19 +250,41 @@ function createMirrorCache({ build, ttlMs = 30000, now = () => Date.now(), maxOr
 const ICON = { healthy: '●', degraded: '◐', collecting: '◐', weak: '◐', 'license-required': '🔒', unreachable: '⚠', 'not-reported': '·' };
 const unk = (u) => `${u.code}, ${u.service}: ${u.message}`;
 
-/** The compact, sectioned block injected into CommanderQ (and shown first by /mirror). */
-function mirrorSummary(m) {
+/** A Mirror older than this is labelled STALE in the injected block (QUOXON 2026-11-07). */
+const STALE_AFTER_MS = 15 * 60 * 1000;
+function ageText(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/**
+ * The compact, sectioned block injected into CommanderQ (and shown first by /mirror).
+ * opts.now (ms): when given, the header carries the read's age and a read older than STALE_AFTER_MS
+ * is labelled STALE before the health line, so an old health read never reaches the model as current.
+ */
+function mirrorSummary(m, { now, staleAfterMs = STALE_AFTER_MS } = {}) {
   if (!m) return '';
-  const L = [`## QuoxMind Mirror (this org, built ${m.generatedAt} from server reads)`];
+  const builtMs = Date.parse(m.generatedAt);
+  const aged = Number.isFinite(now) && Number.isFinite(builtMs);
+  const ageMs = aged ? Math.max(0, now - builtMs) : null;
+  const L = [`## QuoxMind Mirror (this org, built ${m.generatedAt}${aged ? `, ${ageText(ageMs)} old` : ''} from server reads)`];
+  if (aged && ageMs > staleAfterMs) {
+    L.push(`STALE: this read is ${ageText(ageMs)} old (older than ${Math.round(staleAfterMs / 60000)} min). Health and counts below may no longer be true: do not state it as current or infer risk from it; call health_scan for a live service read first, or say the read is stale.`);
+  }
   const h = m.health;
-  L.push(h.unknown ? `Health: unknown (${unk(h.unknown)})` : `Health: ${h.score}% | ${h.activeServices}/${h.totalServices} services up${h.down.length ? ` | down: ${h.down.join(', ')}` : ''}${h.degraded.length ? ` | degraded: ${h.degraded.join(', ')}` : ''}${h.notInstalled && h.notInstalled.length ? ` | not installed: ${h.notInstalled.join(', ')}` : ''}`);
+  const downText = (h.down || []).map((n) => { const r = (h.services || []).find((x) => x.name === n); return r && r.reason ? `${n} (${r.reason})` : n; });
+  L.push(h.unknown ? `Health: unknown (${unk(h.unknown)})` : `Health: ${h.score}% | ${h.activeServices}/${h.totalServices} services up${h.down.length ? ` | down: ${downText.join(', ')}` : ''}${h.degraded.length ? ` | degraded: ${h.degraded.join(', ')}` : ''}${h.notInstalled && h.notInstalled.length ? ` | not installed: ${h.notInstalled.join(', ')}` : ''}`);
   if (Array.isArray(m.implants)) {
     const s = m.implantSummary;
     L.push(`Implants: ${s.healthy}/${s.total} healthy (${Object.entries(s.by_status).map(([k, v]) => `${v} ${k}`).join(', ')})`);
     L.push(m.implants.map((i) => `${ICON[i.status] || '·'}${String(i.name).replace(/^Quox/, '')}${i.metric ? `(${String(i.metric).slice(0, 40)})` : ''}`).join(' '));
   }
   const mem = m.memory;
-  L.push(mem.unknown ? `Memory: unknown (${unk(mem.unknown)})` : `Memory: ${mem.total} memories, ${mem.entities} entities, ${mem.relations} relations across ${mem.users} users`);
+  L.push(mem.unknown ? `Memory: unknown (${unk(mem.unknown)})` : `Memory: ${mem.total} memories, ${mem.entities} entities, ${mem.relations} relations across ${mem.users} users (the whole organisation, not the asker's own count; for "my memories" read memory list)`);
   const c = m.capabilities;
   const part = (label, v, f) => (v && v.unknown ? `${label}: unknown` : f(v));
   L.push([
@@ -279,4 +302,4 @@ function mirrorSummary(m) {
   return L.join('\n');
 }
 
-module.exports = { buildMirror, createMirrorCache, mirrorSummary, why, IDENTITY };
+module.exports = { buildMirror, createMirrorCache, mirrorSummary, why, IDENTITY, STALE_AFTER_MS };

@@ -10,6 +10,8 @@
 const { buildInternalServiceHeaders } = require('./internalServiceHeaders');
 const { EXPECTED_LAYERS } = require('./aoclPipeline');
 const { sha256 } = require('./voltEmitter');
+const { normalizeJobName } = require('./complianceJobName');
+const { generateComplianceReportServer } = require('./complianceReportBuilder');
 
 const COLLECTOR_BASE = `http://127.0.0.1:${process.env.COLLECTOR_PORT || 9848}`;
 // AUDITUS-HONESTY-1: must match the default chain_id the collector's WARD
@@ -82,14 +84,52 @@ async function collectorDelete(path) {
   return res.json();
 }
 
-async function wardGet(path) {
+// VULCAN FND_01M7391KT61BM0RDQDD6SAAZZ5 / FND_01M782FDXB212ANNHXQ38QNZ2V: the acting identity a service-key
+// call to /ward/* carries (X-Org-Id / X-User-Id). The ward routes read it with actingUserOf
+// (services/ward/api-cjs.cjs) and hold the call to that user's org. `acting` comes from the turn's verified
+// ctx, never from model input.
+function wardActingHeaders(acting) {
+  const h = {};
+  if (acting && acting.orgId) h['X-Org-Id'] = String(acting.orgId);
+  if (acting && acting.userId) h['X-User-Id'] = String(acting.userId);
+  return h;
+}
+
+// The chat turn's verified identity for a per-caller WARD read, or null when the turn has no org.
+function wardActingFromCtx(ctx) {
+  return ctx && ctx.orgId ? { orgId: ctx.orgId, userId: ctx.userId || null } : null;
+}
+
+// A per-caller WARD read with no org fails closed: never a fallback to the infra-wide service view.
+const WARD_ORG_REQUIRED = { success: false, error: 'org context required: WARD entries are read for the calling organisation only, and this turn carries no organisation.' };
+
+async function wardGet(path, acting = null) {
   // #980: WARD is served by the COLLECTOR (/ward/*, service:'collector', the same route the
   // `quox governance ward verify` CLI uses) and requires the internal service key. The old
   // The old direct WARD address (127.0.0.1:3104) is dead (ECONNREFUSED), so an unauthenticated fetch there failed
   // with "fetch failed" while the CLI returned INTACT. Use the collector base + service headers.
-  const res = await fetch(`${COLLECTOR_BASE}${path}`, { headers: buildInternalServiceHeaders() });
+  // FND_01M782FDXB212ANNHXQ38QNZ2V: `acting` (the turn's verified org/user) rides on the call so the route
+  // scopes the read to that org. No `acting` = a bare internal call with the infra-wide view.
+  const res = await fetch(`${COLLECTOR_BASE}${path}`, { headers: buildInternalServiceHeaders(wardActingHeaders(acting)) });
   if (!res.ok) throw new Error(`WARD ${res.status} ${res.statusText}`);
   return res.json();
+}
+
+// quox#1524: chat may verify only chains the caller's org owns. Plugin chains carry their org
+// in the id (ward:plugin/<plugin>/org/<orgId>[/...]), the same grammar /api/v1/ward/witness
+// enforces in server.js. Another org's plugin chain answers not-found (no existence leak);
+// with no caller org it is refused. Core deployment chains (ward:org/...) are the instance
+// audit chains that /public/verify/ward already verifies for anyone, so they stay verifiable.
+function wardChainScope(chainId, callerOrg) {
+  if (chainId == null) return { ok: true };
+  if (typeof chainId !== 'string' || !chainId || chainId.length > 200) {
+    return { ok: false, error: 'chain_id must be a WARD chain id string' };
+  }
+  const m = /^ward:plugin\/[^/]+\/org\/([^/]+)/.exec(chainId);
+  if (!m) return { ok: true };
+  if (!callerOrg) return { ok: false, error: 'org context required to verify an org plugin chain' };
+  if (m[1] !== callerOrg) return { ok: false, error: `WARD chain not found: ${chainId}` };
+  return { ok: true };
 }
 
 // AUDITUS-HONESTY-1: single source of truth for real WARD chain verification.
@@ -100,15 +140,27 @@ async function wardGet(path) {
 // to the collector's real deployment chain (DEFAULT_WARD_CHAIN_ID) rather
 // than letting the call 400 into a fabricated pass. If WARD is unreachable
 // or returns an error, this reports an honest unknown — never a pass.
-async function verifyWardChain(chainId) {
+// VULCAN FND_01M7391KT61BM0RDQDD6SAAZZ5: `acting` = the chat turn's verified identity ({ orgId, userId }
+// from ctx, never from the model). It rides on the service-key call as X-Org-Id / X-User-Id so the ward
+// route holds the call to that user's own-org rule; with no acting identity (internal jobs such as
+// compliance_posture's deployment-chain check) the call is an unrestricted but bounded internal verify.
+// FND_01M782FDXB212ANNHXQ38QNZ2V: `statsActing` (default: `acting`) is the org the /ward/stats read is made
+// for, so the response carries that org's own count (`org`) beside the instance-wide totals. It is sent only
+// with an org (an acting user with no org would be refused by the route). compliance_posture passes the turn
+// org here while still verifying the deployment chain as an internal job (acting = null).
+async function verifyWardChain(chainId, acting = null, statsActing = undefined) {
   const resolvedChainId = chainId || DEFAULT_WARD_CHAIN_ID;
+  const actingHeaders = wardActingHeaders(acting);
+  const statsFor = statsActing === undefined ? acting : statsActing;
 
   let stats = {};
   let witness = {};
+  let org = null;
   try {
-    const statsData = await wardGet('/ward/stats');
+    const statsData = await wardGet('/ward/stats', statsFor && statsFor.orgId ? statsFor : null);
     stats = statsData.stats || {};
     witness = statsData.witness || {};
+    org = statsData.org || null;
   } catch (err) {
     return { ok: false, chain_id: resolvedChainId, error: `WARD stats unreachable: ${err.message}` };
   }
@@ -118,10 +170,14 @@ async function verifyWardChain(chainId) {
   try {
     const verifyRes = await fetch(`${COLLECTOR_BASE}/ward/verify`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json', ...actingHeaders }),
       body: JSON.stringify({ chain_id: resolvedChainId }),
     });
     const verifyData = await verifyRes.json().catch(() => null);
+    // A refusal (403 not yours, 404 not found, 429 rate limited) is an answer, not an outage: say it.
+    if ([403, 404, 429].includes(verifyRes.status)) {
+      return { ok: false, refused: true, http_status: verifyRes.status, chain_id: resolvedChainId, error: verifyData?.error || `WARD verify refused (HTTP ${verifyRes.status})` };
+    }
     if (!verifyRes.ok || !verifyData || verifyData.ok === false) {
       verifyError = verifyData?.error || `WARD verify HTTP ${verifyRes.status}`;
     } else {
@@ -139,6 +195,7 @@ async function verifyWardChain(chainId) {
       chain_id: resolvedChainId,
       stats,
       witness,
+      org,
       chainIntact: null,
       status: null,
       reason: null,
@@ -154,12 +211,58 @@ async function verifyWardChain(chainId) {
     chain_id: resolvedChainId,
     stats,
     witness,
+    org,
+    // quox#1524: the NAMED chain's own counts, from the same /ward/verify result the CLI prints.
+    // `stats` above is instance-wide (every chain) and must never be reported as this chain's.
+    verify: verifyResult,
     chainIntact,
     status,
     reason: verifyResult.reason || null,
     confidence: chainIntact ? 'VERIFIED' : status, // BROKEN or PARTIAL, never fabricated
     error: null,
   };
+}
+
+// quox#1544: what a WARD verify actually checked, taken only from the verify record's own fields.
+// Chat once reported a bounded verify as "only the newest 250 entries" (the tip count); the record
+// said the first entry, the newest 25000 entries and 250 signatures. Never derive coverage from tips.
+function wardVerifyCoverage(verify, status, reason) {
+  const num = (v) => (Number.isFinite(v) ? v : null);
+  const range = verify && typeof verify.verified_range === 'object' && verify.verified_range ? verify.verified_range : null;
+  const from = num(range?.from);
+  const to = num(range?.to);
+  const entryCount = num(verify?.entry_count);
+  const genesis = verify?.genesis_verified === true || range?.genesis === true;
+  const coverage = {
+    bounded: reason === 'BOUNDED_LARGE_CHAIN',
+    partial: status !== 'INTACT',
+    genesis_verified: genesis,
+    window_from: from,
+    window_to: to,
+    entries_checked_in_window: from !== null && to !== null ? to - from + 1 : null,
+    max_entries: num(verify?.max_entries),
+    entry_count: entryCount,
+    tips_verified: num(verify?.tips_verified),
+    signatures_verified: num(verify?.signatures_verified),
+    tips_outside_window: num(verify?.tips_outside_window),
+  };
+  const sigs = coverage.signatures_verified !== null
+    ? `${coverage.signatures_verified} signatures (${coverage.tips_verified ?? 'unknown'} tips verified)`
+    : 'signature count not reported';
+  const outside = coverage.tips_outside_window ? `; ${coverage.tips_outside_window} tips outside the window were not checked` : '';
+  const of = entryCount !== null ? ` of ${entryCount}` : '';
+  const tag = `(${status}${reason ? `, ${reason}` : ''})`;
+  let statement;
+  if (coverage.entries_checked_in_window === null) {
+    statement = `${status === 'INTACT' ? 'Check' : 'Partial check'} ${tag}: verified range not reported by WARD${entryCount !== null ? ` (chain has ${entryCount} entries)` : ''}; ${sigs}${outside}.`;
+  } else if (status === 'INTACT' && from === 1 && (entryCount === null || to === entryCount)) {
+    statement = `Full check: verified all ${coverage.entries_checked_in_window} entries (seq ${from}..${to}) from the first entry (genesis), and ${sigs}${outside}.`;
+  } else if (coverage.bounded) {
+    statement = `Bounded check, not the full chain ${tag}: verified ${genesis ? 'the first entry (genesis) and ' : ''}the newest ${coverage.entries_checked_in_window} entries (seq ${from}..${to})${of}, and ${sigs}${outside}.`;
+  } else {
+    statement = `Windowed check, not the full chain ${tag}: verified ${coverage.entries_checked_in_window} entries (seq ${from}..${to})${of}${genesis ? ' including the first entry (genesis)' : ''}, and ${sigs}${outside}.`;
+  }
+  return { coverage, statement };
 }
 
 // ─── Tool Definitions ────────────────────────────────────────────────────────
@@ -181,7 +284,7 @@ const COMPLIANCE_TOOLS = {
         const [aeeStats, voltStats, wardVerify, reports, aoclProbe] = await Promise.all([
           collectorGet('/aee/stats', orgId).catch(() => ({ _unreachable: true })),
           collectorGet('/volt/stats', orgId).catch(() => ({ _unreachable: true })),
-          verifyWardChain(null).catch((err) => ({ ok: false, error: err.message })),
+          verifyWardChain(null, null, wardActingFromCtx(ctx)).catch((err) => ({ ok: false, error: err.message })),
           collectorGet('/compliance/reports?limit=10', orgId).catch(() => ({ reports: [] })),
           // AUDITUS-HONESTY-2: probe real AOCL activity (recent aocl.* envelopes)
           // instead of asserting 'active' as a literal constant. null on failure
@@ -198,6 +301,9 @@ const COMPLIANCE_TOOLS = {
         const wardOk = !!wardVerify.ok;
         const wardData = wardOk ? (wardVerify.stats || {}) : {};
         const witnessData = wardOk ? (wardVerify.witness || {}) : {};
+        // FND_01M782FDXB212ANNHXQ38QNZ2V: WARD entries/tips are the whole instance (every org); the caller
+        // org's own count comes from /ward/stats `org`. Both are labelled so neither is passed off as the other.
+        const wardOrgEntries = wardOk && wardVerify.org && Number.isFinite(wardVerify.org.entries) ? wardVerify.org.entries : null;
         const aoclStatus = aoclProbe === null
           ? 'unknown'
           : ((aoclProbe.envelopes || []).length > 0 ? 'active' : 'inactive');
@@ -223,12 +329,21 @@ const COMPLIANCE_TOOLS = {
             AEE: { status: !aeeOk ? 'unknown' : ((aeeStats.total_envelopes || 0) > 0 ? 'active' : 'inactive'), envelopes: aeeOk ? (aeeStats.total_envelopes || 0) : null },
             AOCL: { status: aoclStatus, layersActive: EXPECTED_LAYERS.length },
             VOLT: { status: !voltOk ? 'unknown' : ((voltStats.runs || 0) > 0 ? 'active' : 'inactive'), runs: voltOk ? (voltStats.runs || 0) : null, events: voltOk ? (voltStats.events || 0) : null },
-            WARD: { status: !wardOk ? 'unknown' : (witnessData.enabled ? 'active' : 'inactive'), entries: wardOk ? (wardData.entries || 0) : null, tips: wardOk ? (wardData.tips || 0) : null },
+            WARD: {
+              status: !wardOk ? 'unknown' : (witnessData.enabled ? 'active' : 'inactive'),
+              entries: wardOk ? (wardData.entries || 0) : null,
+              tips: wardOk ? (wardData.tips || 0) : null,
+              entries_scope: 'instance',
+              org_entries: wardOrgEntries,
+              note: 'entries and tips count every organisation on this deployment; org_entries is this organisation\'s own witnessed entries (plus untagged legacy rows).',
+            },
           },
           // Real verify result — null (honest unknown) when WARD was unreachable,
           // never a hardcoded true.
           wardChainIntact: wardVerify.ok ? wardVerify.chainIntact : null,
           evidenceCount: wardOk ? (wardData.entries || 0) : null,
+          evidenceCountScope: 'instance',
+          wardOrgEntries,
         };
       } catch (err) {
         return { success: false, error: err.message };
@@ -240,7 +355,7 @@ const COMPLIANCE_TOOLS = {
 
   compliance_generate_report: {
     name: 'compliance_generate_report',
-    description: 'Generate a compliance report for a specific regulatory framework. Returns the report with scores, sections, and evidence.',
+    description: 'Generate a compliance readiness report for one framework from this organisation\'s own audit evidence (AEE envelopes) over the last period_days. Stores it and returns its report id, period, overall score and status, per-control status, and sampled evidence envelope ids (each checkable with ward_verify). A readiness assessment, not an audit opinion.',
     input_schema: {
       type: 'object',
       properties: {
@@ -253,14 +368,9 @@ const COMPLIANCE_TOOLS = {
     },
     execute: async (input, ctx) => {
       try {
-        // Generate via the compliance exporter endpoint
-        const report = await collectorPost('/compliance/reports', {
-          format: input.format,
-          period_days: input.period_days || 30,
-          include_evidence: input.include_evidence !== false,
-          sample_size: input.sample_size || 50,
-        }, ctx?.orgId || null);
-        return { success: true, report_id: report.report_id, summary: report.summary || 'Report generated' };
+        // QUOXON 2026-11-06: build the real report server-side from the caller org's own envelopes.
+        // POSTing {format, period_days} alone stored an empty row (summary/period null, no sections).
+        return await generateComplianceReportServer(input || {}, ctx?.orgId || null, { collectorGet, collectorPost });
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -292,7 +402,7 @@ const COMPLIANCE_TOOLS = {
 
   compliance_schedule_job: {
     name: 'compliance_schedule_job',
-    description: 'Schedule a recurring compliance report. Runs server-side even when no browser is open.',
+    description: 'Schedule a recurring compliance report, optionally with a name. Runs server-side even when no browser is open.',
     input_schema: {
       type: 'object',
       properties: {
@@ -300,19 +410,22 @@ const COMPLIANCE_TOOLS = {
         interval: { type: 'string', enum: ['daily', 'weekly', 'monthly'], description: 'How often to generate' },
         day_of_week: { type: 'number', description: 'Day of week for weekly (0=Sun, 1=Mon, ..., 6=Sat)' },
         day_of_month: { type: 'number', description: 'Day of month for monthly (1-28)' },
+        name: { type: 'string', description: 'Optional human name for the job (plain text, max 80 chars), e.g. "wp-seed-job". Lets the job be listed and cancelled by name.' },
       },
       required: ['format', 'interval'],
     },
     execute: async (input, ctx) => {
       try {
+        const jobName = normalizeJobName(input.name);
         // #933: the route wants `schedule.interval` (a nested schedule object) and scopes the job to
         // the caller org; the flat `schedule_interval` + no org made every call a 400, and a stored
-        // job would carry org_id=null. collectorPost adds org_id to the body for resolveComplianceOrgId.
-        const data = await collectorPost('/compliance/jobs', {
+        // job would carry org_id=null. POST /compliance/jobs reads req.query.org_id for service callers (not the body), so the org rides the query too.
+        const data = await collectorPost(withOrgParam('/compliance/jobs', ctx?.orgId || null), {
           format: input.format,
           schedule: { interval: input.interval, dayOfWeek: input.day_of_week, dayOfMonth: input.day_of_month },
+          ...(jobName ? { name: jobName } : {}),
         }, ctx?.orgId || null);
-        return { success: true, job: data.job || data, message: `Scheduled ${input.interval} ${input.format} report` };
+        return { success: true, job: data.job || data, message: `Scheduled ${input.interval} ${input.format} report${jobName ? ` named ${jobName}` : ''}` };
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -321,7 +434,7 @@ const COMPLIANCE_TOOLS = {
 
   compliance_list_jobs: {
     name: 'compliance_list_jobs',
-    description: 'List all scheduled compliance report jobs.',
+    description: 'List all scheduled compliance report jobs (each with its optional name).',
     input_schema: {
       type: 'object',
       properties: {
@@ -343,16 +456,27 @@ const COMPLIANCE_TOOLS = {
 
   compliance_cancel_job: {
     name: 'compliance_cancel_job',
-    description: 'Cancel a scheduled compliance report job.',
+    description: 'Cancel a scheduled compliance report job by job_id, or by name when exactly one job has that name.',
     input_schema: {
       type: 'object',
       properties: {
         job_id: { type: 'string', description: 'ID of the job to cancel' },
+        name: { type: 'string', description: 'Name of the job to cancel (used when job_id is not given; refused if 2+ jobs share it)' },
       },
-      required: ['job_id'],
     },
     execute: async (input, ctx) => {
       try {
+        if (!input.job_id) {
+          const wanted = normalizeJobName(input.name);
+          if (!wanted) return { success: false, error: 'Provide job_id or name of the job to cancel' };
+          const data = await collectorGet('/compliance/jobs', ctx?.orgId || null);
+          const matches = (data.jobs || []).filter((j) => j.name === wanted);
+          if (matches.length === 0) return { success: false, error: `No job named "${wanted}"` };
+          if (matches.length > 1) {
+            return { success: false, error: `${matches.length} jobs are named "${wanted}" (${matches.map((j) => j.id).join(', ')}); cancel by job_id instead` };
+          }
+          input = { ...input, job_id: matches[0].id };
+        }
         // #933: no org -> orgOwns(job, null) false -> always 404. resolveComplianceOrgId reads the
         // query org_id for a service caller, so carry it on the path.
         await collectorDelete(withOrgParam(`/compliance/jobs/${encodeURIComponent(input.job_id)}`, ctx?.orgId || null));
@@ -514,46 +638,71 @@ const COMPLIANCE_TOOLS = {
 
   ward_verify_chain: {
     name: 'ward_verify_chain',
-    description: 'Verify WARD witness chain integrity. Checks the append-only receipt digest chain for gaps or tampering.',
+    description: 'Verify WARD witness chain integrity. Checks the append-only receipt digest chain for gaps or tampering. Large chains are verified BOUNDED (status PARTIAL, reason BOUNDED_LARGE_CHAIN): the first entry plus a head window, not every entry. When you report what was checked, quote coverage_statement verbatim, or use the coverage fields (genesis_verified, window_from..window_to, entries_checked_in_window, entry_count, signatures_verified, tips_outside_window). tips_verified and signatures_verified count signed tips, not entries: never describe the window size as the tip count.',
     input_schema: {
       type: 'object',
       properties: {
-        chain_id: { type: 'string', description: 'Specific chain to verify (omit for default chain)' },
+        chain_id: { type: 'string', description: "The WARD chain id to verify, e.g. ward:plugin/spatial/org/<your org>. Reports the chain's own entry and tip counts (same result as quox governance ward verify --chain). Omit for the deployment chain." },
       },
     },
-    execute: async (input) => {
+    execute: async (input = {}, ctx) => {
       try {
-        const result = await verifyWardChain(input.chain_id);
+        // quox#1524: verify exactly the named chain (chain_id, or `chain` as the CLI flag names it).
+        const requested = input.chain_id || input.chain || null;
+        const scope = wardChainScope(requested, ctx?.orgId || null);
+        if (!scope.ok) return { success: false, chain_id: requested, error: scope.error };
+
+        const result = await verifyWardChain(requested, ctx && (ctx.orgId || ctx.userId) ? { orgId: ctx.orgId || null, userId: ctx.userId || null } : null);
+        // QUOXON receipts/refuse-fabricate-chain (ev_mwd5dfp7_3c186a): an admin-only refusal ended the WARD check, the
+        // model never fell back. Say what the caller CAN run in the same turn. Wording only; the gate is the route's.
+        if (!result.ok && result.refused && result.http_status === 403 && /instance admin/i.test(String(result.error || ''))) {
+          // One table of governed siblings (lib/scopeRefusalFallback.js); the turn names it only when it is offered.
+          return require('./scopeRefusalFallback.js').scopeRefusal('ward_verify_chain', input || {}, { success: false, chain_id: result.chain_id, error: result.error });
+        }
         if (!result.ok) return { success: false, error: result.error };
 
-        const { chain_id, stats, witness, chainIntact, status, reason, confidence, error } = result;
+        const { chain_id, witness, chainIntact, status, reason, confidence, error, verify } = result;
 
         if (chainIntact === null) {
-          // WARD verify was unreachable/errored — report an honest unknown,
-          // never a fabricated pass.
+          // WARD verify was unreachable/errored: report an honest unknown, never a
+          // fabricated pass, and never the instance-wide stats as this chain's counts.
           return {
             success: true,
             chain_id,
-            totalEntries: stats.entries || 0,
-            signedTips: stats.tips || 0,
             chainIntact: null,
             witnessEnabled: witness.enabled || false,
             confidence: 'UNKNOWN',
-            message: `WARD verify unavailable (${error}) — cannot confirm chain integrity. Entries/tips reported from stats only.`,
+            message: `WARD verify unavailable for ${chain_id} (${error}): cannot confirm chain integrity.`,
           };
         }
+
+        const entryCount = Number.isFinite(verify?.entry_count) ? verify.entry_count : null;
+        const tipsVerified = Number.isFinite(verify?.tips_verified) ? verify.tips_verified : null;
+        const sigsVerified = Number.isFinite(verify?.signatures_verified) ? verify.signatures_verified : null;
+        const counts = [
+          entryCount !== null ? `${entryCount} entries` : null,
+          tipsVerified !== null ? `${tipsVerified} tips verified` : null,
+          sigsVerified !== null ? `${sigsVerified} signatures verified` : null,
+        ].filter(Boolean).join(', ');
+
+        const { coverage, statement } = wardVerifyCoverage(verify, status, reason);
 
         return {
           success: true,
           chain_id,
-          totalEntries: stats.entries || 0,
-          signedTips: stats.tips || 0,
+          status,
+          reason: reason || null,
+          coverage,
+          coverage_statement: statement,
+          entry_count: entryCount,
+          head_seq: verify?.head_seq ?? null,
+          tips_verified: tipsVerified,
+          signatures_verified: sigsVerified,
+          totalEntries: entryCount,
           chainIntact,
           witnessEnabled: witness.enabled || false,
           confidence,
-          message: chainIntact
-            ? `WARD chain INTACT — ${stats.entries || 0} entries, ${stats.tips || 0} signed tips.`
-            : `WARD chain ${status}${reason ? ` (${reason})` : ''} — ${stats.entries || 0} entries, ${stats.tips || 0} signed tips.`,
+          message: `WARD chain ${chain_id} ${status}${reason ? ` (${reason})` : ''}${counts ? `: ${counts}.` : '.'} ${statement}`,
         };
       } catch (err) {
         return { success: false, error: err.message };
@@ -572,14 +721,19 @@ const COMPLIANCE_TOOLS = {
         limit: { type: 'number', description: 'Max results (default 20)' },
       },
     },
-    execute: async (input) => {
+    execute: async (input, ctx) => {
+      // FND_01M782FDXB212ANNHXQ38QNZ2V: only the calling org's entries (plus untagged legacy rows), from the
+      // turn's verified ctx. No org: refuse, never the infra-wide service view.
+      const acting = wardActingFromCtx(ctx);
+      if (!acting) return { ...WARD_ORG_REQUIRED };
       try {
+        input = input || {};
         const params = new URLSearchParams();
         if (input.source_kind) params.set('source_kind', input.source_kind);
         if (input.since) params.set('since', input.since);
         params.set('limit', String(input.limit || 20));
-        const data = await wardGet(`/ward/entries?${params}`);
-        return { success: true, entries: data.entries || [], total: data.total || (data.entries || []).length };
+        const data = await wardGet(`/ward/entries?${params}`, acting);
+        return { success: true, scope: 'org', org_id: acting.orgId, entries: data.entries || [], total: data.total || (data.entries || []).length };
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -593,14 +747,24 @@ const COMPLIANCE_TOOLS = {
       type: 'object',
       properties: {},
     },
-    execute: async () => {
+    execute: async (_input, ctx) => {
+      // FND_01M782FDXB212ANNHXQ38QNZ2V: the calling org's counts only (plus untagged legacy rows).
+      const acting = wardActingFromCtx(ctx);
+      if (!acting) return { ...WARD_ORG_REQUIRED };
       try {
-        const data = await wardGet('/ward/source-breakdown');
+        const data = await wardGet('/ward/source-breakdown', acting);
         const breakdown = {};
         for (const item of (data.breakdown || [])) {
           breakdown[item.source_kind] = item.count;
         }
-        return { success: true, breakdown, total: Object.values(breakdown).reduce((a, b) => a + b, 0) };
+        return {
+          success: true,
+          scope: 'org',
+          org_id: acting.orgId,
+          breakdown,
+          total: Object.values(breakdown).reduce((a, b) => a + b, 0),
+          note: 'Counts cover this organisation\'s witnessed entries plus untagged legacy entries, not the whole instance.',
+        };
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -632,6 +796,8 @@ const COMPLIANCE_TOOLS = {
         if (input.since) params.set('after', input.since);
         if (input.before) params.set('before', input.before);
         params.set('limit', String(input.limit || 20));
+        // quox#1546: an agent asking for the most recent envelopes must not get the status-probe cache.
+        params.set('fresh', '1');
         const data = await collectorGet(`/aee/query?${params}`, ctx?.orgId || null);
         return { success: true, envelopes: data.envelopes || [], total: (data.envelopes || []).length };
       } catch (err) {
@@ -701,4 +867,5 @@ const COMPLIANCE_TOOLS = {
   },
 };
 
-module.exports = { COMPLIANCE_TOOLS };
+// wardChainScope is also the boundary for the /ward/* service routes (server.js mountWardRoutes, FND_01M6Y17HDE3NHCY65MGPDR1V1S).
+module.exports = { COMPLIANCE_TOOLS, wardChainScope };

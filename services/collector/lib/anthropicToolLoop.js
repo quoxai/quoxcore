@@ -30,7 +30,8 @@ const { readAnthropicMessagesStream } = require('./anthropicMessagesStream.js');
 const { toAnthropicTool } = require('./anthropicTools.js');
 const { serializeToolResultForModel, MAX_TOOL_ROUNDS } = require('./openaiInvokeDispatcher.js');
 const { createLoopControl, createRoundAbort, frameMidAnswerSteer, frameBoundarySteer, buildGovernedToolCtx, dispatchGovernedToolCall, handleOfferGate } = require('./governedToolDispatch.js');
-const { approvalFromResult, classifyToolStatus } = require('./conversationToolEvents.js');
+const { approvalFromResult, classifyToolStatus, licenceRequiredOf } = require('./conversationToolEvents.js');
+const routedToolField = (t, i) => { const rt = require('./conversationToolEvents.js').routedToolOf(t, i); return rt ? { routed_tool: rt } : {}; }; // TOOLS-ROUTING
 
 const ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 const ROUND_SEPARATOR = '\n\n';
@@ -183,7 +184,7 @@ async function executeAnthropicToolLoop(req, opts, deps) {
       });
     }
 
-    const body = { model, max_tokens: maxTokens, system: systemPrompt, messages, stream: true };
+    const body = { model, max_tokens: maxTokens, system: require('./cliToolOffer.js').appendRouteSteer(systemPrompt, toolOffer && toolOffer.routeSteer), messages, stream: true };
     // D3: the offer only grows within a turn, so every tool_use in history stays defined.
     const roundTools = toolOffer && anthropicTools.length > 0 ? toolOffer.tools().map(toAnthropicTool) : anthropicTools;
     if (roundTools.length > 0) {
@@ -297,9 +298,12 @@ async function executeAnthropicToolLoop(req, opts, deps) {
         callId: call.id, toolName: call.name, startedInput: call.input || {},
         input: call.input || {}, argsError: call._inputError || null, toolCtx, emitEvent,
         selectedAgent: selected_agent, providerLabel, voltRunId, evidenceCorrId, deps: toolDeps,
+        isToolAuthorized: (n) => (toolOffer ? toolOffer.isOffered(n) : agentTools.some((t) => t && t.name === n)),
       });
+      // QUOXON CHAT-LEAF: a lookup that surfaced a read leaf makes quox_cli runnable on the next round.
+      if (toolOffer && typeof toolOffer.noteToolResult === 'function') { try { toolOffer.noteToolResult(call.name, toolResult); } catch { /* offer widen only */ } }
       const isError = !approvalFromResult(toolResult) && toolResult && toolResult.success === false;
-      try { toolOutcomes.push({ tool: call.name, status: approvalFromResult(toolResult) ? 'denied' : classifyToolStatus(toolResult) }); } catch { toolOutcomes.push({ tool: call.name, status: isError ? 'failed' : 'ok' }); }
+      try { const lic = licenceRequiredOf(toolResult); toolOutcomes.push({ tool: call.name, status: approvalFromResult(toolResult) ? 'denied' : classifyToolStatus(toolResult), ...(lic ? { licence_required: lic } : {}), ...routedToolField(call.name, call.input), ...require('./delegationToolCheck.js').delegatedToolsField(call.name, toolResult), ...require('./delegateAnswerRules.js').outcomeAnswerRuleField(toolResult, call.name) }); } catch { toolOutcomes.push({ tool: call.name, status: isError ? 'failed' : 'ok' }); }
       results.push({
         type: 'tool_result',
         tool_use_id: call.id,

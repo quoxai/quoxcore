@@ -11,6 +11,18 @@ export const objectives = {
     path: ({ id }) => `/api/objectives/${id}/approve-plan`,
     tags: ['live-write'],
   },
+  'objectives.retry': {
+    method: 'POST',
+    service: 'tasks',
+    path: ({ id }) => `/api/objectives/${id}/retry`,
+    tags: ['live-write'],
+  },
+  'objectives.archive': {
+    method: 'POST',
+    service: 'tasks',
+    path: ({ id }) => `/api/objectives/${id}/archive`,
+    tags: ['live-write'],
+  },
   'objectives.cancel': {
     method: 'DELETE',
     service: 'tasks',

@@ -33,6 +33,7 @@ function createPromiseStore({ db, ulid }) {
       getById() { return undefined; },
       markFulfilled() {},
       countOpenPromisesByAgentInWindow() { return 0; },
+      openPromiseAgentsInWindow() { return []; },
     };
   }
 
@@ -185,7 +186,19 @@ function createPromiseStore({ db, ulid }) {
     return row ? (row.n || 0) : 0;
   }
 
-  return { init, persist, getRecentForConversation, getById, markFulfilled, countOpenPromisesByAgentInWindow };
+  /**
+   * Distinct agent_ids with an open promise in this org since sinceTs (org-scoped). Lets the
+   * honesty rollup tell a known agent from an unknown one without a query per agent.
+   * @returns {string[]}
+   */
+  function openPromiseAgentsInWindow(orgId, sinceTs) {
+    return db.prepare(`
+      SELECT DISTINCT agent_id FROM chain_promises
+      WHERE org_id = ? AND created_at >= ? AND fulfilled IS NULL AND agent_id IS NOT NULL
+    `).all(orgId, sinceTs).map(r => r.agent_id);
+  }
+
+  return { init, persist, getRecentForConversation, getById, markFulfilled, countOpenPromisesByAgentInWindow, openPromiseAgentsInWindow };
 }
 
 module.exports = { createPromiseStore };

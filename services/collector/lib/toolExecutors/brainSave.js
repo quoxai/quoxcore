@@ -7,7 +7,8 @@
 
 const { emitNotes } = require('../notesq/evidence');
 
-const BRAIN_URL = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const { brainUrl } = require('../brainAddress.js');
+const brainBase = () => brainUrl(); // CX-1 single registry-aware address
 const SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 const TIMEOUT_MS = 20000;
 
@@ -33,7 +34,7 @@ async function brainSave(input, ctx, { fetchImpl = fetch } = {}) {
   if (typeof input.title === 'string' && input.title.trim()) body.title = input.title.trim();
   let res;
   try {
-    res = await fetchImpl(`${BRAIN_URL}/brain/capture`, {
+    res = await fetchImpl(`${brainBase()}/brain/capture`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -45,7 +46,7 @@ async function brainSave(input, ctx, { fetchImpl = fetch } = {}) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch {
-    return { success: false, error: 'knowledge_brain_unavailable', output: 'Knowledge brain did not confirm the save (network failure or timeout). The save is unconfirmed: it may or may not have been written, so check before retrying.' };
+    return { success: false, error: 'knowledge_brain_unavailable', unconfirmed: true, output: 'Knowledge brain did not confirm the save (network failure or timeout). The save is unconfirmed: it may or may not have been written, so check before retrying.' };
   }
   let json = null;
   try { json = await res.json(); } catch { /* non-JSON body */ }
@@ -65,8 +66,10 @@ async function brainSave(input, ctx, { fetchImpl = fetch } = {}) {
     noteId: json.noteId ? String(json.noteId) : null,
     title: json.title || null,
     ...(json.content_hash ? { revision: json.content_hash } : {}),
+    // QUOXON NotesQ journey 2026-11-06: the same /notes?note=<id> link notesq_create returns, so a caller can link to it.
+    ...(json.noteId ? { link: `/notes?note=${String(json.noteId)}` } : {}),
     ...(json.possibleDuplicateOf ? { possibleDuplicateOf: String(json.possibleDuplicateOf) } : {}),
-    output: `${verb} to the knowledge brain: "${json.title || ''}" (note ${String(json.noteId || '')}). It is searchable now and editable in NotesQ.`
+    output: `${verb} to the knowledge brain: "${json.title || ''}" (note ${String(json.noteId || '')}${json.noteId ? `, link /notes?note=${String(json.noteId)}` : ''}). It is searchable now and editable in NotesQ.`
       // quox#963: a new title over the same text is a separate note; say so.
       + (json.possibleDuplicateOf ? ` This is a new note; note ${String(json.possibleDuplicateOf)} has the same text under another title and was not changed.` : ''),
   };

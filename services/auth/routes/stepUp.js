@@ -18,7 +18,7 @@ import { verifyPassword } from '../utils/crypto.js';
 import { createAuditEvent } from '../utils/helpers.js';
 import { isNonHumanPrincipal } from '../utils/principal.js';
 import { sendEmail } from '../utils/emailService.js';
-import { getPinStatus, setPin, clearPin, verifyPin, mintStepUpToken, isValidPinFormat, STEP_UP_SCOPES } from '../lib/stepUp.js';
+import { getPinStatus, setPin, clearPin, verifyPin, mintStepUpToken, isValidPinFormat, isValidStepUpSubject, STEP_UP_SCOPES } from '../lib/stepUp.js';
 
 const router = Router();
 
@@ -96,7 +96,7 @@ router.delete('/me/step-up-pin', authenticate(), authLimiter, async (req, res) =
 
 router.post('/me/step-up', authenticate(), async (req, res) => {
     if (!humanOnly(req, res)) return;
-    const { pin, org_id: orgId, scopes } = req.body || {};
+    const { pin, org_id: orgId, scopes, subject } = req.body || {};
     // Audit FND_01M4ZH8MCD2G9M6HY79H2G9M6H: the token's VERIFIED org (req.org); req.user.orgId is only set
     // for service accounts. The membership check below still applies to whichever org is used.
     const org = orgId || req.org?.id || req.user.orgId;
@@ -105,6 +105,8 @@ router.post('/me/step-up', authenticate(), async (req, res) => {
     if (!m || m.status !== 'active') return res.status(403).json({ error: 'not_org_member' });
     const bad = Array.isArray(scopes) ? scopes.filter((s) => !STEP_UP_SCOPES.includes(s)) : [];
     if (bad.length) return res.status(400).json({ error: 'bad_scope', allowed: STEP_UP_SCOPES });
+    // VULCAN: optional item binding ('<kind>:<id>'), checked before the PIN so a bad request costs no try.
+    if (subject !== undefined && !isValidStepUpSubject(subject)) return res.status(400).json({ error: 'bad_subject', message: "subject must look like '<kind>:<id>', e.g. 'skill_review:<id>'" });
     const v = await verifyPin(req.user.id, pin);
     if (!v.ok) {
         createAuditEvent({ orgId: org, actorType: 'user', actorId: req.user.id, action: 'stepup.verify_failed', targetType: 'user', targetId: req.user.id, status: 'failure', metadata: { reason: v.reason } });
@@ -112,9 +114,9 @@ router.post('/me/step-up', authenticate(), async (req, res) => {
         if (v.reason === 'locked') return res.status(423).json({ error: 'pin_locked', locked_until: v.locked_until });
         return res.status(401).json({ error: 'wrong_pin', tries_left: v.tries_left });
     }
-    const minted = mintStepUpToken({ userId: req.user.id, orgId: org, sessionId: req.user.sessionId, scopes });
-    createAuditEvent({ orgId: org, actorType: 'user', actorId: req.user.id, action: 'stepup.minted', targetType: 'user', targetId: req.user.id, metadata: { scopes: minted.scopes, expires_at: minted.expires_at } });
-    res.json({ step_up_token: minted.token, scopes: minted.scopes, expires_at: minted.expires_at });
+    const minted = mintStepUpToken({ userId: req.user.id, orgId: org, sessionId: req.user.sessionId, scopes, subject });
+    createAuditEvent({ orgId: org, actorType: 'user', actorId: req.user.id, action: 'stepup.minted', targetType: 'user', targetId: req.user.id, metadata: { scopes: minted.scopes, ...(minted.subject ? { subject: minted.subject } : {}), expires_at: minted.expires_at } });
+    res.json({ step_up_token: minted.token, scopes: minted.scopes, ...(minted.subject ? { subject: minted.subject } : {}), expires_at: minted.expires_at });
 });
 
 router.delete('/orgs/:orgId/members/:userId/step-up-pin', authenticate(), requireOrgMembership, (req, res) => {

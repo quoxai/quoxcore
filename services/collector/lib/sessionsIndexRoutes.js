@@ -85,7 +85,9 @@ function registerSessionsIndexRoutes(app, deps) {
     const v = idx.validateHeartbeatBody(req.body);
     if (!v.ok) return res.status(400).json({ error: v.error });
     try {
-      const r = idx.heartbeatSession(h, { orgId, host: v.host, session: v.session, now });
+      const ls = require('./liveSessionsStore.js');
+      // AS-20: the principal, the resident mark and the holder person, all from the credential, never the body.
+      const r = idx.heartbeatSession(h, { orgId, host: v.host, session: v.session, now, principal: ls.registeringPrincipal(req.user), residentHost: ls.residentHostOf(req.user), holder: ls.holderOf(req) });
       return res.json({ ...r, expires_after_s: idx.MISSED_BEATS * v.session.interval_s });
     } catch (err) {
       console.error('[SessionsIndex] heartbeat failed:', err.message);

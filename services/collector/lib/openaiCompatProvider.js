@@ -327,6 +327,7 @@ async function prepareCompatTurn({ orgId, preset, requestedModel }, deps = {}) {
     ok: true, preset: p.id, label: p.label, hosted: p.hosted, consentId: p.consentId,
     chatUrl: compatChatUrl(cfg.baseUrl), headers, extraBody: mo.mergeExtraBody(p.extraBody, modelTurn.body) || p.extraBody, host: cfg.host, model, modelSource,
     modelTurn,
+    credentialId: cfg.credentialId || null, // QLLAMA P3: the vault credential id, recorded as host_id for self-hosted presets
   };
 }
 

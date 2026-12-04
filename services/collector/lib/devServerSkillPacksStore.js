@@ -49,6 +49,7 @@ const {
 const {
   ensureApprovedInstallCallBastion: defaultEnsureApprovedInstallCallBastion,
 } = require('./packInstallApproval.js');
+const { reportInstallOutcome: defaultReportInstallOutcome } = require('./packInstallOutcome.js');
 
 // Reasons installSkillPack() returns that mean "the host's pack is
 // confirmed installed at the pack's current content", whether or not this
@@ -384,6 +385,8 @@ function createSkillPackSyncHandler(deps = {}) {
     // approval. Injected for tests; defaults to the real gate. Returns a
     // grant-minting callBastion once a human has approved the install item.
     ensureApprovedInstallCallBastion = defaultEnsureApprovedInstallCallBastion,
+    // Logs the install outcome line and files at most one incident per reason/host/day.
+    reportInstallOutcome = defaultReportInstallOutcome,
   } = deps;
 
   return async function skillPackSyncHandler(req, res) {
@@ -476,6 +479,16 @@ function createSkillPackSyncHandler(deps = {}) {
       }
     }
 
+    // A host with an unverified dev profile refuses a pack delivered as a dev job. Say so
+    // now, before an approval card is filed for an install that can only fail.
+    if (devServer.profile_verified === false) {
+      return res.status(409).json({
+        error: 'host_profile_unverified',
+        hostId,
+        message: `${hostId} has no dev capabilities enabled (profile not verified), so the pack cannot be installed. Run quox dev enable ${hostId}, then sync again with quox dev skills sync ${hostId}.`,
+      });
+    }
+
     // DEVSUITE B′ (quox#608): every install command goes over the HITL-gated
     // Bastion path (risky mode), so a grantless install is a guaranteed 403.
     // Fold the whole install into ONE human approval. But don't demand an
@@ -524,6 +537,7 @@ function createSkillPackSyncHandler(deps = {}) {
         contentHash: currentContentHash,
         fileCount: currentFileCount,
         baseCallBastion: callBastion,
+        explicit: true, // human sync: never blocked by the heartbeat stale-refile cap
       });
       if (!gate.approved) {
         if (gate.error) {
@@ -553,8 +567,13 @@ function createSkillPackSyncHandler(deps = {}) {
         distributionPolicy,
       });
     } catch (err) {
+      try { await reportInstallOutcome({ hostId, orgId: devServer.org_id, pack, error: err }); } catch (_e) { /* reporting never masks the failure */ }
       return res.status(500).json({ error: 'skill_pack_sync_failed', detail: err.message });
     }
+    let outcome = null;
+    try {
+      outcome = await reportInstallOutcome({ hostId, orgId: devServer.org_id, pack, result });
+    } catch (_e) { /* the response still carries the raw reason below */ }
 
     // Rights summary recomputed fresh from the local pack files — the label
     // the CLI/dashboard shows beside sync results. Best-effort: unreadable
@@ -618,6 +637,8 @@ function createSkillPackSyncHandler(deps = {}) {
     return res.json({
       synced: confirmed,
       reason: result && result.reason,
+      ...(outcome ? { outcome: outcome.ok ? { ok: true } : { ok: false, code: outcome.code, message: outcome.plain } } : {}),
+      ...(outcome && !outcome.ok && outcome.plain ? { message: outcome.plain } : {}),
       // quox#611: surface WHICH clause failed and why (e.g. a bastion 403
       // approval-required) instead of only the generic reason.
       ...(result && result.error ? { error: String(result.error) } : {}),

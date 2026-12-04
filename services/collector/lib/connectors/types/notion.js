@@ -43,6 +43,8 @@ function getTools(credentials) {
   return [
     {
       name: 'search',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: POST-shaped read, flagged because it issues a non-GET request. Durable intent at the bridge.
+      effect: true,
       description: 'Search Notion pages and databases by query',
       input_schema: {
         type: 'object',
@@ -140,6 +142,8 @@ function getTools(credentials) {
 
     {
       name: 'query_database',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: POST-shaped read, flagged because it issues a non-GET request. Durable intent at the bridge.
+      effect: true,
       description: 'Query a Notion database with optional filters and sorts',
       input_schema: {
         type: 'object',

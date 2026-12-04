@@ -20,7 +20,7 @@ const path = require('node:path')
 const { getConnector, CONNECTOR_REGISTRY } = require('./registry')
 const { buildConnector } = require('./declarativeRuntime')
 const pool = require('./pool')
-const { buildInternalServiceHeaders } = require('../internalServiceHeaders.js')
+const { buildScopedServiceHeaders } = require('../internalServiceHeaders.js')
 const { isPluginLicensed } = require('../licenseGate')
 
 // LICENSE-LAUNCH LL-6d C5 (class-complete) — GOVERNED CONNECTOR CAPABILITIES.
@@ -59,6 +59,7 @@ const CAPABILITY_REQUIRES_PLUGIN = {
   'linkedin:get_comments': 'linkedin',
   'linkedin:create_comment': 'linkedin',
   'linkedin:get_org_info': 'linkedin',
+  'linkedin:get_me': 'linkedin',
   // FB-1 (2026-09-18): the 'facebook_pages' connector (organic Pages only —
   // no ads/marketing surface) sits behind the paid 'facebook' plugin
   // entitlement, same pattern as linkedin above. Connector id is
@@ -92,6 +93,22 @@ const CAPABILITY_REQUIRES_PLUGIN = {
   'tiktok:get_publish_status': 'tiktok',
   'tiktok:publish_video': 'tiktok',
   'tiktok:upload_draft': 'tiktok',
+  // YT-O-4: every youtube capability is part of the paid 'youtube' plugin
+  // entitlement, same pattern as tiktok above.
+  'youtube:get_channel': 'youtube',
+  'youtube:list_videos': 'youtube',
+  'youtube:get_video': 'youtube',
+  'youtube:upload_video': 'youtube',
+  'youtube:update_video': 'youtube',
+  'youtube:set_thumbnail': 'youtube',
+  'youtube:list_playlists': 'youtube',
+  'youtube:add_to_playlist': 'youtube',
+  'youtube:get_analytics': 'youtube',
+  'youtube:get_comments': 'youtube',
+  'youtube:reply_comment': 'youtube',
+  'youtube:moderate_comment': 'youtube',
+  'youtube:upload_captions': 'youtube',
+  'youtube:schedule_video': 'youtube',
 }
 
 /**
@@ -126,12 +143,12 @@ let _auditEnvelope = null
 // (called from runTool's success and catch branches only — never for a policy deny,
 // rate-limit, license or activation failure, which return before runTool; those are
 // NOT executions). Deduped and best-effort, counted-not-swallowed on failure.
-function _emitConnectorEvidence ({ connectorId, toolName, input, context = {}, durationMs, success, error, disposition = 'executed' }) {
+function _emitConnectorEvidence ({ connectorId, toolName, input, context = {}, durationMs, success, error, disposition = 'executed', intentId = null }) {
   if (context._callerEmitsToolEvidence) return // a gold caller emits its own
   if (!_auditEnvelope) return
   try {
     const { emitToolEvidence } = require('../toolEvidence.js')
-    emitToolEvidence({
+    const emitted = emitToolEvidence({
       toolName: `${connectorId}_${toolName}`, // the agent-facing name policy/native see
       ctx: context,
       input, // T1: emitToolEvidence derives the canonical-action commitment from this
@@ -143,16 +160,26 @@ function _emitConnectorEvidence ({ connectorId, toolName, input, context = {}, d
       disposition,
       storeAuditEnvelope: _auditEnvelope,
     })
+    // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4 (H1c): settle the receipt debt
+    // recorded at claim ONLY when both mandatory channels CONFIRMED storage
+    // (same rule as the native choke). An unconfirmed or thrown emit leaves the
+    // obligation 'owed', so the boot re-emit / reconciler surfaces it.
+    if (emitted && emitted.delivered && intentId && _ledgerDb) {
+      try { executionLedger.markObligationDelivered(_ledgerDb, intentId, emitted.envelopeId || null) } catch (_) { /* stays owed */ }
+    }
+    return emitted
   } catch (err) {
     console.warn(`[ConnectorBridge] CHOKE EVIDENCE EMIT FAILED for ${connectorId}/${toolName}: ${err && err.message}`)
   }
 }
 
 // QUOXTRUST T3 (D3 durability) — durable execution ledger handle, injected via
-// initBridge({ ledgerDb }). null = not configured (no-op, effects proceed, a
-// deliberate deployment choice like AEE_STORAGE_CONFIGURED); a configured handle
-// whose write THROWS makes a consequential effect fail closed (no dispatch
-// without durable intent). Unlike _voltRecord (fire-and-forget), the ledger claim
+// initBridge({ ledgerDb }). VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4 (H1a): null is
+// NOT a pass. An effect-verb or requiresApproval connector tool with no ledger
+// store REFUSES before dispatch (execution_ledger_unavailable), the same C2
+// rule 1 the native executeTool choke enforces (unavailable is not absent). A
+// configured handle whose write THROWS also fails closed. Read-verb connector
+// tools stay unledgered. Unlike _voltRecord (fire-and-forget), the ledger claim
 // is durable-write-BEFORE-effect.
 const executionLedger = require('../executionLedger')
 let _ledgerDb = null
@@ -217,11 +244,14 @@ async function resolveConnectorCredentials(orgId, connectorId, opts = {}) {
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         org_id: orgId || 'default',
         providers: [connector.credentialType],
         ...(repo ? { repo } : {}),
+        // VULCAN FND_01M6PRJKN756GE052ZFAV2HM16 (owner decision 2026-11-10 "d"): the instance's own keys
+        // (instance_config + env) are the operator org's; auth decides per org (it holds fleet.operator_org_id).
+        instance_fallback: 'operator_only',
       }),
       signal: AbortSignal.timeout(5000),
     })
@@ -288,7 +318,7 @@ async function _credentialsFromProviderData(orgId, connectorId, connector, provi
         // VAULT-P6.D: org_id threaded (closes P6-F1) — see note above.
         const byIdResp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve-by-id`, {
           method: 'POST',
-          headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+          headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
           body: JSON.stringify({ credential_id: credentialId, org_id: orgId || null }),
           signal: AbortSignal.timeout(5000),
         })
@@ -301,6 +331,14 @@ async function _credentialsFromProviderData(orgId, connectorId, connector, provi
                 credentials[field] = byIdData.fields[field]
               }
             }
+          }
+          // YT-O-2 (and tiktok, SOCIAL-PREP): persists its refreshed token's expiry in the vault
+          // payload as expires_at (epoch ms). It is not a requiredField, so it
+          // would never reach the connector; pass it through so a fresh
+          // activation does not needlessly refresh a still-valid token.
+          if ((connectorId === 'youtube' || connectorId === 'tiktok') && byIdData.fields?.expires_at) {
+            const exp = Number(byIdData.fields.expires_at)
+            if (Number.isFinite(exp)) credentials.expires_at = exp
           }
           // Fallback: map generic key to api_key/token field
           if (byIdData.key) {
@@ -391,6 +429,19 @@ async function activateConnector(orgId, connectorId, opts = {}) {
     mod = loadConnectorModule(connectorId)
   } catch (err) {
     return { error: err.message }
+  }
+
+  // YT-O-2: tag the credentials object with the vault row it came from so a
+  // connector that refreshes its own token (youtube) can write it back via
+  // PATCH /api/setup/internal/credential-fields/:id. Non-enumerable: the ids
+  // never show up in spreads, JSON.stringify or logs, and no other connector
+  // is affected. The pooled instance holds this same object, so an in-place
+  // token update by the connector is what the pool serves next.
+  if (resolved.credentialId) {
+    Object.defineProperty(resolved.credentials, '__credentialRef', {
+      value: { id: resolved.credentialId, orgId },
+      enumerable: false,
+    })
   }
 
   // Get tools from module
@@ -550,6 +601,33 @@ async function executeConnectorTool(orgId, connectorId, toolName, input, context
     }
   }
 
+  // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4 (H1a): NO DISPATCH WITHOUT DURABLE
+  // INTENT. Same refusal as native executeTool. Ordering, stated exactly: this
+  // runs AFTER the GOV-4 mediateGovernancePolicy call above (which needs no tool
+  // definition and can itself file an approval card when an org policy requires
+  // approval) and BEFORE withApprovalGate below, so the connector's own
+  // requiresApproval card is never filed for an effect that will be refused. It
+  // cannot move above mediation: the classification needs the tool definition,
+  // which only exists after activateConnector.
+  // Classification: requiresApproval, an explicit `effect: true` on the tool
+  // definition (a write under a non-verb name, e.g. github rerun_workflow), or an
+  // effect-verb name.
+  {
+    const { isEffectVerbName } = require('../effectVerbs.js')
+    const ledgerRequired = tool.requiresApproval === true || tool.effect === true || isEffectVerbName(toolName)
+    if (ledgerRequired && !_ledgerDb) {
+      console.error(`[ConnectorBridge] no execution ledger store for ${connectorId}/${toolName}; refusing (fail-closed, C2 rule 1)`)
+      return {
+        success: false,
+        error: `execution_ledger_unavailable: ${connectorId}_${toolName} is an external-effect tool and cannot run without durable intent (fail-closed, C2 rule 1)`,
+        durability: 'refused',
+        connector: connectorId,
+        tool: toolName,
+        duration_ms: Date.now() - startTime,
+      }
+    }
+  }
+
   const runTool = async (execInput) => {
     // QUOXTRUST T3 (D3 durability) — durable execution intent for consequential
     // external effects. Broadened 2026-09-28 (WP2 gauge-A lever): EVERY connector
@@ -560,6 +638,7 @@ async function executeConnectorTool(orgId, connectorId, toolName, input, context
     // Crash mid-send leaves outcome_unknown (never a silent loss or blind retry).
     const { isEffectVerbName } = require('../effectVerbs.js')
     const ledgerOn = !!_ledgerDb && (tool.requiresApproval === true || isEffectVerbName(toolName))
+      || (!!_ledgerDb && tool.effect === true) // VULCAN: explicit classification at the definition
     let intentId = null
     if (ledgerOn) {
       try {
@@ -569,6 +648,29 @@ async function executeConnectorTool(orgId, connectorId, toolName, input, context
           actionDigest: executionLedger.actionDigest(execInput),
           corr: context.corr || context.session_id || null,
         })
+        // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4 (H1c): the RECEIPT DEBT beside
+        // the intent (content-free snapshot: ctx identifiers + the canonical
+        // action commitment), same helper the native choke uses. Best-effort
+        // AFTER the claim: the claim is the fail-closed gate.
+        try {
+          let actionCommit = null
+          try {
+            const { buildCanonicalAction, actionEvidenceCommitment } = require('../canonicalAction.js')
+            actionCommit = actionEvidenceCommitment(buildCanonicalAction(`${connectorId}_${toolName}`, execInput, context))
+          } catch (_) { actionCommit = null }
+          executionLedger.recordObligation(_ledgerDb, intentId, {
+            orgId: context.orgId || orgId,
+            tool: `${connectorId}_${toolName}`,
+            corr: context.corr || context.session_id || null,
+            ctx: { agentId: context.agentId, userId: context.userId, orgId: context.orgId || orgId, evidenceSource: context.evidenceSource || 'connector-choke' },
+            actionCommit,
+          })
+        } catch (obErr) {
+          console.warn(`[ConnectorBridge] obligation record failed for ${connectorId}/${toolName} (${intentId}): ${obErr.message}`)
+        }
+        // A caller that emits its own per-tool evidence settles the debt through
+        // emitToolEvidence, which keys on ctx._executionIntentId (native parity).
+        if (context._callerEmitsToolEvidence) context._executionIntentId = intentId
         executionLedger.markDispatched(_ledgerDb, intentId)
       } catch (ledgerErr) {
         // NO DISPATCH WITHOUT DURABLE INTENT — the store is configured but could
@@ -625,7 +727,7 @@ async function executeConnectorTool(orgId, connectorId, toolName, input, context
       }
 
       // QUOXTRUST D6/T9 — AEE/WARD per-tool receipt (parity with the native choke).
-      _emitConnectorEvidence({ connectorId, toolName, input: execInput, context, durationMs: duration_ms, success: true })
+      _emitConnectorEvidence({ connectorId, toolName, input: execInput, context, durationMs: duration_ms, success: true, intentId })
 
       return {
         success: true,
@@ -639,14 +741,11 @@ async function executeConnectorTool(orgId, connectorId, toolName, input, context
       const duration_ms = Date.now() - startTime
       console.error(`[ConnectorBridge] Tool ${connectorId}/${toolName} failed:`, err.message)
 
-      // T3: settle a thrown effect as failed. This is correct for the common case
-      // (pre-send errors: connection refused, auth, validation). RESIDUAL, honestly
-      // noted: a timeout AFTER the bytes hit the wire is genuinely ambiguous and is
-      // recorded here as failed rather than outcome_unknown — distinguishing
-      // provider-accepted from rejected needs per-provider error classification
-      // (the plan's "separate accepted/provider-accepted/delivered"), deferred. A
-      // process CRASH mid-send is the case reconcileOnBoot already flags unknown.
-      if (ledgerOn) { try { executionLedger.resolve(_ledgerDb, intentId, false, err) } catch (_) { /* reconcile covers it */ } }
+      // T3/C2 (VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4, H1b): a throw after the
+      // dispatch stamp settles outcome_unknown, never failed. The provider MAY
+      // have accepted the bytes, so the honest reading is unknown and nothing
+      // blind-retries it (same resolveThrow the native choke uses).
+      if (ledgerOn) { try { executionLedger.resolveThrow(_ledgerDb, intentId, err) } catch (_) { /* reconcile covers it */ } }
 
       // VOLT: record tool failure (fire-and-forget)
       if (_voltRecord) {
@@ -666,7 +765,7 @@ async function executeConnectorTool(orgId, connectorId, toolName, input, context
 
       // QUOXTRUST D6/T9 — AEE/WARD per-tool receipt on failure too (a failed
       // execution is witnessed, not silent). Parity with the native choke.
-      _emitConnectorEvidence({ connectorId, toolName, input: execInput, context, durationMs: duration_ms, success: false, error: err.message })
+      _emitConnectorEvidence({ connectorId, toolName, input: execInput, context, durationMs: duration_ms, success: false, error: err.message, intentId })
 
       // #481: a 403/404 from the provider when the credential was NOT chosen for
       // this repo is almost always the wrong-token case, and the bare provider
@@ -780,8 +879,8 @@ async function _rebuildAvailableTools(orgId) {
 
   const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve`, {
     method: 'POST',
-    headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ org_id: orgId || 'default', providers }),
+    headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ org_id: orgId || 'default', providers, instance_fallback: 'operator_only' }), // VULCAN FND_01M6PRJKN756GE052ZFAV2HM16
     signal: AbortSignal.timeout(10_000),
   })
   // An error body is not data: a non-2xx is a failed rebuild, not "no connectors".

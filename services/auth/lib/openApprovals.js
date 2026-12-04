@@ -57,6 +57,31 @@ export function visibilityClause({ isOrgAdmin, personalInboxId, userId }) {
   };
 }
 
+/**
+ * The REQUESTER of a service-minted card (QUOXON: chat raises an approval for an admin on a builder's
+ * behalf). The collector mints it over the service-keyed internal route with created_by NULL and
+ * records who asked in payload.approval_context (built from the authenticated session). Only a
+ * created_by NULL row is trusted: every member-facing create path sets created_by to the caller, so
+ * a client-written approval_context can never name a requester. READ visibility only, never authority.
+ */
+export function requesterClause(userId) {
+  return {
+    sql: `(ii.created_by IS NULL AND json_valid(ii.payload_json) AND (
+      CASE WHEN json_valid(ii.payload_json) THEN json_extract(ii.payload_json, '$.approval_context.on_behalf_of.user_id') END = ?
+      OR CASE WHEN json_valid(ii.payload_json) THEN json_extract(ii.payload_json, '$.approval_context.requested_by.caller.user_id') END = ?
+    ))`,
+    params: [userId, userId],
+  };
+}
+
+/** Read visibility (show, and the content of awaiting_human rows): visibilityClause plus the requester. */
+export function readVisibilityClause({ isOrgAdmin, personalInboxId, userId }) {
+  if (isOrgAdmin) return { sql: '', params: [] };
+  const vis = visibilityClause({ isOrgAdmin, personalInboxId, userId });
+  const rq = requesterClause(userId);
+  return { sql: `AND (${vis.sql.replace(/^AND /, '')} OR ${rq.sql})`, params: [...vis.params, ...rq.params] };
+}
+
 /** Which approval source filed this card. */
 export function approvalSource(row, payload) {
   const p = payload || {};

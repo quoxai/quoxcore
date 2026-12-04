@@ -38,9 +38,16 @@ export const CONTRACT = {
     trend: 'optional. up, down, flat, or a number (the change: 3 shows ▲3, -2 shows ▼2).',
     link: 'optional. An http(s) URL to look at for more; shown by quox rows test and /row test.'
   },
+  // TUI-QPE 2026-10-19: additive v1.1 fields, kept apart so the v1 field list stays exactly as published.
+  fields_v1_1: {
+    cells: 'optional. [{parts: [{text, tone, bold, keep, group, width, align}], keep}]: one row in several colours. A narrow window drops the lowest keep first (a whole part, its group, or a cell; no keep = never dropped), never half a word. width (1 to 40) pads a part to that many columns, align "right" pads on the left, so numbers line up.',
+    grid: 'optional. A short name; rows with the same grid line their cells up in columns (quox-qpe-row uses "qpe").',
+    min_cols: 'optional. A whole number; the row hides when the drawn width (the terminal width less one) is under it.'
+  },
   example: { label: 'Approvals', value: 3, text: 'waiting for you', tone: 'warn', trend: 1, link: 'https://quox.example/approvals' },
   rules: [
     'Plain text output counts as {"text": "<the text>"}.',
+    'One source can draw several lines: {"text": "<short line for older clients>", "grid": "...", "lines": [<status row>, ...]} (up to 4 lines in all above the status bar).',
     'Terminal escapes and control characters are removed before anything is drawn.',
     'A row definition never carries a secret: use a quox or plugin row (your session is used) or a local command that reads its own secret.',
     'Command rows run on the machine that holds them only. They are never synced, shared or imported without a person saying yes to the exact command.'
@@ -204,6 +211,25 @@ export function registerRowsCommands(program, ctx) {
     .option('--label <text>', 'a short name drawn first')
     .option('--colour <role>', `text colour: ${ROLES.join(', ')}`);
 
+  rows.command('adopt')
+    .description('Copy the command rows from the old shared local file into this profile (this machine only; the shared file is kept)')
+    .option('--dry-run', 'list the rows that would be adopted (id and command) and change nothing')
+    .action((o) => {
+      if (o.dryRun) {
+        const rows = store.legacySharedCmdRows();
+        if (json()) return say(JSON.stringify({ would_adopt: rows.map((r) => ({ id: r.id, cmd: r.source.cmd })) }, null, 2));
+        if (!rows.length) return say('Nothing to adopt for this profile.');
+        say(`Would adopt ${rows.length} local row${rows.length === 1 ? '' : 's'}:`);
+        for (const r of rows) say(`  ${r.id}  ${r.source.cmd}`);
+        return undefined;
+      }
+      const r = store.adoptLegacyCmdRows();
+      if (r.error) return fail(`Could not adopt: ${r.error}.`);
+      const name = config?.getActiveProfileName?.() || 'this profile';
+      if (json()) return say(JSON.stringify({ adopted: r.adopted, profile: name }, null, 2));
+      return say(r.adopted ? `Adopted ${r.adopted} local row${r.adopted === 1 ? '' : 's'} into profile ${name}.` : `Nothing to adopt for profile ${name}.`);
+    });
+
   rows.command('list').alias('ls')
     .description('List your rows: where each reads from, where it is stored, and (--now) what it shows now')
     .option('--now', 'fetch each row once and draw it')
@@ -212,6 +238,8 @@ export function registerRowsCommands(program, ctx) {
       const { synced, cmd, offline } = await loadAll();
       const all = [...synced, ...cmd];
       if (offline) console.error(tint('warn')(`⚠ Server not reachable (${offline}); showing this machine's copy.`));
+      const legacy = store.legacySharedCmdRows();
+      if (legacy.length) console.error(tint('warn')(`⚠ ${legacy.length} local row${legacy.length === 1 ? '' : 's'} ${legacy.length === 1 ? 'is' : 'are'} in the old shared file, not yet in this profile. \`quox rows adopt --dry-run\` shows ${legacy.length === 1 ? 'it' : 'them'}; \`quox rows adopt\` uses ${legacy.length === 1 ? 'it' : 'them'} here.`));
       const states = [];
       if (o.now) {
         const e = engine();
@@ -220,7 +248,7 @@ export function registerRowsCommands(program, ctx) {
           states.push(p.ok ? { row: r, status: 'ok', text: p.text, seg: p.seg, at: Date.now() } : { row: r, status: 'error', error: p.error, text: '', at: null });
         }
       }
-      if (json()) return say(JSON.stringify({ rows: all.map((r, i) => ({ ...r, stored: syncable(r) ? 'synced' : 'this machine', shape: r.template ? 'template' : 'contract', ...(states[i] ? { now: states[i].status === 'ok' ? states[i].text : null, error: states[i].error || undefined } : {}) })), max: MAX_ROWS }, null, 2));
+      if (json()) return say(JSON.stringify({ ...(legacy.length ? { legacy_shared: legacy.length, hint: 'quox rows adopt' } : {}), rows: all.map((r, i) => ({ ...r, stored: syncable(r) ? 'synced' : 'this machine', shape: r.template ? 'template' : 'contract', ...(states[i] ? { now: states[i].status === 'ok' ? states[i].text : null, error: states[i].error || undefined } : {}) })), max: MAX_ROWS }, null, 2));
       if (!all.length) return say(`No rows yet. Try: quox rows add approvals --quox '/api/orgs/{org}/inbox/stats' --template '{{pending_approvals}} waiting' --label Approvals\n(or /row new in the quox window).`);
       say(tint('heading').bold(`Rows (${all.length} of ${MAX_ROWS})`));
       const lw = labelWidth(all.map((row) => ({ row })));
@@ -347,6 +375,8 @@ export function registerRowsCommands(program, ctx) {
       if (json()) return say(JSON.stringify(CONTRACT, null, 2));
       say(tint('heading').bold('Status-row contract v1'));
       for (const [k, v] of Object.entries(CONTRACT.fields)) say(`  ${tint('id').bold(k.padEnd(6))} ${v}`);
+      say(tint('label')('v1.1 (colours and narrow windows):'));
+      for (const [k, v] of Object.entries(CONTRACT.fields_v1_1)) say(`  ${tint('id').bold(k.padEnd(8))} ${v}`);
       say(tint('label')('Example:'));
       say('  ' + JSON.stringify(CONTRACT.example));
       say(tint('label')('Draws as:'));

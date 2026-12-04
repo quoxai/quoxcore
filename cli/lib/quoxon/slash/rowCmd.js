@@ -5,7 +5,7 @@
  * local file only (api.setLocalCmdRows) and are never sent anywhere. The engine (rows.js) does the polling.
  */
 import { checkRow, parseRowCmd, splitRows, rowLabel, normRows, MAX_ROWS, rowDisplay, ROLES, secretInRow, syncable } from '../rows.js';
-import { clip } from '../theme.js';
+import { whole } from '../theme.js';
 import { createRowWalk } from './rowWalk.js';
 
 /** How a row reads its data, in words (for /row list). */
@@ -32,6 +32,11 @@ export function createRowCmd({ api, say, engine, bump, cols, setT = setTimeout, 
   /** Start up: the cached/local rows at once, then the server copy. Never throws. */
   async function load() {
     try { url = api.localRowPrefs?.() || []; cmd = api.localCmdRows?.() || []; } catch { url = []; cmd = []; }
+    // QUOXON 2026-11-14: never silently empty. Rows left in the old shared file are named, with the way to adopt them.
+    try {
+      const legacy = api.legacySharedCmdRows?.() || [];
+      if (legacy.length) say?.(`⚠ ${legacy.length} local row${legacy.length === 1 ? '' : 's'} ${legacy.length === 1 ? 'is' : 'are'} in the old shared file, not yet in this profile. Run \`quox rows adopt --dry-run\` in a terminal to see ${legacy.length === 1 ? 'it' : 'them'}, then \`quox rows adopt\` to use ${legacy.length === 1 ? 'it' : 'them'} here.`);
+    } catch { /* a notice never blocks the window */ }
     engine.setEnabled(api.settings?.().rows !== 'off');
     apply();
     await refreshFromStores();
@@ -99,8 +104,8 @@ export function createRowCmd({ api, say, engine, bump, cols, setT = setTimeout, 
         say(`Custom rows (${rows.length} of ${MAX_ROWS})${engine.isEnabled() ? '' : ', hidden: /row on shows them'}:`);
         for (const r of rows) {
           const s = engine.state(r.id);
-          say(clip(`  ${r.id}${r.label && r.label !== r.id ? ` (${r.label})` : ''}  every ${r.source.every}  ${whereOf(r)}${r.template ? '' : '  [status-row contract]'}`, w));
-          if (s && engine.isEnabled()) say(clip(`      now: ${rowDisplay(s).text}`, w), s.status === 'error' ? 'warn' : undefined);
+          say(whole(`  ${r.id}${r.label && r.label !== r.id ? ` (${r.label})` : ''}  every ${r.source.every}  ${whereOf(r)}${r.template ? '' : '  [status-row contract]'}`));
+          if (s && engine.isEnabled()) say(whole(`      now: ${rowDisplay(s).text}`), s.status === 'error' ? 'warn' : undefined);
         }
         return undefined;
       }
@@ -121,15 +126,15 @@ export function createRowCmd({ api, say, engine, bump, cols, setT = setTimeout, 
         if (!r) return say(`No row "${sub.id}". /row list shows them.`, 'warn');
         say(`Testing ${r.id}…`);
         const p = await engine.probe(r);
-        if (!p.ok && !p.raw) return say(clip(`⚠ ${rowLabel(r)}: ${p.error}`, w), 'warn');
+        if (!p.ok && !p.raw) return say(whole(`⚠ ${rowLabel(r)}: ${p.error}`), 'warn');
         const lines = p.raw.split('\n').filter((l) => l.trim()).slice(0, 4);
         say('Raw value:');
-        for (const l of lines) say(clip(`  ${cleanLine(l)}`, w));
+        for (const l of lines) say(whole(`  ${cleanLine(l)}`));
         if (p.raw.length > 400 || lines.length >= 4) say('  …');
-        if (!p.ok) return say(clip(`⚠ ${rowLabel(r)}: ${p.error}`, w), 'warn');
-        for (const wn of p.warnings || []) say(clip(`Note: ${wn}`, w), 'warn');
-        if (p.seg?.link) say(clip(`Link: ${p.seg.link}`, w));
-        return say(clip(`Row shows: ${p.text}`, w), 'ok');
+        if (!p.ok) return say(whole(`⚠ ${rowLabel(r)}: ${p.error}`), 'warn');
+        for (const wn of p.warnings || []) say(whole(`Note: ${wn}`), 'warn');
+        if (p.seg?.link) say(whole(`Link: ${p.seg.link}`));
+        return say(whole(`Row shows: ${p.text}`), 'ok');
       }
       case 'add': {
         const v = checkRow(sub.row);

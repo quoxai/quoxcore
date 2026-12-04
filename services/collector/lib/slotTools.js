@@ -61,7 +61,9 @@ async function slotCall(method, path, { orgId, body, headers: extraHeaders } = {
   try { json = await res.json(); } catch { /* may be empty */ }
   if (!res.ok) {
     const detail = json && (json.message || json.error) ? (json.message || json.error) : `${res.status} ${res.statusText}`;
-    throw new Error(`Slot request failed (${res.status}): ${detail}`);
+    const e = new Error(`Slot request failed (${res.status}): ${detail}`);
+    e.status = res.status;
+    throw e;
   }
   return json;
 }
@@ -174,8 +176,42 @@ function requireDirectSlotRequest(toolName, ctx) {
   return { ok: true, human };
 }
 
+// QUOXIDENTITY AS-20 (live proof ev_mwoz6hzc_96d5e9): a slot name as the user SAID it ("harbour desk") is the slot
+// harbour-desk. Trim, lowercase, and runs of spaces or underscores become one hyphen; the slot name rule is checked
+// after this, never before.
 function normaliseSlotName(name) {
-  return typeof name === 'string' ? name.trim().toLowerCase() : '';
+  return typeof name === 'string' ? name.trim().toLowerCase().replace(/[\s_]+/g, '-') : '';
+}
+const BAD_SLOT_NAME = 'slot name must be lowercase letters, digits and dashes (a-z0-9-), 1 to 32 characters';
+
+function editDistance(a, b) {
+  const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i += 1) {
+    let diag = prev[0];
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const up = prev[j];
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = up;
+    }
+  }
+  return prev[b.length];
+}
+/**
+ * AS-20: an unknown slot names up to 3 of the closest slot names in the CALLER's org (listSlotsForOrg is scoped to
+ * ctx.orgId; another org's names are never read). Best effort: a failed list just leaves the original error.
+ */
+async function unknownSlotError(err, name, orgId) {
+  const msg = err && err.message ? err.message : String(err);
+  if (!err || err.status !== 404) return msg;
+  let names;
+  try { names = (await listSlotsForOrg(orgId)).map((x) => x && x.name).filter((n) => typeof n === 'string' && n); } catch { return msg; }
+  if (!names.length) return `${msg}. There are no slots in this org.`;
+  const cap = Math.max(3, Math.floor(name.length / 2));
+  const close = names.map((n) => ({ n, d: editDistance(name, n) })).filter((x) => x.d <= cap)
+    .sort((a, b) => a.d - b.d || a.n.localeCompare(b.n)).slice(0, 3).map((x) => x.n);
+  if (!close.length) return `${msg}. No slot in this org has a close name; slot_list shows them all.`;
+  return `${msg}. Closest slots in this org: ${close.join(', ')}.`;
 }
 
 /**
@@ -329,12 +365,16 @@ const SLOT_TOOLS = {
       required: ['name', 'text'],
     },
     // QUOXON-MESH: `from` is no longer model input. A model-supplied label is ignored.
-    execute: async ({ name, text }, ctx) => {
-      if (!name || !text) return { success: false, error: 'name and text are required' };
+    execute: async ({ name: spoken, text }, ctx) => {
+      if (!spoken || !text) return { success: false, error: 'name and text are required' };
+      const name = normaliseSlotName(spoken); // AS-20: "harbour desk" is harbour-desk
+      if (!SLOT_NAME_RE.test(name)) return { success: false, error: BAD_SLOT_NAME };
       const scopeRefusal = await userMadeAgentSlotRefusal(name, ctx);
       if (scopeRefusal) return { success: false, error: scopeRefusal };
       try {
-        const held = turnSenderLabel(ctx || {});
+        // QUOXIDENTITY AS-12: an agent that must never speak as the person's window (oculus, set by lib/oculusGuard.js
+        // from server state, never model input) always posts AS the agent, on behalf of its holder.
+        const held = ctx && ctx.forceAgentSender === true ? null : turnSenderLabel(ctx || {});
         // quox#1306: an agent turn with no held slot (delegation, workflow, schedule) posts AS the agent, from the
         // turn's verified agent id; the say route stores it as service:agent:<id>. A window's held slot still wins.
         const acting = !held ? actingAgentFor(ctx) : null;
@@ -350,7 +390,7 @@ const SLOT_TOOLS = {
           ...(pending ? { room_pending: true, note: `Delivered to slot ${name} (sessions listening on it have it now); its chat room is still being set up, so the room copy is queued and goes out when the room is ready.` } : {}),
         };
       } catch (err) {
-        return { success: false, error: err.message };
+        return { success: false, error: await unknownSlotError(err, name, ctx && ctx.orgId) };
       }
     },
   },
@@ -371,6 +411,7 @@ const SLOT_TOOLS = {
       const c = ctx || {};
       const target = resolveReadTarget({ name, from }, c);
       if (!target.slot) return { success: false, error: target.error };
+      if (!SLOT_NAME_RE.test(target.slot)) return { success: false, error: BAD_SLOT_NAME };
       try {
         const want = target.from;
         const n = limit && limit > 0 ? Math.min(limit, 100) : (want ? 50 : 20);
@@ -393,7 +434,7 @@ const SLOT_TOOLS = {
           })),
         };
       } catch (err) {
-        return { success: false, error: err.message };
+        return { success: false, error: await unknownSlotError(err, target.slot, c.orgId) };
       }
     },
   },
@@ -410,10 +451,12 @@ const SLOT_TOOLS = {
       required: ['name'],
     },
     execute: async (input, ctx) => {
-      const { name, session } = input || {};
-      if (!name) return { success: false, error: 'name is required' };
+      const { session } = input || {};
+      if (!(input && input.name)) return { success: false, error: 'name is required' };
+      const name = normaliseSlotName(input.name); // AS-20: "harbour desk" is harbour-desk, as in the other slot tools
+      if (!SLOT_NAME_RE.test(name)) return { success: false, error: 'slot name must be lowercase letters, digits and dashes (a-z0-9-), 1 to 32 characters' };
       const { withApprovalGate } = require('./approvalGate');
-      return withApprovalGate('slot_assign', input, async () => {
+      return withApprovalGate('slot_assign', { ...input, name }, async () => {
         try {
           const data = await slotCall('POST', `/api/v1/slots/${encodeURIComponent(name)}/assign`, {
             orgId: ctx && ctx.orgId,
@@ -492,6 +535,7 @@ const SLOT_TOOLS = {
           if (code === 'conflict') return { success: false, error: `slot ${name} is held by ${(r.slot && r.slot.holder_session) || 'another session'}; nothing was forced` };
           if (code === 'assigned_to_other') return { success: false, error: `slot ${name} is assigned to ${(r.slot && r.slot.assigned_to) || 'another session'}; nothing was forced` };
           if (code === 'bad_name') return { success: false, error: 'slot name must be lowercase letters, digits and dashes (a-z0-9-), 1 to 32 characters' };
+          if (code === 'bad_session') return { success: false, error: 'this conversation id cannot hold a slot (it has characters that are unsafe to paste); nothing ran' };
           if (code === 'unlicensed') return { success: false, error: 'QuoxSlots is not licensed for this organisation; nothing ran' };
           return { success: false, error: `slot checkout failed${code ? ` (${code})` : ''}` };
         }
@@ -523,7 +567,18 @@ function executeSlotTool(name, input, ctx) {
   return tool.execute(input || {}, ctx || {});
 }
 
+/**
+ * BLOG-DRAFT: post one line into a named slot from server code (a hand-off), under the service key,
+ * org-scoped. Returns the say route's JSON; throws on any non-2xx (slotCall does), so a failed
+ * hand-off is the caller's to name, never swallowed.
+ */
+async function postToSlot(orgId, name, text) {
+  return slotCall('POST', `/api/v1/slots/${encodeURIComponent(name)}/say`, { orgId, body: { text } });
+}
+
 module.exports = {
+  postToSlot,
+  heldSlotForTurn, // OBJECTIVES-CHAT: the verified held slot of a turn, for an objective's notify target
   _slotCall: slotCall, // test seam (HYPERION #21 header allowlist)
   turnSenderLabel,
   senderAskedAbout,

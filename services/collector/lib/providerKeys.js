@@ -52,6 +52,83 @@ function credentialUnavailableResult(providerLabel) {
 const _providerKeysCache = new Map();
 let _testOverrides = null;
 
+// quox#1940: a FAILED vault resolve (timeout, non-2xx, open breaker) is not
+// "this org has no vault key". For an org-scoped call it must never fall
+// through to the legacy/instance key: serve the org's last good keys if they
+// are younger than this bounded window, else no key, so the turn fails
+// honestly instead of running on a credential that is not the org's own.
+// Deliberately a constant, not env-only.
+const VAULT_LAST_GOOD_MAX_AGE_MS = 30 * 60 * 1000;
+// A confirmed-empty vault answer (case b) is logged once per org per window,
+// not on every resolve.
+const VAULT_EMPTY_LOG_INTERVAL_MS = 30 * 60 * 1000;
+
+// Last good keys per scope ('providers' for getProviderKeys, 'claude' for
+// server.js getClaudeKeys) and org, recorded only on rounds where the vault
+// answered. Separate from the short positive cache, whose entries get
+// overwritten by parked negative rounds.
+const _lastGood = new Map();
+const _emptyLoggedAt = new Map();
+// Failure accounting: vault failures are counted distinctly from confirmed
+// empty answers (house rule: "0 failed" while the dependency is down is a lie).
+const _vaultStats = { failures: 0, empties: 0, lastGoodServed: 0, noKeyServed: 0 };
+
+function isOrgScoped(orgId) {
+  return typeof orgId === 'string' && orgId.length > 0 && orgId !== 'default';
+}
+
+// Classify one resolveCredentials() result. The injected resolver returns
+// null only when the call failed (timeout, open breaker, non-2xx); a 2xx
+// answer is always an object. hasCredentials decides, per caller, whether a
+// 2xx answer carried usable credentials.
+function classifyVaultResolve(resolved, hasCredentials) {
+  if (!resolved || typeof resolved !== 'object') return 'failed';
+  return hasCredentials(resolved) ? 'resolved' : 'empty';
+}
+
+function _scopeKey(scope, orgId) {
+  return `${scope}:${orgId || 'default'}`;
+}
+
+function recordLastGood(scope, orgId, value) {
+  if (!value || Object.keys(value).length === 0) return;
+  _lastGood.set(_scopeKey(scope, orgId), { value: { ...value }, at: Date.now() });
+}
+
+function noteVaultFailure() {
+  _vaultStats.failures += 1;
+}
+
+// Case (b): count every confirmed empty, log once per org per interval.
+function noteVaultEmpty(scope, orgId, message) {
+  _vaultStats.empties += 1;
+  const key = _scopeKey(scope, orgId);
+  const now = Date.now();
+  const last = _emptyLoggedAt.get(key);
+  if (last !== undefined && (now - last) < VAULT_EMPTY_LOG_INTERVAL_MS) return;
+  _emptyLoggedAt.set(key, now);
+  console.warn(message);
+}
+
+// Case (c) for an org-scoped call: the org's last good keys within the
+// bounded window, else {} (no key). Never the legacy/instance key.
+function lastGoodOnVaultFailure(scope, orgId, logPrefix) {
+  const entry = _lastGood.get(_scopeKey(scope, orgId));
+  const ageMs = entry ? Date.now() - entry.at : null;
+  if (entry && ageMs <= VAULT_LAST_GOOD_MAX_AGE_MS) {
+    _vaultStats.lastGoodServed += 1;
+    console.warn(`${logPrefix} vault unavailable, using last good org keys, age ${Math.round(ageMs / 1000)}s (org ${orgId})`);
+    return { ...entry.value };
+  }
+  _vaultStats.noKeyServed += 1;
+  console.error(`${logPrefix} vault unavailable and no cached org keys; not substituting the instance key (org ${orgId}${entry ? `, last good too old: ${Math.round(ageMs / 1000)}s` : ''})`);
+  return {};
+}
+
+function getVaultResolveStats() {
+  return { ..._vaultStats };
+}
+
 function _defaultAuthBaseUrl() {
   return `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
 }
@@ -85,18 +162,30 @@ async function getProviderKeys(orgId, depsOverride) {
   const resolved = hasResolver
     ? await deps.resolveCredentials(orgId, ['anthropic', 'openai', 'perplexity', 'gemini', 'brave', 'tavily'])
     : null;
-  // The injected resolver returns null only when the call failed (timeout,
-  // open breaker, non-2xx); a 2xx answer is always an object.
-  let unavailable = hasResolver && !resolved;
   if (resolved?.providers) {
     for (const [provider, data] of Object.entries(resolved.providers)) {
       if (data?.key) {
         vaultKeys[`${provider}_api_key`] = data.key;
       }
     }
-    if (Object.keys(vaultKeys).length === 0) {
-      console.warn('[Provider Keys] Vault resolver returned empty — falling back to legacy');
+  }
+  const outcome = hasResolver
+    ? classifyVaultResolve(resolved, () => Object.keys(vaultKeys).length > 0)
+    : null;
+  let unavailable = outcome === 'failed';
+  if (outcome === 'failed') {
+    noteVaultFailure();
+    if (isOrgScoped(orgId)) {
+      // quox#1940: never fall through to the legacy/instance key here.
+      const flagged = markUnavailable(lastGoodOnVaultFailure('providers', orgId, '[Provider Keys]'));
+      _providerKeysCache.set(cacheKey, {
+        value: flagged,
+        checkedAt: now - CACHE_TTL_MS + UNAVAILABLE_TTL_MS,
+      });
+      return flagged;
     }
+  } else if (outcome === 'empty') {
+    noteVaultEmpty('providers', orgId, '[Provider Keys] Vault resolver returned empty — falling back to legacy');
   }
 
   // Legacy fallback: direct endpoint. Always consulted (not just when the
@@ -137,6 +226,7 @@ async function getProviderKeys(orgId, depsOverride) {
   }
   if (Object.keys(result).length > 0) {
     _providerKeysCache.set(cacheKey, { value: result, checkedAt: now });
+    recordLastGood('providers', orgId, result);
     return result;
   }
   // Empty round: keep serving the last good value, but park a short negative
@@ -149,8 +239,12 @@ async function getProviderKeys(orgId, depsOverride) {
   return fallback;
 }
 
+// Explicit invalidation (a key was changed or disconnected) also drops the
+// last good keys, so a vault outage right after a key change never serves
+// the old credential.
 function clearCache() {
   _providerKeysCache.clear();
+  _lastGood.clear();
 }
 
 // Drop one org's entry (including a parked negative entry) so a caller that
@@ -167,6 +261,9 @@ const _testHooks = {
   reset() {
     _testOverrides = null;
     _providerKeysCache.clear();
+    _lastGood.clear();
+    _emptyLoggedAt.clear();
+    for (const k of Object.keys(_vaultStats)) _vaultStats[k] = 0;
   },
 };
 
@@ -177,5 +274,13 @@ module.exports = {
   clearCache,
   invalidate,
   PROVIDER_KEY_FIELDS,
+  VAULT_LAST_GOOD_MAX_AGE_MS,
+  isOrgScoped,
+  classifyVaultResolve,
+  recordLastGood,
+  noteVaultFailure,
+  noteVaultEmpty,
+  lastGoodOnVaultFailure,
+  getVaultResolveStats,
   _testOverrides: _testHooks,
 };

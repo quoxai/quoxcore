@@ -79,6 +79,12 @@ export const ALLOWLIST = [
   { file: 'src/executors/call.executor.test.ts', match: '192.168.1.0' },
   { file: 'src/executors/call.executor.test.ts', match: '10.0.0.0' },
   { file: 'src/executors/call.executor.ts', match: '192.168.1.0' },
+  // VULCAN SSRF literals (ENG_01M72R5765F2YC6W13D9CS6PW4): generic private examples that the
+  // guard must refuse (10.0.0.1 inside an IPv4-mapped IPv6 literal) or allow when allowlisted
+  // (192.168.1.x). Any private address would do; none is real infrastructure.
+  { file: 'src/executors/call.executor.ssrf-literals.test.ts', match: '10.0.0.1' },
+  { file: 'src/executors/call.executor.ssrf-literals.test.ts', match: '192.168.1.0' },
+  { file: 'src/executors/call.executor.ssrf-literals.test.ts', match: '192.168.1.10' },
   // Project codename ("QUOXPERTICUS P5") in a version-history comment —
   // not a reachable hostname or access disclosure.
   { file: 'src/store/core-dev-pack-seed.ts', match: 'QUOXPERTICUS' },

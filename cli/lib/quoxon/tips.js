@@ -68,6 +68,9 @@ const BASE = [
     text: 'Give AIs access to things without them ever knowing the credentials: the Vault lends a secret just in time and audits every lease by label, never by value.', try: 'quox vault list' },
   { id: 'trust-connect', product: 'Vault', tier: 'free', maturity: 'beta', requires: ['vault'], skipIf: [],
     text: 'Add an AI provider key safely. It goes into the Vault and never passes through the conversation.', try: '/connect openai' },
+  // QUOXON terminal login: prototype (hidden) until the collector routes are deployed and driven live; then beta.
+  { id: 'trust-claude-login', product: 'Providers', tier: 'free', maturity: 'prototype', requires: [], skipIf: [],
+    text: 'Claude limited or signed out on your server? Sign it in to a Claude account from here: a link, then paste the code.', try: '/claude login' },
 
   // ---- core: knowledge and awareness ------------------------------------------------------
   { id: 'know-memory', product: 'Memory', tier: 'free', maturity: 'beta', requires: ['memory'], skipIf: [],
@@ -197,6 +200,7 @@ const META = {
   'trust-proof': M('Read back the evidence chain', 'receipts', ['security', 'approvals'], '/proof'),
   'trust-vault-lend': M('Lend access without sharing secrets', 'vault', ['vault', 'security', 'integrations'], 'vault_list'),
   'trust-connect': M('Add a provider key safely', 'vault', ['vault', 'integrations', 'models'], '/connect'),
+  'trust-claude-login': M('Sign your server in to Claude', 'providers', ['models', 'integrations'], '/claude'),
   'know-memory': M('Memory with provenance', 'memory', ['memory'], '/memory'),
   'know-qortex': M('Search your org knowledge', 'qortex', ['memory'], 'quox brain search'),
   'know-sitrep': M('The situation right now', 'lucid', ['sessions', 'approvals'], '/sitrep'),

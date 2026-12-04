@@ -1,7 +1,11 @@
 /**
  * CommentPanel — Recent comments with reply and moderation.
  *
- * Props: { comments, loading, error, onReply, onModerate, onRefresh }
+ * Props: { videoId, comments, loading, error, notice, onReply, onModerate, onRefresh }
+ *
+ * Comments are per video: no videoId means an honest "select a video" empty
+ * state, never a channel id passed off as one. Reply and moderate are gated
+ * writes; `notice` carries the "filed for approval" line.
  */
 
 import { useState } from 'react'
@@ -121,7 +125,25 @@ function CommentCard({ comment, onReply, onModerate }) {
   )
 }
 
-export default function CommentPanel({ comments, loading, error, onReply, onModerate, onRefresh }) {
+export default function CommentPanel({ videoId, comments, loading, error, notice, onReply, onModerate, onRefresh }) {
+  // No video selected: nothing to read.
+  if (!videoId) {
+    return (
+      <div className="yt-panel yt-comments">
+        <div className="yt-panel__header">
+          <h3 className="yt-panel__title">
+            <span style={{ fontSize: 16 }}>{'\u{1F4AC}'}</span> Comments
+          </h3>
+        </div>
+        <div className="yt-panel__body yt-panel__body--center">
+          <div className="yt-empty">
+            <p>Select a video to read its comments.</p>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   // Loading skeleton
   if (loading) {
     return (
@@ -173,7 +195,7 @@ export default function CommentPanel({ comments, loading, error, onReply, onMode
         </div>
         <div className="yt-panel__body yt-panel__body--center">
           <div className="yt-empty">
-            <p>No comments yet on your recent videos.</p>
+            <p>No comments on this video yet.</p>
           </div>
         </div>
       </div>
@@ -192,6 +214,7 @@ export default function CommentPanel({ comments, loading, error, onReply, onMode
         </button>
       </div>
       <div className="yt-panel__body yt-panel__body--scroll">
+        {notice && <div className="yt-comments__notice">{notice}</div>}
         {list.map((comment, i) => (
           <CommentCard
             key={comment.id || i}

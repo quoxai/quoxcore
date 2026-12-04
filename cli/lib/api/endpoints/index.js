@@ -50,6 +50,7 @@
  *   of silently landing in the wrong file.
  */
 
+import { actions } from './actions.js';
 import { admin } from './admin.js';
 import { aee } from './aee.js';
 import { agentAttach } from './agent-attach.js';
@@ -61,8 +62,13 @@ import { awareness } from './awareness.js';
 import { router } from './router.js';
 import { mind } from './mind.js';
 import { lucid } from './lucid.js';
+import { lens } from './lens.js';
+import { loops } from './loops.js';
 import { away } from './away.js';
 import { presence } from './presence.js';
+import { devbox } from './devbox.js';
+import { oculus } from './oculus.js';
+import { cliSnapshots } from './cliSnapshots.js';
 import { invites } from './invites.js';
 import { agentSchedules } from './agent-schedules.js';
 import { backupSchedules } from './backup-schedules.js';
@@ -70,8 +76,17 @@ import { backups } from './backups.js';
 import { brain } from './brain.js';
 import { budgets } from './budgets.js';
 import { calendarq } from './calendarq.js';
+import { commitments } from './commitments.js';
+import { proposals } from './proposals.js';
+import { opportunities } from './opportunities.js';
+import { intel } from './intel.js';
+import { outcomes } from './outcomes.js';
+import { ladon } from './ladon.js';
+import { llama } from './llama.js';
+import { reports } from './reports.js';
 import { catalog } from './catalog.js';
 import { chat } from './chat.js';
+import { compliance } from './compliance.js';
 import { consent } from './consent.js';
 import { conversations } from './conversations.js';
 import { customRoles } from './custom-roles.js';
@@ -83,14 +98,20 @@ import { engine } from './engine.js';
 import { executions } from './executions.js';
 import { file } from './file.js';
 import { files } from './files.js';
+import { evidence } from './evidence.js';
 import { governance } from './governance.js';
 import { inbox } from './inbox.js';
 import { inboxq } from './inboxq.js';
 import { notesq } from './notesq.js';
+import { blog } from './blog.js';
+import { browser } from './browser.js';
 import { contactsq } from './contactsq.js';
 import { x } from './x.js';
 import { llmPolicy } from './llm-policy.js';
 import { hat } from './hat.js';
+import { brand } from './brand.js';
+import { content } from './content.js';
+import { mcp } from './mcp.js';
 import { members } from './members.js';
 import { memory } from './memory.js';
 import { mfa } from './mfa.js';
@@ -106,23 +127,31 @@ import { quoxflow } from './quoxflow.js';
 import { quoxplan } from './quoxplan.js';
 import { qlarity } from './qlarity.js';
 import { fetchAllowlist } from './fetchAllowlist.js';
+import { devServerRegistry } from './devServerRegistry.js';
 import { quoxseo } from './quoxseo.js';
+import { signal } from './signal.js';
 import { telephony } from './telephony.js';
 import { voice } from './voice.js';
 import { reach } from './reach.js';
+import { research } from './research.js';
 import { github } from './github.js';
+import { reviews } from './reviews.js';
 import { runs } from './runs.js';
 import { scim } from './scim.js';
 import { scopes } from './scopes.js';
 import { security } from './security.js';
+import { server } from './server.js';
 import { setup } from './setup.js';
 import { skills } from './skills.js';
 import { sso } from './sso.js';
 import { tags } from './tags.js';
+import { terminal } from './terminal.js';
 import { teams } from './teams.js';
 import { tg } from './tg.js';
 import { tools } from './tools.js';
 import { traces } from './traces.js';
+import { trust } from './trust.js';
+import { collector } from './collector.js';
 import { triggers } from './triggers.js';
 import { userLibrary } from './user-library.js';
 import { users } from './users.js';
@@ -134,8 +163,10 @@ import { stepup } from './stepup.js';
 import { ward } from './ward.js';
 import { webhooks } from './webhooks.js';
 import { workflows } from './workflows.js';
+import { QuoxError } from '../../core/errors.js';
 
 export const ENDPOINTS = {
+  ...actions,
   ...admin,
   ...aee,
   ...agentAttach,
@@ -147,8 +178,13 @@ export const ENDPOINTS = {
   ...router,
   ...mind,
   ...lucid,
+  ...lens,
+  ...loops,
   ...away,
   ...presence,
+  ...devbox,
+  ...oculus,
+  ...cliSnapshots,
   ...invites,
   ...agentSchedules,
   ...backupSchedules,
@@ -156,8 +192,17 @@ export const ENDPOINTS = {
   ...brain,
   ...budgets,
   ...calendarq,
+  ...commitments,
+  ...proposals,
+  ...opportunities,
+  ...intel,
+  ...outcomes,
+  ...ladon,
+  ...llama,
+  ...reports,
   ...catalog,
   ...chat,
+  ...compliance,
   ...consent,
   ...conversations,
   ...customRoles,
@@ -169,14 +214,20 @@ export const ENDPOINTS = {
   ...executions,
   ...file,
   ...files,
+  ...evidence,
   ...governance,
   ...inbox,
   ...inboxq,
   ...notesq,
+  ...blog,
+  ...browser,
   ...contactsq,
   ...x,
   ...llmPolicy,
   ...hat,
+  ...brand,
+  ...content,
+  ...mcp,
   ...members,
   ...memory,
   ...mfa,
@@ -192,23 +243,31 @@ export const ENDPOINTS = {
   ...quoxplan,
   ...qlarity,
   ...fetchAllowlist,
+  ...devServerRegistry,
   ...quoxseo,
+  ...signal,
   ...telephony,
   ...voice,
   ...reach,
+  ...research,
   ...github,
+  ...reviews,
   ...runs,
   ...scim,
   ...scopes,
   ...security,
+  ...server,
   ...setup,
   ...skills,
   ...sso,
   ...tags,
+  ...terminal,
   ...teams,
   ...tg,
   ...tools,
   ...traces,
+  ...trust,
+  ...collector,
   ...triggers,
   ...userLibrary,
   ...users,
@@ -222,6 +281,72 @@ export const ENDPOINTS = {
   ...workflows,
 };
 
+// quox#1936 / VULCAN FND_01M7Z50S6Z8DA58NYHEFVSZRZ7: most templates put ids into the URL raw and new URL() normalises
+// '..', so an id like x/../../members aimed a request (a chat-filed write card's visible verb included) at another
+// route. A string param that lands in the PATH (found by rendering the template with markers; a param that lands in the
+// query string is left alone) may not hold / \ ? # %, a control character, or be '.' or '..'. Re-encoding here would
+// double-encode the templates that already encode, so this refuses instead. An endpoint whose param legitimately holds
+// '/' names it in pathParamsMayHoldSlash; its segments still may not be '.' or '..'.
+const PATH_PARAM_BAD = /[\\?#%\u0000-\u001f\u007f]/;
+// quox#1950 (VULCAN follow-up): a string param the template interpolates RAW after the literal '?' could add query
+// parameters, so it may not hold & = # ? or a control character. Templates that encode their query values are left
+// alone (no re-encoding, which would double-encode), as is a trailing pre-built '?...' suffix. An endpoint whose raw
+// query param legitimately holds & or = names it in queryParamsMayHoldAmp; # ? and control characters stay refused.
+const QUERY_PARAM_BAD = /[&=#?\u0000-\u001f\u007f]/;
+const QUERY_PARAM_BAD_AMP_OK = /[#?\u0000-\u001f\u007f]/;
+// Render the template with a marker per string param. The marker carries a '/', so a template that encodes the param
+// shows it as %2F (encoded) and one that interpolates it raw shows the '/' (raw). A marker after the first literal '?'
+// is a query param (raw ones are returned as query kinds, encoded ones are left alone); a trailing marker whose value
+// starts with '?' is a pre-built query suffix and is left alone.
+function pathParamKinds(entry, params) {
+  const keys = Object.keys(params).filter((k) => typeof params[k] === 'string');
+  if (!keys.length) return [];
+  const mark = (i) => `QXPG${i}/Z`;
+  const marked = { ...params };
+  keys.forEach((k, i) => { marked[k] = mark(i); });
+  let out;
+  try { out = String(entry.path(marked)); } catch { return keys.map((k) => ({ k, raw: true })); }
+  const q = out.indexOf('?');
+  const pathPart = q === -1 ? out : out.slice(0, q);
+  const queryPart = q === -1 ? '' : out.slice(q + 1);
+  const kinds = [];
+  keys.forEach((k, i) => {
+    const raw = pathPart.indexOf(mark(i));
+    const enc = pathPart.indexOf(encodeURIComponent(mark(i)));
+    if (raw === -1 && enc === -1) {
+      // quox#1950: a marker that lands raw after the first '?' is a raw query param; an encoded one is left alone.
+      if (queryPart.includes(mark(i))) kinds.push({ k, query: true });
+      return;
+    }
+    if (raw !== -1 && raw + mark(i).length === pathPart.length && String(params[k]).startsWith('?')) return;
+    kinds.push({ k, raw: raw !== -1 });
+  });
+  return kinds;
+}
+function guardPathParams(name, entry, params) {
+  if (!params || typeof params !== 'object') return;
+  const mayHoldSlash = new Set(Array.isArray(entry.pathParamsMayHoldSlash) ? entry.pathParamsMayHoldSlash : []);
+  const mayHoldAmp = new Set(Array.isArray(entry.queryParamsMayHoldAmp) ? entry.queryParamsMayHoldAmp : []);
+  for (const { k, raw, query } of pathParamKinds(entry, params)) {
+    const v = params[k];
+    if (query) {
+      if ((mayHoldAmp.has(k) ? QUERY_PARAM_BAD_AMP_OK : QUERY_PARAM_BAD).test(v)) {
+        throw new QuoxError(`Refused: "${k}" for ${name} holds characters that would add or change query parameters (& = # ?, or a control character). Pass the plain value.`, 2);
+      }
+      continue;
+    }
+    let bad;
+    if (!raw) bad = v === '.' || v === '..'; // encoded: only a whole dot segment survives encodeURIComponent
+    else {
+      const segs = mayHoldSlash.has(k) ? v.split('/') : [v];
+      bad = PATH_PARAM_BAD.test(v) || (!mayHoldSlash.has(k) && v.includes('/')) || segs.some((s) => s === '.' || s === '..');
+    }
+    if (bad) {
+      throw new QuoxError(`Refused: "${k}" for ${name} holds characters that would change which address is called (/ \\ ? # %, a control character, or a . or .. path segment). Pass the plain id.`, 2);
+    }
+  }
+}
+
 /**
  * Resolve an endpoint by name to its concrete { method, service, path } for this call.
  *
@@ -234,6 +359,7 @@ export function resolveEndpoint(name, params = {}) {
   if (!entry) {
     throw new Error(`Unknown endpoint: "${name}" (no entry in cli/lib/api/endpoints/)`);
   }
+  guardPathParams(name, entry, params);
   return {
     method: entry.method,
     service: entry.service,

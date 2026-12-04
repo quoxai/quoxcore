@@ -32,7 +32,7 @@ const { FEED_SOURCE_CATALOG } = require('./feedSourceCatalog.js');
 const { ingestAiHistory, VALID_SOURCES } = require('./feedAiHistorySource.js');
 const { SOURCE_INGESTERS } = require('./feedScheduler.js');
 const { isPathInAllowedRoots } = require('./feedFolderSource.js');
-const { isAdminUser } = require('../utils/httpAuth.js');
+const { isAdminUser, isHumanAdmin } = require('../utils/httpAuth.js');
 
 // Host-path source types and the config keys that name a filesystem path.
 // A caller who sets one of these makes the collector read that path, so the
@@ -309,6 +309,18 @@ function createIngestAiHistoryHandler({ ingestFn = ingestAiHistory } = {}) {
       return res.status(400).json({ error: 'a signed-in user is required for a private (user scope) import; pass scope "org" to share' });
     }
 
+    // QORTEX-VNEXT P3 import gate (VULCAN FND_01M7N5K0FVDYSJZV8H3965DCXG, owner card 01K7L5LRC23XM4GFZ1BPPE8KRY a):
+    // an org-scope import puts the export's speakers and dates in front of everyone in the org, where brain first
+    // cites them as "human, <date>", so it needs an org owner or admin who is a person: isHumanAdmin refuses service keys and agent, attach-lease and
+    // agent-operated logins whatever role they carry (VULCAN on 1a6b20129).
+    // A service-key caller has no person to attribute the import to and no real caller uses the key here today
+    // (the dashboard and the CLI both send the user's JWT), so it is refused rather than waved through as admin.
+    if (vaultScope === 'org' && !isHumanAdmin(req)) {
+      return res.status(403).json({ error: 'sharing chat history with the whole organisation needs an owner or admin; import it privately with scope user' });
+    }
+    // Who imported it, from the verified caller only (never the body or the export): stamped on every note.
+    const importedBy = req.user?.email || req.user?.id || null;
+
     if (conversations.length > MAX_CONVERSATIONS_PER_REQUEST) {
       return res.status(413).json({ error: `Batch too large, send at most ${MAX_CONVERSATIONS_PER_REQUEST} conversations per request` });
     }
@@ -320,6 +332,7 @@ function createIngestAiHistoryHandler({ ingestFn = ingestAiHistory } = {}) {
         userId: req.user?.id,
         maxItems: MAX_CONVERSATIONS_PER_REQUEST,
         vaultScope,
+        importedBy,
       }, {});
 
       if (!result.ok) {

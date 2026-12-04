@@ -18,7 +18,7 @@
 const { TOOL_DEFS } = require('../lib/agentTools.js');
 const { embedText } = require('../routes/quoxchat.js');
 const { indexTools } = require('../lib/toolIndex.js');
-const { buildInternalServiceHeaders } = require('../lib/internalServiceHeaders.js');
+const { buildScopedServiceHeaders } = require('../lib/internalServiceHeaders.js');
 
 const AUTH_BASE_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
 
@@ -26,7 +26,7 @@ async function resolveCredentials(orgId, providers) {
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ org_id: orgId || 'default', providers }),
       signal: AbortSignal.timeout(5000),
     });

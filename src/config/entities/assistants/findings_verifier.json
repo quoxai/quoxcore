@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "secops",
   "identity": {
     "name": "ATTEST-Q",
     "shortName": "AQ",

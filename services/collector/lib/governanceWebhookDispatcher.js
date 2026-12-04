@@ -13,7 +13,7 @@
 
 const { bodyFor } = require('./governanceEventFormatter.js');
 const { getMatchingWebhooks, updateWebhook } = require('./governanceWebhookConfig.js');
-const { hmacSign, validateOutboundUrl } = require('./channels/baseDriver.js');
+const { hmacSign, validateOutboundUrlResolved } = require('./channels/baseDriver.js');
 
 const DEFAULT_TIMEOUT_MS = 10000;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -65,13 +65,21 @@ async function deliverToWebhook(cfg, incident, options = {}) {
     maxAttempts = DEFAULT_MAX_ATTEMPTS,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     backoffBaseMs = DEFAULT_BACKOFF_BASE_MS,
+    resolver, // dns.promises-compatible test hook; undefined = real DNS
   } = options;
 
   if (!cfg || !cfg.target_url) {
     return { ok: false, status: 0, error: 'missing target_url', attempts: 0 };
   }
 
-  const urlCheck = validateOutboundUrl(cfg.target_url);
+  // DNS-resolving SSRF guard (VULCAN, ENG_01M72R5765F2YC6W13D9CS6PW4): the
+  // target is org-admin-configured, and /test fires it on demand, so a name
+  // or literal that lands on loopback, a private/container network,
+  // link-local or metadata is refused before any fetch.
+  const urlCheck = await validateOutboundUrlResolved(
+    cfg.target_url,
+    resolver ? { resolver, blockInternalNames: true } : { blockInternalNames: true },
+  );
   if (!urlCheck.valid) {
     return { ok: false, status: 0, error: `url_blocked:${urlCheck.error}`, attempts: 0 };
   }
@@ -89,11 +97,19 @@ async function deliverToWebhook(cfg, incident, options = {}) {
         method: 'POST',
         headers,
         body,
+        // Never chase a Location: a public receiver 302-ing to an internal
+        // address must not turn delivery into an internal request.
+        redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
       });
       lastStatus = resp.status;
       if (resp.ok) {
         return { ok: true, status: resp.status, error: null, attempts: attempt };
+      }
+      // 3xx (or the opaque-redirect status 0 some fetches report) is a
+      // failed delivery, not retried: the config points at a redirect.
+      if ((resp.status >= 300 && resp.status < 400) || resp.type === 'opaqueredirect') {
+        return { ok: false, status: resp.status, error: `redirect_refused:http_${resp.status}`, attempts: attempt };
       }
       // 4xx — do not retry, the config is wrong.
       if (resp.status >= 400 && resp.status < 500) {

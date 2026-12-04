@@ -95,6 +95,7 @@ async function executeGeminiToolLoop(req, opts, deps) {
     timeoutMs = 120000,
     userId,
     orgId,
+    orgRole, // VULCAN MCP-02: the human caller's org role (lib/roleToolCap.js)
     userAccessToken,
     memory_context,
     quox_context,
@@ -120,6 +121,7 @@ async function executeGeminiToolLoop(req, opts, deps) {
     agentId: selected_agent,
     userId: userId || undefined,
     orgId: orgId || undefined,
+    orgRole: orgRole || undefined, // VULCAN MCP-02
     token: userAccessToken || undefined,
     _delegationDepth: req?.body?._delegation_depth || 0,
     memory_context: memory_context || undefined,
@@ -129,6 +131,9 @@ async function executeGeminiToolLoop(req, opts, deps) {
     conversationId: effectiveSessionId || session_id || undefined, // QUOXHAT P4
     voice_mode: req?.body?.voice_mode || 'hal',
     hatManifest: hatManifest || undefined, // QUOXHAT P2 membership gate context
+    // Q-ORCH GW-P0: the verified hop's trusted invocation, and this turn's delegation budget key (lib/delegationInvocation.js).
+    delegationInvocation: (req && req.delegationInvocation) || undefined,
+    delegationRootKey: `DRK_${require('crypto').randomBytes(8).toString('hex')}`,
   };
 
   const url = `${apiBase}/models/${model}:generateContent?key=${apiKey}`;

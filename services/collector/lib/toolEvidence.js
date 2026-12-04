@@ -57,7 +57,7 @@ function toolDefs() {
  *   all commit to the SAME action object.
  */
 /**
- * @param {string} [p.disposition] 'executed' (default) or 'denied' — a DENIED
+ * @param {string} [p.disposition] 'executed' (default), 'held' (parked for a human approval, nothing ran; ops.tool.held / aocl.tool.held) or 'denied' — a DENIED
  *   call was refused at the reference monitor BEFORE any adapter fired; its
  *   receipt intent is ops.tool.denied / aocl.tool.denied so auditors can
  *   distinguish "policy stopped it" from "it ran and failed". Denies were
@@ -81,15 +81,24 @@ function toolDefs() {
 // attach token carries one). Kept OUT of the receipt payload literal so the
 // content-free payload stays compact for the w-d6 source-shape guard.
 function attachAttribution(ctx) {
-  if (!ctx || !ctx.attachLeaseId) return {};
+  if (!ctx) return {};
+  if (!ctx.attachLeaseId) {
+    // BROWSERQ-P1: a person's CLI Act run (POST /api/v1/browser/act/execute) runs as browser-q on behalf of the verified
+    // person. actPlaneOnBehalfOf is set only by server.js toolsExec from lib/browserActPersonRoute.js's run marker.
+    if (ctx.actPlaneOnBehalfOf && ctx.actPlaneOnBehalfOf.user_id) return { on_behalf_of: { ...ctx.actPlaneOnBehalfOf } };
+    // QUOXIDENTITY AS-12 (VULCAN MINOR 3): an oculus chat-turn run names the verified human too. oculusHolder is set only
+    // by lib/oculusGuard.js from the server's verified record, never from input; absent for every other caller.
+    return ctx.oculusHolder ? { holder_user_id: String(ctx.oculusHolder) } : {};
+  }
   return {
     attach_lease_id: ctx.attachLeaseId,
     holder_user_id: ctx.holderUserId,
     ...(ctx.splinter ? { splinter: ctx.splinter } : {}),
   };
 }
+const holderAttribution = attachAttribution;
 
-function emitToolEvidence({ toolName, toolDef, ctx = {}, input, canonicalAction, actionCommitment, recovery, corrId, durationMs, success, error, source = 'chat', disposition = 'executed', storeAuditEnvelope, recordOutcome } = {}) {
+function emitToolEvidence({ toolName, toolDef, ctx = {}, input, canonicalAction, actionCommitment, recovery, corrId, durationMs, success, error, source = 'chat', disposition = 'executed', storeAuditEnvelope, recordOutcome, browser = null } = {}) {
   if (!toolName) return { delivered: false };
   // toolDef is injectable for testability; production call sites omit it and
   // fall back to the shared TOOL_DEFS registry (same source the gold path uses).
@@ -125,7 +134,7 @@ function emitToolEvidence({ toolName, toolDef, ctx = {}, input, canonicalAction,
       to: 'system.tools',
       intent: disposition === 'denied'
         ? 'ops.tool.denied'
-        : (success
+        : disposition === 'held' ? 'ops.tool.held' : (success
           ? (aeeIntent || 'ops.tool.executed')
           : (aeeIntent ? `${aeeIntent}.failed` : 'ops.tool.failed')),
       corr: corrId,
@@ -148,6 +157,8 @@ function emitToolEvidence({ toolName, toolDef, ctx = {}, input, canonicalAction,
         ...(actionCommit ? { canonical_action: actionCommit } : {}),
         // WP4.1b: a crash-recovered receipt says so — never passes as live.
         ...(recovery ? { recovered: true, ...(recovery.intent_state ? { intent_state: recovery.intent_state } : {}) } : {}),
+        // BROWSERQ-P2 S7: a browser_* receipt's trace/write/input binding (toolRouteReceipts.browserReceiptBlock)
+        ...(browser && typeof browser === 'object' ? { browser } : {}),
       },
     });
     _storedTools = !!(_r1 && _r1.stored);
@@ -159,7 +170,7 @@ function emitToolEvidence({ toolName, toolDef, ctx = {}, input, canonicalAction,
       type: success ? 'event' : 'error',
       from: `agent.${agentId}`,
       to: 'system.aocl',
-      intent: disposition === 'denied' ? 'aocl.tool.denied' : (success ? 'aocl.tool.execute' : 'aocl.tool.execute.failed'),
+      intent: disposition === 'denied' ? 'aocl.tool.denied' : disposition === 'held' ? 'aocl.tool.held' : (success ? 'aocl.tool.execute' : 'aocl.tool.execute.failed'),
       corr: corrId,
       payload: {
         tool_name: toolName,
@@ -214,4 +225,4 @@ function emitToolEvidence({ toolName, toolDef, ctx = {}, input, canonicalAction,
   return { delivered: _delivered, envelopeId: _envIdTools };
 }
 
-module.exports = { emitToolEvidence };
+module.exports = { emitToolEvidence, holderAttribution };

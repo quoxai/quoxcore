@@ -637,6 +637,9 @@ function buildUrl(spec, tool, input, creds) {
  * @param {Object} spec - a spec that has already passed specSchema.validateSpec
  * @returns {{ getTools: (credentials: Object) => Array }}
  */
+const LIST_MODELS_RE = /(^|_)list_models$/
+const LIST_MODELS_PROVES = 'key authenticates; does not prove generation works (credits/quota)'
+
 function buildConnector(spec) {
   if (!isPlainObject(spec)) throw new Error('buildConnector: spec must be an object')
   if (!Array.isArray(spec.tools)) throw new Error(`buildConnector: spec '${spec.id}' has no tools array`)
@@ -691,6 +694,12 @@ function buildConnector(spec) {
       description: tool.description,
       input_schema: tool.input_schema,
       write: tool.write === true,
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: any non-GET/HEAD request is classified an
+      // effect at the definition, so the bridge claims durable intent for it (and refuses
+      // with no ledger store) even when the spec does not mark it write and its name is not
+      // an effect verb. POST-shaped reads (search APIs, GraphQL queries) are ledgered too:
+      // the method is the only fact the runtime has, and over-recording fails safe.
+      ...(!['GET', 'HEAD'].includes(String((tool.request && tool.request.method) || 'GET').toUpperCase()) ? { effect: true } : {}),
       // A declarative write is ALWAYS approval-gated: the bridge choke wraps
       // only tool.requiresApproval in withApprovalGate, and the spec format
       // has no field for it, so deriving it from `write` is the only path
@@ -703,6 +712,11 @@ function buildConnector(spec) {
         let shaped = isPlainObject(response.pick) ? applyPick(response.pick, payload) : payload
         if (Number.isFinite(response.truncate) && response.truncate > 0) {
           shaped = truncateStrings(shaped, response.truncate)
+        }
+        // A model LISTING succeeds without credits or quota: it proves only that the key authenticates.
+        if (LIST_MODELS_RE.test(tool.name)) {
+          shaped = isPlainObject(shaped) ? { ...shaped } : { models: shaped }
+          shaped.proves = LIST_MODELS_PROVES
         }
         return shaped
       },

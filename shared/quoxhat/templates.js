@@ -14,7 +14,137 @@
 
 import { QUOXHAT_SCHEMA_VERSION } from './contract.js'
 
-export const TEMPLATE_VERSION = 25
+export const TEMPLATE_VERSION = 70
+
+// QINTEL R5 chat rung v70 (2026-11-28, owner 2026-11-27 "report for approval or decisions"): quox holds reports_list and
+// reports_show (the org's QuoxReports, inert-data digests; reads, on demand on Default, outside the 128 cap) and
+// reports_generate (appends one report built from reads, policy-mediated, a per-kind allowlist and a per-org hourly cap).
+// A write, so it joins the Assistant hat's 'reports' bundle (budget 92 -> 93); the D3 reports-generate route offers it.
+// QINTEL proposals loop piece 4 v69 (2026-11-27, VULCAN ruling 21:19Z): quox holds proposals_request_decision (FILES a
+// decision request card bound to a proposal's revision and round; a person decides it by approving the card, chat never
+// decides). A write (always-propose), so it sits in the Assistant hat's new 'proposal-decisions' bundle (budget 91 -> 92),
+// like the intel writes; the D3 decide-request route offers it on Default's permissive grant.
+
+// QINTEL undo v68 (2026-11-24, owner card 01M86TPTJZ779ARWJY4K3X775W): quox holds intel_withdraw (take back the person's
+// OWN intel add as an appended withdrawal; anyone else's record is refused in chat). A write, so it joins the Assistant
+// hat's 'intel' bundle (budget 90 -> 91); the D3 intel-write route offers it.
+
+// QINTEL-R3 slice 3 v67 (2026-11-23, rebased from v65 onto main's v66 lens writes): quox holds the intelligence-model
+// writes (intel_target_add, intel_observe, intel_hypothesis_add, intel_evidence_add, intel_predict,
+// intel_hypothesis_reassess, intel_prediction_resolve), as the person, on the store `quox intel` writes. Default is at its
+// 128 cap and writes never sit in on_demand_reads, so they sit in the Assistant hat's 'intel' bundle (budget 83 -> 90),
+// like the LI-4 and lens writes; the D3 intel-write route offers them on Default's permissive grant. Reassess and resolve
+// are always-propose (approvalGate.js).
+
+// SCOUT-OUTCOMES v63 (2026-11-21, quox#1917, proofs chatgen-scout-outcomes-goals-hit / -show-reading: chat said no goal
+// existed): quox holds outcomes_list and outcomes_show (the org's outcome measurements: success definition, baseline,
+// readings, a person's verdict; the store `quox outcomes list|show` reads). Reads, on demand on Default (outside the 128
+// cap); the D3 outcomes route offers them. Defining, recording and resolving stay in the CLI.
+
+// QINTEL-P1 slice 2 v65 (2026-11-21, rebased from v62): quox holds lens_library_list and lens_library_show (the org's own lens library), reads on demand on Default, inert-data digests.
+// QINTEL-P1 slice 3 v66 (2026-11-21, rebased from v63): quox holds lens_library_add and lens_library_edit (writes, as the person); Default is at its 128 cap and writes never sit in on_demand_reads, so they sit in the Assistant hat's 'lenses' bundle (budget 81 -> 83), like the LI-4 writes; the D3 lens-library-write route offers them on Default's permissive grant.
+
+// WAZ v61 (2026-11-20, SEER proof monitoring/wazuh-report-show-latest FAILED: "my tools can't open its contents"): quox and
+// ARGUS hold wazuh_report_show, a read of a stored Wazuh posture report (newest by default, org from the turn, never the
+// signature). On demand on Default (outside the 128 cap); the D3 wazuh-report-show route offers it.
+
+// LUCID-INTELLIGENCE LI-4 v60 (2026-11-20, free-org ask "switch on goal ranking" answered "no such switch"): quox holds
+// lucid_settings, the LUCID Herald's Pro switches (goal ranking, interruption budget): get reads them with the plan words,
+// set FILES one approval card (refused plainly without the plan or an admin). A write (it files a card), so it sits in the
+// Assistant hat's 'lucid-settings' bundle behind hat_load_bundle, like lucid_insight_feedback_request (Default is at its
+// 128 cap). The D3 lucid-settings route offers it on a goal-ranking or interruption-budget ask.
+
+// QINTEL-R3 slice 2 v59 (2026-11-18, rebased from v54): quox holds intel_targets and intel_target_brief (the org's intelligence
+// model: watch targets, hypotheses with evidence for and against, predictions). Reads, on demand on Default (outside the
+// 128 cap); the D3 intel route offers them. Stored and fetched-source text comes back as inert quoted data.
+
+// QINTEL-R2 v58 (2026-11-18, chat rung; rebased from v56): quox holds opportunities_list and opportunities_show (the org's opportunities,
+// ranked list and one with its append-only history; the store `quox opportunities list|show` reads). Reads, on demand
+// on Default (outside the 128 cap); the D3 opportunities route offers them. Qualifying and promoting stay a person's act
+// in the CLI.
+
+// VAULT-OAUTH P4 v57 (2026-11-18, rebased from v52): quox holds connect_link and connect_status (a one-time connect link for the
+// person of this turn, and its state). On demand on Default and the Assistant hat; the connect-my-account pin offers them.
+
+// LUCID-INTELLIGENCE v56 (2026-11-18, live scratch ask "What does LUCID reckon needs me today?"): quox holds lucid_brief
+// (LUCID's short brief, read-only, free). On demand on Default (outside the 128 cap), like lucid_goals and lucid_insights;
+// the lucid-brief intent pin offers it on a "what needs me today / what's on / morning brief" ask.
+
+// LUCID-INTELLIGENCE LI-4 v54 (2026-11-17, chat feedback path): quox holds lucid_insight_feedback_request, which FILES one
+// approval card for a person's feedback on a LUCID insight (useful / not useful / wrong); the person's approval records it
+// as theirs. A write (it files a card), so it sits in the Assistant hat's 'lucid-feedback' bundle behind hat_load_bundle,
+// like commitments_request_transition (Default is at its 128 cap). The D3 lucid-insight-feedback route offers it on a
+// feedback ask only.
+
+// QINTEL v51 (2026-11-16, main red on quoxhatRegistryInvariant): proposals_draft and proposals_from_seo FILE a pending
+// proposal, so VULCAN LOW (564dfed7c) made them writes; as on_demand_reads the executeTool gate then refused them as a
+// write via a read-only path. They move to Default's 'proposals' bundle (like send_notification): a governed load, each
+// call still files for a person to decide and never decides. The D3 quoxproposals-draft / -from-seo routes are unchanged.
+
+// QUOXPROPOSALS P3 v50 (2026-11-16): quox holds proposals_from_seo, which FILES one pending QuoxProposals proposal from a
+// QuoxSEO finding (the from-seo route's core) for a person to decide and never decides. Same reasoning as proposals_draft
+// below: on demand on Default (outside the 128 cap); the D3 quoxproposals-from-seo route offers it on a promote ask only.
+
+// QINTEL-Q6 v49 (2026-11-14): quox holds proposals_draft, which FILES one pending QuoxProposals proposal (a QuoxPlan
+// handoff) for a person to decide and never decides. Like blog_draft_submit (files, never publishes) it is on demand on
+// Default (outside the 128 cap); the D3 quoxproposals-draft route offers it on a drafting ask only, read turns withhold it.
+
+// QUOXPROPOSALS-CHAT v47 (2026-11-14, proof approvals/chatgen-proposals-list): quox holds proposals_list, proposals_show
+// and proposals_receipts (QuoxProposals, the org's decision proposals; chat had answered from InboxQ mail proposals).
+// Reads, on demand on Default (outside the 128 cap); the D3 quoxproposals route offers them. Deciding stays a person's act.
+
+// VULCAN v44 (2026-11-12): quox holds web_fetch_allowlisted (the governed GET for org-admin-allowlisted URL prefixes)
+// BESIDE web_read. A read, on demand on Default (outside the 128 cap). D3 routes one way: an allowlisted URL in the
+// ask offers web_fetch_allowlisted and withdraws web_read; any other URL keeps web_read (turnToolSelection.js).
+
+// HYPERION-NEXT P10 v43 (2026-11-11, the hardware parts list): quox and beacon hold fleet_hw_parts ("what hardware do I
+// need to buy?", the org's server-side hardware parts list). A read, on demand on Default (outside the 128 cap); the D3
+// fleet-hw-parts route offers it. Adding and marking items is a person's job (quox fleet hw parts add / set).
+
+// AQ-9H LADON P1a v42 (2026-11-10): the commitments store tools (lib/commitments/tools.js). quox holds them as a
+// TEMPORARY grant until Ladon exists (Phase 2 removes them from quox). The two reads, commitments_list and
+// commitments_show, are on demand on Default (on-demand reads do not count toward the 128 cap); the three
+// writes (commitments_add, commitments_propose, commitments_request_transition, the last always an approval
+// card) sit in the Assistant hat's Commitments bundle beside the P8 commitment_* tools.
+
+// QINTEL 2a v41 (2026-11-10): quoxlens_panel (the QuoxLens Critic consensus panel) joins quoxlens_apply in the
+// approval-gated governance bundle; quox held it with no hat (quoxhatRegistryInvariant).
+
+// QINTEL 1b v40 (2026-11-10, the loop in chat): quox holds quoxplan_read_plan (a stream's full plan doc + version list)
+// beside quoxplan_stream_brief. A read, on demand on Default (outside the 128 cap); the D3 plan-critique route offers it.
+// The plan/stream/follow-up WRITES stay with ROADY and are reached by delegation, so no write joins any hat here.
+
+// HYPERION-NEXT P10 v39 (owner 2026-11-10, bare-metal hardware health): quox holds fleet_hw_read (the stored per-host
+// hardware report: fans, PSUs, RAM/ECC, CPU machine checks, RAID battery, BMC event log). A read, on demand on Default
+// (outside the 128 cap); the D3 fleet-hw route offers it for "is any hardware failing?".
+
+// QUOXPLAN-TERMINAL v38 (owner 2026-11-08): QuoxPlan "action items" are named follow-ups. quox holds quoxplan_followups
+// (open follow-ups on a roadmap: raised when a stream goes BLOCKED or needs a DECISION, plus manual ones) beside
+// quoxplan_brief. A read, on demand on Default (on-demand reads do not count toward the 128 cap); the D3 roadmap
+// follow-ups route offers it. It is not the Action Tracker board (action_list), which chat had confused it with.
+
+// QUOXPLAN-TERMINAL v37 (2026-11-08): quox holds quoxplan_brief (whole-roadmap summary, first reach for priorities /
+// blocked / what next) and quoxplan_search beside quoxplan_stream_brief. Both are reads, on demand on Default because
+// Default is at its 128 cap; the D3 roadmap routes offer them. The DevOps work bundle (READS.work) is at its 65 budget,
+// so they are not added there; a DevOps conversation still reaches quoxplan_stream_brief and quoxplan_streams.
+
+// quox#1514 v36 (2026-11-05): the assistant hat's InboxQ email bundle carries inbox_propose_draft beside the other
+// InboxQ propose tools (queues a reply draft + one Approvals item, the held email_send; never sends). Budget 72 -> 73.
+
+// quox#1505 v34 (2026-11-05): security_verify_engagement (an engagement's WARD witness verdict, the same code as
+// `quox engagement verify`) joins Default's on_demand_reads beside security_get_engagement, and NSOC's diagnostic
+// bundle. Read-only; Default stays at its 128 cap.
+
+// QUOXON v33 (owner decision A, 2026-11-04): Default gains action_analyse in on_demand_reads (quox now holds the
+// read-only Action board analysis beside the board writes). Default stays at its 128 cap.
+
+// CONTACTSQ v28 (owner 2026-10-25, "can not add contacts"): contacts_add (the conversation write, non-privileged, gated
+// as a proposal for an agent and authorized by the user's own direct ask) takes the place of contacts_focus in Default's
+// contacts bundle, and contacts_list (the complete paged list) joins contacts_focus in the on-demand reads, so no
+// capability leaves Default and it stays at 128.
+
+// BRAIN2 v26 (2026-10-19, proof mind/t3-brain-suggestions): quox holds brain_suggestions (the brain's starter
+// questions, a read like its brain_* siblings). On demand on Default because Default is at its 128 cap.
 
 // QUOXON v20 (quox#908, owner 2026-10-14 option 1): Default gains tools.on_demand_reads, read-only
 // tools D3 offers only when a question needs them; they do not count toward max_manifest (128).
@@ -77,7 +207,8 @@ export const TEMPLATE_VERSION = 25
 // v14: reads presented explicitly on Default (a read-only ask names them directly), so the
 // Default hat's bundles leave them out and the fully loaded count stays within the cap.
 const DEFAULT_EXPLICIT_READS = ['inbox_stats', 'safety_status', 'quoxseo_summary', 'files_plugin_list', 'proof_status', 'security_list_engagements', 'notesq_list', 'objective_counts', 'voice_calls']
-const notOnDefaultExplicit = (tools) => tools.filter((n) => !DEFAULT_EXPLICIT_READS.includes(n))
+// v51: also skips Default's on_demand_reads, so a read moved on demand for cap room leaves the bundle (never double-listed).
+const notOnDefaultExplicit = (tools) => tools.filter((n) => !DEFAULT_EXPLICIT_READS.includes(n) && !DEFAULT_ON_DEMAND_READS.includes(n))
 
 const READS = {
   awareness: ['lucid_situation', 'lucid_item', 'org_directory', 'agent_directory', 'identity_status', 'install_status', 'license_status', 'plugin_list', 'spend_status', 'reach_agent', 'safety_status', 'standing_grants_list', 'llm_status', 'llm_policy', 'backup_overview', 'live_sessions'],
@@ -100,22 +231,60 @@ export const HATLESS_TOOLS = {}
 // quox#908: read-only tools reachable on Default only when D3 routes them for the turn.
 export const DEFAULT_ON_DEMAND_READS = [
   'grafana_dashboards',
-  'security_check_policy', 'security_get_engagement', 'security_list_findings',
+  // LUCID-INTELLIGENCE 2026-11-12: the person's goals from LUCID's World Model (read), for "my goal <title>" asks
+  // (proof lucid/chatgen-lucid-goals-show); here, not in the awareness bundle, because Default sits at its 128 cap.
+  'lucid_goals',
+  // lucid_insights (2026-11-14): LUCID's insights with their confidence, read on demand for the same cap.
+  'lucid_insights',
+  // lucid_brief (2026-11-18): the person's office brief, read on demand for the same cap.
+  'lucid_brief',
+  'security_check_policy', 'security_get_engagement', 'security_list_findings', 'security_verify_engagement',
   'calibration_self_audit', 'agh_chain_leaderboard',
   'x_budget_status',
-  'contacts_resolve', 'contacts_find',
+  'contacts_resolve', 'contacts_find', 'contacts_list', 'contacts_focus',
   // quox#1062: backup totals and success/failure counts (keeper's backup-status call), beside backup_overview;
   // on demand because Default is at its 128 cap.
   'backup_status',
+  // WAZ-11 2026-11-12: verify an EXISTING signed Wazuh posture report (read, WARD key only), offered when the
+  // wazuh-report-verify route fires; on demand because Default is at its 128 cap.
+  'wazuh_report_verify',
+  // WAZ v61 2026-11-20 (proof monitoring/wazuh-report-show-latest): read what an EXISTING posture report found (newest by
+  // default), offered when the wazuh-report-show route fires; on demand because Default is at its 128 cap.
+  'wazuh_report_show',
+  // v64 2026-11-21: v62's on-demand wazuh_incident_get is withdrawn (it broke the argus-only pin in
+  // wazuhIncidentsArgusTool.test.js and ranked onto a credential ask); ARGUS alone holds the incident reads again.
   // QUOXON-PROOF 3abe6fd97: the backup job list beside backup_overview ('list my backups'), on demand for the same cap.
   'keeper_backup_list',
   // QVOICE P18 be07caff2: per-line voice policy (opener/brand/ivr/voice), org-scoped read; on demand for the cap.
   'voice_numbers',
+  // LUCID-INTELLIGENCE 2026-11-12: caller identities (caller number -> user, masked), on demand for the same cap.
+  'voice_identities',
+  // HYPERION-NEXT P10 v39: bare-metal hardware report (fleet_hw_read), on demand for the cap.
+  'fleet_hw_read',
+  // HYPERION-NEXT P10 v43: the hardware parts ("shopping") list (fleet_hw_parts), on demand for the cap.
+  'fleet_hw_parts',
+  // OBJECTIVES-CHAT: an objective's envelope ids + WARD status ("show me the evidence for that"), on demand for the cap.
+  'objective_evidence',
   // CONTACTSQ v22: handoff notes, masked (count and age only, never the text); quox reached for it and was refused.
   'contacts_handoffs',
+  // BRAIN2 v26: the brain's starter questions ("what could I ask my brain"); on demand for the cap.
+  'brain_suggestions',
+  // QORTEX-VNEXT P3 v53: who first said an idea, a person or the AI (GET /brain/first), offered by the D3 brain-first
+  // route (proof chatgen18-brain-first called brain_history on a Qortex note); on demand for the cap.
+  'brain_first',
+  // QUOXON owner decision A (2026-11-04): the read-only Action board analysis ("what's open, anything overdue
+  // or stale"), now in quox's grant beside the board writes; on demand for the cap.
+  'action_analyse',
   // quox#908 browser lane: the governed qlarity read tier for page-inspection asks.
   // qlarity_eval (arbitrary JS, always a human approval) is never on Default.
   'qlarity_open', 'qlarity_inspect', 'qlarity_close',
+  // VULCAN v44: the governed allowlisted GET, offered only for a URL on the org's fetch allowlist (web_read otherwise).
+  'web_fetch_allowlisted',
+  // AQ-9H LADON P1a v39: the person's commitments (promises with a counterparty and the verbatim source line), reads
+  // scoped to the signed-in person; on demand for the cap.
+  'commitments_list', 'commitments_show',
+  // AQ-9H LADON P7 slice 1: the person's own daily close / weekly review (a person-scoped read from receipts); on demand.
+  'ladon_review',
   // Proof blitz 2026-10-14 (security lane): compliance posture, reports and scheduled jobs (reads only;
   // generate / schedule / cancel stay with auditus).
   'compliance_posture', 'compliance_get_reports', 'compliance_list_jobs',
@@ -131,10 +300,45 @@ export const DEFAULT_ON_DEMAND_READS = [
   'aee_get_stats', 'aee_query_envelopes', 'volt_list_runs', 'volt_verify_run',
   // REL424-EVIDENCE (4.2.4 fresh-install proof): AOCL enforcement decisions (read, org scoped).
   'aocl_get_decisions',
+  // PRESENCE-CHAT (owner 2026-10-19): people online from the presence store (read, org scoped).
+  'presence_list',
+  // AWAY MODE slice 1 (owner card 01K7JFEGU7THVMC24W0JK06NN9): the grouped away digest (read, org scoped).
+  'away_digest',
   // Proof blitz 2026-10-15 (code lane, quox#942): BOB's build reads, offered by the D3 bob-build route (writes stay with BOB).
   'bob_build_status', 'bob_build_history', 'bob_log_tail', 'bob_detect_repeated_failures', 'bob_preflight', 'bob_build_targets',
+  // BOB-DEVSUITE 2026-10-28: verify_deploy is a read; quox must verify independently before calling a build good.
+  'bob_verify_deploy',
+  // v30 MAIN-RED: inbox_sync (QLOOP, pulls new mail in before a mail read; the mail D3 route offers it) and blog_draft_submit
+  // (BLOG-DRAFT, saves a note + hands off to the publisher, never publishes) were granted to quox with no hat.
+  'inbox_sync', 'blog_draft_submit',
+  // DEV-SERVERS chat (v31): read-only dev server views (registry, doctor checks, skill-pack state, tmux list), offered by the D3 dev-servers route.
+  'dev_servers_list', 'dev_server_doctor', 'dev_skills_status', 'dev_sessions_list',
   // Terminal hand-off: proposes a slash command to the user's TUI (read-only, executes nothing), offered by the D3 terminal-command route.
   'terminal_suggest_command',
+  // QUOXPLAN-TERMINAL v37: the whole-roadmap brief and roadmap search, offered by the D3 roadmap routes; on demand for the cap.
+  'quoxplan_brief', 'quoxplan_search',
+  // QUOXPLAN-TERMINAL v38: QuoxPlan follow-ups (server: action items), offered by the D3 roadmap follow-ups route.
+  'quoxplan_followups',
+  // QINTEL 1b v40: a stream's full plan doc + versions, offered by the D3 plan-critique route.
+  'quoxplan_read_plan',
+  // QUOXPROPOSALS-CHAT v47: the org's decision proposals (QuoxProposals), offered by the D3 quoxproposals route.
+  'proposals_list', 'proposals_show', 'proposals_receipts',
+  // QINTEL-R2 v56: the org's opportunities (read-only), offered by the D3 opportunities route.
+  'opportunities_list', 'opportunities_show',
+  // SCOUT-OUTCOMES v62: the org's outcome measurements (read-only), offered by the D3 outcomes route.
+  'outcomes_list', 'outcomes_show',
+  // v51 cap room (no cap raise): the QuoxPlan roadmap list and stream brief, offered by the D3 roadmap routes like quoxplan_brief.
+  'quoxplan_roadmaps', 'quoxplan_stream_brief',
+  // QINTEL-R3 slice 2 v59: the org's intelligence model (watch targets, one target's brief), offered by the D3 intel route.
+  'intel_targets', 'intel_target_brief',
+  // QINTEL-P1 slice 2 v65: the org's own lens library (list, one lens with its versions), offered by the D3 lens-library route.
+  'lens_library_list', 'lens_library_show',
+  // QINTEL R5 v70: the org's QuoxReports (list, one report as written), offered by the D3 reports route.
+  'reports_list', 'reports_show',
+  // v51: proposals_draft / proposals_from_seo moved to the 'proposals' bundle (they file, so they are writes).
+  // v57 VAULT-OAUTH P4: connect_link (a one-time link for the person of this turn, no secret field, no outward effect until
+  // they open it) and connect_status (its state, read), offered by the connect-my-account pin; on demand for the cap.
+  'connect_link', 'connect_status',
 ]
 
 const base = (def) => ({ schema_version: QUOXHAT_SCHEMA_VERSION, ...def })
@@ -178,10 +382,12 @@ export const HAT_TEMPLATES = {
         // Moved into a bundle so it requires hat_load_bundle first.
         bundles: [
           { key: 'notify', name: 'Notifications', tools: ['send_notification'] },
+          // v51 QINTEL: filing a proposal for a person to decide is a write, so it sits behind hat_load_bundle.
+          { key: 'proposals', name: 'Proposals (file for a person to decide)', tools: ['proposals_draft', 'proposals_from_seo'] },
           // v6 CONTACTSQ: reaching a person is an outward effect, so it sits behind
           // hat_load_bundle; each call is still gated (approval or standing grant).
           // v14: contacts_dial moved to the Assistant hat only (cap room for inbox_stats).
-          { key: 'contacts', name: 'Contacts & calling', tools: ['contacts_focus'] },
+          { key: 'contacts', name: 'Contacts & calling', tools: ['contacts_add'] },
           // v13 (cap room for the slot tools, no cap raise): contacts_send and the batch
           // dial/send tools live on the Assistant hat's contacts bundle; a direct human ask
           // for one is not turned into a hat switch (non-privileged tools).
@@ -229,23 +435,43 @@ export const HAT_TEMPLATES = {
           // step; now it requires hat_load_bundle('inbox') first.
           { key: 'inbox', name: 'Inbox & approvals', tools: ['list_approvals', 'inbox_stats', 'approve_request', 'deny_request', 'send_notification'] },
           // v11: the InboxQ reads join email (they were reachable only by delegation).
-          { key: 'email', name: 'InboxQ email', tools: ['email_read', 'email_send', 'inbox_accounts', 'inbox_zones', 'inbox_search', 'inbox_report_latest', 'inbox_propose_block', 'inbox_propose_create_folder', 'inbox_propose_move'] },
-          { key: 'organisation', name: 'Commitments & recall', tools: ['commitment_create', 'commitment_list', 'commitment_resolve', 'recall', 'entity_note'] },
+          { key: 'email', name: 'InboxQ email', tools: ['email_read', 'email_send', 'inbox_accounts', 'inbox_zones', 'inbox_search', 'inbox_report_latest', 'inbox_propose_block', 'inbox_propose_create_folder', 'inbox_propose_move', 'inbox_propose_draft'] },
+          { key: 'organisation', name: 'Commitments & recall', tools: ['commitment_create', 'commitment_list', 'commitment_resolve', 'recall', 'entity_note', 'commitments_list', 'commitments_show', 'commitments_add', 'commitments_propose', 'commitments_request_transition'] },
           // v11 QUOXON-REACH: notes, calendar, files and vault names (read), and the
           // personal writes: the Action Tracker board, memory/brain corrections on the
           // user's own notes, and standing watches (a proposal, never a trip).
           { key: 'workspace', name: 'Notes, calendar & files (read)', tools: READS.workspace },
+          // SEER calendar/event-propose (2026-11-16): propose an event (no external effect, the calendar OWNER only; the
+          // create stays off quox and always needs an approval).
+          { key: 'calendar-propose', name: 'Propose a calendar event', tools: ['calendar_event_propose'] },
+          // v54 LI-4: feedback on a LUCID insight files an approval card; the person's approval records it as theirs.
+          { key: 'lucid-feedback', name: 'LUCID insight feedback (files for a person to approve)', tools: ['lucid_insight_feedback_request'] },
+          // v60 LI-4: LUCID's Pro switches (goal ranking, interruption budget); a change files an approval card.
+          { key: 'lucid-settings', name: 'LUCID Pro switches (a change files for a person to approve)', tools: ['lucid_settings'] },
+          // v66 QINTEL-P1: the person's own lens library writes (add a lens, change one they may change).
+          { key: 'lenses', name: 'Lens library (add or change a lens)', tools: ['lens_library_add', 'lens_library_edit'] },
+          // v67 QINTEL-R3: the intelligence-model writes (watch a target, record a state, hypotheses, evidence, predictions).
+          // v70 QINTEL R5: generate one QuoxReports report (proposals summary, signal digest, plan progress) from reads.
+          { key: 'reports', name: 'Reports (generate a proposals summary, signal digest or plan progress report)', tools: ['reports_generate'] },
+          { key: 'intel', name: 'Intelligence model (watch, observe, hypothesise, predict)', tools: ['intel_target_add', 'intel_observe', 'intel_hypothesis_add', 'intel_evidence_add', 'intel_predict', 'intel_hypothesis_reassess', 'intel_prediction_resolve', 'intel_withdraw'] },
+          // v69 QINTEL piece 4: a decision request files an approval card; a person decides the proposal.
+          { key: 'proposal-decisions', name: 'Proposal decisions (file a card for a person to decide)', tools: ['proposals_request_decision'] },
           { key: 'tasks', name: 'Actions, memory & watches', tools: ['action_list', 'action_add', 'action_move', 'action_update', 'action_delete', 'memory_update', 'memory_forget', 'brain_update', 'brain_restore', 'brain_delete', 'standing_watch_register'] },
           // v6 CONTACTSQ: find a person, then call/message them without ever holding the number.
           // v10 CONTACTSQ P5: propose a fact for human review (ungated) and read confirmed context (approval-gated lease).
           { key: 'contacts', name: 'Contacts & calling', tools: ['contacts_search', 'contacts_brief', 'contacts_count', 'contacts_resolve', 'contacts_best_channel', 'contacts_record_objection', 'contacts_timeline', 'contacts_log_touchpoint', 'contacts_propose_fact', 'contacts_context', 'contacts_dial', 'contacts_send', 'contacts_dial_batch', 'contacts_send_batch'] },
           // v11: who may be reached and on which line, then raising or closing a call
           // (each call is still gated; opt-in is a proposal for human review).
+          // v30 MAIN-RED: loop_halt (QLOOP, always an approval card) was granted to quox with no hat.
+          { key: 'loops', name: 'Halt a running loop', tools: ['loop_halt'] },
           { key: 'calls', name: 'Reachability & calls', tools: ['contacts_find', 'contactability_check', 'call_provider_readiness', 'contactability_propose_optin', 'call_raise_intent', 'call_summarize_and_end'] },
         ],
         connector_families: [],
+        // v57 VAULT-OAUTH P4: "connect my Gmail" on the Assistant hat, offered by the connect-my-account pin (read class).
+        on_demand_reads: ['connect_link', 'connect_status'],
       },
-      budgets: { initial_tool_target: 12, max_manifest: 72 },
+      // AQ-9H LADON P1a v39: the five commitments tools join the Commitments bundle. Budget 73 -> 78.
+      budgets: { initial_tool_target: 12, max_manifest: 93 }, // 79: + calendar_event_propose (SEER calendar/event-propose, 2026-11-16); 80: + lucid_insight_feedback_request (LI-4, 2026-11-17); 81: + lucid_settings (LI-4, 2026-11-20); 83: + lens_library_add, lens_library_edit (QINTEL-P1, 2026-11-21); 90: + the seven intel writes (QINTEL-R3, 2026-11-23); 91: + intel_withdraw (QINTEL undo, 2026-11-24); 92: + proposals_request_decision (QINTEL piece 4, 2026-11-27); 93: + reports_generate (QINTEL R5, 2026-11-28)
       selection: { mode: 'manual' },
       transitions: { allowed: 'any', confirm: 'none', privileged: false },
     }),
@@ -262,11 +488,11 @@ export const HAT_TEMPLATES = {
           // v4: from quox's live grant; wazuh/network depth belongs to the
           // specialists (sentinel/argus/beacon/cipher) via delegation.
           { key: 'discovery', name: 'Discovery & telemetry', tools: ['metrics_query', 'grafana_dashboards', 'tls_cert_info', 'core_health'] },
-          { key: 'diagnostic', name: 'Diagnostics & evidence', tools: ['security_audit', 'query_envelopes', 'get_envelope_chain', 'list_evidence'] },
+          { key: 'diagnostic', name: 'Diagnostics & evidence', tools: ['security_audit', 'query_envelopes', 'get_envelope_chain', 'list_evidence', 'security_verify_engagement'] },
           // v11 QUOXON-REACH: the governance/evidence reads, then policy and compliance
           // authoring (propose-only or server-staged) and the QuoxLens judgments.
           { key: 'evidence', name: 'Governance & evidence (read)', tools: READS.evidence },
-          { key: 'governance', name: 'Policy, compliance & risk decisions (approval-gated)', tools: ['governance_propose_policy', 'governance_change_policy', 'compliance_create', 'compliance_update', 'quoxlens_apply', 'quoxlens_accept_risk'] },
+          { key: 'governance', name: 'Policy, compliance & risk decisions (approval-gated)', tools: ['governance_propose_policy', 'governance_change_policy', 'compliance_create', 'compliance_update', 'quoxlens_apply', 'quoxlens_panel', 'quoxlens_accept_risk'] },
           { key: 'active-ops', name: 'Active operations (approval-gated)', tools: ['ssh_exec', 'remote_ssh', 'alerts_manage', 'system_admin', 'db_query', 'quox_cli_write'] },
         ],
         connector_families: [],
@@ -306,11 +532,12 @@ export const HAT_TEMPLATES = {
           // v11: the delivery pipeline. Reads first, then workflow/objective/plan changes
           // and slot messages (each still passes the approval gate where one applies).
           { key: 'work', name: 'Workflows, plans, skills & slots (read)', tools: READS.work },
-          { key: 'delivery', name: 'Workflows, objectives, plans & slots (change)', tools: ['orchestrate_objective', 'save_as_workflow', 'create_workflow', 'delete_workflow', 'activate_workflow', 'deactivate_workflow', 'import_n8n_workflow', 'deploy_template', 'quoxplan_add_note', 'quoxplan_set_status', 'quoxplan_tick_phase', 'quoxplan_request_complete', 'plan_artifact_create', 'skill_manage', 'slot_say', 'slot_assign', 'slot_create', 'slot_checkout'] },
+          { key: 'delivery', name: 'Workflows, objectives, plans & slots (change)', tools: ['orchestrate_objective', 'save_as_workflow', 'create_workflow', 'update_workflow', 'delete_workflow', 'activate_workflow', 'deactivate_workflow', 'import_n8n_workflow', 'deploy_template', 'quoxplan_add_note', 'quoxplan_set_status', 'quoxplan_tick_phase', 'quoxplan_request_complete', 'plan_artifact_create', 'skill_manage', 'slot_say', 'slot_assign', 'slot_create', 'slot_checkout'] },
         ],
         connector_families: [],
       },
-      budgets: { initial_tool_target: 12, max_manifest: 64 },
+      // v35 (QUOXON ev_mw2xvgfj_b1bcf2): 64 -> 65 for update_workflow, the in-place repair beside create_workflow.
+      budgets: { initial_tool_target: 12, max_manifest: 65 },
       selection: { mode: 'manual' },
       // v5 (quox#657 audit): switching INTO DevOps is a privilege escalation —
       // its change bundle carries ssh_exec/remote_ssh/proxmox/quoxagent/

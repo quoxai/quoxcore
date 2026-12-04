@@ -355,6 +355,88 @@ const PREMIUM_ROUTES = [
     note,
   })),
 
+  // ── auth: Brand Canon soft archive + move default (CO-P0) ────────────────
+  // Org-owned brand writes on services/auth/routes/brandCanon.js, behind its
+  // writeGate (requireAuth, requireOrgMembership, requireBrandLicence,
+  // requireSettingsCap). Its own family because the plugins.js suite cannot
+  // drive a different router; driven against the REAL router in
+  // services/auth/tests/brand-canon-premium-route-coverage.test.js.
+  ...[
+    ['auth.brandq.archive', '/orgs/:orgId/brands/:brand/archive', 'Soft-archive a brand (undoable). Refuses the org default brand with 409 default_brand.'],
+    ['auth.brandq.unarchive', '/orgs/:orgId/brands/:brand/unarchive', 'Undo a soft archive; the brand returns as a non-default brand.'],
+    ['auth.brandq.default', '/orgs/:orgId/brands/:brand/default', 'Move the org default brand (one transaction, one default per org). Refuses an archived brand with 409 brand_archived.'],
+  ].map(([id, routerPath, note]) => ({
+    id,
+    service: 'auth',
+    family: 'brand-canon',
+    method: 'POST',
+    path: `/api${routerPath}`,
+    routerPath,
+    plugin: 'brandq',
+    gate: 'requireBrandLicence (writeGate: requireAuth, requireOrgMembership, requireBrandLicence, requireSettingsCap)',
+    seeds: ['org', 'org owner', 'a non-default brand'],
+    expect: { unentitled: { status: 402, error: 'LICENSE_REQUIRED' }, unauthenticated: 401, entitled: 200 },
+    note,
+  })),
+
+  // ── collector: plugin-native routes (CO-P1) ──────────────────────────────
+  // A governed product's own collector route module mounted outside
+  // /api/v1/plugins, gated at its server.js mount by requirePluginEntitlement
+  // exactly like the plugin-native-proxy rows above. Its own family because it
+  // is a single route, not a proxy prefix. Driven in
+  // test/premiumRouteCoverage.test.js against the REAL route module.
+  {
+    id: 'collector.brandq.ingest',
+    service: 'collector',
+    family: 'plugin-native-route',
+    method: 'POST',
+    path: '/api/v1/brand/ingest',
+    routerPath: '/api/v1/brand/ingest',
+    plugin: 'brandq',
+    gate: 'requirePluginEntitlement (at the server.js mount, after requireServiceOrUserAuth)',
+    seeds: ['user token carrying org_id'],
+    expect: { unentitled: { status: 402, error: 'LICENSE_REQUIRED' }, unauthenticated: 401 },
+    note: 'Brand Canon ingest (routes/brandIngest.js). Spends the org\'s own model key and does guarded egress; proposes brand facets, never writes.',
+  },
+  // ── collector: plugin-native ROUTER modules (CO-P3) ──────────────────────
+  // Like plugin-native-route, but a multi-route router module with :id routes over an org-scoped store, so its
+  // own family: the driver seeds a draft per :id row for the licensed org (each :id row's `path` is that concrete id;
+  // routerPath is the declared route) and each row names the exact status an entitled caller gets. ContentQ drafting,
+  // routes/contentq.js mounted at /api/v1/content. Driven in test/premiumRouteCoverage.test.js against the REAL module.
+  ...[
+    ['collector.contentq.drafts.create', 'POST', '/api/v1/content/drafts', '/api/v1/content/drafts', 'Draft on-brand content. Spends the org\'s own model key (one call, at most one revision call); also needs brandq (409 no_brand otherwise).'],
+    ['collector.contentq.drafts.list', 'GET', '/api/v1/content/drafts', '/api/v1/content/drafts', 'List the org\'s drafts (org-scoped store).'],
+    ['collector.contentq.drafts.get', 'GET', '/api/v1/content/drafts/cdr_coverage_get', '/api/v1/content/drafts/:id', 'One draft with its receipt and revisions.'],
+    ['collector.contentq.drafts.edit', 'PATCH', '/api/v1/content/drafts/cdr_coverage_edit', '/api/v1/content/drafts/:id', 'A human edit: re-runs the brand check with the caller\'s token and adds a revision.'],
+    ['collector.contentq.drafts.discard', 'POST', '/api/v1/content/drafts/cdr_coverage_discard/discard', '/api/v1/content/drafts/:id/discard', 'Discard a draft.'],
+    // CO-P3b: structured briefs (same router module, same mount, same contentq gate). No model call.
+    ['collector.contentq.briefs.create', 'POST', '/api/v1/content/briefs', '/api/v1/content/briefs', 'Store a structured brief (topic, brand, format, channel, audience, ingredient, keywords, length, call to action). No model call.', 201],
+    ['collector.contentq.briefs.list', 'GET', '/api/v1/content/briefs', '/api/v1/content/briefs', 'List the org\'s briefs (org-scoped store).'],
+    ['collector.contentq.briefs.get', 'GET', '/api/v1/content/briefs/cbr_coverage_get', '/api/v1/content/briefs/:id', 'One brief.'],
+    // CO-P4: the governed queue and standing grants (same router module, same mount, same contentq gate).
+    ['collector.contentq.slots.create', 'POST', '/api/v1/content/slots', '/api/v1/content/slots', 'Queue a draft for a channel (x | blog). Queues only; never approves or publishes.', 201],
+    ['collector.contentq.slots.list', 'GET', '/api/v1/content/slots', '/api/v1/content/slots', 'List the org\'s content slots (org-scoped store).'],
+    ['collector.contentq.slots.get', 'GET', '/api/v1/content/slots/csl_coverage_get', '/api/v1/content/slots/:id', 'One slot with its receipt.'],
+    ['collector.contentq.slots.approve', 'POST', '/api/v1/content/slots/csl_coverage_approve/approve', '/api/v1/content/slots/:id/approve', 'A person\'s direct approval of a queued slot (freezes the payload hash; an agent session is refused 403).'],
+    ['collector.contentq.slots.schedule', 'POST', '/api/v1/content/slots/csl_coverage_schedule/schedule', '/api/v1/content/slots/:id/schedule', 'A person schedules an approved slot (body { at }); the publish lane fires it.'],
+    ['collector.contentq.slots.cancel', 'POST', '/api/v1/content/slots/csl_coverage_cancel/cancel', '/api/v1/content/slots/:id/cancel', 'Cancel a queued, approved or scheduled slot.'],
+    ['collector.contentq.grants.list', 'GET', '/api/v1/content/grants', '/api/v1/content/grants', 'List the org\'s standing grants.'],
+    ['collector.contentq.grants.create', 'POST', '/api/v1/content/grants', '/api/v1/content/grants', 'Create a standing grant (brand + channel + pillar). Human owner/admin only: an entitled member reaches the handler and is refused 403 person_required.', 403],
+    ['collector.contentq.grants.revoke', 'POST', '/api/v1/content/grants/cgr_coverage_revoke/revoke', '/api/v1/content/grants/:id/revoke', 'Revoke a standing grant. Human owner/admin only: an entitled member reaches the handler and is refused 403 person_required.', 403],
+  ].map(([id, method, path, routerPath, note, entitledStatus]) => ({
+    id,
+    service: 'collector',
+    family: 'plugin-native-router',
+    method,
+    path,
+    routerPath,
+    plugin: 'contentq',
+    gate: 'requirePluginEntitlement (at the server.js mount, after requireServiceOrUserAuth)',
+    seeds: ['user token carrying org_id'],
+    expect: { unentitled: { status: 402, error: 'LICENSE_REQUIRED' }, unauthenticated: 401, entitled: entitledStatus || (id === 'collector.contentq.drafts.create' ? 201 : 200) },
+    note,
+  })),
+
   // ── collector: QuoxChat (LL-6a + LL-6c) ──────────────────────────────────
   // Driven by test/quoxchat-license-route-coverage.test.js, which owns the
   // request-building for this family.

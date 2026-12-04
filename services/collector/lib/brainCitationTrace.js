@@ -48,7 +48,8 @@ const { checkRefSupport, sentencesCiting, isDisavowal } = require('./citationSup
 let _entailFn = null;
 function setEntailFn(fn) { _entailFn = typeof fn === 'function' ? fn : null; }
 function getEntailFn() { return _entailFn; }
-const BRAIN_URL = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const { brainUrl } = require('./brainAddress.js');
+const brainBase = () => brainUrl(); // CX-1 single registry-aware address
 const SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 
 const TTL_MS = 15 * 60 * 1000; // one turn; generous for a long tool loop
@@ -271,7 +272,7 @@ function normalizeRefs(refs) {
  *
  * @returns {boolean} true if anything was recorded.
  */
-function registerRetrieval(corrKey, { orgId, userId, agentId, refs, status, reason, handlePrefix } = {}) {
+function registerRetrieval(corrKey, { orgId, userId, agentId, refs, status, reason, handlePrefix, searchOutcome } = {}) {
   try {
     const key = normalizeKey(corrKey);
     if (!key) return false; // no correlation key on this path — no tracing
@@ -303,6 +304,11 @@ function registerRetrieval(corrKey, { orgId, userId, agentId, refs, status, reas
     // that had hits keeps the turn at 'hits'; a later empty/unavailable search
     // must not hide them.
     if (status === 'hits' || incoming.length > 0) entry.hadHits = true;
+    // QUOXON 2026-11-07: quoxbrain_search's own outcome, tracked apart from the
+    // merged status (an implant or recall registration shares this entry).
+    // 'ok' = the brain answered (hits or empty); 'failed' = it never did.
+    if (searchOutcome === 'ok') entry.brainSearchOk = true;
+    else if (searchOutcome === 'failed') entry.brainSearchFailReason = reason || 'unavailable';
     if (hasStatus) {
       if (entry.hadHits) {
         entry.status = 'hits';
@@ -479,7 +485,7 @@ async function postCitations(fetchFn, { key, entry, retrieved, cited, supported,
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
     try {
-      const res = await fetchFn(`${BRAIN_URL}/brain/citations`, {
+      const res = await fetchFn(`${brainBase()}/brain/citations`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -812,12 +818,43 @@ function getFinalized(corrKey, scope) {
  * "\n\nSources: [K2] <title>; ..." line for each handle the answer cites that is registered for this turn (in order of
  * first use, each once), or '' when there is none. Read-only; call it before finalizeAnswer (which retires the entry).
  */
+// QUOXON 2026-11-07 (ev_mw6e3t2a_338ab2): an answer that already says the brain did not answer needs no second line.
+const ALREADY_DISCLOSED_RE = /knowledge brain\b[^.\n]{0,80}\b(unavailable|didn['\u2019]?t answer|did not answer|timed out|time out|not respond|couldn['\u2019]?t be reached|could not be reached|was down|is down)/i;
+
+/**
+ * QUOXON 2026-11-07: one plain line when this turn's quoxbrain_search failed (timeout, down, non-2xx) and no
+ * quoxbrain_search in the turn succeeded, so the reader is never left thinking the answer came from the brain. '' when
+ * a search succeeded, no search ran, or the answer already says it. Scoped exactly like the Sources line.
+ */
+function brainUnavailableDisclosure(entries, answerText) {
+  let failReason = null;
+  for (const e of entries) {
+    if (e.brainSearchOk) return '';
+    if (e.brainSearchFailReason && !failReason) failReason = e.brainSearchFailReason;
+  }
+  if (!failReason) return '';
+  if (ALREADY_DISCLOSED_RE.test(String(answerText || ''))) return '';
+  const what = failReason === 'timeout' ? "didn't answer in time" : 'was unavailable';
+  return `\n\nThe knowledge brain ${what}, so this answer does not draw on it.`;
+}
+
 function citationSourcesLine(corrKey, answerText, scope) {
   try {
     const key = normalizeKey(corrKey);
     if (!key) return '';
+    const entries = matchScoped(_entries, key, scope || null);
+    let disclosure = '';
+    try { disclosure = brainUnavailableDisclosure(entries, answerText); } catch (_) { disclosure = ''; }
+    return disclosure + sourcesOnlyLine(entries, answerText);
+  } catch (_) {
+    return '';
+  }
+}
+
+function sourcesOnlyLine(entries, answerText) {
+  try {
     const byHandle = new Map();
-    for (const e of matchScoped(_entries, key, scope || null)) {
+    for (const e of entries) {
       for (const r of e.refs || []) if (r && r.handle && !byHandle.has(r.handle.toUpperCase())) byHandle.set(r.handle.toUpperCase(), r);
     }
     if (!byHandle.size) return '';

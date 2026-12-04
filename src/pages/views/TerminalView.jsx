@@ -1,5 +1,5 @@
 /**
- * TerminalView - Premium Web Terminal Plugin (Phase 3b: Tabbed Workspaces)
+ * TerminalView - core Web Terminal workspace (Phase 3b: Tabbed Workspaces)
  *
  * Multi-pane terminal workspace with layout presets (single, split-h, split-v, quad).
  * Multiple named workspace tabs, each with its own layout + panes.
@@ -8,16 +8,23 @@
  * Supports URL params for direct linking (applied to pane-0):
  *   /terminal?mode=ssh&host=docker01
  *
- * Premium plugin: requires 'web-terminal' license (tier_b).
+ * Core route (DEVSUITE-TERMINAL P9): no plugin, no licence check. Access is by org role only.
+ *
+ * Access (owner decision 2026-11-15, mirrors the collector shell gate):
+ * host-local panes and observer links are org owner only, ssh panes are
+ * owner or admin, everyone else sees an empty state until the sandboxed
+ * terminal ships. See components/terminal/terminalAccess.js.
  */
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { usePluginLicenseDiagnosis } from '../../hooks/usePluginLicensed';
-import PluginLicenseNotice from '../../components/plugins/PluginLicenseNotice';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useWorkspace } from '../../contexts/WorkspaceContext';
+import { terminalAccess, orgRoleOf } from '../../components/terminal/terminalAccess';
 import { listHosts } from '../../services/bastionClient';
 import useTerminalWorkspace, { getSessionsToLose } from '../../hooks/useTerminalWorkspace';
 import TerminalPane from '../../components/terminal/TerminalPane';
+import { fetchPinnedHostIds } from '../../components/terminal/terminalHostPicker';
+import { buildShellWsUrl } from '../../components/terminal/terminalWsUrl';
 import TerminalChat from '../../components/terminal/TerminalChat';
 import Modal from '../../components/ui/Modal';
 import { KeyboardShortcuts } from '../../components/help/KeyboardShortcuts';
@@ -34,8 +41,6 @@ import { createObserveUrl } from '../../services/observerClient';
 import { fetchRecoverableSessions, matchSessionsToPanes } from '../../services/sessionRecoveryClient';
 import SessionRecoveryBanner from '../../components/terminal/SessionRecoveryBanner';
 import './terminal-view.css';
-
-const PLUGIN_NAME = 'web-terminal';
 
 /**
  * Layout icon SVGs for the layout picker
@@ -128,7 +133,61 @@ const LAYOUT_OPTIONS = [
     { id: 'quad',      label: 'Quad',              Icon: QuadIcon },
 ];
 
+/**
+ * Shown to anyone the collector shell gate would refuse, instead of panes
+ * that 403 on connect.
+ */
+function TerminalAccessEmptyState({ observing, role }) {
+    return (
+        <div className="terminal-view">
+            <div className="terminal-view__header">
+                <div className="terminal-view__title">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="4 17 10 11 4 5" />
+                        <line x1="12" y1="19" x2="20" y2="19" />
+                    </svg>
+                    Web Terminal
+                </div>
+            </div>
+            <div className="terminal-view__main">
+                <div className="terminal-view__placeholder" data-testid="terminal-access-empty">
+                    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                    </svg>
+                    {observing ? (
+                        <p>Live observer links are open to the org owner only.</p>
+                    ) : (
+                        <>
+                            <p>Host terminals are open to org owners and admins only.</p>
+                            {role === 'builder' && (
+                                <p>Your terminal is the <Link to="/cli">Quox CLI</Link>, which runs in its own sandbox.</p>
+                            )}
+                        </>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+}
+
 export default function TerminalView() {
+    const [searchParams] = useSearchParams();
+    const { currentOrg, loading } = useWorkspace();
+    const role = orgRoleOf(currentOrg);
+    const access = terminalAccess(role);
+
+    // Still loading org context: render nothing rather than flash the empty state.
+    if (loading) return null;
+
+    const observing = !!searchParams.get('observe');
+    if (observing ? !access.canObserve : !access.canUseWorkspace) {
+        return <TerminalAccessEmptyState observing={observing} role={role} />;
+    }
+    return <TerminalWorkspaceView access={access} />;
+}
+
+function TerminalWorkspaceView({ access }) {
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
 
@@ -152,10 +211,12 @@ export default function TerminalView() {
         renameWorkspace,
         setActiveWorkspace,
         duplicateWorkspace,
-    } = useTerminalWorkspace(searchParams);
+    } = useTerminalWorkspace(searchParams, { allowLocal: access.canLocal });
 
     const [hosts, setHosts] = useState([]);
     const [hostsLoading, setHostsLoading] = useState(false);
+    // P14: hosts with a pinned key on this org's web terminal allowlist; null = unknown (nothing gets marked).
+    const [pinnedHosts, setPinnedHosts] = useState(null);
     const [chatOpen, setChatOpen] = useState(false);
     const chatSendRef = useRef(null);
     const pendingErrorRef = useRef(null);
@@ -209,6 +270,8 @@ export default function TerminalView() {
 
     // Observer mode: ?observe=<sessionId> makes this a read-only observer view
     const observeSessionId = searchParams.get('observe') || null;
+    // The owner-minted token in the shared link (FND_01M7RVSJESDV5W4CN74N238ND6); the observer socket refuses without it.
+    const observeToken = searchParams.get('observe_token') || null;
 
     // Vim keybindings — per-workspace toggle, persisted in localStorage
     const VIM_STORAGE_PREFIX = 'quox-terminal-vim-';
@@ -465,9 +528,6 @@ export default function TerminalView() {
     const [renameValue, setRenameValue] = useState('');
     const renameInputRef = useRef(null);
 
-    const diag = usePluginLicenseDiagnosis(PLUGIN_NAME);
-    const licensed = diag.licensed;
-
     // Load hosts from bastion (once, shared across all panes)
     const hasAnySshPane = workspaces.some(ws => ws.panes.some(p => p.mode === 'ssh'));
     useEffect(() => {
@@ -483,6 +543,7 @@ export default function TerminalView() {
                 setHosts([]);
             })
             .finally(() => setHostsLoading(false));
+        fetchPinnedHostIds().then(setPinnedHosts);
     }, [hasAnySshPane]);
 
     const handleModeChange = useCallback((wsId, paneId, mode) => {
@@ -576,12 +637,8 @@ export default function TerminalView() {
         }
     }, [commitRename]);
 
-    if (!licensed) {
-        return <PluginLicenseNotice diag={diag} displayName="Web Terminal" accentColor="#22c55e" />;
-    }
-
-    // Observer mode — render a single read-only pane
-    if (observeSessionId) {
+    // Observer mode — render a single read-only pane (owner only)
+    if (observeSessionId && access.canObserve) {
         return (
             <div className="terminal-view">
                 <div className="terminal-view__header">
@@ -618,6 +675,8 @@ export default function TerminalView() {
                             vimEnabled={false}
                             isObserver={true}
                             observeSessionId={observeSessionId}
+                            observeToken={observeToken}
+                            allowLocal={access.canLocal}
                         />
                     </div>
                 </div>
@@ -749,7 +808,7 @@ export default function TerminalView() {
                         </svg>
                     </button>
                 )}
-                {sessionCount > 0 && (
+                {sessionCount > 0 && access.canObserve && (
                     <button
                         className="terminal-view__tab-add"
                         onClick={handleShareObserve}
@@ -806,8 +865,10 @@ export default function TerminalView() {
                                         hostId={pane.hostId}
                                         sessionId={pane.sessionId}
                                         initialCommand={pane.initialCommand}
+                                        allowLocal={access.canLocal}
                                         hosts={hosts}
                                         hostsLoading={hostsLoading}
+                                        pinnedHosts={pinnedHosts}
                                         isFocused={isActive && ws.focusedPaneId === pane.id}
                                         showCloseBtn={ws.panes.length > 1}
                                         terminalMode={terminalMode}
@@ -953,17 +1014,8 @@ export default function TerminalView() {
     );
 }
 
-// Export for testing (keep backwards compatibility with existing tests)
-function buildShellWsUrl(protocol, host, mode, hostId, sessionId) {
-    const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
-    if (sessionId) {
-        return `${wsProto}//${host}/collector/terminal/shell/ws?session=${encodeURIComponent(sessionId)}`;
-    }
-    const params = new URLSearchParams({ mode });
-    if (mode === 'ssh' && hostId) params.set('host', hostId);
-    return `${wsProto}//${host}/collector/terminal/shell/ws?${params.toString()}`;
-}
-
+// Export for testing (keep backwards compatibility with existing tests).
+// buildShellWsUrl now lives in the shared terminalWsUrl helper.
 function groupHostsByGroup(hosts) {
     const groups = {};
     for (const host of hosts) {

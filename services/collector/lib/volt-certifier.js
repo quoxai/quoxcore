@@ -21,6 +21,7 @@
 const crypto = require('crypto');
 const { canonicalize } = require('./bundleSigner.js');
 const { verifyTimestampReceipt } = require('./tsrVerifier.cjs');
+const keysetSource = require('./trust/keysetSource.js');
 
 // SPKI wrapper for a raw 32-byte Ed25519 public key:
 // 30 2a 30 05 06 03 2b 65 70 03 21 00 <32-byte key>
@@ -149,7 +150,7 @@ function coercePublicKey(input) {
  *     verified/valid.
  */
 function verifySignature(sig, options = {}) {
-  const { manifest = null, pinnedPublicKey = null } = options;
+  const { manifest = null, pinnedPublicKey = null, trust = undefined } = options;
 
   if (!sig || typeof sig !== 'object') {
     return { valid: false, verified: false, reason: 'missing_signature', signature_trust: 'none' };
@@ -163,6 +164,35 @@ function verifySignature(sig, options = {}) {
     // never persisted alongside the bundle, so there is nothing to verify
     // against. Structurally present, cryptographically unverifiable.
     return { valid: false, verified: false, reason: `unverifiable_sig_type:${sig.sig_type}`, signature_trust: 'none' };
+  }
+
+  // TRUST-LAYER P1: with a key set configured (options.trust from
+  // lib/trust/keysetSource.loadTrustContext), the signer is resolved by key_id in
+  // the set under the shared rule engine (purpose volt-bundle): retired keys
+  // inside their window verify, revoked and unknown keys fail with their code,
+  // an embedded key must equal the listed key. Verified through the root-pinned
+  // set counts as 'pinned'. A configured but failing set never falls back.
+  if (trust && trust.configured) {
+    let r;
+    try {
+      r = keysetSource.verifyWithKeyset(trust, {
+        keyId: sig.key_id, purpose: 'volt-bundle', sig: sig.signature,
+        signedBytes: Buffer.from(canonicalize(sig.message), 'utf-8'), claimedTime: sig.signed_ts, embeddedPublicKey: sig.public_key,
+      });
+    } catch (err) {
+      return { valid: false, verified: false, reason: `verify_error:${err.message}`, signature_trust: 'none' };
+    }
+    const tf = keysetSource.trustFields(r);
+    if (r.result !== 'VALID') {
+      return { valid: false, verified: r.result === 'SIGNATURE_INVALID', reason: r.result, ...tf, signature_trust: 'none' };
+    }
+    if (manifest) {
+      const expected = signatureMessageFromManifest(manifest);
+      if (canonicalize(sig.message) !== canonicalize(expected)) {
+        return { valid: false, verified: true, reason: 'signature_message_mismatch', ...tf, signature_trust: 'none' };
+      }
+    }
+    return { valid: true, verified: true, ...tf, signature_trust: 'pinned' };
   }
 
   // Resolve the verification key. A pinned collector key (identity-verified)
@@ -239,24 +269,32 @@ function evaluateBundleSignatures(bundle, options = {}) {
   const signatures = normalizeSignatures(bundle);
   const manifest = bundle?.manifest || null;
   const pinnedPublicKey = options.pinnedPublicKey || null;
-  const results = signatures.map(sig => ({
-    sig_type: sig.sig_type,
-    key_id: sig.key_id,
-    ...verifySignature(sig, { manifest, pinnedPublicKey }),
-  }));
-  const any_valid = results.some(r => r.valid);
+  const trust = options.trust;
+  const results = signatures.map(sig => {
+    const r = { sig_type: sig.sig_type, key_id: sig.key_id, ...verifySignature(sig, { manifest, pinnedPublicKey, trust }) };
+    // FND_01M7XVFJN255GFHCKWQ2KX98H4: with no manifest the signature message
+    // cannot be bound to this bundle, so it is not valid.
+    if (!manifest && r.valid) return { ...r, valid: false, reason: 'binding_unverifiable', signature_trust: 'none' };
+    return r;
+  });
+  // FND_01M7XVFJN255GFHCKWQ2KX98H4: only a PINNED-key signature counts as
+  // signed. An embedded key is self-consistency (anyone can mint one), still
+  // reported via signature_trust 'embedded' for diagnostics.
+  const any_valid = results.some(r => r.valid && r.signature_trust === 'pinned');
   const signature_trust = results.some(r => r.valid && r.signature_trust === 'pinned')
     ? 'pinned'
     : results.some(r => r.valid && r.signature_trust === 'embedded')
       ? 'embedded'
       : 'none';
 
+  const keyset = keysetSource.keysetLabel(trust);
   return {
     has_signatures: any_valid,
     any_valid,
     signature_trust,
     signatures,
     results,
+    ...(keyset ? { keyset } : {}),
   };
 }
 
@@ -327,7 +365,43 @@ async function verifyTimestamps(manifest) {
   return { present: true, any_valid, outcome: any_valid ? 'VALID' : 'TIMESTAMP_INVALID', results };
 }
 
+/**
+ * Should the collector add its own signature to this bundle? A different
+ * question from "is it trusted" (has_signatures, pinned only).
+ * FND_01M7XVFJN255GFHCKWQ2KX98H4: overwriting a signature destroys evidence,
+ * so an existing signature is kept when it verifies against the pinned key,
+ * or, when NO pinned key is available, when it verifies with integrity
+ * (bytes ok and bound to the manifest). With a pinned key present, a
+ * non-pinned signature is still replaced.
+ */
+function shouldAutoSign(bundle, options = {}) {
+  const pinnedPublicKey = options.pinnedPublicKey || null;
+  const manifest = bundle?.manifest || null;
+  const sigs = normalizeSignatures(bundle);
+  if (pinnedPublicKey) {
+    return !sigs.some(sig => verifySignature(sig, { manifest, pinnedPublicKey }).valid && manifest);
+  }
+  if (!manifest) return true;
+  return !sigs.some(sig => verifySignature(sig, { manifest }).valid);
+}
+
+/**
+ * Add the collector's signature when shouldAutoSign says so.
+ * @param {object} bundle - mutated: bundle.signatures = [sigRecord] when signed
+ * @param {{ pinnedPublicKey?: any, sign: (manifest: object) => Promise<object|null> }} options
+ * @returns {Promise<{ signed: boolean, sigRecord?: object }>}
+ */
+async function autoSignBundle(bundle, options = {}) {
+  if (!shouldAutoSign(bundle, options)) return { signed: false };
+  const sigRecord = await options.sign(bundle.manifest);
+  if (!sigRecord) return { signed: false };
+  bundle.signatures = [sigRecord];
+  return { signed: true, sigRecord };
+}
+
 module.exports = {
+  shouldAutoSign,
+  autoSignBundle,
   normalizeSignatures,
   verifySignature,
   evaluateBundleSignatures,

@@ -606,12 +606,13 @@ function buildChecks(name, { root, service, websiteRoot, skillsRoot }) {
     // talking to :3109 directly would be ungoverned. Fifth occurrence of the
     // same class in this stream: a regex over prose cannot tell an assertion
     // from its negation, and a well-documented file is the likeliest to name
-    // the thing it refuses to do. Read code, never commentary.
+    // the thing it refuses to do. Read code, never commentary. Through
+    // stripComments, not an ad hoc regex: a line comment naming a route glob
+    // ("/api/v1/quoxplan/*") opened a phantom block comment that ate the real
+    // API_BASE line and turned a governed client red (ROADY 2026-11-27).
     const bodies = files
-      .map((f) => read(path.join(clientDir, f)) || '')
-      .join('\n')
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+      .map((f) => stripComments(read(path.join(clientDir, f)) || ''))
+      .join('\n');
     const viaProxy = bodies.includes(`/api/v1/${name}`);
     const directPort = /:3\d{3}|:5\d{3}|:9\d{3}/.test(bodies);
     if (viaProxy && !directPort) return { status: 'green', detail: `client uses /api/v1/${name}` };

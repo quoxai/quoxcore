@@ -28,9 +28,22 @@ const FAILED_FRESH_MS = 10 * 60 * 1000;
 const PENDING_FRESH_MS = 24 * 3600 * 1000;
 const LIST_LIMIT = 500;
 const PREFIX = 'quox-';
-const TAGS = ['codex', 'gemini', 'tui'];
+const TAGS = ['codex', 'tui'];
 
 const cap = (v, n) => (v == null ? null : String(v).slice(0, n));
+
+/**
+ * VULCAN HOLD (AS-7 paste injection): a session name the owner may paste into a
+ * shell. Same rule as the CLI's session-name check (cli/lib/core/sessionWitness.js
+ * NAME; the wrapper's own names come from cli/lib/core/governedSession.js NAME_RE,
+ * 1-48 of the same set, plus the `quox-` prefix). No quote, space, $, `, ;, |, &,
+ * <, >, newline: nothing a shell reads as syntax.
+ */
+const SAFE_SESSION_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+// A leading '-' is refused too: as a command argument it reads as an option (`--help`, `-t=evil`).
+const isSafeSessionName = (v) => typeof v === 'string' && SAFE_SESSION_NAME_RE.test(v) && !v.startsWith('-');
+/** The hint, or null when its argument is not shell-safe (never a hint around an unsafe value). */
+const hintFor = (arg, build) => (isSafeSessionName(arg) ? build(arg) : null);
 
 /** Epoch ms, ISO, or SQLite "YYYY-MM-DD HH:MM:SS" (UTC, no zone) -> ms or null. */
 function parseTime(v) {
@@ -44,6 +57,12 @@ const isoOf = (ms) => (ms == null ? null : new Date(ms).toISOString());
 
 // ---------------------------------------------------------------- storage
 
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** QUOXIDENTITY AS-2: a backend (Claude) session id is kept only when UUID-shaped (lower-cased); anything else is null. */
+function backendSessionIdOf(v) {
+  return typeof v === 'string' && SESSION_UUID_RE.test(v) ? v.toLowerCase() : null;
+}
+
 function validateHeartbeatBody(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'body must be an object' };
   if (typeof body.host !== 'string' || !body.host.trim() || body.host.length > 128) {
@@ -52,6 +71,9 @@ function validateHeartbeatBody(body) {
   const s = body.session;
   if (!s || typeof s !== 'object' || Array.isArray(s)) return { ok: false, error: 'session must be an object' };
   if (typeof s.name !== 'string' || !s.name.trim() || s.name.length > 128) return { ok: false, error: 'session.name must be a non-empty string up to 128 chars' };
+  // Refused, not dropped: the beat is ONE session, and the wrapper only ever sends a
+  // governedSession-validated name, so a refusal is visible to a sender doing something else.
+  if (!isSafeSessionName(s.name.trim())) return { ok: false, error: 'session.name must be 1-64 letters, digits, dot, underscore or hyphen, not starting with a hyphen' };
   const out = { name: s.name.trim(), attached: s.attached === true };
   for (const [k, max] of Object.entries({ program: 64, slot: 64, agent: 128, started_at: 40 })) {
     if (s[k] == null) continue;
@@ -71,15 +93,18 @@ function validateHeartbeatBody(body) {
     if (typeof s.last_active !== 'string' || parseTime(s.last_active) == null) return { ok: false, error: 'session.last_active must be an ISO timestamp' };
     out.last_active = new Date(parseTime(s.last_active)).toISOString();
   }
+  // AS-2: the Claude session UUID. UUID shape or nothing: a bad id is dropped, never a rejected beat.
+  out.backend_session_id = backendSessionIdOf(s.backend_session_id);
   return { ok: true, host: body.host.trim(), session: out };
 }
 
 /** Upsert ONE wrapper session; never deletes other rows (the report path does that). */
-function heartbeatSession(db, { orgId, host, session, now = () => Date.now() } = {}) {
+function heartbeatSession(db, { orgId, host, session, principal = null, residentHost = null, holder = null, now = () => Date.now() } = {}) {
   if (!db) throw new Error('db required');
   if (!orgId) throw new Error('orgId required');
   if (!host) throw new Error('host required');
   if (!session || !session.name) throw new Error('session.name required');
+  const ls = require('./liveSessionsStore.js'); // lazy: liveSessionsStore requires this module
   const stamp = new Date(now()).toISOString();
   const meta = JSON.stringify({
     source: 'wrapper',
@@ -87,15 +112,22 @@ function heartbeatSession(db, { orgId, host, session, now = () => Date.now() } =
     last_active: session.last_active || null,
   });
   db.prepare(`INSERT INTO live_sessions
-    (org_id, host, name, program, tmux, attached, slot, agent, splinter, stream, pid, started_at, last_seen_at, meta)
-    VALUES (?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
+    (org_id, host, name, program, tmux, attached, slot, agent, splinter, stream, pid, started_at, last_seen_at, meta, backend_session_id, registered_by,
+     registered_resident_host, holder_user_id)
+    VALUES (?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(org_id, host, name) DO UPDATE SET
+      ${ls.DELEGATION_SET},
+      registered_by=COALESCE(live_sessions.registered_by, excluded.registered_by),
       program=excluded.program, tmux=1, attached=excluded.attached, slot=excluded.slot, agent=excluded.agent,
       pid=excluded.pid, started_at=COALESCE(excluded.started_at, live_sessions.started_at),
-      last_seen_at=excluded.last_seen_at, meta=excluded.meta`)
+      last_seen_at=excluded.last_seen_at, meta=excluded.meta, backend_session_id=excluded.backend_session_id`)
     .run(orgId, host, cap(session.name, 128), cap(session.program, 64), session.attached ? 1 : 0,
       cap(session.slot, 64), cap(session.agent, 128), Number.isInteger(session.pid) ? session.pid : null,
-      cap(session.started_at, 40), stamp, meta);
+      cap(session.started_at, 40), stamp, meta, backendSessionIdOf(session.backend_session_id),
+      // AS-20 (VULCAN): the authenticated principal that registered the row (route passes it from req.user).
+      typeof principal === 'string' && /^(?:user|agent):[A-Za-z0-9._@:-]{1,128}$/.test(principal) ? principal : null,
+      // AS-20 live defect: the resident mark and the holder person, both from the credential (route passes them).
+      ls.residentMark(principal, residentHost), ls.holderOk(holder));
   return { ok: true, last_seen_at: stamp };
 }
 
@@ -165,13 +197,14 @@ function fromLiveRow(r, nowMs) {
     host: r.host,
     state,
     last_active: isoOf(lastActive ?? seen),
-    attach_hint: prefixed ? `quox sessions attach ${bare}` : `tmux attach -t ${r.name}`,
+    attach_hint: prefixed ? hintFor(bare, (n) => `quox sessions attach ${n}`) : hintFor(r.name, (n) => `tmux attach -t ${n}`),
     backend: backendOf(bare, r.program),
     slot: r.slot || null,
     attached: !!r.attached,
     pid: r.pid ?? null,
     started_at: r.started_at || null,
     source: isWrapper(meta) ? 'heartbeat' : 'report',
+    backend_session_id: r.backend_session_id || null,
     state_reason: state === 'failing' ? 'missed heartbeat' : null,
   };
 }
@@ -193,7 +226,7 @@ function fromConversation(c, nowMs, host, running) {
     host: host || null,
     state: running && running.has(c.id) ? 'working' : 'resting',
     last_active: isoOf(t),
-    attach_hint: `quox --conversation ${c.id}`,
+    attach_hint: hintFor(c.id, (id) => `quox --conversation ${id}`),
     turns: c.turn_count ?? null,
   };
 }
@@ -211,7 +244,7 @@ function fromSlot(s, nowMs) {
     host: s.host_id || null,
     state,
     last_active: isoOf(hb ?? parseTime(s.checked_out_at)),
-    attach_hint: `quox slot read ${s.name}`,
+    attach_hint: hintFor(s.name, (n) => `quox slot read ${n}`),
     holder_session: s.holder_session || null,
     unread: Number(s.unread_count) || 0,
     state_reason: state === 'failing' ? 'slot heartbeat stale' : state === 'waiting' ? 'unread slot messages' : null,
@@ -220,7 +253,9 @@ function fromSlot(s, nowMs) {
 
 const ACTIVE_RE = /^(running|planning|decompos|executing|in_progress|active)/;
 const WAITING_RE = /^(paused|awaiting|blocked|plan_review|pending_approval|waiting)/;
-const FAILED = new Set(['failed', 'error', 'halted', 'cancelled', 'canceled', 'timed_out', 'timeout']);
+// QINTEL 2026-11-18: cancelled is a person's decision, not a failure. It used to sit here, so a just-cancelled
+// proof seed read as "failing" for 10 minutes and chat reported it ("one more item is failing: wp-seed-objective").
+const FAILED = new Set(['failed', 'error', 'halted', 'timed_out', 'timeout']);
 
 /** Same status vocabulary as the quoxon roster (cli/lib/quoxon/roster.js); completed work is not live. */
 function workState(status, { createdAt, finishedAt, nowMs }) {
@@ -233,6 +268,8 @@ function workState(status, { createdAt, finishedAt, nowMs }) {
 }
 
 function fromObjective(o, nowMs) {
+  // An archived objective (quox objective archive) is never a live row, whatever its status.
+  if (o && o.archived_at) return null;
   const startedAt = parseTime(o.started_at);
   const createdAt = parseTime(o.created_at) ?? startedAt;
   const finishedAt = parseTime(o.completed_at);
@@ -246,7 +283,7 @@ function fromObjective(o, nowMs) {
     host: null,
     state,
     last_active: isoOf(finishedAt ?? parseTime(o.updated_at) ?? startedAt ?? createdAt),
-    attach_hint: `quox objective get ${o.id}`,
+    attach_hint: hintFor(o.id, (id) => `quox objective get ${id}`),
     status: o.status,
   };
 }
@@ -264,7 +301,7 @@ function fromExecution(e, nowMs) {
     host: null,
     state,
     last_active: isoOf(finishedAt ?? startedAt),
-    attach_hint: `quox run get ${e.id}`,
+    attach_hint: hintFor(e.id, (id) => `quox run get ${id}`),
     status: e.status,
     trigger: (e.triggerData && e.triggerData.trigger) || null,
   };
@@ -334,6 +371,7 @@ function buildIndex({ now = Date.now(), host = null, liveRows = [], conversation
 }
 
 module.exports = {
-  validateHeartbeatBody, heartbeatSession, endSession, listLiveRows, isExpired, buildIndex, parseTime,
+  SAFE_SESSION_NAME_RE, isSafeSessionName,
+  validateHeartbeatBody, heartbeatSession, backendSessionIdOf, endSession, listLiveRows, isExpired, buildIndex, parseTime,
   MISSED_BEATS, DEFAULT_INTERVAL_S, WORKING_MS,
 };

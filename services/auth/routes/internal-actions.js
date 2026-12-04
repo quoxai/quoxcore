@@ -34,6 +34,8 @@ import { Router } from 'express';
 import { getDb } from '../db/index.js';
 import { safeCompare } from '../utils/crypto.js';
 import { ulid, createAuditEvent, safeJsonParse } from '../utils/helpers.js';
+import { listActionItemsForUser } from './actions.js';
+import { resolvePersonView, NOT_ORG_MEMBER } from '../lib/personView.js';
 
 const router = Router();
 
@@ -53,6 +55,19 @@ function requireInternalAuth(req, res, next) {
 }
 
 router.use(requireInternalAuth);
+
+// AQ-9A ACTIONQ-PRIVACY: a private (personal) item is readable ONLY by its
+// creator or explicit assignee, with no administrator override, exactly as
+// buildVisibilityPredicate in routes/actions.js rules for the user-facing
+// route. Without this gate an org admin's agent could PATCH or DELETE another
+// member's personal item here and receive its full content back, and a
+// non-admin peer got a 403 that confirmed the item exists. An unreadable
+// item answers 404, the same as a missing one.
+function isHiddenPrivateItem(item, userId) {
+  return item.visibility === 'private'
+    && item.created_by !== userId
+    && item.assigned_to !== userId;
+}
 
 // Re-derives the same invariant requireOrgMembership enforces on the
 // user-facing route: the acting user must be an ACTIVE member of a
@@ -194,13 +209,15 @@ router.patch('/actions/:id', (req, res) => {
 
   try {
     const item = db.prepare('SELECT * FROM action_items WHERE id = ? AND org_id = ? AND deleted_at IS NULL').get(id, org_id);
-    if (!item) return res.status(404).json({ error: 'Action item not found' });
+    if (!item || isHiddenPrivateItem(item, user_id)) return res.status(404).json({ error: 'Action item not found' });
 
     if (!isAdmin && item.created_by !== user_id && item.assigned_to !== user_id) {
       return res.status(403).json({ error: 'You can only update your own or assigned action items' });
     }
 
-    const allowedFields = ['title', 'description', 'priority', 'category', 'status', 'due_date'];
+    // notes: an ordinary (non-sharing) field on the user PATCH route too; action_delegate records
+    // its delegation note through here (VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN).
+    const allowedFields = ['title', 'description', 'priority', 'category', 'status', 'due_date', 'notes'];
     const updates = {};
     const changedFields = [];
     for (const field of allowedFields) {
@@ -277,7 +294,7 @@ router.delete('/actions/:id', (req, res) => {
 
   try {
     const item = db.prepare('SELECT * FROM action_items WHERE id = ? AND org_id = ? AND deleted_at IS NULL').get(id, org_id);
-    if (!item) return res.status(404).json({ error: 'Action item not found' });
+    if (!item || isHiddenPrivateItem(item, user_id)) return res.status(404).json({ error: 'Action item not found' });
 
     if (!isAdmin && item.created_by !== user_id) {
       return res.status(403).json({ error: 'You can only delete your own action items' });
@@ -296,6 +313,28 @@ router.delete('/actions/:id', (req, res) => {
   } catch (err) {
     console.error('[internal-actions] delete failed:', err.message);
     return res.status(500).json({ error: 'db_error', message: err.message });
+  }
+});
+
+/**
+ * GET /api/internal/orgs/:orgId/users/:userId/actions  (AQ-9H LADON-P3)
+ * ONE person's action items for the collector's scheduled office brief (no user session):
+ * exactly what that user's own GET /orgs/:orgId/actions returns, through the same shared
+ * listActionItemsForUser (visibility predicate incl. the private-item rule with no admin
+ * override, ?status=, ?assigned_to=me meaning assigned_to = :userId, ?limit= capped at 100,
+ * ?page=). Read only. Service-key gated (router-wide). The user must be an active, unexpired
+ * member of a live org with an active account (lib/personView.js), else 403 and nothing else.
+ */
+router.get('/orgs/:orgId/users/:userId/actions', (req, res) => {
+  try {
+    const db = req.db || getDb();
+    const { orgId, userId } = req.params;
+    const person = resolvePersonView(db, orgId, userId);
+    if (!person) return res.status(403).json({ ...NOT_ORG_MEMBER });
+    res.json(listActionItemsForUser({ orgId, userId, role: person.role, query: req.query, db }));
+  } catch (error) {
+    console.error('[Actions/Internal] Error listing a user\'s actions:', error);
+    res.status(500).json({ error: 'Failed to list action items' });
   }
 });
 

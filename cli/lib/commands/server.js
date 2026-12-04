@@ -24,6 +24,9 @@ import { planUninstall, runUninstall } from '../server/uninstall.js';
 import { serverChecks } from '../server/doctor.js';
 import { writeDiagBundle } from '../server/diag.js';
 import { latestSnapshot, listSnapshots } from '../server/snapshot.js';
+import { runInstallFlow } from '../server/installFlow.js';
+import { loadRegistry, saveServer, removeServer, buildRows, planGo, hereIdentity, registryPath } from '../server/devServers.js';
+import { SIGNIN_LINK_WARNING } from '../core/signinLinkWarning.js';
 
 const icon = (s) => (s === 'pass' ? chalk.green('✔') : s === 'warn' ? chalk.yellow('⚠') : s === 'skip' ? chalk.dim('·') : chalk.red('✖'));
 
@@ -68,6 +71,42 @@ export function registerServerCommands(program, ctx = {}) {
 
   const server = program.command('server').description('Your self-hosted Quox install: status, update, rollback, uninstall, doctor, diag');
   const withDir = (c) => c.option('--dir <path>', 'the install directory (default: the one Getting started recorded)');
+
+  server.command('install')
+    .description('Install Quox on this machine: checks, download, start, owner account, one-time dashboard link (the same installer Getting started runs)')
+    .option('--dir <path>', 'where to install (default: ~/quox-install)')
+    .option('--dry-run', 'check this machine, print the plan, change nothing')
+    .option('-y, --yes', 'skip the confirmation (required without a terminal)')
+    .option('--json', 'one JSON object per line: stage events, then a result')
+    .option('--email <address>', 'owner account email (asked when there is a terminal)')
+    .option('--password-stdin', 'read the owner password from stdin, one line (never an argument)')
+    .option('--print-login-link', 'print the live one-time sign-in link (default: only on an interactive terminal, never in --json)')
+    .action(async (o) => {
+      const asJson = Boolean(o.json) || json();
+      const human = (e) => {
+        if (e.type === 'log') { console.log(chalk.dim(`    ${e.line}`)); return; }
+        if (e.type === 'stage') {
+          if (e.status === 'running') console.log(` ${chalk.cyan('◐')} ${e.stage}`);
+          else if (e.status === 'ok') console.log(` ${chalk.green('✔')} ${e.stage}${e.detail ? chalk.dim(`  ${e.detail}`) : ''}`);
+          else if (e.status === 'skip') console.log(` ${chalk.dim('·')} ${e.stage} skipped${e.detail ? `: ${e.detail}` : ''}${e.next ? `. ${e.next}` : ''}`);
+          else if (e.status === 'fail') { console.log(chalk.red(` ✖ ${e.stage} failed: ${e.error}`)); console.log(`   Next: ${e.next}`); }
+        } else if (e.type === 'plan') {
+          console.log(chalk.bold(`\n Plan: install Quox into ${e.dir || '~/quox-install'}`));
+          for (const c of e.checks) console.log(`   ${c.status === 'fail' ? chalk.red('✖') : c.status === 'warn' ? chalk.yellow('⚠') : chalk.green('✔')} ${c.id.padEnd(8)} ${c.body}`);
+          console.log(' It will:'); e.steps.forEach((s, i) => console.log(`   ${i + 1}. ${s}`));
+          console.log(chalk.dim('\n Dry run: nothing was changed. Run quox server install to install.\n'));
+        } else if (e.type === 'result' && e.ok && !e.dryRun) {
+          console.log(chalk.green('\n ✔ Your Quox is running.'));
+          if (e.link) { console.log(` Dashboard sign-in link (single use, 10 minutes): ${e.link}`); console.log(chalk.yellow(` ${SIGNIN_LINK_WARNING}`)); }
+          else console.log(` A one-time sign-in link was issued but not printed (stdout is not a terminal). Get one with: ${e.linkHow}`);
+          console.log(chalk.dim(' Your browser will warn about the certificate once: it is the self-signed one this install made.\n'));
+        }
+      };
+      const emit = (e) => (asJson ? console.log(JSON.stringify(e)) : human(e));
+      const r = await runInstallFlow({ dir: o.dir, dryRun: dry(o), yes: yes(o), email: o.email, passwordStdin: Boolean(o.passwordStdin), printLink: Boolean(o.printLoginLink) || (!asJson && Boolean(process.stdout.isTTY)) }, deps.installFlowDeps || {}, emit);
+      if (!r.ok && !r.dryRun) process.exitCode = r.declined ? 1 : 2;
+      if (!r.ok && r.dryRun === undefined && r.failedStage && dry(o)) process.exitCode = 2;
+    });
 
   withDir(server.command('status').description('Version, health per service, disk, ports and the last update (read-only)'))
     .action(async (o) => {
@@ -286,6 +325,137 @@ export function registerServerCommands(program, ctx = {}) {
       const r = await client.get(get.path, { service: get.service });
       if (json()) { console.log(JSON.stringify(r, null, 2)); return; }
       console.log(`Private-network targets: ${r.enabled ? 'on' : 'off'} ${chalk.dim('(quox server config lan-targets on|off)')}`);
+    });
+
+  // DEVFLEET CX-2: `quox server roles` — the server roles registry (role -> url). A role (brain today) can be pointed
+  // off-box so the service runs on another host without an env edit; resolveServiceUrl reads the registry before env.
+  // list is readable by any instance admin; set/unset mutate instance-wide state so are instance-OWNER (superadmin) only.
+  const roles = server.command('roles').description('Point a server role (e.g. brain) at a URL, so a service can run off-box without an env change');
+  roles.command('list')
+    .description('Show each role, its URL, and whether it comes from the registry or the environment (read-only)')
+    .action(async () => {
+      const { client, auth } = ctx;
+      auth?.requireAuth?.();
+      const ep = resolveEndpoint('server.roles.list');
+      const r = await client.get(ep.path, { service: ep.service });
+      if (json()) { console.log(JSON.stringify(r, null, 2)); return; }
+      if (r.corrupt) console.log(chalk.yellow(` ⚠ the roles store is unreadable (${r.error}); showing environment values only
+`));
+      for (const row of (r.roles || [])) {
+        const where = row.source === 'registry' ? chalk.green('registry') : (row.source === 'env' ? chalk.dim('environment') : chalk.dim('unset'));
+        console.log(` ${row.role.padEnd(10)} ${row.url || chalk.dim('(none)')}  ${chalk.dim(`[${where}]`)}`);
+      }
+      if (!(r.roles || []).length) console.log(chalk.dim(' no roles'));
+    });
+  roles.command('set')
+    .description('Point a role at a URL (instance owner only). Use --test to probe it for health and version first')
+    .argument('<role>', 'the role, e.g. brain')
+    .argument('<url>', 'the URL the role should resolve to, e.g. http://10.1.2.3:3106')
+    .option('--test', 'probe <url> for health and version before storing it; abort if it is unreachable')
+    .action(async (role, url, o) => {
+      const { client, auth } = ctx;
+      auth?.requireAuth?.();
+      if (o.test) {
+        const tp = resolveEndpoint('server.roles.test', { role });
+        const t = await client.post(tp.path, { service: tp.service, body: { url } });
+        if (!t.success) { const e = new Error(`--test failed: ${t.error || `status ${t.status}`}; not storing`); e.exitCode = 1; throw e; }
+        if (!json()) console.log(chalk.dim(` probe ok: status ${t.status}${t.version ? `, version ${t.version}` : ''}`));
+      }
+      const ep = resolveEndpoint('server.roles.set', { role });
+      const r = await client.put(ep.path, { service: ep.service, body: { url } });
+      if (json()) { console.log(JSON.stringify(r, null, 2)); return; }
+      console.log(chalk.green(` ✔ role ${r.role} -> ${r.url}`));
+    });
+  roles.command('unset')
+    .description('Remove a role from the registry so it falls back to the environment value (instance owner only)')
+    .argument('<role>', 'the role to remove')
+    .action(async (role) => {
+      const { client, auth } = ctx;
+      auth?.requireAuth?.();
+      const ep = resolveEndpoint('server.roles.unset', { role });
+      const r = await client.delete(ep.path, { service: ep.service });
+      if (json()) { console.log(JSON.stringify(r, null, 2)); return; }
+      console.log(chalk.green(r.removed ? ` ✔ role ${role} removed; falling back to the environment value` : ` role ${role} was not set`));
+    });
+
+  // DEVFLEET: the registered dev servers. Bastion supplies address + state, the org's dev-server registry supplies purpose/project/workdir.
+  const regPath = () => deps.registryPath || registryPath(env);
+  async function devRows() {
+    const { client, auth } = ctx;
+    auth?.requireAuth?.();
+    const ep = resolveEndpoint('v1.fleet.hosts.list');
+    const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: 5000 });
+    const hosts = d?.hosts || d;
+    if (!Array.isArray(hosts)) throw new Error('could not read the Bastion host registry (quox fleet hosts)');
+    { const reg = await loadRegistry({ client, path: regPath() }); return buildRows(hosts, { servers: reg.servers, defaults: reg.defaults }, deps.here || hereIdentity()); }
+  }
+  server.command('list')
+    .description('The registered dev servers: purpose, project, reachable, and which one this is (read-only)')
+    .action(async () => {
+      const rows = await devRows();
+      if (json()) { console.log(JSON.stringify(rows.map(({ ip, user, jump, ...r }) => r), null, 2)); return; }
+      if (!rows.length) { console.log(chalk.dim(` no dev servers registered. Add one: quox server mark <host> --purpose "main dev"`)); return; }
+      const showDeploy = rows.some(r => r.lastDeploy);
+      const cell = (v) => (v == null || v === '' ? '-' : String(v));
+      const w = (k) => Math.max(k.length, ...rows.map(r => cell(r[k]).length));
+      const cols = ['name', 'purpose', 'project', 'repo'];
+      const widths = Object.fromEntries(cols.map(k => [k, w(k)]));
+      console.log(chalk.bold(` ${cols.map(k => k.toUpperCase().padEnd(widths[k])).join('  ')}  REACHABLE${showDeploy ? '  LAST DEPLOY' : ''}`));
+      for (const r of rows) {
+        const line = `${cols.map(k => cell(r[k]).padEnd(widths[k])).join('  ')}  ${(r.reachable ? 'yes' : 'no').padEnd(9)}${showDeploy ? `  ${cell(r.lastDeploy)}` : ''}`;
+        console.log(` ${line}${r.current ? chalk.cyan('  <- this server') : ''}`);
+      }
+    });
+  server.command('mark')
+    .description('Record what a dev server is for (org registry on the Quox server, additive): purpose, project, repo, workdir, ci')
+    .argument('<name>', 'the Bastion host id, e.g. web01')
+    .option('--purpose <text>', 'what this server is for, e.g. "main dev"')
+    .option('--project <text>').option('--repo <text>').option('--workdir <path>', 'where go starts quox on that server')
+    .option('--ci <text>', 'CI or auto-deploy note or URL').option('--user <user>', 'ssh user (default control)').option('--jump <host>', 'ssh ProxyJump alias (default: the registry defaults.jump, else a direct ssh)')
+    .option('--last-deploy <text>', 'last deploy note (shown only if any server has one)')
+    .action(async (name, o) => {
+      ctx.auth?.requireAuth?.();
+      const e = await saveServer({ client: ctx.client, name, fields: { ...o, lastDeploy: o.lastDeploy }, path: regPath() });
+      if (json()) { console.log(JSON.stringify({ name, ...e }, null, 2)); return; }
+      console.log(chalk.green(` ✔ ${name} recorded${e.purpose ? ` as ${e.purpose}` : ''}`));
+    });
+  server.command('remove')
+    .description('Delete a dev server from the org registry on the Quox server (asks first; --yes without a terminal)')
+    .argument('<name>', 'the registry entry name, as `quox server list` shows it')
+    .option('-y, --yes', 'skip the confirmation (required without a terminal)')
+    .action(async (name, o) => {
+      ctx.auth?.requireAuth?.();
+      if (!(o.yes || program.opts().yes)) {
+        const isTTY = ctx.isTTY || (() => Boolean(process.stdin.isTTY));
+        if (!isTTY()) throw new Error(`quox server remove needs confirmation; re-run with --yes in a non-interactive shell (quox server remove ${name} --yes).`);
+        const ask = ctx.ask || (async (message) => {
+          const { default: inquirer } = await import('inquirer');
+          return (await inquirer.prompt([{ type: 'confirm', name: 'ok', message, default: false }])).ok;
+        });
+        if (!(await ask(`Remove ${name} from this org's dev-server registry?`))) { console.log(' Not removed. Nothing was changed.'); return; }
+      }
+      const r = await removeServer({ client: ctx.client, name, path: regPath() });
+      if (json()) { console.log(JSON.stringify(r, null, 2)); return; }
+      console.log(r.removed ? chalk.green(` ✔ ${name} removed from the registry`) : ` ${name} was not in the registry; nothing to remove`);
+    });
+  server.command('go')
+    .description('Open a Quox window on a registered dev server (ssh via your own config and the Bastion jump host, then quox in its workdir)')
+    .argument('<name>', 'a server from `quox server list`')
+    .option('--dry-run', 'print what would run and run nothing')
+    .action(async (name, o) => {
+      const rows = await devRows();
+      const plan = planGo(rows.find(r => r.name === name));
+      if (plan.error) {
+        const known = rows.map(r => r.name).join(', ') || 'none registered';
+        const e = new Error(plan.error === 'unknown server' ? `unknown server "${name}". Registered: ${known}` : plan.error);
+        e.exitCode = 1; throw e;
+      }
+      console.log(chalk.dim(` going to ${name}: ${plan.text}`));
+      if (dry(o)) return;
+      const spawnImpl = deps.spawnSync || (await import('node:child_process')).spawnSync;
+      const r = spawnImpl(plan.cmd, plan.args, { stdio: 'inherit', cwd: plan.cwd });
+      if (r?.error) { const e = new Error(`could not start ${plan.cmd}: ${r.error.message}`); e.exitCode = 1; throw e; }
+      if (r?.status) process.exitCode = r.status;
     });
 
   return server;

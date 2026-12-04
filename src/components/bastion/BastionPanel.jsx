@@ -12,15 +12,15 @@ import { useNavigate } from 'react-router-dom'
 import * as bastionClient from '../../services/bastionClient'
 import { getCommandAction } from '../../config/denylist'
 import CommandValidationModal from './CommandValidationModal'
-import TerminalEmbed from '../terminal/TerminalEmbed'
-import { execInTerminal } from '../../services/terminalExecService'
+import BastionTerminalTab from './BastionTerminalTab'
 import ToolsTab from './ToolsTab'
 import KeysTab from './KeysTab'
 import AuditTab from './AuditTab'
 import { formatExitCode } from '../../utils/exitCodes'
 import './BastionPanel.css'
 // quox#541: quick-connect targets the org Jump Host setting, not a hardcode.
-import { resolveBastionHost } from '../../services/jumpHostConfig'
+import { useAuth } from '../../contexts/AuthContext'
+import { useWorkspace } from '../../contexts/WorkspaceContext'
 
 // Icons
 const ServerIcon = () => (
@@ -147,6 +147,12 @@ const ClipboardIcon = () => (
 
 export default function BastionPanel({ config = {}, onTabChange, onSelectedHostChange }) {
   const navigate = useNavigate()
+  // BASTION-HARDEN P2: approvals are filed in the signed-in org (never a hardcoded 'default') through the
+  // authenticated fetch, and an approved command runs via the collector, which mints the Bastion grant.
+  const { authFetch } = useAuth()
+  const { currentOrg } = useWorkspace()
+  const approvalWaitRef = useRef(null)
+  useEffect(() => () => { if (approvalWaitRef.current) approvalWaitRef.current.cancelled = true }, [])
 
   const [hosts, setHosts] = useState([])
   const [groups, setGroups] = useState([])
@@ -184,11 +190,6 @@ export default function BastionPanel({ config = {}, onTabChange, onSelectedHostC
   useEffect(() => {
     if (typeof onSelectedHostChange === 'function') onSelectedHostChange(selectedHost)
   }, [selectedHost, onSelectedHostChange])
-  const [cliSessionId, setCliSessionId] = useState(null)
-  const [cliMounted, setCliMounted] = useState(false)
-  const [cliKey, setCliKey] = useState(0)
-  const cliAutoRunRef = useRef(false)
-  const cliReconnectRef = useRef(null)
 
   // New host form
   const [newHost, setNewHost] = useState({
@@ -450,23 +451,64 @@ export default function BastionPanel({ config = {}, onTabChange, onSelectedHostC
     await executeCommandDirect()
   }
 
-  // Handle approval request for REQUIRE_APPROVAL or REQUIRE_OVERRIDE
+  // Handle approval request for REQUIRE_APPROVAL or REQUIRE_OVERRIDE.
+  // Files the request in the signed-in org, waits for a human decision, then runs EXACTLY the command and
+  // host that were approved (captured now, not re-read from the input box). The browser only ever sends the
+  // approval's inbox item id; the collector checks it and mints the single-use grant server-side.
   const handleRequestApproval = async () => {
+    const orgId = currentOrg?.id
+    const hostId = selectedHost?.id
+    const command = commandInput
+    setShowValidationModal(false)
+    setCurrentValidation(null)
+    if (!orgId) {
+      setCommandResult({ error: 'No organization is selected, so a Bastion approval cannot be requested.', exit_code: -1 })
+      return
+    }
+    if (approvalWaitRef.current) approvalWaitRef.current.cancelled = true
+    const wait = { cancelled: false }
+    approvalWaitRef.current = wait
+
+    let filed
     try {
-      // Call the API to create an approval request
-      // Note: orgId would come from auth context in production
-      const orgId = 'default'
-      await bastionClient.requestCommandApproval(orgId, selectedHost.id, selectedHost.id, commandInput)
-      setShowValidationModal(false)
-      setCurrentValidation(null)
-      setCommandResult({
-        stdout: 'Approval request submitted. You will be notified when approved.',
-        exit_code: 0
-      })
+      filed = await bastionClient.requestCommandApproval(orgId, hostId, hostId, command, { authFetch })
     } catch (err) {
       setCommandResult({ error: `Failed to create approval request: ${err.message}`, exit_code: -1 })
-      setShowValidationModal(false)
-      setCurrentValidation(null)
+      return
+    }
+    setCommandResult({
+      stdout: `Approval requested (${filed.approval_id}). Waiting for an admin to approve it in the inbox; the command runs here once approved.`,
+      exit_code: 0
+    })
+
+    let final
+    try {
+      final = await bastionClient.pollApprovalStatus(orgId, filed.approval_id, {
+        authFetch,
+        interval: 3000,
+        maxAttempts: 200,
+        isCancelled: () => wait.cancelled
+      })
+    } catch (err) {
+      if (wait.cancelled) return
+      setCommandResult({ error: `Stopped waiting for approval ${filed.approval_id}: ${err.message}. The command was not run.`, exit_code: -1 })
+      return
+    }
+    if (wait.cancelled) return
+    if (final.status !== 'approved') {
+      setCommandResult({ error: `Approval ${filed.approval_id} was ${final.status}. The command was not run.`, exit_code: -1 })
+      return
+    }
+
+    setExecuting(true)
+    const execTimestamp = new Date().toISOString()
+    try {
+      const result = await bastionClient.execApprovedOnHost(hostId, command, filed.inbox_item_id)
+      setCommandResult({ ...(result || {}), _execAt: execTimestamp, _command: command, _hostId: hostId })
+    } catch (err) {
+      setCommandResult({ error: err.message, exit_code: -1, _execAt: execTimestamp, _command: command, _hostId: hostId })
+    } finally {
+      setExecuting(false)
     }
   }
 
@@ -479,42 +521,9 @@ export default function BastionPanel({ config = {}, onTabChange, onSelectedHostC
     }
   }
 
-  // Build WebSocket URL for bastion CLI shell
-  // MUST be before early returns to satisfy React rules of hooks
-  const bastionWsUrl = useMemo(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    // quox#541: honour the org Jump Host setting (Settings -> Infrastructure);
-    // the install default (gw-01) applies only when the setting is off.
-    return `${proto}//${window.location.host}/collector/terminal/shell/ws?mode=ssh&host=${encodeURIComponent(resolveBastionHost())}`
-  }, [])
-
-  // Auto-run bastion tui after terminal connects
-  const handleCliSessionId = useCallback((sessionId) => {
-    setCliSessionId(sessionId)
-    if (!cliAutoRunRef.current) {
-      cliAutoRunRef.current = true
-      setTimeout(() => {
-        execInTerminal(sessionId, 'bastion tui').catch(err => {
-          console.warn('[BastionPanel] Failed to auto-launch bastion tui:', err)
-        })
-      }, 800)
-    }
-  }, [])
-
-  // Mount terminal on first CLI tab visit, keep it alive after that
+  // DEVSUITE-TERMINAL P11: the terminal tab (BastionTerminalTab) mounts its own sessions; switching tabs keeps them.
   const handleTabChange = useCallback((tab) => {
-    if (tab === 'cli' && !cliMounted) {
-      setCliMounted(true)
-    }
     setActiveTab(tab)
-  }, [cliMounted])
-
-  // Reset terminal — unmount and remount with new key
-  const handleCliReset = useCallback(() => {
-    cliAutoRunRef.current = false
-    setCliSessionId(null)
-    setCliKey(k => k + 1)
-    setCliMounted(true)
   }, [])
 
   if (loading) {
@@ -590,7 +599,7 @@ export default function BastionPanel({ config = {}, onTabChange, onSelectedHostC
           className={`bastion-tab ${activeTab === 'cli' ? 'bastion-tab-active' : ''}`}
           onClick={() => handleTabChange('cli')}
         >
-          <ShellIcon /> CLI Shell
+          <ShellIcon /> Terminal
         </button>
         <button
           className={`bastion-tab ${activeTab === 'tools' ? 'bastion-tab-active' : ''}`}
@@ -626,9 +635,7 @@ export default function BastionPanel({ config = {}, onTabChange, onSelectedHostC
             else narration = `${hosts.length} hosts at the gateway · all reachable. The gateway holds.`
             break
           case 'cli':
-            narration = cliSessionId
-              ? `CLI session live on ${resolveBastionHost()}. I am watching every command that crosses the threshold.`
-              : 'No CLI session yet. Press Reset to open the gateway shell.'
+            narration = 'Fleet watch in the Quox CLI, SSH to a host, and the recordings of every shell opened here (output only, secrets redacted).'
             break
           case 'tools':
             narration = 'Tools registry. Before any command crosses the threshold, I will narrate what will happen.'
@@ -685,42 +692,14 @@ export default function BastionPanel({ config = {}, onTabChange, onSelectedHostC
         )
       })()}
 
-      {/* CLI Shell Tab — stays mounted for session persistence */}
+      {/* Terminal Tab: stays mounted for session persistence (DEVSUITE-TERMINAL P11) */}
       <div className="bastion-cli-shell" style={{ display: activeTab === 'cli' ? 'flex' : 'none' }}>
-        <div className="bastion-cli-header">
-          <div className="bastion-cli-title">
-            <ShellIcon />
-            <span>Bastion CLI</span>
-            <span className="bastion-cli-badge">{resolveBastionHost()}</span>
-            {cliSessionId && <span className="bastion-cli-connected">Connected</span>}
-          </div>
-          <div className="bastion-cli-actions">
-            <button
-              onClick={handleCliReset}
-              className="bastion-btn"
-              title="Reset terminal session"
-            >
-              <RefreshIcon /> Reset
-            </button>
-          </div>
-        </div>
-        {cliMounted && (
-          <div className="bastion-cli-terminal">
-            <TerminalEmbed
-              key={cliKey}
-              wsUrl={bastionWsUrl}
-              reconnectRef={cliReconnectRef}
-              onSessionId={handleCliSessionId}
-              onConnect={() => console.log('[BastionPanel] CLI shell connected')}
-              onDisconnect={() => {
-                console.log('[BastionPanel] CLI shell disconnected')
-                cliAutoRunRef.current = false
-                setCliSessionId(null)
-              }}
-              className="bastion-cli-embed"
-            />
-          </div>
-        )}
+        <BastionTerminalTab
+          active={activeTab === 'cli'}
+          hosts={hosts}
+          role={currentOrg?.role || null}
+          authFetch={authFetch}
+        />
       </div>
 
       {/* Fleet Tab */}

@@ -13,7 +13,7 @@
 // Hybrid is always reported, win or lose.
 //
 // Env (values never printed):
-//   BRAIN_URL (default http://localhost:3106)  INTERNAL_SERVICE_KEY  EVAL_ORG_ID  EVAL_USER_ID
+//   BRAIN_URL (default http://127.0.0.1:3106)  INTERNAL_SERVICE_KEY  EVAL_ORG_ID  EVAL_USER_ID
 //   EVAL_FTS_URL            FTS-only instance (arm skipped, with reason, if unset)
 //   EVAL_FTS_SERVICE_KEY    key for the FTS instance (default INTERNAL_SERVICE_KEY)
 //   EVAL_MAX_JACCARD (0.3)  EVAL_MAX_COVERAGE (0.5)   overlap rejection limits
@@ -226,7 +226,7 @@ export function renderMarkdown(r) {
 function cfg() {
   const num = (k, d) => { const v = Number(process.env[k]); return process.env[k] !== undefined && process.env[k] !== '' && Number.isFinite(v) ? v : d }
   return {
-    base: (process.env.BRAIN_URL || 'http://localhost:3106').replace(/\/+$/, ''),
+    base: (process.env.BRAIN_URL || 'http://127.0.0.1:3106').replace(/\/+$/, ''),
     key: process.env.INTERNAL_SERVICE_KEY || '',
     ftsBase: (process.env.EVAL_FTS_URL || '').replace(/\/+$/, ''),
     ftsKey: process.env.EVAL_FTS_SERVICE_KEY || process.env.INTERNAL_SERVICE_KEY || '',

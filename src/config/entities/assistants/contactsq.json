@@ -10,6 +10,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "assistantq",
   "identity": {
     "name": "ContactsQ",
     "shortName": "C",

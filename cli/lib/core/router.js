@@ -8,6 +8,7 @@
  * output is tested without a router.
  */
 import { resolveEndpoint } from '../api/endpoints.js';
+import { QuoxUserError } from './errors.js';
 
 /** verb -> the tool it runs. All read-only (aoclClassification layer 1, autonomy FULL). */
 export const ROUTER_TOOLS = Object.freeze({
@@ -21,6 +22,18 @@ export const ROUTER_TOOLS = Object.freeze({
   inventory: 'mikrotik_discovery_inventory',
 });
 
+/** The tool route refused because this identity lacks the router grant: say that, keep the plumbing in detail. */
+function notPermitted(tool, raw, path) {
+  const err = new QuoxUserError('This identity is not allowed to read the router: the router tools are not granted to it.', {
+    next: 'run it from an identity that has the router tools (`quox config profile list`), or ask an org owner or admin to grant them.',
+    code: 'not_permitted',
+  });
+  err.debug = { tool, route: `POST ${path}`, server_said: raw }; // --json and --verbose only; never the headline
+  err.toolError = raw;
+  err.tool = tool;
+  return err;
+}
+
 export function makeRouterExec({ client, orgId }) {
   return async function exec(tool, input = {}) {
     const ep = resolveEndpoint('v1.tools.execute');
@@ -28,6 +41,7 @@ export function makeRouterExec({ client, orgId }) {
     if (orgId) body.org_id = orgId;
     const data = await client.post(ep.path, { service: ep.service, body });
     if (data && data.success === false) {
+      if (/not granted to agent/i.test(String(data.error || ''))) throw notPermitted(tool, data.error, ep.path);
       const detail = data.detail ? ` (${data.detail})` : '';
       const err = new Error(`${tool} via POST ${ep.path} returned success:false: ${data.error || 'unknown error'}${detail}`);
       err.toolError = data.error || 'unknown error';
@@ -158,11 +172,41 @@ export function formatTrust(d) {
     `Subject: ${d.subject ? String(d.subject).replace(/\n/g, ', ') : '-'}`,
     `Issuer:  ${d.issuer ? String(d.issuer).replace(/\n/g, ', ') : '-'}${d.self_signed ? ' (self-signed)' : ''}`,
     `Valid until: ${d.valid_to || '-'}`,
-    d.pin_configured
-      ? (d.matches_configured_pin ? 'MIKROTIK_TLS_PIN is set and MATCHES this endpoint.' : 'MIKROTIK_TLS_PIN is set and does NOT match this endpoint. Do not trust it until you know why.')
-      : 'MIKROTIK_TLS_PIN is not set, so the collector sends nothing to this router yet.',
+    d.pin_source === 'org'
+      ? (d.matches_configured_pin ? "This org's router pin is set and MATCHES this endpoint." : "This org's router pin is set and does NOT match this endpoint. Do not trust it until you know why.")
+      : d.pin_configured
+        ? (d.matches_configured_pin ? 'MIKROTIK_TLS_PIN is set and MATCHES this endpoint.' : 'MIKROTIK_TLS_PIN is set and does NOT match this endpoint. Do not trust it until you know why.')
+        : 'MIKROTIK_TLS_PIN is not set, so the collector sends nothing to this router yet.',
     'No credentials were sent. Nothing was pinned.',
-    'Compare the fingerprint with the one on the router itself (System > Certificates) over a channel you trust, then set MIKROTIK_TLS_PIN to the SHA-256 value.',
+    'Compare the fingerprint with the one on the router itself (System > Certificates) over a channel you trust, then pin it for this org with `quox router pin set <sha256>` (org admin), or set MIKROTIK_TLS_PIN for the whole instance.',
   ];
   return lines;
+}
+
+/** quoxai/quox#1752: one SHA-256 fingerprint, hex, colons optional, optional sha256: prefix -> lower plain hex, else null. */
+export function normaliseRouterPin(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^sha256[:=]/i, '').replace(/:/g, '').toLowerCase();
+  return /^[0-9a-f]{64}$/.test(cleaned) ? cleaned : null;
+}
+
+const EFFECTIVE_LINES = {
+  org: "This org's pin is in effect: the collector talks only to a router presenting exactly this certificate.",
+  instance: "No org pin; the instance-wide MIKROTIK_TLS_PIN is in effect for this org.",
+  instance_ca: 'No org pin; the instance CA bundle (MIKROTIK_CA_FILE) decides which router is trusted.',
+  none: 'No pin is set, so the collector sends nothing to the router. Read the fingerprint with `quox router trust --show`, compare it on the router, then `quox router pin set <sha256>` (org admin).',
+};
+
+/** `quox router pin show|set|clear` human output. Pure. */
+export function formatPin(d) {
+  const p = d && d.org_pin;
+  const out = [];
+  if (p) {
+    out.push(`Org router pin (certificate SHA-256): ${p.fingerprint}`);
+    out.push(`Set by: ${p.set_by_label || p.set_by || '-'} at ${p.set_at || '-'}`);
+  } else {
+    out.push('This org has no router pin of its own.');
+  }
+  out.push(EFFECTIVE_LINES[d && d.effective] || EFFECTIVE_LINES.none);
+  return out;
 }

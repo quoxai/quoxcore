@@ -408,6 +408,7 @@ export default function QxLabComponentsView() {
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <button className="qx-btn qx-btn--primary qx-btn--sm">{I.plus} Add</button>
               <button className="qx-btn qx-btn--sm">Cancel</button>
+              <button className="qx-btn qx-btn--positive qx-btn--sm">Approve</button>
               <button className="qx-btn qx-btn--danger qx-btn--sm">Delete</button>
               <button className="qx-btn qx-btn--sm qx-btn--ghost">Ghost</button>
               <button className="qx-btn qx-btn--sm" disabled>Disabled</button>

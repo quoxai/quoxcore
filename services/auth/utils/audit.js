@@ -4,6 +4,7 @@
 
 import { generateId } from './crypto.js';
 import { queries } from '../db/index.js';
+import { resolveClientIp } from './clientIp.js';
 
 // ============================================================================
 // Audit Actions
@@ -111,6 +112,10 @@ export const AuditActions = {
     INTEGRATION_ROTATE: 'integration.rotate',
     // #1288: an org admin allowed (or was refused) their own Ollama on a private address
     INTEGRATION_PRIVATE_ORIGIN: 'integration.private_origin',
+    // FND_01M7TZYBYHEN2H8SFWHDV18VD1: a person (with step-up) relaxed a credential's lease policy
+    VAULT_LEASE_POLICY_DOWNGRADED: 'vault.lease_policy_downgraded',
+    // FND_01M7TZYBYHEN2H8SFWHDV18VD1: the org lease enforcement switch was set (not weakened)
+    VAULT_LEASE_ENFORCEMENT_UPDATED: 'vault.lease_enforcement.updated',
 
     // Instance Configuration (Core Integrations)
     CONFIG_UPDATE: 'config.update',
@@ -132,6 +137,8 @@ export const AuditActions = {
     ADMIN_VIEW_LOGS: 'admin.view.logs',
     ADMIN_VIEW_STATS: 'admin.view.stats',
     ADMIN_TEST_API_KEY: 'admin.test.api_key',
+    ADMIN_USER_VERIFY_EMAIL: 'admin.user.verify_email',
+    ADMIN_ORG_DELETE: 'admin.org.delete',
     ADMIN_SERVICE_HEALTH_CHECK: 'admin.service.health_check',
 
     // Bastion command HITL (#50)
@@ -196,10 +203,9 @@ export function logAudit(event) {
     } = event;
 
     // Extract IP and user agent from request
-    const ipAddress = request ?
-        (request.headers['x-forwarded-for']?.split(',')[0] ||
-         request.socket?.remoteAddress ||
-         request.ip) : null;
+    // VULCAN consent-ip: one resolver. Never the left-most (client-written)
+    // X-Forwarded-For entry, never a proxy/bridge address; null when unknown.
+    const ipAddress = request ? resolveClientIp(request) : null;
     const userAgent = request?.headers['user-agent'] || null;
 
     const auditEvent = {

@@ -98,4 +98,14 @@ function buildAgentSessionEnvelope(session) {
   };
 }
 
-module.exports = { buildAgentEventEnvelope, buildAgentSessionEnvelope };
+/**
+ * The org of a websocket-authenticated user. authenticateWebSocket (utils/wsAuth.js) returns it as user.orgId; the
+ * shell socket's agent-stream events read user.org_id, which is never set, so terminal rows landed untagged.
+ * @param {object|null} user
+ * @returns {string|undefined}
+ */
+function wsUserOrgId(user) {
+  return user?.orgId || user?.org_id || undefined;
+}
+
+module.exports = { buildAgentEventEnvelope, buildAgentSessionEnvelope, wsUserOrgId };

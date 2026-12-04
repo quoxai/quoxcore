@@ -29,7 +29,8 @@
 
 const store = require('./store');
 const { runSync } = require('./syncWorker');
-const { resolveGoogleCredential, getAccessToken, insertEvent } = require('./providers/google');
+// AQ-9H LADON-P1B: google, or the gated fixture provider for a scratch-org fixture connection.
+const { providerForConnection } = require('./providers');
 const { computeEffectDigest, findOverlaps, findOperationByProposalId } = require('./proposals');
 
 // How stale the latest published generation's watermark may be, relative to
@@ -141,8 +142,10 @@ async function executeCreateEvent(orgId, { proposalId } = {}, { nowMs = Date.now
   }
 
   let cred;
+  let provider;
   try {
-    cred = await resolveGoogleCredential(orgId, connection.credentialRef, { agentId, fetchImpl });
+    provider = providerForConnection(orgId, connection);
+    cred = await provider.resolveCredential(orgId, connection.credentialRef, { agentId, fetchImpl });
   } catch (e) {
     return failOp(orgId, op.opId, 'credential_unavailable', { detail: e.code || e.message });
   }
@@ -196,7 +199,7 @@ async function executeCreateEvent(orgId, { proposalId } = {}, { nowMs = Date.now
 
   let accessToken;
   try {
-    accessToken = await getAccessToken(cred, { fetchImpl, nowMs });
+    accessToken = await provider.getAccessToken(cred, { fetchImpl, nowMs });
   } catch (e) {
     return failOp(orgId, op.opId, 'token_refresh_failed', { detail: e.code || e.message });
   }
@@ -206,7 +209,7 @@ async function executeCreateEvent(orgId, { proposalId } = {}, { nowMs = Date.now
 
   let providerResult;
   try {
-    providerResult = await insertEvent({ accessToken, calendarId: connection.resourceId, eventId: op.opId, eventBody, sendUpdates, fetchImpl });
+    providerResult = await provider.insertEvent({ accessToken, calendarId: connection.resourceId, eventId: op.opId, eventBody, sendUpdates, fetchImpl });
   } catch (e) {
     if (e.code === 'network_lost') {
       try { store.transitionOperation(orgId, op.opId, 'outcome_unknown'); } catch { /* best effort */ }

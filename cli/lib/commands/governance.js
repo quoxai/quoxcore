@@ -22,6 +22,11 @@
 import { formatOutput, formatDetail, printSuccess, printWarning } from '../core/output.js';
 import { resolveOrgId, parseJSON, withTimeoutHint } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { QuoxError, QuoxUserError } from '../core/errors.js';
+import { line as glyphLine } from '../core/quoxglyph.js';
+
+// Above the server's 120 s WARD verify worker budget (services/ward/lib/verifyRunner.cjs), with headroom.
+const WARD_VERIFY_TIMEOUT_MS = 150000;
 
 export function registerGovernanceCommands(program, ctx) {
   const { client, auth } = ctx;
@@ -418,6 +423,110 @@ export function registerGovernanceCommands(program, ctx) {
       }
     });
 
+  // GET /ward/tips?chain=...&limit=&before_seq=  (TRUST-LAYER CLI parity; only the dashboard read it before)
+  // Bounded server-side: with --chain it pages (limit default 100, max 500) and says has_more/next_before_seq;
+  // with no chain it returns the newest --limit (default 50, max 50) tips across the chains you can see.
+  ward
+    .command('tips')
+    .description('List signed WARD chain tips (newest first)')
+    .option('--chain <chainId>', 'chain ID (default: newest 50 tips across your visible chains)')
+    .option('--limit <n>', 'max results (with --chain: default 100, max 500; without: default 50, max 50)')
+    .option('--before-seq <n>', 'only tips with tip_seq below this (cursor for the next page; needs --chain)')
+    .action(async (options) => {
+      // The cursor is per chain; the server refuses it without one, so refuse here before any request.
+      if (options.beforeSeq && !options.chain) {
+        throw new QuoxUserError('before_seq needs chain: --before-seq only pages within one chain', {
+          exitCode: 2, next: 'Pass --chain <chainId> with --before-seq.',
+        });
+      }
+      auth.requireAuth();
+      const query = {};
+      if (options.chain) query.chain = options.chain;
+      if (options.limit) query.limit = options.limit;
+      if (options.beforeSeq) query.before_seq = options.beforeSeq;
+      const ep = resolveEndpoint('ward.tips.list');
+      const data = await client.get(ep.path, { service: ep.service, query });
+      // An error body is not data: never render ok:false as "No tips found".
+      if (!data || data.ok === false || (data.tips !== undefined && !Array.isArray(data.tips))) {
+        throw new QuoxError(`quox governance ward tips: the server did not return tips${data && data.error ? `: ${data.error}` : ''}`);
+      }
+      const format = program.opts().output;
+      if (format === 'json') { console.log(JSON.stringify(data, null, 2)); return; }
+      const shortRef = (ref) => (ref.length > 32 ? `${ref.slice(0, 32)}...` : ref);
+      const rows = (data.tips || []).map((t) => ({
+        tip_seq: t.tip_seq,
+        created_at: t.created_at,
+        key_id: t.key_id || '',
+        signed: t.sig ? 'y' : 'n',
+        sink_ref: t.sink_ref ? String(t.sink_ref).split(',').map((r) => shortRef(r.trim())).join(', ') : '',
+      }));
+      formatOutput({
+        columns: ['tip_seq', 'created_at', 'key_id', 'signed', 'sink_ref'],
+        headers: ['Tip Seq', 'Created', 'Key ID', 'Signed', 'Sink Refs'],
+        rows,
+      }, { format, emptyMessage: 'No tips found.' });
+      if (data.has_more && data.next_before_seq != null && format !== 'quiet') {
+        console.error(`next page: --before-seq ${data.next_before_seq}`);
+      }
+    });
+
+  // POST /ward/verify-receipt (TRUST-LAYER, VULCAN for BROWSERQ): verify the WARD witness of ONE receipt.
+  // Bounded server-side (entry -> covering signed tip), org-visibility checked (404 when the chain is not yours).
+  // Exit 0 = WITNESSED; exit 2 = a decided negative (NOT_WITNESSED, UNTIPPED, BROKEN); any other non-zero = the
+  // question was never answered (404 not found or not visible, 5xx, an ok:false body). An error body is not a verdict.
+  ward
+    .command('verify-receipt')
+    .description('Verify the WARD witness of one receipt (entry to covering signed tip)')
+    .argument('<envelopeId>', 'source id to verify (an AEE envelope id, e.g. from `quox aee query`)')
+    .option('--chain <chainId>', 'chain to look in (default: resolved from the id)')
+    .option('--kind <sourceKind>', 'source kind (AEE|AOCL|VOLT|WARD|EXTERNAL)', 'AEE')
+    .action(async (envelopeId, options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('ward.verify_receipt');
+      const body = { source_id: envelopeId, source_kind: options.kind || 'AEE' };
+      if (options.chain) body.chain_id = options.chain;
+      let data;
+      try {
+        data = await client.post(ep.path, { service: ep.service, body });
+      } catch (err) {
+        if (err && err.status === 404) {
+          throw new QuoxError(`quox governance ward verify-receipt: receipt ${envelopeId} not found or not visible to your org`, err.exitCode || 5);
+        }
+        throw err;
+      }
+      const result = data && data.ok !== false ? data.result : null;
+      if (!result || typeof result !== 'object' || !result.status) {
+        throw new QuoxError(`quox governance ward verify-receipt: the server did not return a verdict${data && data.error ? `: ${data.error}` : ''}`);
+      }
+      const witnessed = result.status === 'WITNESSED';
+      if (!witnessed) process.exitCode = 2;
+      if (program.opts().output === 'json') { console.log(JSON.stringify(result, null, 2)); return; }
+
+      const verdict = result.reason ? `${result.status} ${result.reason}` : result.status;
+      console.log(glyphLine('quox', `ward verify-receipt ${envelopeId}`, { result: verdict, status: witnessed ? 'ok' : 'fail', max: 80 }));
+      const e = result.entry || {};
+      const tip = result.covering_tip || {};
+      const wardVersion = result.ward_version || e.ward_version || null;
+      const lines = [
+        `  source:       ${result.source_kind || body.source_kind} ${result.source_id || envelopeId}`,
+        `  chain:        ${result.chain_id || 'none'}`,
+        `  entry seq:    ${e.seq ?? 'none'}${e.witnessed_at ? ` (witnessed ${e.witnessed_at})` : ''}`,
+      ];
+      if (result.covering_tip) {
+        lines.push(`  covering tip: seq ${tip.tip_seq ?? '?'}, key_id ${tip.key_id || 'none'}, signed ${tip.signed ? 'yes' : 'no'}, signature verified ${tip.signature_verified ? 'yes' : 'no'}`);
+      } else {
+        lines.push(`  covering tip: none${result.details && result.details.tip_seq != null ? ` (tip seq ${result.details.tip_seq}, key_id ${result.details.key_id || 'none'})` : ''}`);
+      }
+      lines.push(`  ward_version: ${wardVersion || 'not reported by the server'}`);
+      if (result.keyset) lines.push(`  keyset:       ${result.keyset}`);
+      if (!witnessed && result.details && result.details.message) lines.push(`  detail:       ${result.details.message}`);
+      for (const w of result.warnings || []) lines.push(`  warning:      ${w}`);
+      lines.push(witnessed
+        ? '  This proves the entry is committed under a signed tip. It does not prove the envelope content is true, that the whole chain verifies (use `ward verify --chain`), or that the tip was published off-box.'
+        : '  This is a decided negative from the server. It does not say the action did not happen, only that WARD holds no valid signed witness for it.');
+      for (const l of lines) console.log(l);
+    });
+
   // POST /ward/verify — non-mutating integrity check, safe to run without --confirm
   ward
     .command('verify')
@@ -484,12 +593,40 @@ export function registerGovernanceCommands(program, ctx) {
       const verifyBody = { chain_id: options.chain };
       if (Number.isFinite(options.fromSeq)) verifyBody.from_seq = options.fromSeq;
       if (Number.isFinite(options.upToSeq)) verifyBody.up_to_seq = options.upToSeq;
-      const data = await client.post(resolveEndpoint('ward.verify').path, {
-        service: resolveEndpoint('ward.verify').service,
-        body: verifyBody,
-      });
+      // VULCAN FND_01M7391KT61BM0RDQDD6SAAZZ5: the server walks the chain in a worker with a 120 s budget,
+      // so wait longer than that (the default 30 s timeout gave up, retried, and gave up again) and do not
+      // retry a verify the server is still running. Say what is happening while we wait (stderr only).
+      const showProgress = !isJson && program.opts().output !== 'quiet';
+      if (showProgress) console.error(`Verifying ${options.chain} on the server. A large chain can take up to 2 minutes...`);
+      const started = Date.now();
+      const ticker = showProgress
+        ? setInterval(() => console.error(`  still verifying (${Math.round((Date.now() - started) / 1000)} s)...`), 15000)
+        : null;
+      if (ticker && typeof ticker.unref === 'function') ticker.unref();
+      let data;
+      try {
+        data = await client.post(resolveEndpoint('ward.verify').path, {
+          service: resolveEndpoint('ward.verify').service,
+          body: verifyBody,
+          timeout: WARD_VERIFY_TIMEOUT_MS,
+          retries: 0,
+        });
+      } finally {
+        if (ticker) clearInterval(ticker);
+      }
       const result = data.result || data;
       formatDetail(result, { format: program.opts().output, title: `WARD Verify: ${options.chain}` });
+      if (data.cached && !isJson) {
+        printWarning(`(cached result from ${data.cached_at || 'the last few minutes'}; the chain has no new signed tip since)`);
+      }
+      if (result.status === 'PARTIAL' && result.reason === 'VERIFY_TIMEOUT') {
+        if (!isJson) {
+          const secs = Math.round((result.details?.timeout_ms || 120000) / 1000);
+          printWarning(`The server stopped verifying ${options.chain} after its ${secs} s time budget, so this is a partial result: the chain was not confirmed. Verify it in bounded windows with --from-seq/--up-to-seq.`);
+        }
+        process.exitCode = 1;
+        return;
+      }
       // G3d: a bounded verify of a large chain returns PARTIAL/BOUNDED_LARGE_CHAIN
       // (or PARTIAL/WINDOWED when paging) — that is a HEALTHY result, not a failure.
       // Treat those as success (exit 0); only a genuine problem (BROKEN, or PARTIAL

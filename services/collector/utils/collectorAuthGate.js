@@ -78,6 +78,24 @@ function agentKeyValid(req) {
   const b = Buffer.from(String(expected));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+// SDK-AGENT-ENROL: per-host, org-bound agent credential (lib/agentEnroll.js),
+// accepted on the heartbeat path ONLY, IN ADDITION to AGENT_SERVICE_KEY. The
+// verifier is injected by server.js (it needs aee.db); unset = not accepted.
+// It checks the key's hash AND that it was minted for the body's host_id.
+let agentCredentialVerifier = null;
+function setAgentCredentialVerifier(fn) { agentCredentialVerifier = typeof fn === 'function' ? fn : null; }
+function hostCredentialFor(req) {
+  if (!agentCredentialVerifier) return null;
+  const provided = req.headers && req.headers['x-service-key'];
+  const hostId = req.body && typeof req.body.host_id === 'string' ? req.body.host_id : '';
+  if (!provided || !hostId) return null;
+  try {
+    const cred = agentCredentialVerifier(String(provided), hostId);
+    return cred && cred.org_id && cred.host_id === hostId ? { org_id: cred.org_id, host_id: cred.host_id } : null;
+  } catch {
+    return null; // fail closed on a verifier error
+  }
+}
 // Rollout staging: while HEARTBEAT_REQUIRE_AGENT_KEY !== 'true', heartbeat is
 // still allowed unauthenticated (belt) so the not-yet-rolled fleet stays up.
 // Flip to 'true' AFTER the fleet is rolled to send AGENT_SERVICE_KEY.
@@ -88,6 +106,9 @@ function heartbeatBeltOpen() {
 // Exact-path public routes (no auth ever)
 const PUBLIC_EXACT = new Set([
   '/health',
+  // COLLECTOR-RES P0c: readiness (state, loop p99, running job name, catch-up count, boot marks), same posture as
+  // /health: in-memory, secret-free, no tenant data (lib/jobs/bootState.js ready()).
+  '/health/ready',
   // #610 Part 2: version/commit probe, same public posture as /health — a
   // secret-free read so `quox status`/doctor and a plain curl can check which
   // commit a DEPLOYED collector is running.
@@ -139,6 +160,12 @@ const PUBLIC_EXACT = new Set([
   // requireServiceOrUserAuth()+admin auth and the gate correctly lets it
   // through.
   '/api/v1/gpu/enroll/exchange',
+  // SDK-AGENT-ENROL — fleet agent enrolment EXCHANGE (lib/agentEnroll.js),
+  // same reasoning as the qluster/gpu exchange entries above: the single-use,
+  // host-bound enrolment token IS the credential, rate-limited and validated
+  // in the handler. enroll/ISSUE and enroll/REVOKE are NOT here; they need a
+  // human org admin session.
+  '/api/v1/agents/enroll/exchange',
   // SEC-FLEET-CRED — DEVSUITE-GRIPE fleet-host capability. Self-authenticates
   // via requireFleetHostAuth() (lib/fleetHostCredentialsStore.js): a
   // per-host X-Fleet-Host-Token, NOT a Quox JWT or INTERNAL_SERVICE_KEY, so
@@ -161,6 +188,10 @@ const PUBLIC_EXACT = new Set([
   // /oauth/start route is NOT here — it still carries requireAuth and the
   // gate correctly closes it under enforce.
   '/api/v1/calendarq/oauth/callback',
+  // TRUST-LAYER P1: the signed key set (lib/trust/trustRoutes.js). Public by design: verifiers
+  // outside this instance resolve key ids against it, and it is checked against a root they pin
+  // out of band, so serving it unauthenticated grants nothing. Secret-free (public keys only).
+  '/.well-known/quox-keyset.json',
 ]);
 
 // Prefix / regex matchers. Each entry: { methods: '*'|Set, test: (path) => bool }
@@ -187,6 +218,15 @@ const ALLOWLIST = [
   { methods: new Set(['POST']), test: p => p === '/webhook/discord/relay' },
   { methods: new Set(['POST']), test: p => /^\/webhook\/inbound\/[^/]+$/.test(p) },
   { methods: new Set(['POST']), test: p => p === '/webhooks/tailscale' },
+  // NQ-KUMA P4: Uptime Kuma alert hook; self-authenticates with a per-org X-Quox-Kuma-Secret (hashed at rest).
+  { methods: new Set(['POST']), test: p => /^\/api\/v1\/kuma\/hooks\/[^/]+$/.test(p) },
+  // WAZ P6: Wazuh integratord alert hook; self-authenticates with a per-org X-Quox-Wazuh-Secret (hashed at rest).
+  // ONLY POST /hooks/:hookId; create (POST /hooks), rotate (/hooks/:id/rotate), list and delete stay gated.
+  { methods: new Set(['POST']), test: p => /^\/api\/v1\/wazuh\/hooks\/[^/]+$/.test(p) },
+  // QLLAMA P4: qllama's telemetry push from a local model machine; self-authenticates with a per-host push token
+  // (Authorization: Bearer qlt.<id>.<secret>, sha256 at rest, lib/qllama/pushTokens.js), which alone names the org
+  // and host. ONLY this exact POST; the token list/claim and the hw read stay gated.
+  { methods: new Set(['POST']), test: p => p === '/api/v1/llama/telemetry' },
 
   // --- PUBLIC (client-side may fire before login; own rate limiters) ---
   { methods: new Set(['POST']), test: p => p === '/feedback' },
@@ -251,6 +291,23 @@ const ALLOWLIST = [
   { methods: new Set(['GET']), test: p => p.startsWith('/api/v1/qluster/delegate/') },
 ];
 
+// Heartbeat-auth watch hook (lib/heartbeatAuthWatch.js). The gate reports only
+// the claimed host_id and the verdict; the presented key is never passed on.
+let heartbeatObserver = null;
+function setHeartbeatObserver(o) { heartbeatObserver = o || null; }
+function observeHeartbeat(req, res) {
+  if (!heartbeatObserver || !res || typeof res.on !== 'function') return;
+  const host = req.body && typeof req.body.host_id === 'string' ? req.body.host_id : '';
+  if (!host) return;
+  res.on('finish', () => {
+    try {
+      const c = res.statusCode;
+      if (c === 401 || c === 403) heartbeatObserver.recordRejection(host);
+      else if (c >= 200 && c < 300) heartbeatObserver.recordSuccess(host);
+    } catch { /* observability only, never affects the verdict */ }
+  });
+}
+
 function isAllowlisted(req) {
   const path = req.path; // nginx already stripped /collector/; strips query string
   for (const e of ALLOWLIST) {
@@ -266,7 +323,13 @@ module.exports = function collectorAuthGate(req, res, next) {
 
   // AGENT-AUTH #126: scoped fleet-agent heartbeat.
   if (isHeartbeatPush(req)) {
+    observeHeartbeat(req, res);
     if (agentKeyValid(req)) return next();      // rolled agent → scoped key
+    const hostCred = hostCredentialFor(req);    // enrolled agent → per-host key
+    if (hostCred) {
+      req.agentCredential = hostCred;           // org comes from here, not the body
+      return next();
+    }
     if (heartbeatBeltOpen()) return next();     // rollout belt → not yet gated
     // else HEARTBEAT_REQUIRE_AGENT_KEY==='true' and no valid agent key → fall
     // through to userGate (a valid user/INTERNAL_SERVICE_KEY still works).
@@ -298,9 +361,12 @@ module.exports = function collectorAuthGate(req, res, next) {
 };
 
 module.exports.isAllowlisted = isAllowlisted;
+module.exports.setHeartbeatObserver = setHeartbeatObserver;
 module.exports.acceptsPluginCredential = acceptsPluginCredential;
 module.exports.isEnforced = isEnforced;
 module.exports.isHeartbeatPush = isHeartbeatPush;
 module.exports.agentKeyValid = agentKeyValid;
+module.exports.setAgentCredentialVerifier = setAgentCredentialVerifier;
+module.exports.hostCredentialFor = hostCredentialFor;
 module.exports.heartbeatBeltOpen = heartbeatBeltOpen;
 module.exports.gateFor = gateFor;

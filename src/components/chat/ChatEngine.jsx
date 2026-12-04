@@ -65,6 +65,7 @@ import { preprocessForTTS } from '../../services/ttsPreprocessor';
 // Phase 1: Database persistence for conversation audit trail
 import { createMessageService } from '../../services/messageService';
 import { getCollectorUnavailableStatus, getSessionExpiredStatus, normalizeLlmStatusPayload } from '../../services/llmStatus';
+import { scrubSecrets, withSecretNotice, SECRET_HIDDEN_NOTICE } from '../../lib/chatSecretScrub.js';
 
 // IANA timezone so the collector can tell the agent the user's local time.
 function getBrowserTimezone() {
@@ -197,7 +198,7 @@ export function ChatEngine({
     });
     const effectiveProvider = executionPlan.provider;
     const effectiveModel = executionPlan.model;
-    const sendResolvedSelection = shouldSendResolvedLlmSelection(executionPlan);
+    const sendResolvedSelection = shouldSendResolvedLlmSelection(executionPlan, { policyEnabled: policyContext.policyEnabled });
 
     // Load scope/user assistant persona when agent is not core or plugin
     useEffect(() => {
@@ -542,7 +543,10 @@ export function ChatEngine({
     // Main send message function
     const sendMessage = useCallback(async (inputText, canQueue = true) => {
         if (!inputText?.trim()) return;
-        let text = inputText;
+        // VAULT-OAUTH P4 (VULCAN V5): a key-shaped secret is [hidden] before the queue, the quox.chat.query envelope,
+        // the message POST and the collector request, so the browser never holds it. The server scrubs again.
+        const secretScrub = scrubSecrets(inputText);
+        let text = secretScrub.text;
 
         // Queue if already processing
         if (isProcessing && canQueue) {
@@ -1050,6 +1054,8 @@ export function ChatEngine({
             let responseText = l8Result.valid
                 ? (data.result || data.error || 'No response received.')
                 : l8Result.response;
+            // V5: the collector saw only [hidden] (so adds no notice); lead the reply with "rotate it, then use the connect link".
+            if (secretScrub.hidden && typeof responseText === 'string' && !responseText.startsWith(SECRET_HIDDEN_NOTICE)) responseText = withSecretNotice(responseText);
 
             // Append actionable hint for error responses (guides user to fix configuration)
             if (!data.success && data.hint) {

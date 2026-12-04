@@ -162,8 +162,12 @@ function hourlyActivity(voltDb, fromIso, toIso) {
       substr(ts, 1, 13) AS bucket_hour,
       COUNT(*) AS cnt
     FROM ${ATTACH_ALIAS}.envelopes
-    WHERE "from" LIKE 'agent.%'
-      AND ts >= ? AND ts < ?
+    -- 2026-11-09: the same fix hourlyErrors got (quox#777, 2026-10-16). LIKE 'agent.%' left the planner free to
+    -- walk the "from" indexes over every agent envelope ever written, once per slice (up to 13 s loop blocks in the
+    -- boot catch-up). The ts range drives (idx_ts); "from" is a range (== LIKE 'agent.%' for lowercase ASCII ids)
+    -- checked per row.
+    WHERE ts >= ? AND ts < ?
+      AND +"from" >= 'agent.' AND +"from" < 'agent/'
     GROUP BY agent_id, bucket_hour
   `).all(fromIso, toIso);
 
@@ -385,7 +389,8 @@ async function computeBaselinesAsync(voltDb, options = {}) {
     aeeAttached = true,
     yieldFn = () => new Promise((r) => setImmediate(r)),
     chunkSize = 1,
-    sliceHours = 6,
+    // 2026-11-09: 1-hour slices (was 6) so no single synchronous .all() holds the loop for long.
+    sliceHours = 1,
   } = options;
 
   if (!aeeAttached) {

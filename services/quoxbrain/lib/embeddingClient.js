@@ -19,6 +19,7 @@
 // network, same shape as lib/quoxDream.js's resolveDeps().
 
 import { getInstanceSetting } from './configResolver.js'
+import { noteEmbeddingPaused, noteEmbeddingOk } from './embeddingStatus.js'
 
 const COLLECTOR_URL_DEFAULT = process.env.COLLECTOR_URL
   || `http://${process.env.COLLECTOR_HOST || 'collector'}:${process.env.COLLECTOR_PORT || '9848'}`
@@ -135,6 +136,9 @@ async function resolveDeps(deps = {}) {
     // (instance/legacy keys via the collector's merged fallback).
     orgId: deps.orgId,
     model: deps.model || undefined,
+    // QLLAMA d7d2fc3e3: which brain path asks (backfill | search), recorded by the collector as agent_id
+    // 'quoxbrain:<caller>'. Only a tag the collector accepts is sent.
+    caller: typeof deps.caller === 'string' && /^[a-z0-9_-]{1,32}$/.test(deps.caller) ? deps.caller : undefined,
     timeoutMs: await resolveEmbedTimeoutMs(deps),
     bisectionBudgetPerBatch: Number.isFinite(deps.bisectionBudgetPerBatch) ? deps.bisectionBudgetPerBatch : BISECTION_BUDGET_PER_BATCH,
   }
@@ -155,7 +159,7 @@ function splitIntoBatches(items, batchSize) {
  *   { outcome: 'error' }    — non-ok HTTP, malformed body, or any other
  *                             thrown error (NOT bisection-eligible)
  */
-async function postEmbedBatch(batch, { fetchImpl, collectorUrl, serviceKey, orgId, timeoutMs, model }) {
+async function postEmbedBatch(batch, { fetchImpl, collectorUrl, serviceKey, orgId, timeoutMs, model, caller }) {
   // A manual AbortController + setTimeout, NOT AbortSignal.timeout(): the
   // bisection retry path (SINGLE_TEXT_TIMEOUT_MAX_ATTEMPTS) calls this
   // function sequentially more than once per embedTextsDetailed() call, and
@@ -171,6 +175,7 @@ async function postEmbedBatch(batch, { fetchImpl, collectorUrl, serviceKey, orgI
     // BRAIN2-W11: explicit embedding model (query embed in the previous space
     // during a model migration). Omitted -> collector uses BRAIN_EMBED_MODEL.
     if (model) body.model = model
+    if (caller) body.caller = caller
     const res = await fetchImpl(`${collectorUrl}/internal/embed`, {
       method: 'POST',
       headers: { 'X-Service-Key': serviceKey, 'Content-Type': 'application/json' },
@@ -186,6 +191,13 @@ async function postEmbedBatch(batch, { fetchImpl, collectorUrl, serviceKey, orgI
     if (!res.ok) {
       const bodyText = await res.text().catch(() => '')
       console.error(`[embeddingClient] /internal/embed HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`)
+      // QORTEX-VNEXT P1: remember a paused provider per org for /brain/status.
+      if (res.status === 503 && orgId) {
+        try {
+          const j = JSON.parse(bodyText)
+          if (j?.error === 'embedding_paused') noteEmbeddingPaused(orgId, { reason: j.reason, retryAfterS: j.retry_after_s })
+        } catch { /* not JSON: not a pause answer */ }
+      }
       return { outcome: 'error' }
     }
 
@@ -201,6 +213,7 @@ async function postEmbedBatch(batch, { fetchImpl, collectorUrl, serviceKey, orgI
     const models = Array.isArray(data.models) && data.models.length === data.vectors.length
       ? data.models
       : data.vectors.map(() => null)
+    if (orgId && data.vectors.some((v) => Array.isArray(v) && v.length > 0)) noteEmbeddingOk(orgId)
     return { outcome: 'ok', vectors: data.vectors, models }
   } catch (err) {
     if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || controller.signal.aborted) {
@@ -567,7 +580,7 @@ export async function embedQueryCached(query, deps = {}) {
   // and the cache never filled (3 consecutive runs stayed 'fts'). Later
   // callers now join the pending embed instead.
   const pending = queryEmbedInflight.get(key)
-  const embedding = pending || embedTextsDetailed([query], deps).then((res) => {
+  const embedding = pending || embedTextsDetailed([query], { caller: 'search', ...deps }).then((res) => {
     const vector = res?.vectors?.[0]
     if (Array.isArray(vector) && vector.length > 0) {
       const max = Number.isFinite(deps.cacheMax) ? deps.cacheMax : QUERY_CACHE_MAX

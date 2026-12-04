@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "governance",
   "identity": {
     "name": "QUARTERMASTER",
     "shortName": "QM",

@@ -105,6 +105,9 @@ const CalendarQView = lazy(() => import('./components/calendarq/CalendarQView'))
 const NotesQView = lazy(() => import('./components/notesq/NotesQView'))
 // CONTACTSQ: governed contacts view (collector-native, core-free).
 const ContactsQView = lazy(() => import('./components/contactsq/ContactsQView'))
+// QUOXPROPOSALS P3: proposals list + authenticated decision page (collector-native, core-free).
+const ProposalsView = lazy(() => import('./components/proposals/ProposalsView'))
+const ProposalDetailView = lazy(() => import('./components/proposals/ProposalDetailView'))
 // QuoxVoice Console (P0): org numbers + policy editor.
 const QuoxVoiceConsoleView = lazy(() => import('./pages/views/QuoxVoiceConsoleView'))
 // LICENSE-LAUNCH LL-7 increment 3b: QlarityView's lazy() import is deliberately
@@ -244,6 +247,8 @@ const GuestLandingView = lazy(() => import('./pages/GuestLandingView'))
 // #321 / #322-FE — MFA enrol + challenge pages (no auth required)
 const MfaEnrollView   = lazy(() => import('./pages/views/MfaEnrollView'))
 const MfaChallengeView = lazy(() => import('./pages/views/MfaChallengeView'))
+// VAULT-OAUTH P2: one-time "connect my X" link page (no app shell; nginx sets no-referrer + no framing)
+const ConnectView = lazy(() => import('./pages/views/ConnectView'))
 import SetupWizard from './pages/Setup'
 // Website removed - all website content now served from quox.ai
 import ExternalRedirect from './components/ExternalRedirect'
@@ -315,13 +320,9 @@ const EvidenceView = lazy(() => import('./pages/views/EvidenceView'))
 // Rollup walking into the view from the free build — enforced by
 // scripts/check-dist-clean.mjs. Do not re-add it.
 const GpuSetupView = lazy(() => import('./pages/views/GpuSetupView'))
-// LICENSE-LAUNCH LL-7 increment 3e: TerminalView's lazy() import is deliberately
-// GONE. The /terminal workspace now ships only in the signed web-terminal plugin
-// bundle (plugins-src/web-terminal/), and this deleted edge is precisely what
-// stops Rollup walking into the view from the free build — enforced by
-// scripts/check-dist-clean.mjs. Do not re-add it. TerminalPromo (/terminal/about)
-// and SnapshotViewer (/terminal/share) stay in core, below.
-const TerminalPromo = lazy(() => import('./pages/views/TerminalPromo'))
+// DEVSUITE-TERMINAL P9: /terminal is a core route again, not a plugin. The view
+// gates itself on org role through terminalAccess, not on a licence.
+const TerminalView = lazy(() => import('./pages/views/TerminalView'))
 const SnapshotViewer = lazy(() => import('./pages/views/SnapshotViewer'))
 const QuoxCLIView = lazy(() => import('./pages/views/QuoxCLIView'))
 const VoltView = lazy(() => import('./pages/views/VoltView'))
@@ -431,7 +432,7 @@ const CORE_ROUTES = buildCoreRoutes({
     MatrixCommsView, LiveSupportView, ObjectivesView, XView,
     QuoxMCPView,
     ComplianceView, PlaygroundView, OrgView, TraceBrowserView, TraceDetailView, TraceReplayView, TraceCompareView,
-    TerminalPromo, SnapshotViewer,
+    TerminalView, SnapshotViewer,
     SellerRegistrationView, SellerDashboardView, SubmitListingView, ManageListingView,
     MarketplaceBrowseView, MarketplaceDetailView,
     SecurityEngagementsView,
@@ -441,6 +442,7 @@ const CORE_ROUTES = buildCoreRoutes({
     NotesQView,
     ContactsQView,
     QuoxVoiceConsoleView,
+    ProposalsView, ProposalDetailView,
 });
 
 // Settings uses hash-based navigation internally. This redirects /settings/<section>
@@ -837,6 +839,8 @@ function App({ onReady }) {
                             {/* #321 / #322-FE — MFA flows (no auth shell) */}
                             <Route path="/mfa/enroll" element={<Suspense fallback={null}><MfaEnrollView /></Suspense>} />
                             <Route path="/mfa/challenge" element={<Suspense fallback={null}><MfaChallengeView /></Suspense>} />
+                            {/* VAULT-OAUTH P2: one-time connect link (#t= ticket, swapped once for a form token) */}
+                            <Route path="/connect" element={<Suspense fallback={null}><ConnectView /></Suspense>} />
 
                             {/* ET-6D.3 — guest invite accept + landing */}
                             <Route path="/invite/guest/:token" element={

@@ -5,7 +5,13 @@
  * Layout presets, per-pane state, focus tracking, and localStorage persistence.
  *
  * Usage:
- *   const { layout, panes, workspaces, setLayout, addWorkspace, ... } = useTerminalWorkspace();
+ *   const { layout, panes, workspaces, setLayout, addWorkspace, ... } =
+ *     useTerminalWorkspace(searchParams, { allowLocal });
+ *
+ * Host-local shell is owner only (owner decision 2026-11-15). allowLocal
+ * comes from terminalAccess(role).canLocal and defaults to false: without it,
+ * new panes are ssh panes, and any saved, shared or URL-requested local pane
+ * becomes an ssh pane with no host selected.
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
@@ -48,7 +54,7 @@ function createDefaultPane(index, overrides = {}) {
 }
 
 /** Build initial panes array for a layout */
-function buildPanesForLayout(layout, existingPanes = [], clearSessionIds = false) {
+function buildPanesForLayout(layout, existingPanes = [], clearSessionIds = false, paneDefaults = {}) {
   const count = getLayoutPaneCount(layout);
   const panes = [];
   for (let i = 0; i < count; i++) {
@@ -57,10 +63,34 @@ function buildPanesForLayout(layout, existingPanes = [], clearSessionIds = false
       if (clearSessionIds) pane.sessionId = null;
       panes.push(pane);
     } else {
-      panes.push(createDefaultPane(i));
+      panes.push(createDefaultPane(i, paneDefaults));
     }
   }
   return panes;
+}
+
+/**
+ * Turn local panes into ssh panes with no host (for anyone who is not the
+ * owner). A queued initialCommand was meant for the local shell, so it is
+ * dropped rather than replayed on whichever host gets picked.
+ */
+function restrictLocalPanes(panes) {
+  return panes.map(p => {
+    if (p.mode !== 'local') return p;
+    const { initialCommand: _dropped, ...rest } = p;
+    return { ...rest, mode: 'ssh', hostId: '', sessionId: null };
+  });
+}
+
+/** Apply restrictLocalPanes to every workspace; returns the same array if nothing changed */
+function restrictLocalWorkspaces(workspaces) {
+  let changed = false;
+  const next = workspaces.map(ws => {
+    if (!ws.panes || !ws.panes.some(p => p.mode === 'local')) return ws;
+    changed = true;
+    return { ...ws, panes: restrictLocalPanes(ws.panes) };
+  });
+  return changed ? next : workspaces;
 }
 
 /** Create a default workspace */
@@ -151,8 +181,22 @@ function saveToStorage(state) {
   queueSync('terminalWorkspaces', data);
 }
 
-export default function useTerminalWorkspace(initialSearchParams) {
+export default function useTerminalWorkspace(initialSearchParams, { allowLocal = false } = {}) {
+  const allowLocalRef = useRef(allowLocal);
+  allowLocalRef.current = allowLocal;
+  const paneDefaults = useCallback(
+    () => (allowLocalRef.current ? {} : { mode: 'ssh' }),
+    []
+  );
+
   const [state, setState] = useState(() => {
+    const initial = buildInitialState();
+    return allowLocal
+      ? initial
+      : { ...initial, workspaces: restrictLocalWorkspaces(initial.workspaces) };
+  });
+
+  function buildInitialState() {
     // Share URL takes priority — decode ?ws= param into a fresh workspace
     const wsParam = initialSearchParams?.get?.('ws');
     if (wsParam) {
@@ -213,10 +257,20 @@ export default function useTerminalWorkspace(initialSearchParams) {
     return {
       activeWorkspaceId: 'ws-0',
       workspaces: [createDefaultWorkspace(0, {
-        panes: [createDefaultPane(0, pane0Overrides)],
+        panes: [createDefaultPane(0, { ...paneDefaults(), ...pane0Overrides })],
       })],
     };
-  });
+  }
+
+  // Access can drop while the page is open (org switch): migrate any open
+  // local panes rather than leave them pointing at a shell the server refuses.
+  useEffect(() => {
+    if (allowLocal) return;
+    setState(prev => {
+      const workspaces = restrictLocalWorkspaces(prev.workspaces);
+      return workspaces === prev.workspaces ? prev : { ...prev, workspaces };
+    });
+  }, [allowLocal]);
 
   // Debounced localStorage persistence
   const saveTimerRef = useRef(null);
@@ -256,15 +310,18 @@ export default function useTerminalWorkspace(initialSearchParams) {
   const setLayout = useCallback((newLayout) => {
     if (!LAYOUTS[newLayout]) return;
     updateActiveWs(ws => {
-      const panes = buildPanesForLayout(newLayout, ws.panes);
+      const panes = buildPanesForLayout(newLayout, ws.panes, false, paneDefaults());
       const focusedPaneId = panes.find(p => p.id === ws.focusedPaneId)
         ? ws.focusedPaneId
         : 'pane-0';
       return { ...ws, layout: newLayout, panes, focusedPaneId };
     });
-  }, [updateActiveWs]);
+  }, [updateActiveWs, paneDefaults]);
 
   const updatePane = useCallback((paneId, updates, workspaceId = null) => {
+    // Host-local shell is owner only; refuse the switch rather than open a
+    // pane the server will reject.
+    if (updates.mode === 'local' && !allowLocalRef.current) return;
     const updater = ws => ({
       ...ws,
       panes: ws.panes.map(p => {
@@ -322,24 +379,27 @@ export default function useTerminalWorkspace(initialSearchParams) {
       id: state.activeWorkspaceId,
       name: 'Workspace 1',
       layout: 'single',
-      panes: [createDefaultPane(0)],
+      panes: [createDefaultPane(0, paneDefaults())],
       focusedPaneId: 'pane-0',
     }));
-  }, [updateActiveWs, state.activeWorkspaceId]);
+  }, [updateActiveWs, state.activeWorkspaceId, paneDefaults]);
 
   // --- Tab-level actions (new) ---
 
   const addWorkspace = useCallback(() => {
     setState(prev => {
       if (prev.workspaces.length >= MAX_WORKSPACES) return prev;
-      const newWs = createDefaultWorkspace(0, { id: nextWorkspaceId() });
+      const newWs = createDefaultWorkspace(0, {
+        id: nextWorkspaceId(),
+        panes: [createDefaultPane(0, paneDefaults())],
+      });
       newWs.name = `Workspace ${prev.workspaces.length + 1}`;
       return {
         activeWorkspaceId: newWs.id,
         workspaces: [...prev.workspaces, newWs],
       };
     });
-  }, []);
+  }, [paneDefaults]);
 
   const removeWorkspace = useCallback((wsId) => {
     setState(prev => {
@@ -438,4 +498,5 @@ export default function useTerminalWorkspace(initialSearchParams) {
 export {
   LAYOUTS, getLayoutPaneCount, buildPanesForLayout, createDefaultPane,
   MAX_PANES, MAX_WORKSPACES, createDefaultWorkspace, getSessionsToLose,
+  restrictLocalPanes,
 };

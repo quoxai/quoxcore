@@ -41,6 +41,7 @@ import ObjectiveControlBar from '../../components/objectives/ObjectiveControlBar
 import ObjectiveSummaryBar from '../../components/objectives/ObjectiveSummaryBar';
 import ExecutionAnalysis from '../../components/objectives/ExecutionAnalysis';
 import EnvelopeAuditTrail from '../../components/objectives/EnvelopeAuditTrail';
+import LoopTimeline from '../../components/objectives/LoopTimeline';
 import { getRuntimeAssistantConfig } from '../../services/entityRegistry';
 import { getPlatformDependencyIssue } from '../../services/platformDependencyIssues';
 import {
@@ -1164,6 +1165,9 @@ function ObjectiveDetail({ objective, connectionState, onRefresh, authFetch, isD
           );
         })()}
       </div>
+
+      {/* DEVSUITE-TERMINAL P12: live loop timeline, the mirror of `quox loop watch` */}
+      {objective.execution_mode === 'loop' && <LoopTimeline objectiveId={objective.id} />}
 
       {/* P8.B.3 — budget warning / danger banner */}
       {objective.budget_id && (

@@ -57,6 +57,8 @@
 
 'use strict';
 
+const { describeExecFailure } = require('./execFailureText.js');
+
 const path = require('path').posix;
 const fs = require('fs');
 const crypto = require('crypto');
@@ -275,6 +277,19 @@ function sanitizeHostId(hostId) {
     throw new Error(`skillPackInstaller: invalid host_id '${hostId}'`);
   }
   return hostId;
+}
+
+// quox#1946: the capability names a caller sent that this instance does not know, in order (empty when none,
+// or when no list was sent and the issuer default applies). The enable route answers 400 with these before issuing.
+function unknownDevCapabilities(capabilities) {
+  if (!Array.isArray(capabilities)) return [];
+  return capabilities.filter((cap) => typeof cap !== 'string' || !KNOWN_DEV_CAPABILITIES.includes(cap));
+}
+
+// VULCAN (729fdbed7 review): names the caller sent are echoed back in the 400, so each is clipped to 64 chars and at
+// most 10 are shown.
+function echoCapabilityNames(names) {
+  return (Array.isArray(names) ? names : []).slice(0, 10).map((n) => String(n).slice(0, 64));
 }
 
 function sanitizeCapabilities(capabilities) {
@@ -615,7 +630,7 @@ function remoteBaseDir(subdir) {
 // it differs from the source ref, and `opts.mode` an octal chmod applied after
 // the write (e.g. '755' for an executable). Same base64 + traversal-validation
 // posture as every other write.
-function buildFileWriteClause(subdir, ref, content, type = 'skill', opts = {}) {
+function resolveWriteTarget(subdir, ref, type, opts) {
   let base;
   let relPath;
   if (type === 'file') {
@@ -636,6 +651,11 @@ function buildFileWriteClause(subdir, ref, content, type = 'skill', opts = {}) {
   const { clean } = sanitizeRelPath(base, relPath);
   const remotePath = `$HOME/${base}/${clean}`;
   const remoteDir = `$HOME/${base}/${path.dirname(clean)}`;
+  return { remotePath, remoteDir };
+}
+
+function buildFileWriteClause(subdir, ref, content, type = 'skill', opts = {}) {
+  const { remotePath, remoteDir } = resolveWriteTarget(subdir, ref, type, opts);
   const base64 = Buffer.from(content, 'utf8').toString('base64');
   // Defence in depth: base64 output is alphanumeric + `/+=` only and can
   // never contain a `'`, so it cannot break out of this single-quoted
@@ -689,11 +709,31 @@ function buildRulesRenderClause(pack, ruleFiles) {
 // installer therefore executes ONE Bastion call per clause: files first,
 // then the rules render, then the version marker LAST — so a partially
 // written pack can never carry the marker that says it is complete.
+// A single remote exec argument is capped at 128KB (MAX_ARG_STRLEN) and the installer keeps each clause under 100KB. A
+// skill file that grows past ~70KB raw (quoxpert-cli reached 82KB, a 109KB clause) is written in base64 parts: the first
+// part truncates (>), the rest append (>>), chmod last. Parts are a multiple of 4 chars so each decodes on its own.
+const MAX_B64_PART = 80000;
+function buildFileWriteClauses(subdir, ref, content, type = 'skill', opts = {}) {
+  const whole = buildFileWriteClause(subdir, ref, content, type, opts); // validates path, mode and base64 charset
+  const b64 = Buffer.from(content, 'utf8').toString('base64');
+  if (b64.length <= MAX_B64_PART) return [whole];
+  const { remotePath, remoteDir } = resolveWriteTarget(subdir, ref, type, opts);
+  const out = [];
+  for (let i = 0; i < b64.length; i += MAX_B64_PART) {
+    const part = b64.slice(i, i + MAX_B64_PART);
+    out.push(i === 0
+      ? `mkdir -p "${remoteDir}" && echo '${part}' | base64 -d > "${remotePath}"`
+      : `echo '${part}' | base64 -d >> "${remotePath}"`);
+  }
+  if (type === 'file' && opts.mode !== undefined && opts.mode !== null) out.push(`chmod ${opts.mode} "${remotePath}"`);
+  return out;
+}
+
 function buildInstallClauses(pack, files) {
-  const clauses = files.map((f) => ({
-    label: f.ref,
-    command: buildFileWriteClause(pack.subdir, f.ref, f.content, f.type, { dest: f.dest, mode: f.mode }),
-  }));
+  const clauses = files.flatMap((f) => {
+    const parts = buildFileWriteClauses(pack.subdir, f.ref, f.content, f.type, { dest: f.dest, mode: f.mode });
+    return parts.map((command, i) => ({ label: parts.length > 1 ? `${f.ref} (part ${i + 1}/${parts.length})` : f.ref, command }));
+  });
   // Legacy v3 cleanup: remove the nested-and-invisible skill copies from the
   // old pack-subdir location so a host never carries two divergent copies.
   // Scoped strictly to skill dirs INSIDE the pack subdir; the marker and rule
@@ -921,7 +961,8 @@ async function installSkillPack({ callBastion }, { hostId, enabledCapabilities, 
       return {
         installed: false,
         reason: 'write_failed',
-        error: `clause '${clause.label}' failed: ${(result && (result.error || result.stderr)) || 'unknown'}`,
+        error: `clause '${clause.label}' failed: ${(result && (result.error || result.stderr)) || describeExecFailure(result) || 'unknown'}`,
+        ...(result && typeof result.exit_code === 'number' ? { exit_code: result.exit_code } : {}),
         packId: pack.packId,
       };
     }
@@ -937,8 +978,21 @@ async function installSkillPack({ callBastion }, { hostId, enabledCapabilities, 
   };
 }
 
+/**
+ * VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: every command a fresh installSkillPack() sends over
+ * Bastion for this pack, in order: the status check, then each install clause. The pack-install
+ * approval card lists their sha256s as its grant_scope, so the one approval can mint a grant for
+ * each of these commands once and for nothing else.
+ */
+function installCommandsFor(pack, files = loadPackFileContents(pack)) {
+  return [buildStatusCheckCommand(pack), ...buildInstallClauses(pack, files).map((c) => c.command)];
+}
+
 module.exports = {
   KNOWN_DEV_CAPABILITIES,
+  unknownDevCapabilities,
+  echoCapabilityNames,
+  installCommandsFor,
   CORE_DEV_PACK,
   RIGHTS_MANIFEST_FILE,
   SETTINGS_WIRE_REF,
@@ -957,6 +1011,7 @@ module.exports = {
   resolveLocalFilePath,
   loadPackFileContents,
   buildFileWriteClause,
+  buildFileWriteClauses,
   computePackContentHash,
   buildVersionMarker,
   buildInstallCommand,

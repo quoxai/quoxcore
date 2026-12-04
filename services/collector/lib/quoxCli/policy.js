@@ -48,7 +48,6 @@ const NEVER_GROUP_REASONS = {
   claude: 'starts an interactive terminal session',
   wrap: 'starts an interactive terminal session',
   codex: 'starts an interactive terminal session',
-  gemini: 'starts an interactive terminal session',
   motion: 'plays an animation in a terminal',
   watch: 'a live dashboard that never ends',
   onboard: 'an interactive wizard',
@@ -70,6 +69,13 @@ const NEVER_PATH_REASONS = {
   'approvals grants create': 'creates a standing grant that pre-approves future actions',
   'contacts grant add': 'creates a standing grant that pre-approves future contact',
   'org delete': 'deletes the organization',
+  // SCOUT 2026-11-24, VULCAN: a verdict is the person's own call; a card filed by chat could be clicked through.
+  'outcomes resolve': 'resolving an outcome\'s verdict is the person\'s own call, made from their own terminal',
+  // SCOUT 2026-11-24 (QINTEL): an approved quox_cli_write runs as the builder who asked, and these need a live owner or
+  // admin, so a card would be approved and then 403. They are owner or admin acts, done from their own terminal.
+  'opportunities mine': 'mining opportunities is an owner or admin act, run from their own terminal',
+  'opportunities promote': 'promoting an opportunity is an owner or admin act, run from their own terminal',
+  'proposals decide': 'deciding a proposal (approve, reject, defer, delegate, ask for changes) is the person\'s own decision, made on its page or in their own terminal',
   // ContactsQ human-only reads (2026-10-15, proof contact-handoffs-masked): quox_cli runs as the
   // caller, so these would hand the model what ContactsQ shows humans only. Agents use their own
   // masked tools: contacts_handoffs (age, never the text), contacts_context (an approved lease).
@@ -87,6 +93,14 @@ const NEVER_PATH_REASONS = {
   'rows edit': 'status rows are set up from your own terminal (a row can fetch any URL or run a command where it runs, which here is the server)',
   'rows test': 'testing a row fetches a URL or runs a command on the machine it runs on, which here is the server',
   'rows import': 'importing rows is done from your own terminal, where any command row needs your yes',
+  // SDK-TEAM 2026-11-14: adopting copies command rows (which run commands where they live) between local files on one machine.
+  'rows adopt': 'adopting local command rows is done from your own terminal, on the machine where they run',
+  // HYPERION-NEXT P13 S1, VULCAN amendment 5: which Bastion an org's fleet goes through is a human org admin's act.
+  'fleet bastion set': 'binding this org to its own Bastion is a human org admin\'s act, made from their own terminal',
+  'fleet bastion clear': 'clearing this org\'s Bastion binding is a human org admin\'s act, made from their own terminal',
+  // HYPERION-NEXT P13 S4: the route refuses agents and per-turn tokens (human org admin only), so a chat call would only
+  // ever be refused; the admin reads the key from their own terminal and pastes it into their Bastion's config.
+  'fleet bastion approval-key': 'reading this org\'s approval-grant public key for its Bastion is a human org admin\'s act, made from their own terminal',
 };
 
 // Any of these words anywhere in the path makes a leaf never.
@@ -129,7 +143,10 @@ function loadPolicy() {
       const raw = JSON.parse(fs.readFileSync(POLICY_FILE, 'utf8'));
       const byPath = new Map();
       for (const r of raw.rows || []) if (r && typeof r.path === 'string') byPath.set(r.path, r);
-      _policy = { rows: raw.rows || [], byPath };
+      // groupActions: invocable groups with an action of their own (`quox presence [who]`); not leaves, so not in rows.
+      const groupByPath = new Map();
+      for (const r of raw.groupActions || []) if (r && typeof r.path === 'string') groupByPath.set(r.path, r);
+      _policy = { rows: raw.rows || [], byPath, groupByPath };
     } catch (err) {
       if (err && err.code !== 'ENOENT') console.warn('[quox_cli] cliLeafPolicy.json unreadable, using the built-in default:', err.message);
       _policy = null;
@@ -141,7 +158,13 @@ function loadPolicy() {
 // #914: leaves inside a never-group that are org-level, not host-level, and ride the normal
 // policy class (write = an approval card). `quox server config app-url` sets the public URL
 // emails and sign-in links use; asking about it must reach a card, not "I have no tool".
-const GROUP_FLOOR_EXEMPT = new Set(['server config app-url']);
+// chatgen9 (ev_mwdrzqm4_d8af89): `quox setup status` is the unauthenticated GET /api/setup/status the login page
+// already reads (complete flag, steps, service readiness). It changes nothing and is not host-local, so it rides the
+// policy file's read class; the rest of `setup` (admin, config, license) stays never.
+// SDK-TEAM 2026-11-14 (quox#1807): `quox server list` is the org dev-server REGISTRY (GET /api/v1/dev-server-registry,
+// what each server is for), not host-local install management; it changes nothing and rides the policy file's read class.
+// server mark/remove/go and every install verb (status, update, rollback, uninstall, diag...) stay never.
+const GROUP_FLOOR_EXEMPT = new Set(['server config app-url', 'setup status', 'server list']);
 
 function neverFloor(pathKey, leaf) {
   const words = pathKey.split(' ');
@@ -161,7 +184,8 @@ function classifyLeaf(pathKey, { tree = loadTree(), policy = loadPolicy() } = {}
   const floor = neverFloor(pathKey, leaf);
   if (floor) return { class: 'never', reason: floor, source: 'floor' };
   if (IMMEDIATE_PATHS.has(pathKey)) return { class: 'immediate', reason: 'an emergency stop runs at once (stopping is the safe direction); it is still witnessed', source: 'override' };
-  const row = policy && policy.byPath ? policy.byPath.get(pathKey) : null;
+  const row = (policy && policy.byPath ? policy.byPath.get(pathKey) : null)
+    || (leaf.has_subcommands && policy && policy.groupByPath ? policy.groupByPath.get(pathKey) : null);
   if (row) return { class: row.class, reason: row.reason || row.class, source: 'policy' };
   const verb = pathKey.split(' ').pop();
   return READ_VERBS.has(verb)
@@ -197,4 +221,5 @@ module.exports = {
   READ_VERBS,
   IMMEDIATE_PATHS,
   MUTATING_OPTION_WORDS,
+  NEVER_OPTION_REASONS,
 };

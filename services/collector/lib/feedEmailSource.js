@@ -21,9 +21,11 @@
  *      owner_user_id to the enabling admin and the scheduler passes it as
  *      deps.userId.
  *   4. deps.userId is required: ONLY mail from InboxQ accounts that user
- *      created (inboxq_accounts.created_by = userId) in THIS org is read. Other
- *      users' mailboxes in the same org are never touched, and org B config
- *      can never read org A rows (every query is org_id-bound).
+ *      owns or is a listed reader of (AQ-1C: inboxq_accounts.owner_user_id =
+ *      userId, or userId in readers_json; an UNCLAIMED account is read by
+ *      nobody) in THIS org is read. Other users' mailboxes in the same org are
+ *      never touched, and org B config can never read org A rows (every query
+ *      is org_id-bound).
  *
  * MESSAGE vs THREAD: InboxQ stores no thread table (only RFC message_id), so one
  * document per message. relPath 'email/<inboxq message id>.md' is stable.
@@ -60,6 +62,10 @@ const crypto = require('crypto');
 const feedWatermark = require('./feedWatermark.js');
 const brainFeedClient = require('./brainFeedClient.js');
 const inboxqStore = require('./inboxq/store.js');
+
+// AQ-1C (LADON Phase 1c): owner-or-reader, in SQL, so another person's or an unclaimed
+// mailbox's rows are never read. Binds userId twice.
+const READABLE_BY_USER_SQL = `(a.owner_user_id = ? OR EXISTS (SELECT 1 FROM json_each(a.readers_json) rd WHERE rd.value = ?))`;
 const feedSweep = require('./feedSweep.js');
 
 const SOURCE_TYPE = 'email';
@@ -129,7 +135,7 @@ function readMessages(orgId, userId, { afterMs = null, afterId = null } = {}) {
     SELECT ${READ_COLS}
     FROM inboxq_messages m
     JOIN inboxq_accounts a ON a.id = m.account_id AND a.org_id = m.org_id
-    WHERE m.org_id = ? AND a.created_by = ? AND m.date_ts IS NOT NULL
+    WHERE m.org_id = ? AND ${READABLE_BY_USER_SQL} AND m.date_ts IS NOT NULL
       AND (m.date_ts > ? OR (m.date_ts = ? AND m.id > ?))
       AND COALESCE(m.zone, '') != 'screened'
     ORDER BY m.date_ts ASC, m.id ASC
@@ -140,7 +146,7 @@ function readMessages(orgId, userId, { afterMs = null, afterId = null } = {}) {
   let id = afterId == null ? '' : String(afterId);
   const PAGE = MAX_READ_WINDOW * 2;
   for (;;) {
-    const page = stmt.all(orgId, String(userId), ts, ts, id, PAGE);
+    const page = stmt.all(orgId, String(userId), String(userId), ts, ts, id, PAGE);
     for (const r of page) if (!EXCLUDED_FOLDER_RE.test(r.folder || '')) out.push(r);
     if (out.length >= MAX_READ_WINDOW || page.length < PAGE) break;
     const last = page[page.length - 1];
@@ -156,10 +162,10 @@ function readMessagesByIds(orgId, userId, ids) {
     SELECT ${READ_COLS}
     FROM inboxq_messages m
     JOIN inboxq_accounts a ON a.id = m.account_id AND a.org_id = m.org_id
-    WHERE m.org_id = ? AND a.created_by = ? AND m.date_ts IS NOT NULL
+    WHERE m.org_id = ? AND ${READABLE_BY_USER_SQL} AND m.date_ts IS NOT NULL
       AND COALESCE(m.zone, '') != 'screened'
       AND m.id IN (${ids.map(() => '?').join(',')})
-  `).all(orgId, String(userId), ...ids);
+  `).all(orgId, String(userId), String(userId), ...ids);
   return rows.filter((r) => !EXCLUDED_FOLDER_RE.test(r.folder || ''));
 }
 
@@ -292,8 +298,8 @@ function listLiveIds(orgId, userId) {
     SELECT m.id, m.folder, m.date_ts, length(m.body_text) AS bt_len, length(m.body_html) AS bh_len
     FROM inboxq_messages m
     JOIN inboxq_accounts a ON a.id = m.account_id AND a.org_id = m.org_id
-    WHERE m.org_id = ? AND a.created_by = ? AND m.date_ts IS NOT NULL AND COALESCE(m.zone, '') != 'screened'
-  `).all(orgId, String(userId));
+    WHERE m.org_id = ? AND ${READABLE_BY_USER_SQL} AND m.date_ts IS NOT NULL AND COALESCE(m.zone, '') != 'screened'
+  `).all(orgId, String(userId), String(userId));
   return rows.filter((r) => !EXCLUDED_FOLDER_RE.test(r.folder || ''))
     .map((r) => ({ id: r.id, ts: new Date(r.date_ts).toISOString(), fp: fingerprint(r) }));
 }
@@ -394,4 +400,6 @@ async function ingestEmail(orgId, opts = {}, deps = {}) {
 module.exports = {
   ingestEmail, htmlToText, stripQuotedTail, renderMessageNote, watermarkKeyForUser,
   SOURCE_TYPE, DEFAULT_MAX_MESSAGES, MAX_BODY_BYTES, MAX_REPUSH_PER_TICK,
+  // AQ-1C: the default reader, exported so the owner-or-reader filter is testable directly.
+  _readMessagesForTest: readMessages,
 };

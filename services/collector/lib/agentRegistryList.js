@@ -44,6 +44,7 @@ async function buildAgentRegistryList({ assistants, agentTools = {}, governed = 
       role: a.hierarchy?.role || null,
       level: a.hierarchy?.level ?? null,
       requires_plugin: requires,
+      family: a.family || null,
       description: firstSentence(a.identity?.description),
       tool_count: (agentTools[id] || agentTools[id.toLowerCase()] || []).length,
       entitled,

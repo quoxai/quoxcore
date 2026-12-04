@@ -25,6 +25,42 @@ function variants(w) {
 
 const MAX_DEPTH = 4;
 
+// CONTACTSQ: `/contact new Cristina example --relationship Wife --mobile +44...` must become a command the verb accepts.
+// Per-leaf flag tables (value flags and bare switches), synonyms people type, and a clear refusal for anything else.
+const CONTACTS_ADD = {
+  value: ['phone', 'email', 'kind', 'organisation', 'job-title', 'relationship', 'notes', 'given', 'family', 'middle', 'prefix', 'suffix', 'nickname', 'phonetic-given', 'phonetic-family'],
+  bare: ['org-kind'],
+  synonyms: { mobile: 'phone', tel: 'phone', telephone: 'phone', cell: 'phone', number: 'phone', 'e-mail': 'email', rel: 'relationship', org: 'organisation', company: 'organisation', title: 'job-title' },
+  lower: ['relationship', 'kind'],
+};
+const NORMALISERS = { 'contacts add': (args) => normaliseFlags(args, CONTACTS_ADD, 'quox contacts add') };
+
+/** args = [...path, ...rest]. Positional words before the first flag become ONE name; flags are mapped and checked. */
+function normaliseFlags(args, spec, verb) {
+  const head = args.slice(0, 2);
+  const rest = args.slice(2);
+  const name = [];
+  const out = [];
+  let i = 0;
+  while (i < rest.length && !rest[i].startsWith('-')) name.push(rest[i++]);
+  while (i < rest.length) {
+    const tok = rest[i++];
+    if (!tok.startsWith('--')) return { error: `Unexpected "${tok}" after the flags. Quote values with spaces. ${verb} takes: ${[...spec.value, ...spec.bare].map(f => `--${f}`).join(' ')}` };
+    const eq = tok.indexOf('=');
+    const raw = (eq > 0 ? tok.slice(2, eq) : tok.slice(2)).toLowerCase();
+    const flag = spec.synonyms[raw] || raw;
+    if (spec.bare.includes(flag)) { out.push(`--${flag}`); continue; }
+    if (!spec.value.includes(flag)) return { error: `--${raw} is not a flag of ${verb}. It takes: ${[...spec.value, ...spec.bare].map(f => `--${f}`).join(' ')}` };
+    const vals = eq > 0 ? [tok.slice(eq + 1)] : [];
+    while (i < rest.length && !rest[i].startsWith('--')) vals.push(rest[i++]);
+    if (!vals.length || !vals.join('')) return { error: `--${raw} needs a value.` };
+    let v = vals.join(' ');
+    if (spec.lower.includes(flag)) v = v.toLowerCase();
+    out.push(`--${flag}`, v);
+  }
+  return { args: [...head, ...(name.length ? [name.join(' ')] : []), ...out] };
+}
+
 /** -> { path, cls, args, display } | null. args is the full argv after `quox` (quoted args preserved). */
 export function resolveCliSlash(cmd, restArg, leaves = LEAVES) {
   const first = String(cmd || '').replace(/^\//, '');
@@ -44,10 +80,29 @@ export function resolveCliSlash(cmd, restArg, leaves = LEAVES) {
     for (const p of walk(n)) {
       const path = p.join(' ');
       if (Object.prototype.hasOwnProperty.call(leaves, path)) {
-        const args = [...p, ...words.slice(n)];
+        let args = [...p, ...words.slice(n)];
+        if (NORMALISERS[path]) {
+          const nr = NORMALISERS[path](args);
+          if (nr.error) return { path, cls: leaves[path], args, display: `quox ${args.join(' ')}`, error: nr.error };
+          args = nr.args;
+        }
         return { path, cls: leaves[path], args, display: `quox ${args.map(a => (/[\s"']/.test(a) || a === '' ? JSON.stringify(a) : a)).join(' ')}` };
       }
     }
   }
   return null;
+}
+
+/**
+ * Owner 2026-11-16: bare `/proposals` said "Unknown command". A bare slash word (no further words) that names a CLI
+ * command GROUP (some leaf starts with it) shows that group's subcommands: `quox <group> --help`, a read that changes
+ * nothing. app.js consults this only after resolveCliSlash found no leaf. -> { path, cls, args, display } | null.
+ */
+export function resolveCliGroupHelp(cmd, restArg, leaves = LEAVES) {
+  const first = String(cmd || '').replace(/^\//, '');
+  if (!first || first.startsWith('-') || String(restArg || '').trim()) return null;
+  // Exact group word only: plural/singular variants would turn a typo (`/hats`) into another group's help.
+  const v = first.toLowerCase();
+  if (!Object.keys(leaves).some((k) => k.startsWith(`${v} `))) return null;
+  return { path: v, cls: 'read', args: [v, '--help'], display: `quox ${v} --help` };
 }

@@ -24,6 +24,14 @@ export const ward = {
     path: ({ id }) => `/ward/entries/${id}`,
     tags: ['live-safe'],
   },
+  // TRUST-LAYER: signed chain tips. Bounded server-side (a09a1d1ef): ?chain= pages (limit default 100, max 500,
+  // before_seq cursor, has_more/next_before_seq); no chain = the newest 50 tips across the caller's visible chains.
+  'ward.tips.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/ward/tips`,
+    tags: ['live-safe'],
+  },
   'ward.stats.list': {
     method: 'GET',
     service: 'collector',

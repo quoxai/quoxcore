@@ -16,10 +16,17 @@
  *    token) is written to the socket. When unset the old behaviour is kept
  *    (rejectUnauthorized:false) and a one-time warning is logged.
  *  - Secrets (token, secret) are never logged or put in error messages.
+ *  - HYPERION-NEXT P12 (FND_01M84ACSM41ZHF4WM97ZFN3ENW): an ORG vault connection used by a non-operator
+ *    caller passes lib/proxmoxEgressPolicy.js before any request: https only, port 8006 or the one
+ *    written in base_url, the monitoring deny list, the instance infra CIDRs (PROXMOX_ORG_INFRA_CIDRS)
+ *    unless an instance admin excepted that org's host:port (PROXMOX_ORG_INFRA_EXCEPTIONS), DNS resolved
+ *    once and the socket pinned to the checked address. Refusal: PveError egress_refused,
+ *    noBastionFallback. A 3xx is an http_error and is never followed.
  */
 
 const https = require('https');
 const { resolveProxmoxConnection } = require('./proxmoxCredentials.js');
+const { assertOrgProxmoxEgress } = require('./proxmoxEgressPolicy.js');
 
 const REQUEST_TIMEOUT_MS = 15000;
 
@@ -27,7 +34,7 @@ class PveError extends Error {
   /**
    * @param {string} code not_configured | lease_blocked | method_not_allowed |
    *   path_not_allowed | query_not_allowed | http_error | tls_fingerprint_mismatch | timeout |
-   *   network_error | bad_response
+   *   network_error | bad_response | egress_refused
    */
   constructor(code, message, extra = {}) {
     super(message);
@@ -186,8 +193,23 @@ async function defaultResolveCredential(orgId) {
 }
 
 /**
+ * VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: is this org the instance operator? The env token (PROXMOX_URL /
+ * PROXMOX_API_TOKEN) and the instance Bastion are the operator's cluster. opts.operator (boolean) is a caller's own
+ * verdict; otherwise operatorOnlyTools.proxmoxEnvFallbackAllowed({ orgId }) decides (an error or an unconfirmable
+ * verdict: false, fail closed). A call with NO org is an internal collector caller (the same rule as a service key
+ * with no X-Org-Id at the route gates): every tenant-reachable door carries the caller's org, and the tool gate
+ * (instanceProxmoxRefusal) and the /api/v1/proxmox/* route gates refuse a tenant call that has none.
+ */
+async function callerIsOperator(orgId, opts = {}) {
+  if (typeof opts.operator === 'boolean') return opts.operator;
+  if (!orgId) return true;
+  return require('./operatorOnlyTools.js').proxmoxEnvFallbackAllowed({ orgId }, opts.operatorDeps || {});
+}
+
+/**
  * @returns {Promise<{url:string, token:string, tlsFingerprint?:string}>}
  * @throws {PveError} not_configured | lease_blocked
+ *   A non-operator's error carries noBastionFallback: restFallsBack() then never routes it to the instance Bastion.
  */
 async function resolveConnection(orgId, opts = {}) {
   // Onboarding (lib/proxmoxOnboard.js): credentials the user is still typing in
@@ -201,15 +223,23 @@ async function resolveConnection(orgId, opts = {}) {
   let conn;
   try {
     const resolved = await resolver(orgId);
-    conn = resolveProxmoxConnection(resolved, opts.env || process.env);
+    conn = resolveProxmoxConnection(resolved);
+    // The instance env is the LAST fallback, and only for the instance operator.
+    if ((!conn.url || !conn.token) && await callerIsOperator(orgId, opts)) {
+      conn = resolveProxmoxConnection(resolved, opts.env || process.env);
+    }
   } catch (err) {
     if (err && err.leaseBlocked) {
-      throw new PveError('lease_blocked', err.message, { leaseReason: err.leaseReason });
+      const e = new PveError('lease_blocked', err.message, { leaseReason: err.leaseReason });
+      if (!(await callerIsOperator(orgId, opts))) e.noBastionFallback = true;
+      throw e;
     }
     throw err;
   }
   if (!conn.url || !conn.token) {
-    throw new PveError('not_configured', 'Proxmox API is not configured (no vault credential or env fallback)');
+    const e = new PveError('not_configured', 'Proxmox API is not configured (no vault credential for this organisation)');
+    if (!(await callerIsOperator(orgId, opts))) e.noBastionFallback = true;
+    throw e;
   }
   return conn;
 }
@@ -232,7 +262,25 @@ async function pveRequest(method, path, query, opts = {}) {
   if (badQuery) throw new PveError('query_not_allowed', `Proxmox query refused: ${badQuery}`);
 
   const conn = await resolveConnection(opts.orgId, opts);
+  // FND_01M84ACSM41ZHF4WM97ZFN3ENW: a non-operator can only ever hold its own org's vault connection
+  // (resolveConnection never gives it the env), so every non-operator, non-injected call is checked.
+  // FND_01M84BENW7502ADPTHA2A33C5G: an INJECTED connection (onboarding: credentials still being typed in)
+  // made for an org is checked the same way; one with no org is an internal collector caller.
+  const orgEgress = opts.connection
+    ? (!!opts.orgId && !(await callerIsOperator(opts.orgId, opts)))
+    : !(await callerIsOperator(opts.orgId, opts));
+  try {
+    return await pveRequestOn(conn, path, query, opts, orgEgress);
+  } catch (err) {
+    // A non-operator's own Proxmox failing (401/403 and the rest) is an error, never a fall back to the instance Bastion.
+    if (err && typeof err === 'object' && !opts.connection && !err.noBastionFallback && !(await callerIsOperator(opts.orgId, opts))) {
+      err.noBastionFallback = true;
+    }
+    throw err;
+  }
+}
 
+async function pveRequestOn(conn, path, query, opts, orgEgress = false) {
   let base;
   try { base = new URL(conn.url); } catch {
     throw new PveError('not_configured', 'Proxmox base URL is not a valid URL');
@@ -242,6 +290,16 @@ async function pveRequest(method, path, query, opts = {}) {
     if (v !== undefined && v !== null) qs.set(k, String(v));
   }
   const target = new URL(`/api2/json${path}${qs.toString() ? `?${qs.toString()}` : ''}`, base);
+
+  let pinned = null;
+  if (orgEgress) {
+    try {
+      pinned = await assertOrgProxmoxEgress({ targetUrl: target.toString(), baseUrl: conn.url, orgId: opts.orgId }, opts.egressDeps || {});
+    } catch (e) {
+      if (e && e.code === 'egress_refused') throw new PveError('egress_refused', e.message, { reason: e.reason, noBastionFallback: true });
+      throw new PveError('egress_refused', 'Proxmox connection refused by the egress policy', { noBastionFallback: true });
+    }
+  }
 
   const isHttps = target.protocol === 'https:';
   const requestImpl = opts.requestImpl || (isHttps ? https.request : require('http').request);
@@ -255,6 +313,9 @@ async function pveRequest(method, path, query, opts = {}) {
     timeout: opts.timeoutMs || REQUEST_TIMEOUT_MS,
   };
   if (isHttps) reqOpts.agent = getPveAgent(conn.tlsFingerprint);
+  // Pin the socket to the address the egress policy checked (no second DNS answer can rebind it). The
+  // hostname stays, so SNI / Host and the TLS fingerprint pin are unchanged.
+  if (pinned) reqOpts.lookup = pinned.lookup;
 
   const { status, body } = await new Promise((resolve, reject) => {
     const req = requestImpl(reqOpts, (resp) => {
@@ -272,6 +333,10 @@ async function pveRequest(method, path, query, opts = {}) {
     req.end();
   });
 
+  if (status >= 300 && status < 400) {
+    // Never followed (https.request does not follow; nothing here re-requests a Location).
+    throw new PveError('http_error', `Proxmox API returned HTTP ${status} (a redirect, never followed)`, { status });
+  }
   if (status < 200 || status >= 300) {
     // Do not echo the body (may contain detail); status is what matters.
     throw new PveError('http_error', `Proxmox API returned HTTP ${status}`, { status });
@@ -299,6 +364,7 @@ function pveGet(path, query, opts = {}) {
  */
 function restFallsBack(err) {
   if (!err) return false;
+  if (err.noBastionFallback) return false; // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: not the operator, not its Bastion
   if (err.code === 'not_configured' || err.code === 'lease_blocked') return true;
   return err.code === 'http_error' && (err.status === 401 || err.status === 403);
 }
@@ -323,5 +389,6 @@ module.exports = {
   fingerprintMatches,
   normalizeFingerprint,
   resolveConnection,
+  callerIsOperator,
   _resetWarnForTest,
 };

@@ -378,6 +378,8 @@ function getTools(credentials) {
 
     {
       name: 'rerun_workflow',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: re-runs a GitHub Actions run (POST). Durable intent at the bridge.
+      effect: true,
       description: 'Re-trigger a GitHub Actions workflow run. Requires confirmation before execution.',
       input_schema: {
         type: 'object',

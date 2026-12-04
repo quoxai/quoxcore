@@ -10,6 +10,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "marketing",
   "identity": {
     "name": "YOUTUBE",
     "shortName": "YT",
@@ -88,9 +89,7 @@
       "skill_view",
       "skill_manage"
     ],
-    "workflows": [
-      "youtube-publish"
-    ]
+    "workflows": []
   },
   "rules": {
     "always": [

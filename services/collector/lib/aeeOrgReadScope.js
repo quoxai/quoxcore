@@ -57,4 +57,16 @@ function getConversationEnvelopesForOrg(stmts, { orgId, corr, limit }) {
   return stmts.getByCorrForOrg.all(corr, orgId);
 }
 
-module.exports = { envelopeRowVisibleToOrg, getConversationEnvelopesForOrg };
+/**
+ * COLLECTOR-RES P0e: the same read for statements whose .all returns a Promise (lib/reflectionMiningReads.js runs
+ * them in the probe worker). Same scope, same bounded newest window, same order.
+ */
+async function getConversationEnvelopesForOrgAsync(stmts, { orgId, corr, limit }) {
+  if (!orgId || !corr || !stmts || !stmts.getByCorrForOrg) return [];
+  if (Number.isFinite(limit) && limit > 0 && stmts.getRecentByCorrForOrg) {
+    return (await stmts.getRecentByCorrForOrg.all(corr, orgId, Math.floor(limit))).reverse();
+  }
+  return stmts.getByCorrForOrg.all(corr, orgId);
+}
+
+module.exports = { envelopeRowVisibleToOrg, getConversationEnvelopesForOrg, getConversationEnvelopesForOrgAsync };

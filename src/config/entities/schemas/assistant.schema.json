@@ -6,6 +6,16 @@
   "type": "object",
   "required": ["v", "type", "id", "identity", "hierarchy", "capabilities", "rules", "safety"],
   "properties": {
+    "family": {
+      "type": "string",
+      "enum": ["command", "devops", "monitoring", "secops", "development", "assistantq", "knowledge", "marketing", "voice", "governance"],
+      "description": "What the agent does (display grouping only, never delegation or permissions). Required for system agents; ids defined in src/config/agentFamilies.js"
+    },
+    "bundles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Commercial bundles/SKUs this agent ships in (what a customer buys). Never decides the family"
+    },
     "$schema": {
       "type": "string",
       "description": "Reference to this schema"

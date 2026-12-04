@@ -1,5 +1,6 @@
 {
   "id": "action-q",
+  "family": "assistantq",
   "agent_id": "action-q",
   "display_name": "ACTION-Q",
   "short_name": "AQ",

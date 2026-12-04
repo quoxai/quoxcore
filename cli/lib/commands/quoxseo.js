@@ -10,6 +10,8 @@
  */
 
 import { resolveEndpoint } from '../api/endpoints.js';
+import { line as glyphLine } from '../core/quoxglyph.js';
+import { formatOutput } from '../core/output.js';
 
 function annotate(err) {
   const msg = err?.message || String(err);
@@ -17,6 +19,8 @@ function annotate(err) {
     err.message = `${msg}\nThe service is refusing you: that is the licence gate working, not a fault.`;
   } else if (/org_gate|org_required/i.test(msg)) {
     err.message = `${msg}\nNo organisation context. Run \`quox auth login\` or select an org first.`;
+  } else if (/site_not_found/i.test(msg)) {
+    err.message = `${msg}\nThat site is not a property of this organisation. List them with \`quox seo sites\`.`;
   } else if (/unavailable/i.test(msg)) {
     err.message = `${msg}\nThe QuoxSEO backend (:3110) is not reachable from the collector on this install.`;
   }
@@ -27,6 +31,22 @@ async function get(client, id, params = {}) {
   const ep = resolveEndpoint(id, params);
   return client.get(ep.path, { service: ep.service });
 }
+
+// GSC-HISTORY: one row of the history table, and a proportional bar.
+const HISTORY_BY = ['day', 'week', 'month'];
+const BAR_WIDTH = 24;
+const bar = (n, max) => (max > 0 && n > 0 ? '█'.repeat(Math.max(1, Math.round((n / max) * BAR_WIDTH))) : '');
+const historyRow = (label, r) => [
+  String(label).padEnd(10),
+  String(r.impressions).padStart(11),
+  String(r.clicks).padStart(7),
+  `${(r.ctr * 100).toFixed(2)}%`.padStart(7),
+  (r.position == null ? '-' : r.position.toFixed(1)).padStart(7),
+].join('  ');
+
+// QUOXPROPOSALS P3: how to promote a crawl issue into a remediation proposal.
+const ISSUES_HINT = 'Promote one: quox proposals from-seo --issue <type> --path <path> --roadmap <roadmap>';
+const SEVERITIES = ['high', 'medium', 'low'];
 
 const short = (h, n = 12) => (typeof h === 'string' ? `${h.slice(0, n)}…` : '-');
 
@@ -138,6 +158,64 @@ export function registerQuoxseoCommands(program, ctx) {
       } catch (err) { annotate(err); }
     });
 
+  // QUOXPROPOSALS P3: the latest crawl's issues (real data on every crawled site) and the open Action Queue.
+  // Read only; promoting one is `quox proposals from-seo`, which files a proposal for a person to decide.
+  s.command('issues')
+    .description("The latest crawl's issues: severity, type, path and detail (read only)")
+    .option('--severity <s>', 'only this severity: high, medium or low')
+    .option('--type <t>', 'only this issue type, e.g. missing_title')
+    .option('--limit <n>', 'max rows (the server caps at 1000)')
+    .action(async (opts) => {
+      if (opts.severity !== undefined && !SEVERITIES.includes(opts.severity)) {
+        throw new Error(`--severity must be high, medium or low (got "${opts.severity}")`);
+      }
+      try {
+        const qs = new URLSearchParams();
+        if (opts.severity) qs.set('severity', opts.severity);
+        if (opts.type) qs.set('type', opts.type);
+        if (opts.limit) qs.set('limit', opts.limit);
+        const q = String(qs);
+        const data = await get(client, 'quoxseo.issues', { query: q ? `?${q}` : '' });
+        if (jsonOut(data)) return;
+        const rows = Array.isArray(data?.issues) ? data.issues : [];
+        formatOutput({
+          columns: ['severity', 'type', 'path', 'detail'],
+          headers: ['Severity', 'Type', 'Path', 'Detail'],
+          rows: rows.map((r) => ({ severity: r.severity ?? '', type: r.type ?? '', path: r.path ?? '', detail: r.detail ?? '' })),
+        }, { format: program.opts().output || 'table', raw: rows, quietColumn: 'path', emptyMessage: 'No issues in the latest crawl (or no crawl has run yet).' });
+        if (rows.length) console.log(ISSUES_HINT);
+      } catch (err) { annotate(err); }
+    });
+
+  s.command('queue')
+    .description('The open Action Queue: recommendations by priority (read only)')
+    .option('--min-score <n>', 'only recommendations with at least this priority')
+    .action(async (opts) => {
+      try {
+        const qs = new URLSearchParams();
+        if (opts.minScore !== undefined) qs.set('min_score', opts.minScore);
+        const q = String(qs);
+        const data = await get(client, 'quoxseo.queue', { query: q ? `?${q}` : '' });
+        if (jsonOut(data)) return;
+        const rows = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
+        if (!rows.length) {
+          console.log('No open recommendations yet in the Action Queue. The crawl issues are real data you can promote instead: quox seo issues');
+          console.log(ISSUES_HINT);
+          return;
+        }
+        const where = (r) => {
+          const ev = r.evidence && typeof r.evidence === 'object' ? r.evidence : {};
+          return ev.primary_path || ev.label || `${r.entity_type ?? ''} ${r.entity_id ?? ''}`.trim();
+        };
+        formatOutput({
+          columns: ['id', 'action', 'priority', 'where'],
+          headers: ['ID', 'Action', 'Priority', 'Where'],
+          rows: rows.map((r) => ({ id: r.id, action: r.recommendation_type ?? '', priority: r.priority ?? '', where: where(r) })),
+        }, { format: program.opts().output || 'table', raw: rows, quietColumn: 'id' });
+        console.log('Promote one: quox proposals from-seo <id> --roadmap <roadmap>');
+      } catch (err) { annotate(err); }
+    });
+
   s.command('urls')
     .description('Warehouse rows for the latest crawl')
     .option('--filter <f>', 'orphans | noindex | errors | no-gsc | discovered')
@@ -227,6 +305,74 @@ export function registerQuoxseoCommands(program, ctx) {
           const key = r.key;
           const tag = r.status.toUpperCase().padEnd(7);
           console.log(`${tag} ${key}  impr ${r.prev_impressions}→${r.impressions}  clk ${r.prev_clicks}→${r.clicks}  pos ${r.prev_position ?? '-'}→${r.position ?? '-'} ${arrow(r)}`);
+        }
+      } catch (err) { annotate(err); }
+    });
+
+  // GSC-HISTORY: "show me 12 months of Search Console" (impressions and
+  // clicks over time). Reads the warehouse's daily series; before this verb
+  // the only time view was the 28-day period compare above.
+  s.command('history')
+    .description('Search Console impressions, clicks, CTR and position over time (up to 16 months)')
+    .option('--months <n>', 'whole calendar months to show, 1-16', '12')
+    .option('--by <unit>', 'day | week | month', 'month')
+    .option('--site <origin>', 'property origin or host, e.g. quox.ai (default: the org\'s first property)')
+    .option('--json', 'print the raw API payload')
+    .action(async (opts) => {
+      if (!HISTORY_BY.includes(opts.by)) throw new Error(`--by must be one of ${HISTORY_BY.join('|')}`);
+      try {
+        const qs = new URLSearchParams();
+        qs.set('months', opts.months);
+        qs.set('by', opts.by);
+        if (opts.site) qs.set('site', opts.site);
+        const data = await get(client, 'quoxseo.history', { query: `?${qs}` });
+        if (opts.json) { console.log(JSON.stringify(data, null, 2)); return; }
+        if (jsonOut(data)) return;
+        const host = data.site ? new URL(data.site).host : 'no property';
+        const rows = data.rows || [];
+        if (!rows.length) {
+          console.log(glyphLine('quoxseo', `history ${host}`, { result: 'no daily history yet', status: 'warn' }));
+          console.log(data.site
+            ? 'no daily history yet: it fills on the next ingest (the first one backfills up to 16 months from Search Console)'
+            : 'no daily history yet: this organisation has no property registered (`quox seo add-site <origin>`)');
+          return;
+        }
+        console.log(glyphLine('quoxseo', `history ${host}`, { result: `${data.months} months by ${data.by} · ${data.totals.impressions} impr`, status: 'ok' }));
+        console.log(['period'.padEnd(10), 'impressions'.padStart(11), 'clicks'.padStart(7), 'CTR'.padStart(7), 'avg pos'.padStart(7)].join('  '));
+        const max = Math.max(...rows.map((r) => r.impressions));
+        for (const r of rows) console.log(`${historyRow(r.period, r)}  ${bar(r.impressions, max)}`);
+        console.log(historyRow('total', data.totals));
+        console.log(`${data.from}..${data.to} · Google Search Console · last pulled ${data.last_pulled_at ?? 'unknown'}`);
+      } catch (err) { annotate(err); }
+    });
+
+  s.command('queries')
+    .description('Ranked Search Console query rows: query, page, impressions, clicks, CTR, position')
+    .option('--sort <s>', 'impressions | clicks | position-opportunity (high impressions at position 5-20)', 'impressions')
+    .option('--limit <n>', 'max rows (default 25, max 100)', '25')
+    .option('--filter <text>', 'only queries containing this text, e.g. "conversation"')
+    .option('--gaps', 'topic-gap view: queries with impressions that no crawled page targets')
+    .action(async (opts) => {
+      try {
+        const qs = new URLSearchParams();
+        qs.set('sort', opts.sort);
+        qs.set('limit', opts.limit);
+        if (opts.filter) qs.set('filter', opts.filter);
+        if (opts.gaps) qs.set('gaps', '1');
+        const data = await get(client, 'quoxseo.queries.rows', { query: `?${qs}` });
+        if (jsonOut(data)) return;
+        if (!data.crawl_id) { console.log('No Search Console query data yet; the ingest with Search Console access has not run.'); return; }
+        const p = data.period;
+        const when = p && p.start ? `${p.start}..${p.end}` : 'period unknown';
+        const rows = data.rows || [];
+        if (data.view === 'topic-gaps') {
+          console.log(`topic gaps (impressions, no page targets the query) · ${when} · ${rows.length} of ${data.total_gaps}`);
+        } else {
+          console.log(`queries by ${data.sort}${opts.filter ? ` matching "${opts.filter}"` : ''} · ${when} · ${rows.length} of ${data.matched}`);
+        }
+        if (!rows.length) { console.log('No rows.'); return; }
+        for (const r of rows) {
+          console.log(`${r.query}  | ${r.page}  impr ${r.impressions}  clk ${r.clicks}  ctr ${(r.ctr * 100).toFixed(1)}%  pos ${r.position ?? '-'}`);
         }
       } catch (err) { annotate(err); }
     });

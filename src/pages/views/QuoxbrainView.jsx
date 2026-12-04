@@ -42,6 +42,8 @@ import { shouldShowOnboarding } from '../../components/brain2/lib/onboarding'
 import { preprocessWikilinks, parseWikilinkHref } from '../../components/brain2/lib/wikilinks'
 import { readNoteParam, syncNoteParam, NOTE_SYNC_OPTIONS } from './quoxbrainDeepLink'
 import { createLatestGuard } from './quoxbrainLatestRequest'
+import { changedFields, mapViewToPage, startViewFollow } from '../../components/brain2/lib/brainViewFollow'
+import { describeBrainLoadError } from './quoxbrainLoadError'
 import { buildAskAboutNoteSeed, normalizeSpan, spanLoadState, citedPassage } from './quoxbrainCitedSpan'
 import './QuoxbrainView.css'
 import '../../components/brain2/brain-workspace.css'
@@ -663,6 +665,11 @@ function QuoxbrainViewContent() {
     else if (e.key === 'Home') { e.preventDefault(); setDockWidth(440) }
   }, [dockWidth, dockTab])
   const [cortexHighlightIds, setCortexHighlightIds] = useState(null)
+  // QORTEX-VNEXT P5: notes the server brain view highlights (set by the CLI or
+  // the Cortex brain_view tool), unioned into the same highlight set below.
+  const [viewHighlightIds, setViewHighlightIds] = useState(null)
+  // What the page last applied from the server view: {version, updatedBy, unmapped}.
+  const [followedView, setFollowedView] = useState(null)
   // Real Cortex turn activity ('idle' | 'searching' | 'answering'), derived
   // from CortexDock's isProcessing state — feeds BrainOrgan3D's `activity` prop.
   const [cortexActivity, setCortexActivity] = useState({ phase: 'idle' })
@@ -724,6 +731,57 @@ function QuoxbrainViewContent() {
     setViewMode(mode)
   }, [])
   const activeGraphInstance = useCallback(() => fgRef.current || fg3dRef.current, [])
+
+  // QORTEX-VNEXT P5: follow the server brain view (session "default"), the
+  // state `quox brain view ...` and the Cortex brain_view tool write. Read on
+  // mount, then every 5s while the tab is visible (none while hidden or
+  // unmounted). Only fields that changed since the last applied server version
+  // are applied, so the person's own clicks are not overwritten by a poll that
+  // carries nothing new. Server is the source of truth: nothing is cached here.
+  const followPrevStateRef = useRef(null)
+  const followSourcesRef = useRef([])
+  followSourcesRef.current = sourcesMeta?.sources || []
+  // Assigned after revealCitedNote is declared (further down) so the poll can
+  // open an agent-selected note in the side reader.
+  const followRevealRef = useRef(null)
+  // Start once the source list is known, so source filters resolve to vault ids.
+  const followReady = sourcesMeta !== null || sourcesError !== null
+  useEffect(() => {
+    if (!followReady) return undefined
+    let stop = null
+    const begin = () => {
+      followPrevStateRef.current = null
+      stop = startViewFollow({
+        fetchView: () => client.getBrainView({ session: 'default' }),
+        onView: (v) => {
+          const state = v?.state
+          if (!state) return
+          const fields = changedFields(followPrevStateRef.current, state)
+          followPrevStateRef.current = state
+          if (!v.version) { setFollowedView(null); return }
+          const { patch, unmapped } = mapViewToPage(state, fields, { sources: followSourcesRef.current })
+          if (patch.viewMode) { viewModeTouchedRef.current = true; setViewMode(patch.viewMode) }
+          if (patch.colorBy) setColorBy(patch.colorBy)
+          if (patch.selectedSources) setSelectedSources(patch.selectedSources)
+          if (patch.searchQuery !== undefined) setSearchQuery(patch.searchQuery)
+          if (patch.highlightIds !== undefined) setViewHighlightIds(patch.highlightIds)
+          if (patch.selectedNoteId) followRevealRef.current?.(patch.selectedNoteId)
+          setFollowedView((prev) => ({
+            version: v.version,
+            updatedBy: v.updatedBy || null,
+            // keep earlier unmapped notes unless this change touched them again
+            unmapped: fields.length ? unmapped : (prev?.unmapped || [])
+          }))
+        },
+        onError: (err) => console.warn('[Brain2] brain view read failed:', err?.message || err)
+      })
+    }
+    begin()
+    // The view is per org: an org switch starts following the new org's view afresh.
+    const onOrgSwitch = () => { stop?.(); setViewHighlightIds(null); setFollowedView(null); begin() }
+    window.addEventListener('quox-org-switch', onOrgSwitch)
+    return () => { stop?.(); window.removeEventListener('quox-org-switch', onOrgSwitch) }
+  }, [client, followReady])
 
   // ── Brain-mode spin toggle (BRAIN2-PRODUCT P1c) — persisted per user+org
   // in the memory service's identity_blobs 'personalization' namespace (the
@@ -899,7 +957,7 @@ function QuoxbrainViewContent() {
       const data = await client.getBrainSources()
       setSourcesMeta(data)
     } catch (err) {
-      setSourcesError(err.message || 'Failed to load brain sources')
+      setSourcesError(describeBrainLoadError(err, 'Failed to load brain sources'))
       setSourcesMeta(null)
     } finally {
       setSourcesLoading(false)
@@ -944,7 +1002,7 @@ function QuoxbrainViewContent() {
       setGraph(data)
     } catch (err) {
       if (!graphGuardRef.current.isCurrent(token)) return
-      setGraphError(err.message || 'Failed to load graph')
+      setGraphError(describeBrainLoadError(err, 'Failed to load graph'))
       setGraph(null)
     } finally {
       if (graphGuardRef.current.isCurrent(token)) setGraphLoading(false)
@@ -959,6 +1017,13 @@ function QuoxbrainViewContent() {
     loadGraph({ sources: selectedSources, scopes: selectedScopes, languages: selectedLanguages })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourcesLoading, hasSources, selectedSources, selectedScopes, selectedLanguages, loadGraph])
+
+  // Retry after a failed graph read (e.g. nginx 504 on a slow brain). Without
+  // this the error panel was a dead end: the graph only reloaded when a facet
+  // changed, so the user had to fiddle a filter or hard-refresh.
+  const retryGraph = useCallback(() => {
+    loadGraph({ sources: selectedSources, scopes: selectedScopes, languages: selectedLanguages })
+  }, [loadGraph, selectedSources, selectedScopes, selectedLanguages])
 
   // ── Load note whenever selection changes ─────────────────────────────
   useEffect(() => {
@@ -1246,6 +1311,7 @@ function QuoxbrainViewContent() {
     dispatchLayout({ type: 'REVEAL_DOCK' })
     focusNode(noteId)
   }, [focusNode])
+  followRevealRef.current = revealCitedNote
 
   const handleFitToView = useCallback(() => {
     activeGraphInstance()?.zoomToFit(400, 60)
@@ -1462,12 +1528,13 @@ function QuoxbrainViewContent() {
   // MUST be declared before nodeThreeObject/paintNode read it (same TDZ rule as
   // searchMatchIds above — a later declaration crashes the minified chunk).
   const activeHighlightIds = useMemo(() => {
-    if (!searchMatchIds && !cortexHighlightIds) return null
+    if (!searchMatchIds && !cortexHighlightIds && !viewHighlightIds) return null
     const set = new Set()
     if (searchMatchIds) for (const id of searchMatchIds) set.add(String(id))
     if (cortexHighlightIds) for (const id of cortexHighlightIds) set.add(String(id))
+    if (viewHighlightIds) for (const id of viewHighlightIds) set.add(String(id))
     return set.size > 0 ? set : null
-  }, [searchMatchIds, cortexHighlightIds])
+  }, [searchMatchIds, cortexHighlightIds, viewHighlightIds])
 
   // 3D parity for paintNode's additive glow look: a self-illuminating
   // (emissive) sphere, scaled by degree, coloured by the same scope/source
@@ -1882,7 +1949,13 @@ function QuoxbrainViewContent() {
       {/* Sources load error */}
       {sourcesError && (
         <section className="qx-card qx-card--compact">
-          <div className="qx-banner qx-banner--error">Failed to load brain sources: {sourcesError}</div>
+          <div className="qx-banner qx-banner--error" style={{ display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'space-between' }}>
+            <span>Failed to load brain sources: {sourcesError}</span>
+            <button type="button" className="qx-btn qx-btn--ghost qx-btn--sm" onClick={() => { loadSources(); loadBrainStatus() }}>
+              <RefreshIcon />
+              Retry
+            </button>
+          </div>
         </section>
       )}
 
@@ -2370,6 +2443,15 @@ function QuoxbrainViewContent() {
                         3D
                       </button>
                     </div>
+                    {followedView && (
+                      <span
+                        className="qx-pill qx-pill--ghost qx-pill--sm"
+                        data-testid="brain2-following-view"
+                        title={`Following your brain view (version ${followedView.version}${followedView.updatedBy ? `, last set by ${followedView.updatedBy}` : ''}).${followedView.unmapped.length ? ` Not shown in this view: ${followedView.unmapped.join('; ')}.` : ''}`}
+                      >
+                        {followedView.updatedBy === 'agent' ? 'Following agent view' : 'Following brain view'}
+                      </span>
+                    )}
                     {/* Fit only applies to the force-graph modes — the brain
                         organ frames itself. Spin is the brain organ's own
                         equivalent slot (BRAIN2-PRODUCT P1c). */}
@@ -2408,6 +2490,10 @@ function QuoxbrainViewContent() {
                     <span className="qx-empty__icon"><NetworkIcon size={24} /></span>
                     <p className="qx-empty__title">Failed to load graph</p>
                     <p className="qx-empty__body">{graphError}</p>
+                    <button type="button" className="qx-btn qx-btn--primary qx-btn--sm" onClick={retryGraph} style={{ marginTop: 12 }}>
+                      <RefreshIcon />
+                      Retry
+                    </button>
                   </div>
                 ) : !hasNodes ? (
                   <div className="qx-empty" style={{ height: '100%' }}>

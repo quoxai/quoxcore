@@ -3,13 +3,16 @@
  * card at a time, using the same card and reply rules as the TUI (quoxon/approvalsView.js). Identity is the decision id.
  * io = { readLine(prompt) -> Promise<string|null>, write(line), answer(item, key, note) -> Promise<void> }.
  */
-import { isDecision, walkCard, walkReply, walkNotYesNo, walkNoCatch, walkSummary } from '../quoxon/approvalsView.js';
+import { isDestructive } from '../quoxon/destructive.js';
+import { isDecision, needsPin, approvalAsWalkItem, walkCard, walkReply, walkNotYesNo, walkNoCatch, walkSummary } from '../quoxon/approvalsView.js';
 
 export async function runWalkthrough(items, io) {
-  const decs = (items || []).filter(isDecision);
-  if (!decs.length) { io.write('No question is waiting for you.'); return { answered: [], skipped: [], left: [] }; }
+  // Questions AND policy-held approval cards (kind approval, shaped as yes/no cards); other inbox kinds are not cards.
+  const decs = (items || []).filter((it) => isDecision(it) || it?.kind === 'approval').map(approvalAsWalkItem);
+  if (!decs.length) { io.write('No question or approval is waiting for you.'); return { answered: [], skipped: [], left: [] }; }
   const st = { answered: [], skipped: [], left: [] };
-  io.write(`${decs.length} question${decs.length === 1 ? '' : 's'} waiting for you. One at a time: a choice, then an optional note.`);
+  const nApp = decs.filter((d) => d.__approval).length;
+  io.write(`${decs.length - nApp ? `${decs.length - nApp} question${decs.length - nApp === 1 ? '' : 's'}` : ''}${decs.length - nApp && nApp ? ' and ' : ''}${nApp ? `${nApp} approval${nApp === 1 ? '' : 's'}` : ''} waiting for you. One at a time: a choice, then an optional note.`);
   for (let i = 0; i < decs.length; i++) {
     const it = decs[i]; const card = walkCard(it, i + 1, decs.length);
     io.write(''); card.lines.forEach((l) => io.write(l));
@@ -21,7 +24,8 @@ export async function runWalkthrough(items, io) {
       if (rep.notYesNo) { io.write(walkNotYesNo(it)); continue; }
       if (rep.defer) { st.skipped.push(it.title || it.id); break; }
       if (rep.ask) { io.write(`  Asked by ${it.payload.session || 'a session'} (id ${it.id}). ${it.payload.why || 'No further reason was given.'}`); continue; }
-      if (it.payload.high_risk === true && rep.key !== 'n') { io.write('  High risk: a yes needs your PIN, which this plain terminal cannot take. Answer it in `quox` with /approvals walkthrough, or skip it here.'); continue; }
+      if (needsPin(it) && rep.key !== 'n') { io.write('  High risk: a yes needs your PIN, which this walkthrough cannot take. Run `quox approvals approve <id>` (it asks for the PIN) or answer in `quox` with /approvals walkthrough, or skip it here.'); continue; }
+      if (it.__approval && rep.key === 'y' && isDestructive(it)) { io.write('  This deletes something: its name must be typed, which this walkthrough does not take. Run `quox approvals approve <id>` in a terminal, or skip it.'); continue; }
       try { await io.answer(it, rep.key, rep.note || null); }
       catch (e) { io.write(`  Not answered (${e.message}). The question stays open.`); continue; }
       const label = it.payload.options.find((o) => o.key === rep.key).label;

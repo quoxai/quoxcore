@@ -9,6 +9,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "development",
   "identity": {
     "name": "Toolsmith",
     "shortName": "TS",

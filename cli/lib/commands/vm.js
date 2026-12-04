@@ -5,6 +5,7 @@
  *   quox vm info <name|vmid>
  *   quox vm start|stop|reboot|shutdown <name|vmid> [--reason t]
  *   quox vm doctor <name|vmid>             why is it slow or unhealthy? ranked findings with evidence (read only)
+ *   quox vm backup-status [--stale-days N] [--json]  (alias: backups) is each VM backed up? verdict first, worst first (read only)
  *   quox vm snapshot <name|vmid> [--name s] [--reason t]
  *   quox vm rehearse <name|vmid> [--check url:..|unit:..|cmd:..] [--keep-twin] [--no-wait] -- <command>
  *   quox vm pool status|lease|done <vmid>|config
@@ -19,7 +20,7 @@ import { resolveOrgId } from './helpers.js';
 import { formatOutput, printInfo, printWarning } from '../core/output.js';
 import {
   VM_ACTIONS, VmPendingError, pendingHint, makeExec, makePoolRest,
-  listVms, vmInfo, vmDoctor, doctorLines, vmAction, vmSnapshot, vmRehearse, waitRehearsal, poolStatus, poolLease, poolDone, poolConfig, poolHostKeyLines,
+  listVms, vmListRows, vmInfo, vmDoctor, doctorLines, vmBackups, backupLines, vmAction, vmSnapshot, vmRehearse, waitRehearsal, poolStatus, poolLease, poolDone, poolConfig, poolHostKeyLines,
   readPubkey, textOf, payloadOf,
 } from '../core/vm.js';
 
@@ -92,7 +93,7 @@ export function registerVmCommands(program, ctx) {
       const vms = await listVms(exec, { node: options.node, type: options.type });
       if (json()) { console.log(JSON.stringify(vms.map((v) => v.raw), null, 2)); return; }
       formatOutput(
-        { columns: ['vmid', 'name', 'node', 'type', 'status'], rows: vms.map(({ raw, ...r }) => r) },
+        { columns: ['vmid', 'name', 'node', 'type', 'status', 'tags'], rows: vmListRows(vms) },
         { emptyMessage: 'No VMs found.' },
       );
     }));
@@ -108,6 +109,20 @@ export function registerVmCommands(program, ctx) {
         formatOutput({ columns: ['vmid', 'name', 'node', 'agent'], rows: p.gaps || [] }, { emptyMessage: 'Every running VM answers on the guest agent.' });
         if (p.gaps_truncated) printWarning(`${p.gaps_truncated} more not shown (--limit)`);
       });
+    }));
+
+  // Leaf name `backup-status`, alias `backups`: a leaf ending in the word "backups" stems to the `backup`
+  // group and made chat's routing treat "backup" as a verb (turnToolSelection cliVerbs), offering quox_cli
+  // for every "list my backups" ask.
+  vm.command('backup-status')
+    .alias('backups')
+    .description('Is each VM backed up? Last good backup per VM and container, flags never, stale and failed, worst first (read only)')
+    .option('--stale-days <n>', 'a last good backup older than this is stale (default 7)')
+    .option('--json', 'print the report as JSON')
+    .action(run(async (exec, options) => {
+      const report = await vmBackups(exec, { staleDays: options.staleDays });
+      if (options.json || json()) { console.log(JSON.stringify(report, null, 2)); return; }
+      for (const l of backupLines(report)) console.log(l);
     }));
 
   vm.command('info <target>')
@@ -215,7 +230,7 @@ export function registerVmCommands(program, ctx) {
 
   pool.command('config')
     .description('Configure the pool (JSON settings via --set); org admins only, acting directly')
-    .option('--set <json>', 'settings as a JSON object, e.g. {"admin_keys":["ssh-ed25519 AAAA... owner"],"lanes":[{"node":"hyp-07","template_vmid":7630,"avx2":true}]} (omit to send an empty configure)')
+    .option('--set <json>', 'settings as a JSON object, e.g. {"admin_keys":["ssh-ed25519 AAAA... owner"],"lanes":[{"node":"hyp-01","template_vmid":7630,"avx2":true}]} (omit to send an empty configure)')
     .action(run(async (exec, options) => {
       let input = {};
       if (options.set) {

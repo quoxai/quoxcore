@@ -32,7 +32,9 @@ const skipStore = new AsyncLocalStorage();
  */
 function collectSkips(sink, fn) { return skipStore.run(sink, fn); }
 
-const BASE_URL = (process.env.QUOXBRAIN_URL || 'http://quoxbrain:3106').replace(/\/$/, '');
+const { brainUrl } = require('./brainAddress.js');
+const baseUrl = () => brainUrl(); // CX-1 single registry-aware address
+const FEED_FETCH_TIMEOUT_MS = 5000; // CX-1: the feed had NO per-request timeout; bound each fetch
 const SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 
 // Same caps as brainClient.mjs: bulk push-ingest caps documents per call at
@@ -84,7 +86,11 @@ async function readJsonOrNull(res) {
 async function fetchWithRetry(fetchImpl, url, opts, signal) {
   // BRAIN2-W5 020: thread the scheduler's AbortSignal into every fetch so a
   // timed-out source actually stops, and never retry once aborted.
-  if (signal) opts = { ...opts, signal };
+  // CX-1: ALSO bound each individual fetch with a FEED_FETCH_TIMEOUT_MS deadline (the feed had none, so a hung
+  // off-box brain could stall a tick indefinitely). Combine it with the scheduler signal so either aborts the fetch.
+  const perFetchTimeout = AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS);
+  const effectiveSignal = signal ? AbortSignal.any([signal, perFetchTimeout]) : perFetchTimeout;
+  opts = { ...opts, signal: effectiveSignal };
   try {
     if (signal?.aborted) throw new Error('aborted');
     return await fetchImpl(url, opts);
@@ -95,8 +101,12 @@ async function fetchWithRetry(fetchImpl, url, opts, signal) {
     try {
       return await fetchImpl(url, opts);
     } catch (secondErr) {
-      secondErr.message = `${secondErr.message} (after retry; first: ${String(firstErr.cause?.code || firstErr.cause?.message || firstErr.message).slice(0, 120)})`;
-      throw secondErr;
+      // Never assign to secondErr.message: some thrown values (undici/DOMException) expose it getter-only
+      // and the assignment itself throws, masking the real error. Wrap in a fresh Error with cause.
+      const firstMsg = String(firstErr?.cause?.code || firstErr?.cause?.message || firstErr?.message).slice(0, 120);
+      const wrapped = new Error(`${secondErr?.message ?? String(secondErr)} (after retry; first: ${firstMsg})`, { cause: secondErr });
+      if (secondErr?.name) wrapped.name = secondErr.name;
+      throw wrapped;
     }
   }
 }
@@ -114,7 +124,7 @@ async function fetchWithRetry(fetchImpl, url, opts, signal) {
  */
 async function ensurePushVault(orgId, name, { scope = 'org', userId, fetchImpl = fetch, signal } = {}) {
   try {
-    const listRes = await fetchWithRetry(fetchImpl, `${BASE_URL}/vaults`, { headers: headers(orgId, userId) }, signal);
+    const listRes = await fetchWithRetry(fetchImpl, `${baseUrl()}/vaults`, { headers: headers(orgId, userId) }, signal);
     if (!listRes.ok) {
       const body = await readJsonOrNull(listRes);
       console.error(`[BrainFeedClient] org=${orgId}: GET /vaults failed HTTP ${listRes.status} — ${body?.error || listRes.statusText || ''}`);
@@ -126,7 +136,7 @@ async function ensurePushVault(orgId, name, { scope = 'org', userId, fetchImpl =
       : null;
     if (existing) return existing.id;
 
-    const createRes = await fetchWithRetry(fetchImpl, `${BASE_URL}/vaults`, {
+    const createRes = await fetchWithRetry(fetchImpl, `${baseUrl()}/vaults`, {
       method: 'POST',
       headers: headers(orgId, userId),
       body: JSON.stringify({ name, source_type: 'push', scope }),
@@ -181,7 +191,7 @@ async function pushDocuments(orgId, vaultId, documents, { userId, fetchImpl = fe
 
   for (const batch of batches) {
     try {
-      const res = await fetchWithRetry(fetchImpl, `${BASE_URL}/vaults/${vaultId}/documents`, {
+      const res = await fetchWithRetry(fetchImpl, `${baseUrl()}/vaults/${vaultId}/documents`, {
         method: 'POST',
         headers: headers(orgId, userId),
         body: JSON.stringify(sendDeleteAbsent ? { documents: batch, deleteAbsent: true } : { documents: batch }),
@@ -255,7 +265,7 @@ async function pushDeletions(orgId, vaultId, relPaths, { userId, fetchImpl = fet
   for (let i = 0; i < relPaths.length; i += 500) {
     const chunk = relPaths.slice(i, i + 500);
     try {
-      const res = await fetchWithRetry(fetchImpl, `${BASE_URL}/vaults/${vaultId}/documents`, {
+      const res = await fetchWithRetry(fetchImpl, `${baseUrl()}/vaults/${vaultId}/documents`, {
         method: 'POST',
         headers: headers(orgId, userId),
         body: JSON.stringify({ documents: [], deletions: chunk }),
@@ -284,7 +294,7 @@ async function pushDeletions(orgId, vaultId, relPaths, { userId, fetchImpl = fet
  */
 async function getPushVaultNoteTotals(orgId, { userId, fetchImpl = fetch, signal } = {}) {
   try {
-    const res = await fetchWithRetry(fetchImpl, `${BASE_URL}/vaults`, { headers: headers(orgId, userId) }, signal);
+    const res = await fetchWithRetry(fetchImpl, `${baseUrl()}/vaults`, { headers: headers(orgId, userId) }, signal);
     if (!res.ok) {
       console.error(`[BrainFeedClient] org=${orgId}: GET /vaults (note totals) failed HTTP ${res.status}`);
       return null;
@@ -314,7 +324,7 @@ async function listVaultRelPaths(orgId, vaultId, { userId, fetchImpl = fetch, si
   const out = [];
   try {
     for (let offset = 0; offset < maxNotes;) {
-      const res = await fetchWithRetry(fetchImpl, `${BASE_URL}/vaults/${vaultId}/notes?limit=${pageSize}&offset=${offset}`, { headers: headers(orgId, userId) }, signal);
+      const res = await fetchWithRetry(fetchImpl, `${baseUrl()}/vaults/${vaultId}/notes?limit=${pageSize}&offset=${offset}`, { headers: headers(orgId, userId) }, signal);
       if (!res.ok) return null;
       const body = await readJsonOrNull(res);
       const notes = Array.isArray(body) ? body : (body?.notes || null);

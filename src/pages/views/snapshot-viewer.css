@@ -254,3 +254,8 @@
 .snapshot-viewer__expires {
   color: #52525b;
 }
+
+/* TerminalEmbed replay mode sits flush in the pane, as the bare xterm did. */
+.snapshot-pane__terminal .terminal-embed__terminal {
+  padding: 0;
+}

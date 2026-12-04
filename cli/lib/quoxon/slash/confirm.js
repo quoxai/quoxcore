@@ -4,7 +4,7 @@
  * /approve "y/N" grant); a slash command typed instead drops the preview and runs normally.
  */
 import { askText } from '../ask.js';
-export function createConfirm({ say, ttlMs = 120000, now = () => Date.now() }) {
+export function createConfirm({ say, ttlMs = 120000, now = () => Date.now(), cancelText = 'Cancelled; nothing was created.', expiredText = 'That preview expired, so nothing was created. Run the command again.' }) {
   let p = null;
   return {
     pending: () => Boolean(p),
@@ -21,9 +21,9 @@ export function createConfirm({ say, ttlMs = 120000, now = () => Date.now() }) {
       const q = p; p = null;
       const t = String(text || '').trim();
       if (t.startsWith('/')) return false;
-      if (now() - q.at > ttlMs) { say('That preview expired, so nothing was created. Run the command again.', 'dim'); return true; }
+      if (now() - q.at > ttlMs) { say(expiredText, 'dim'); return true; }
       if (/^y(es)?$/i.test(t)) { Promise.resolve(q.onYes()).catch((e) => say(`Failed: ${e?.message || e}`, 'warn')); return true; }
-      say('Cancelled; nothing was created.', 'dim');
+      say(cancelText, 'dim');
       return true;
     }
   };

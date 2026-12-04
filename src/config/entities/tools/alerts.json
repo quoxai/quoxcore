@@ -112,16 +112,23 @@
     {
       "id": "alerts.silences",
       "name": "List Silences",
-      "description": "List all active alert silences",
+      "description": "List alert silences: active ones by default; all: true adds expired and pending ones, each naming its state",
       "accessLevel": "specialists+",
       "defconLevel": "GREEN",
       "requiresApproval": false,
-      "parameters": {},
+      "parameters": {
+        "all": {
+          "type": "boolean",
+          "required": false,
+          "description": "true to include expired and pending silences too (like quox mon silences --all); omit for active only"
+        }
+      },
       "instructions": {
-        "summary": "View active silences",
+        "summary": "View active silences, or every silence on record (expired and pending too) with all: true",
         "when_to_use": [
           "Checking what's silenced",
-          "Reviewing maintenance windows"
+          "Reviewing maintenance windows",
+          "Asked about expired or past silences, or every silence on record"
         ]
       }
     },

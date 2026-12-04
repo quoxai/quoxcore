@@ -9,10 +9,12 @@
  * Throws NormalizeError (code 'invalid_value' | 'invalid_channel').
  */
 
-const { parsePhoneNumberFromString, getCountries } = require('libphonenumber-js');
+// Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
+const phonelib = () => require('libphonenumber-js');
 
 const CHANNELS = ['phone', 'email', 'social', 'url', 'address'];
-const COUNTRIES = new Set(getCountries());
+let _countries = null;
+const countries = () => (_countries || (_countries = new Set(phonelib().getCountries())));
 
 class NormalizeError extends Error {
   constructor(code, message) { super(message || code); this.code = code; }
@@ -20,7 +22,7 @@ class NormalizeError extends Error {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function isValidRegion(r) { return typeof r === 'string' && COUNTRIES.has(r.toUpperCase()); }
+function isValidRegion(r) { return typeof r === 'string' && countries().has(r.toUpperCase()); }
 
 function normalizeEmail(value) {
   const v = String(value).trim().toLowerCase();
@@ -38,7 +40,7 @@ function normalizeEmail(value) {
 }
 
 function normalizePhone(value, region) {
-  const p = parsePhoneNumberFromString(String(value).trim(), isValidRegion(region) ? region.toUpperCase() : 'GB');
+  const p = phonelib().parsePhoneNumberFromString(String(value).trim(), isValidRegion(region) ? region.toUpperCase() : 'GB');
   if (!p || !p.isValid()) throw new NormalizeError('invalid_value', 'invalid phone number');
   return { normalised: p.number, canonical: p.number, network: null, country: p.country || null };
 }

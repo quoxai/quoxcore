@@ -41,7 +41,7 @@ const asItem = (x) =>
 /** Static choices of a level as items. */
 export const staticItems = (lv) => (lv?.choices || []).map(asItem);
 
-/** Prefix matches first, then substring; the exact sole match is dropped (nothing to add). */
+/** Prefix matches first, then substring, then display-name matches; the exact sole match is dropped (nothing to add). */
 export function rankArgs(items, partial) {
   const q = String(partial || '').toLowerCase();
   const seen = new Set();
@@ -51,7 +51,9 @@ export function rankArgs(items, partial) {
   const sub = uniq.filter(
     (i) => !i.value.toLowerCase().startsWith(q) && i.value.toLowerCase().includes(q),
   );
-  const out = [...pre, ...sub];
+  // A display name (desc) that matches also surfaces the item, after every id match: /attach vulcan finds forge.
+  const byDesc = uniq.filter((i) => !pre.includes(i) && !sub.includes(i) && String(i.desc || '').toLowerCase().includes(q));
+  const out = [...pre, ...sub, ...byDesc];
   return out.length === 1 && out[0].value.toLowerCase() === q ? [] : out;
 }
 

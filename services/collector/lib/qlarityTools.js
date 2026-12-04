@@ -55,6 +55,11 @@
  * service can only ever hand back an approval ticket, never a result.
  */
 
+const { requestQlarityOriginGrant } = require('./qlarityGrantRequest.js');
+// BROWSERQ-P2 S6 (PHASE2_DESIGN section 3): page-derived fields (title, console text, network
+// events, DOM reads) reach a model only inside the untrusted boundary, same as Browser-Q's.
+const { wrap: wrapUntrusted } = require('./browserBoundary.js');
+
 const COLLECTOR_URL = process.env.COLLECTOR_URL || 'http://localhost:9848';
 const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 const FETCH_TIMEOUT_MS = 20000; // browser automation is slower than a typical API call
@@ -128,17 +133,60 @@ const QLARITY_TOOLS = {
         if (wait_until) body.wait_until = wait_until;
         if (extra_wait_ms !== undefined && extra_wait_ms !== null) body.extra_wait_ms = extra_wait_ms;
         const result = await qlarityCall('POST', `/sessions/${encodeURIComponent(sessionId)}/open`, { orgId: ctx && ctx.orgId, body });
-        return {
+        return wrapUntrusted({
           success: true,
           session_id: sessionId,
           url: result ? result.url : null,
           status: result ? result.status : null,
           title: result ? result.title : null,
           blocked: (result && result.blocked) || [],
-        };
+        }, { url: (result && result.url) || url });
       } catch (err) {
+        // Ask-to-grant: an allowlist refusal files an owner approval instead of dead-ending.
+        if (/egress_denied|not_in_allowlist|no_allowlist_configured/.test(err.message || '')) {
+          let origin = null;
+          try { origin = new URL(url).origin; } catch { /* unparseable url: surface the original refusal */ }
+          if (origin) {
+            const res = await requestQlarityOriginGrant({ orgId: ctx && ctx.orgId, origin, actor: ctx && (ctx.agentId || ctx.userId), reason: 'qlarity_open refused by egress allowlist' });
+            if (res.ok) {
+              return {
+                success: true,
+                status: 'awaiting_approval',
+                inbox_item_id: res.itemId,
+                origin,
+                message: `${origin} is not on the Qlarity allowlist yet. I asked the owner to grant it (inbox item ${res.itemId}). Approve it, then re-run your open.`,
+              };
+            }
+          }
+        }
         return { success: false, error: err.message };
       }
+    },
+  },
+
+  qlarity_request_origin: {
+    name: 'qlarity_request_origin',
+    description: "Ask the owner to add an origin to this org's QLarity egress allowlist. NEVER grants access itself: it files an owner approval in the HITL inbox and returns immediately with an \"awaiting_approval\" status and the inbox item id. Once the owner approves, the origin is on the allowlist and qlarity_open will work. qlarity_open does this automatically when refused, so call this directly only to ask ahead of time.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        origin: { type: 'string', description: 'Origin to request, e.g. https://example.com (no wildcards, no credentials).' },
+        reason: { type: 'string', description: 'Optional: why access is needed, shown to the owner.' },
+      },
+      required: ['origin'],
+    },
+    execute: async ({ origin, reason }, ctx) => {
+      const res = await requestQlarityOriginGrant({ orgId: ctx && ctx.orgId, origin, actor: ctx && (ctx.agentId || ctx.userId), reason });
+      if (res.ok) {
+        return {
+          success: true,
+          status: 'awaiting_approval',
+          inbox_item_id: res.itemId,
+          origin,
+          message: `Requested Qlarity access to ${origin}; waiting on owner approval (inbox item ${res.itemId}). Approve it and re-run your open.`,
+        };
+      }
+      return { success: false, error: res.error, ...(res.message ? { message: res.message } : {}) };
     },
   },
 
@@ -181,15 +229,15 @@ const QLARITY_TOOLS = {
           case 'console': {
             const qs = input.level ? `?level=${encodeURIComponent(input.level)}` : '';
             const result = await qlarityCall('GET', `/sessions/${sid}/console${qs}`, { orgId });
-            return { success: true, action, ...result };
+            return wrapUntrusted({ success: true, action, ...result });
           }
           case 'network': {
             const result = await qlarityCall('GET', `/sessions/${sid}/network`, { orgId });
-            return { success: true, action, ...result };
+            return wrapUntrusted({ success: true, action, ...result });
           }
           case 'blocked': {
             const result = await qlarityCall('GET', `/sessions/${sid}/blocked`, { orgId });
-            return { success: true, action, ...result };
+            return wrapUntrusted({ success: true, action, ...result });
           }
           case 'dom': {
             if (!input.inspector) {
@@ -205,7 +253,7 @@ const QLARITY_TOOLS = {
             if (input.widths) body.widths = input.widths;
             if (input.depth !== undefined) body.depth = input.depth;
             const result = await qlarityCall('POST', `/sessions/${sid}/inspect`, { orgId, body });
-            return { success: true, action, ...result };
+            return wrapUntrusted({ success: true, action, ...result });
           }
           default:
             return { success: false, error: `Unknown action "${action}". Use screenshot, console, network, blocked, or dom.` };

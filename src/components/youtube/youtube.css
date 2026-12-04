@@ -883,3 +883,77 @@
   opacity: 0.4;
   cursor: not-allowed;
 }
+
+/* ─── Account Health Panel ───────────────────────────── */
+.yt-health-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.yt-health-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+
+.yt-health-label {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.7);
+  flex-shrink: 0;
+}
+
+.yt-health-value {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.9);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: right;
+}
+
+.yt-health-value--error {
+  color: rgba(248, 113, 113, 0.95);
+  font-size: 12px;
+}
+
+.yt-health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.yt-health-cta {
+  padding: 8px 12px;
+  background: rgba(255, 0, 0, 0.1);
+  border-radius: 8px;
+  border: 1px solid rgba(255, 0, 0, 0.15);
+}
+
+.yt-health-cta p {
+  color: rgba(255, 255, 255, 0.85);
+  margin: 0;
+  font-size: 13px;
+}
+
+.yt-upload__hint {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.7);
+  margin: 4px 0 0;
+}
+
+.yt-upload__status--pending {
+  color: rgba(251, 191, 36, 0.95);
+}
+
+.yt-comments__notice {
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: rgba(251, 191, 36, 0.95);
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.2);
+}

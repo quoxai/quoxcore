@@ -851,4 +851,5 @@ router.patch('/orgs/:orgId/update-settings', requireOrgMembership, requireOrgRol
     }
 });
 
+export { fetchLatestRelease, getCurrentVersion, compareSemver };
 export default router;

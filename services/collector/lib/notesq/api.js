@@ -124,6 +124,15 @@ function registerNotesqRoutes(app, deps) {
     method: 'POST', path: (r) => `/notesq/notes/${encodeURIComponent(r.params.id)}/restore`, intent: 'quox.notes.restore',
     authored: true, body: (r) => ({ rev: r.body?.rev, expected_hash: r.body?.expected_hash || expectedHashOf(r) || undefined }),
   }));
+  // ENQRYPT-NOTES seal purge: once a note is sealed, remove its earlier plaintext (revisions, embeddings, derived
+  // beliefs). Irreversible, so human actors only (same rule as purge delete); the brain re-checks the actor and
+  // enforces author/admin/owner. Only expected_hash is forwarded (RT-04: the CLI binds the purge to the sealed body
+  // it opened with the owner's key); no other client query or body field reaches the brain.
+  app.post(`${B}/notes/:id/seal-purge`, requireAuth, route({
+    method: 'POST', path: (r) => `/notesq/notes/${encodeURIComponent(r.params.id)}/seal-purge`, intent: 'quox.notes.seal_purge',
+    body: (r) => { const h = r.body?.expected_hash; return typeof h === 'string' && /^[0-9a-f]{40}$/.test(h) ? { expected_hash: h } : {}; },
+    humanOnly: () => true, humanOnlyError: 'purge_requires_human',
+  }));
   app.post(`${B}/vault`, requireAuth, route({ method: 'POST', path: () => '/notesq/vault', scope: bodyScope, body: (r) => ({ scope: r.body?.scope }) }));
 
   // IMPORT (AQ-9D P7): POST /import (dry_run or start a job) + GET /import/:jobId.
@@ -140,7 +149,8 @@ function registerNotesqRoutes(app, deps) {
     const orgId = resolveOrgId(req);
     if (!orgId) return null;
     const actor = req.user?.agent_ops ? 'agent' : deriveActorType(req);
-    return { orgId, userId: req.user?.id || req.auth?.userId || null, isAdmin: isHumanAdmin(req), actor, agentId: req.user?.agent_id || req.user?.id || null };
+    // VULCAN: holderUserId = the human holding an attach lease (as server.js does); null otherwise.
+    return { orgId, userId: req.user?.id || req.auth?.userId || null, isAdmin: isHumanAdmin(req), actor, agentId: req.user?.agent_id || req.user?.id || null, holderUserId: req.user?.holder_user_id || null };
   };
   // Licence gate runs BEFORE the upload is buffered.
   const importGate = async (req, res, next) => {
@@ -206,9 +216,10 @@ function registerNotesqRoutes(app, deps) {
   });
   app.get(`${B}/import/:jobId`, requireAuth, importGate, async (req, res) => {
     const c = req.notesqImportCtx;
-    const j = importService.get(req.params.jobId, { orgId: c.orgId, userId: c.userId });
-    if (!j) return res.status(404).json({ error: 'not_found' });
-    return res.json(j);
+    // QORTEX 2026-11-14: also the short id a person sees (batch-xxxxxxxx or an 8+ hex prefix), this caller's jobs only.
+    const r = importService.resolve(req.params.jobId, { orgId: c.orgId, userId: c.userId });
+    if (r.status !== 200) return res.status(r.status).json({ error: r.error, ...(r.message ? { message: r.message } : {}), ...(r.candidates ? { candidates: r.candidates } : {}) });
+    return res.json(r.job_id === req.params.jobId ? r.job : { job_id: r.job_id, ...r.job });
   });
   // BATCH UNDO (AQ-9D P8): soft-delete everything one batch created. Same
   // author/admin delete rule as single notes (the brain enforces it per note).
@@ -274,7 +285,7 @@ function registerNotesqRoutes(app, deps) {
         return res.json({ dry_run: true, payload: { name, category, description, bodyMd, tags }, review: 'experimental' });
       }
       const created = await createPendingSkill(
-        { orgId: ctx.orgId, userId: ctx.userId, agentId: ctx.actor === 'agent' ? ctx.agentId : null, token: (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || null },
+        { orgId: ctx.orgId, userId: ctx.userId, holderUserId: ctx.holderUserId || null, agentId: ctx.actor === 'agent' ? ctx.agentId : null, token: (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || null },
         // quox#748: an agent proposing a skill needs a human review; a person proposing their own note does not.
         { name, category, description, bodyMd, tags, ...(ctx.actor === 'agent' ? { requireHumanReview: true, reviewSource: 'notesq' } : {}) },
       );
@@ -315,7 +326,8 @@ function registerNotesqRoutes(app, deps) {
     const orgId = resolveOrgId(req);
     if (!orgId) return null;
     const actor = req.user?.agent_ops ? 'agent' : deriveActorType(req);
-    return { orgId, userId: req.user?.id || req.auth?.userId || null, isAdmin: isHumanAdmin(req), actor, agentId: req.user?.agent_id || req.user?.id || null };
+    // VULCAN: holderUserId = the human holding an attach lease (as server.js does); null otherwise.
+    return { orgId, userId: req.user?.id || req.auth?.userId || null, isAdmin: isHumanAdmin(req), actor, agentId: req.user?.agent_id || req.user?.id || null, holderUserId: req.user?.holder_user_id || null };
   };
   const templateDeps = (ctx) => ({
     listUserTemplates: async () => {

@@ -2,7 +2,8 @@
  * QUOXON-C2c: one-time dashboard sign-in link.
  *
  *   POST /api/auth/login-link            signed-in human with an org in their token
- *        -> { path, expires_at, ttl_seconds }   (path is relative: the CLI joins it to
+ *        -> { path, url, warning, expires_at, ttl_seconds }   (warning = the DO NOT SHARE sentence,
+ *           lib/signinLinkWarning.js; path is relative: the CLI joins it to
  *           the dashboard URL the installer printed, which is the one the browser reaches)
  *   GET  /api/auth/login-link/consume?t=<ticket>
  *        -> installs a normal browser session for the bound user + org, once, 302 / (or
@@ -26,6 +27,7 @@ import { logAuthEvent } from '../utils/audit.js';
 import { isNonHumanPrincipal } from '../utils/principal.js';
 import { readInstanceConfigValue } from '../lib/instanceConfigOverrides.js';
 import { mintLoginLinkTicket, consumeLoginLinkTicket, LOGIN_LINK_TTL_MS } from '../lib/loginLinkTicket.js';
+import { SIGNIN_LINK_WARNING } from '../lib/signinLinkWarning.js';
 
 export const LOGIN_LINK_ACTIONS = {
     ISSUED: 'auth.login_link.issued',
@@ -87,6 +89,7 @@ export function createLoginLinkRouter({ getDb = defaultGetDb } = {}) {
             return res.json({
                 path,
                 url: origin ? `${origin}${path}` : null,
+                warning: SIGNIN_LINK_WARNING,
                 expires_at: expiresAt,
                 ttl_seconds: Math.round(LOGIN_LINK_TTL_MS / 1000),
             });

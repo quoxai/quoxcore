@@ -56,9 +56,9 @@ Every global utility in the Quox dashboard design system. Consume these classes 
 
 | Class | Variants |
 |---|---|
-| `.qx-btn` | `--primary`, `--danger`, `--ghost`, `--success` (green "copied"/confirmed state), `--tint` (colour-accented secondary action, driven by `--qx-btn-tint`, e.g. `style={{ '--qx-btn-tint': '#a855f7' }}` — transparent-tinted 16%/55% mix, hover raises to 26%/75%; fills the gap between `--ghost` (no colour) and `--primary`/`--danger` (fixed colours) for zone/severity-mapped quick actions, first consumer InboxQ's row/reader move buttons); sizes `--sm`/`--lg`. Clunky press state built in. |
+| `.qx-btn` | `--primary`, `--danger`, `--ghost`, `--success` (green "copied"/confirmed state), `--positive` (opaque solid green "go" action, e.g. Approve beside a `--danger` Reject; first consumer the proposals decision page), `--tint` (colour-accented secondary action, driven by `--qx-btn-tint`, e.g. `style={{ '--qx-btn-tint': '#a855f7' }}` — transparent-tinted 16%/55% mix, hover raises to 26%/75%; fills the gap between `--ghost` (no colour) and `--primary`/`--danger` (fixed colours) for zone/severity-mapped quick actions, first consumer InboxQ's row/reader move buttons); sizes `--sm`/`--lg`. Clunky press state built in. |
 | `.qx-row-action` | Icon-only button for hover-revealed row actions. |
-| `.qx-tabs` | `--underline`, `--vert` — with `.qx-tab`, `.qx-tab--active`. |
+| `.qx-tabs` | `--underline`, `--vert`, `--wrap` (many tabs wrap onto a second row instead of overflowing) — with `.qx-tab`, `.qx-tab--active`. |
 | `.qx-seg` + `.qx-seg__btn` | Segmented control (3-5 options). |
 | `.qx-range` | Range slider (volume, thresholds): cyan->purple filled track, glass thumb. Set `--qx-range-fill` (0-100%) inline for the fill. |
 | `.qx-btabs` + `.qx-btab` | **Chrome-style conversation tabs** with trapezoidal clip. `.qx-btabs__new` for `+`. |
@@ -138,7 +138,8 @@ Every global utility in the Quox dashboard design system. Consume these classes 
 | `.qx-code` | Inline `<code>` pill. |
 | `.qx-code-block` | Block code pane (opaque dark, legitimate). |
 | `.qx-snippet` (+ `.qx-card`) + `__header` + `__loc` + `__actions` + `__reason` + `__code` + `__score` + `__lines` | Full code-preview result card (unclamped, syntax-highlighted) — use for code search results. Compose as `className="qx-card qx-snippet"`. `__lines` is the left line-number gutter (mono, dim, right-aligned, starts at the snippet's start_line) — render it beside `__code` in a flex row. `--focus` modifier (`.qx-snippet--focus`) marks the keyboard-selected card (j/k nav): intensified cyan top rim + 1px cyan border. |
-| `.qx-prompt` + `__toolbar` | Monospace prompt display with absolute copy/expand buttons. |
+| `.qx-prompt` + `__toolbar` | Monospace prompt display with absolute copy/expand buttons. `--wrap` breaks long unbroken tokens (commands, base64 envelopes) inside the box and leaves room for the toolbar. |
+| `.qx-glyphs` | ENQRYPT Script-256 text: real Unicode letters (katakana, Bopomofo, Thai, Burmese, Devanagari, cuneiform), large, wrapping, scrolls past 320px. Used for sealed-note envelopes. |
 | `.qx-terminal` + `__header` + `__body` + `__prompt` + `__user` + `__out`/`__err`/`__warn`/`__ok` | Standard terminal shell (opaque `#0a0e14` — xterm readability). |
 | `.qx-terminal-v2` + `__head` + `__title` + `__chip` + `__body` + `__prompt` + `__user` + `__cursor` + `__cmdbar` | **Next-level terminal**: animated scanlines + glowing cyan prompt + purple user + blinking cursor + status chip + command bar. |
 

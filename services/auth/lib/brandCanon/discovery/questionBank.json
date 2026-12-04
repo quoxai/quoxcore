@@ -1,0 +1,2700 @@
+{
+  "version": 1,
+  "source": "Our SMB rewordings of the 10-section brand workbook (139 items) plus gap questions G1-G5. Workbook wording is not reproduced.",
+  "items": [
+    {
+      "id": "1a.1",
+      "facet": "identity",
+      "key": "founder_story",
+      "tier": "deep",
+      "prompt": "What part of running this business do you enjoy most, and what does a great day look like?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "1a.2",
+      "facet": "voice",
+      "key": "topics_of_authority",
+      "tier": "fine-tune",
+      "prompt": "What topic in your trade could you talk about for hours?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "posts"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "1a.3",
+      "facet": "market",
+      "key": "ideal_traits",
+      "tier": "fine-tune",
+      "prompt": "What kind of customers and staff do you most enjoy working with, and why?",
+      "control": "multi-pick",
+      "options_ref": "traits",
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "1a.4",
+      "facet": "identity",
+      "key": "business_fit_today",
+      "tier": "deep",
+      "prompt": "Is that the business you want to be running today?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": [
+        "1a.1"
+      ]
+    },
+    {
+      "id": "1a.5",
+      "facet": "identity",
+      "key": "industry_frustrations",
+      "tier": "fine-tune",
+      "prompt": "What frustrates you most about how your industry usually works?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "posts"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "1a.6",
+      "facet": "market",
+      "key": "dreaded_requests",
+      "tier": "deep",
+      "prompt": "What kind of customer request or job do you dread, and how was it put to you?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "1a.7",
+      "facet": "identity",
+      "key": "refuse_to_copy",
+      "tier": "deep",
+      "prompt": "What kind of customer or competitor behaviour do you refuse to copy?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "1a.8",
+      "facet": "market",
+      "key": "disqualifiers",
+      "tier": "deep",
+      "prompt": "What do you do differently so those customers or habits stay out of your business?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "1b.1",
+      "facet": "identity",
+      "key": "proud_story",
+      "tier": "deep",
+      "prompt": "Tell me about a job or customer moment you were proud of.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "1b.2",
+      "facet": "identity",
+      "key": "proud_story_why",
+      "tier": "deep",
+      "prompt": "What made that moment feel good?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": [
+        "1b.1"
+      ]
+    },
+    {
+      "id": "1b.3",
+      "facet": "identity",
+      "key": "bad_job_story",
+      "tier": "deep",
+      "prompt": "Tell me about a job that went badly. What went wrong?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "1b.4",
+      "facet": "identity",
+      "key": "missing_ingredient",
+      "tier": "deep",
+      "prompt": "What was missing that would have fixed it?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": [
+        "1b.3"
+      ]
+    },
+    {
+      "id": "1c.1",
+      "facet": "identity",
+      "key": "value_candidates",
+      "tier": "quick",
+      "prompt": "Here are the values your site and posts already show (pre-ticked). Untick, add, keep about 10.",
+      "control": "value-grid",
+      "options_ref": "value_words",
+      "max_picks": 10,
+      "inferable_from": [
+        "url",
+        "doc",
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "1c.2",
+      "facet": "identity",
+      "key": "value_shortlist",
+      "tier": "fine-tune",
+      "prompt": "Your shortlist so far, add any word not in the grid.",
+      "control": "multi-pick",
+      "options_ref": "value_words",
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": [
+        "1c.1"
+      ]
+    },
+    {
+      "id": "1d.1",
+      "facet": "identity",
+      "key": "value_themes",
+      "tier": "fine-tune",
+      "prompt": "We grouped your words into themes. Rename or move any.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": [
+        "1c.2"
+      ]
+    },
+    {
+      "id": "1d.2",
+      "facet": "identity",
+      "key": "values",
+      "tier": "quick",
+      "prompt": "Your top 5 values, each with one line on what it means for customers.",
+      "control": "ranked",
+      "options_ref": "value_words",
+      "max_picks": 5,
+      "inferable_from": [
+        "url",
+        "doc",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "2a.1",
+      "facet": "identity",
+      "key": "origin_story",
+      "tier": "fine-tune",
+      "prompt": "Why did you start this business?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "2a.2",
+      "facet": "identity",
+      "key": "principles",
+      "tier": "fine-tune",
+      "prompt": "What rules do you never break in how you work?",
+      "control": "multi-pick",
+      "options_ref": "value_words",
+      "inferable_from": [
+        "url",
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "2a.3",
+      "facet": "market",
+      "key": "primary_audience",
+      "tier": "quick",
+      "prompt": "Who is this business really for?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc",
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "2a.4",
+      "facet": "identity",
+      "key": "founder_benefit",
+      "tier": "deep",
+      "prompt": "What do you get out of it, beyond the money?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "2a.5",
+      "facet": "identity",
+      "key": "customer_benefit",
+      "tier": "quick",
+      "prompt": "What do customers get that they cannot easily get elsewhere?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "2a.6",
+      "facet": "identity",
+      "key": "worth_it_result",
+      "tier": "deep",
+      "prompt": "What result makes the work worth it?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3a.1",
+      "facet": "identity",
+      "key": "vision_goal",
+      "tier": "fine-tune",
+      "prompt": "Where do you want the business to be in 5 years?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3a.2",
+      "facet": "identity",
+      "key": "growth_paths",
+      "tier": "deep",
+      "prompt": "After that, what is the next step: more locations, services, customers?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "doc"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3a.3",
+      "facet": "identity",
+      "key": "vision_motive",
+      "tier": "deep",
+      "prompt": "Why does that goal matter to you?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3a.4",
+      "facet": "identity",
+      "key": "vision_impact",
+      "tier": "deep",
+      "prompt": "What changes for your customers or town if you get there?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3a.5",
+      "facet": "identity",
+      "key": "vision_statement",
+      "tier": "fine-tune",
+      "prompt": "What do you want the business to be known for?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "3b.0",
+      "facet": "identity",
+      "key": "future_story",
+      "tier": "deep",
+      "prompt": "Picture a local paper writing about you in a few years. BRANDO drafts it, you edit.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "3b.1",
+      "facet": "identity",
+      "key": "future_headline",
+      "tier": "deep",
+      "prompt": "What would the headline be?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "3b.2",
+      "facet": "identity",
+      "key": "vision_milestones",
+      "tier": "deep",
+      "prompt": "What did you achieve by then, in numbers if you can?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "doc"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3b.3",
+      "facet": "identity",
+      "key": "vision_impact_people",
+      "tier": "deep",
+      "prompt": "What changed for your customers?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3b.4",
+      "facet": "market",
+      "key": "beneficiaries",
+      "tier": "deep",
+      "prompt": "Who benefited?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3b.5",
+      "facet": "identity",
+      "key": "vision_scale",
+      "tier": "deep",
+      "prompt": "Roughly how many customers or people?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3b.6",
+      "facet": "identity",
+      "key": "vision_impact_mechanism",
+      "tier": "deep",
+      "prompt": "How exactly did it help?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "3b.7",
+      "facet": "market",
+      "key": "ambition",
+      "tier": "deep",
+      "prompt": "What did you change about how your trade works?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "4a.1",
+      "facet": "market",
+      "key": "problems",
+      "tier": "quick",
+      "prompt": "What problems do you fix for customers?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "4a.2",
+      "facet": "identity",
+      "key": "mission_approach",
+      "tier": "fine-tune",
+      "prompt": "How do you fix them, in a few steps?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "4a.3",
+      "facet": "market",
+      "key": "outcomes",
+      "tier": "quick",
+      "prompt": "What does a customer end up with?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "4a.4",
+      "facet": "identity",
+      "key": "success_signals",
+      "tier": "fine-tune",
+      "prompt": "How will you know it is working: reviews, repeat customers, referrals?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "options": [
+        "reviews",
+        "repeat customers",
+        "referrals",
+        "enquiries",
+        "sales",
+        "bookings"
+      ],
+      "inferable_from": [],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "4b.1",
+      "facet": "channels",
+      "key": "key_dates",
+      "tier": "deep",
+      "prompt": "What are the 3 to 5 big things happening this year, and roughly when?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "doc",
+        "posts"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "4b.2",
+      "facet": "identity",
+      "key": "targets",
+      "tier": "deep",
+      "prompt": "Customer targets per quarter, if you have them.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "5a.0",
+      "facet": "market",
+      "key": "segments",
+      "tier": "quick",
+      "prompt": "What are your 2 or 3 main types of customer?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "max_picks": 3,
+      "inferable_from": [
+        "url",
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5a.personas",
+      "facet": "market",
+      "key": "personas",
+      "tier": "quick",
+      "prompt": "For each main type of customer, fill in a short profile: who they are, where they are, what worries them and what makes them choose you.",
+      "control": "text",
+      "options_ref": null,
+      "structured": true,
+      "fields": [
+        {
+          "id": "5a.1",
+          "key": "name",
+          "tier": "fine-tune",
+          "prompt": "Give each type a nickname.",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.2",
+          "key": "age_band",
+          "tier": "fine-tune",
+          "prompt": "Rough age?",
+          "control": "pick",
+          "options_ref": null,
+          "options": [
+            "under 25",
+            "25-34",
+            "35-44",
+            "45-54",
+            "55-64",
+            "65+",
+            "mixed"
+          ]
+        },
+        {
+          "id": "5a.3",
+          "key": "gender",
+          "tier": "deep",
+          "prompt": "Mostly men, women, or mixed?",
+          "control": "pick",
+          "options_ref": null,
+          "options": [
+            "mostly men",
+            "mostly women",
+            "mixed"
+          ]
+        },
+        {
+          "id": "5a.4",
+          "key": "location",
+          "tier": "quick",
+          "prompt": "Where are they?",
+          "control": "multi-pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.5",
+          "key": "household",
+          "tier": "deep",
+          "prompt": "Single, couple, family?",
+          "control": "pick",
+          "options_ref": null,
+          "options": [
+            "single",
+            "couple",
+            "family",
+            "mixed"
+          ]
+        },
+        {
+          "id": "5a.6",
+          "key": "role",
+          "tier": "fine-tune",
+          "prompt": "What do they do for a living (or what kind of business are they)?",
+          "control": "multi-pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.7",
+          "key": "budget",
+          "tier": "fine-tune",
+          "prompt": "What do they usually spend with you?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.8",
+          "key": "income_band",
+          "tier": "deep",
+          "prompt": "Rough income or company size?",
+          "control": "pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.9",
+          "key": "tenure",
+          "tier": "deep",
+          "prompt": "Do they own or rent (if it matters to your service)?",
+          "control": "pick",
+          "options_ref": null,
+          "options": [
+            "own",
+            "rent",
+            "mixed",
+            "not relevant"
+          ]
+        },
+        {
+          "id": "5a.10",
+          "key": "children",
+          "tier": "deep",
+          "prompt": "Kids at home (if it matters)?",
+          "control": "pick",
+          "options_ref": null,
+          "options": [
+            "yes",
+            "no",
+            "mixed",
+            "not relevant"
+          ]
+        },
+        {
+          "id": "5a.11",
+          "key": "interests",
+          "tier": "fine-tune",
+          "prompt": "What are they into outside of buying from you?",
+          "control": "multi-pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.12",
+          "key": "traits",
+          "tier": "fine-tune",
+          "prompt": "Describe them in 3 words.",
+          "control": "multi-pick",
+          "options_ref": "traits",
+          "max_picks": 3
+        },
+        {
+          "id": "5a.13",
+          "key": "values",
+          "tier": "fine-tune",
+          "prompt": "What do they care about?",
+          "control": "value-grid",
+          "options_ref": "value_words"
+        },
+        {
+          "id": "5a.15",
+          "key": "offline_places",
+          "tier": "fine-tune",
+          "prompt": "Where do they hang out offline: events, shops, clubs?",
+          "control": "multi-pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.16",
+          "key": "online_places",
+          "tier": "quick",
+          "prompt": "Which sites and apps do they use?",
+          "control": "multi-pick",
+          "options_ref": null,
+          "options": [
+            "Facebook",
+            "Instagram",
+            "LinkedIn",
+            "X",
+            "TikTok",
+            "YouTube",
+            "Google Business Profile",
+            "Email newsletter",
+            "Website blog",
+            "WhatsApp",
+            "Nextdoor"
+          ]
+        },
+        {
+          "id": "5a.17",
+          "key": "industry_beliefs",
+          "tier": "fine-tune",
+          "prompt": "What do they think of businesses like yours?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.18",
+          "key": "sensitivities",
+          "tier": "deep",
+          "prompt": "Any topics to steer clear of with them?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.19",
+          "key": "goals",
+          "tier": "fine-tune",
+          "prompt": "What are they trying to achieve?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.20",
+          "key": "pains",
+          "tier": "quick",
+          "prompt": "What worries them that you can help with?",
+          "control": "multi-pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.21",
+          "key": "fears",
+          "tier": "fine-tune",
+          "prompt": "What are they afraid of going wrong?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.22",
+          "key": "decision_criteria",
+          "tier": "quick",
+          "prompt": "What matters most when they choose a supplier?",
+          "control": "ranked",
+          "options_ref": null,
+          "options": [
+            "price",
+            "speed",
+            "quality",
+            "trust",
+            "local",
+            "reliability",
+            "friendliness",
+            "expertise",
+            "guarantees",
+            "reviews"
+          ]
+        },
+        {
+          "id": "5a.23",
+          "key": "delight",
+          "tier": "deep",
+          "prompt": "What makes them a happy customer?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.25",
+          "key": "problems",
+          "tier": "quick",
+          "prompt": "What problems bring them to you?",
+          "control": "multi-pick",
+          "options_ref": null
+        },
+        {
+          "id": "5a.26",
+          "key": "frustrations",
+          "tier": "fine-tune",
+          "prompt": "What annoys them about other suppliers?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.27",
+          "key": "gap",
+          "tier": "deep",
+          "prompt": "What can they not easily get today?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.28",
+          "key": "fit",
+          "tier": "fine-tune",
+          "prompt": "Where do you fit into their week or their problem?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.29",
+          "key": "solution",
+          "tier": "fine-tune",
+          "prompt": "How do you solve it for them?",
+          "control": "text",
+          "options_ref": null
+        },
+        {
+          "id": "5a.30",
+          "key": "objections",
+          "tier": "fine-tune",
+          "prompt": "Why might they say no to you?",
+          "control": "multi-pick",
+          "options_ref": null,
+          "options": [
+            "price",
+            "distance",
+            "trust",
+            "timing",
+            "not sure they need it",
+            "already have a supplier"
+          ]
+        },
+        {
+          "id": "5a.31",
+          "key": "objection_handlers",
+          "tier": "fine-tune",
+          "prompt": "How do you answer those doubts?",
+          "control": "text",
+          "options_ref": null
+        }
+      ],
+      "inferable_from": [
+        "url",
+        "posts",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "5a.0"
+      ]
+    },
+    {
+      "id": "5a.32",
+      "facet": "channels",
+      "key": "discovery",
+      "tier": "quick",
+      "prompt": "How do people usually find you?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "options": [
+        "word of mouth",
+        "search",
+        "social media",
+        "reviews sites",
+        "ads",
+        "local events",
+        "Facebook",
+        "Instagram",
+        "LinkedIn"
+      ],
+      "inferable_from": [
+        "posts",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5a.33",
+      "facet": "channels",
+      "key": "priority",
+      "tier": "quick",
+      "prompt": "Where should you show up most?",
+      "control": "ranked",
+      "options_ref": null,
+      "options": [
+        "Facebook",
+        "Instagram",
+        "LinkedIn",
+        "X",
+        "TikTok",
+        "YouTube",
+        "Google Business Profile",
+        "Email newsletter",
+        "Website blog",
+        "WhatsApp",
+        "Nextdoor"
+      ],
+      "inferable_from": [
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5b.1",
+      "facet": "market",
+      "key": "avatar_name",
+      "tier": "fine-tune",
+      "prompt": "Pick the one customer you most want more of. Their nickname?",
+      "control": "pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "5a.personas"
+      ]
+    },
+    {
+      "id": "5b.2",
+      "facet": "market",
+      "key": "avatar_role",
+      "tier": "fine-tune",
+      "prompt": "Their job or business type?",
+      "control": "pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "5b.1"
+      ]
+    },
+    {
+      "id": "5b.3",
+      "facet": "market",
+      "key": "avatar_background",
+      "tier": "fine-tune",
+      "prompt": "A line of background.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "5b.1"
+      ]
+    },
+    {
+      "id": "5b.4",
+      "facet": "market",
+      "key": "avatar_challenges",
+      "tier": "fine-tune",
+      "prompt": "Their main challenge.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "5b.1"
+      ]
+    },
+    {
+      "id": "5b.5",
+      "facet": "market",
+      "key": "avatar_aspirations",
+      "tier": "fine-tune",
+      "prompt": "What they want.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "5b.1"
+      ]
+    },
+    {
+      "id": "5b.6",
+      "facet": "market",
+      "key": "avatar_needs",
+      "tier": "fine-tune",
+      "prompt": "What they need from you.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "5b.1"
+      ]
+    },
+    {
+      "id": "5b.7",
+      "facet": "visual",
+      "key": "avatar_image",
+      "tier": "deep",
+      "prompt": "Pick a picture that looks like them.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5c.1",
+      "facet": "facts",
+      "key": "products",
+      "tier": "quick",
+      "prompt": "What do you sell? List your main products or services.",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5c.2",
+      "facet": "facts",
+      "key": "prices",
+      "tier": "quick",
+      "prompt": "What do they cost?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "5c.1"
+      ]
+    },
+    {
+      "id": "5c.3",
+      "facet": "facts",
+      "key": "payment_options",
+      "tier": "fine-tune",
+      "prompt": "How can people pay?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "options": [
+        "card",
+        "bank transfer",
+        "cash",
+        "direct debit",
+        "finance",
+        "invoice",
+        "online checkout"
+      ],
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5c.4",
+      "facet": "facts",
+      "key": "tiers",
+      "tier": "fine-tune",
+      "prompt": "Do you have tiers, packages or sizes?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5c.5",
+      "facet": "facts",
+      "key": "offers",
+      "tier": "fine-tune",
+      "prompt": "Any extras, guarantees or offers you can include?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "5d.1",
+      "facet": "market",
+      "key": "fit_budget",
+      "tier": "deep",
+      "prompt": "What budget makes someone a bad, maybe, or great fit?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "5d.2",
+      "facet": "market",
+      "key": "fit_authority",
+      "tier": "deep",
+      "prompt": "Who needs to say yes?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "5d.3",
+      "facet": "market",
+      "key": "fit_need",
+      "tier": "deep",
+      "prompt": "What need makes them a great fit, or a bad one?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "5d.4",
+      "facet": "market",
+      "key": "fit_timeline",
+      "tier": "deep",
+      "prompt": "How soon do good customers buy?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "6a.1",
+      "facet": "market",
+      "key": "competitors",
+      "tier": "quick",
+      "prompt": "Who do customers compare you with? (we suggest 3)",
+      "control": "multi-pick",
+      "options_ref": null,
+      "max_picks": 3,
+      "source_ids": [
+        "6a.1",
+        "6a.2",
+        "6a.3",
+        "6b.1"
+      ],
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "6a.4",
+      "facet": "market",
+      "key": "competitor_claims",
+      "tier": "fine-tune",
+      "prompt": "BRANDO read their sites. Is this summary of their claims right?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6a.5",
+      "facet": "market",
+      "key": "competitor_audience",
+      "tier": "fine-tune",
+      "prompt": "Who are they selling to?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "posts"
+      ],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6a.6",
+      "facet": "voice",
+      "key": "contrast_with",
+      "tier": "fine-tune",
+      "prompt": "How do they sound? Do you want to sound like that, or not?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6a.7",
+      "facet": "market",
+      "key": "competitor_complaints",
+      "tier": "fine-tune",
+      "prompt": "What do their customers complain about?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6a.8",
+      "facet": "market",
+      "key": "competitor_strengths_weaknesses",
+      "tier": "fine-tune",
+      "prompt": "What do they do well, and badly?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6a.9",
+      "facet": "market",
+      "key": "competitor_signature",
+      "tier": "fine-tune",
+      "prompt": "What are they best known for?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6a.10",
+      "facet": "market",
+      "key": "positioning_gaps",
+      "tier": "fine-tune",
+      "prompt": "What do their customers ask for that they do not deliver?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "6a.1"
+      ]
+    },
+    {
+      "id": "6b.2",
+      "facet": "market",
+      "key": "cares_about",
+      "tier": "quick",
+      "prompt": "What do customers care about most when buying this?",
+      "control": "ranked",
+      "options_ref": null,
+      "options": [
+        "price",
+        "speed",
+        "quality",
+        "trust",
+        "local",
+        "reliability",
+        "friendliness",
+        "expertise",
+        "guarantees",
+        "reviews"
+      ],
+      "inferable_from": [
+        "url",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "6b.3",
+      "facet": "market",
+      "key": "avoid",
+      "tier": "fine-tune",
+      "prompt": "And what do they want to avoid?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "6b.4",
+      "facet": "market",
+      "key": "competitor_strengths",
+      "tier": "fine-tune",
+      "prompt": "We listed what your competitors are strongest at from what you told us. Is that right?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": [
+        "6a.8"
+      ]
+    },
+    {
+      "id": "6b.5",
+      "facet": "market",
+      "key": "strengths",
+      "tier": "quick",
+      "prompt": "What are you genuinely best at? List 3 to 5.",
+      "control": "ranked",
+      "options_ref": null,
+      "max_picks": 5,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "6b.6",
+      "facet": "market",
+      "key": "differentiator",
+      "tier": "quick",
+      "prompt": "What makes you different, in one or two lines?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "6b.5"
+      ]
+    },
+    {
+      "id": "6b.7",
+      "facet": "market",
+      "key": "positioning_benefit",
+      "tier": "quick",
+      "prompt": "So what does the customer get from that difference?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "6b.6"
+      ]
+    },
+    {
+      "id": "6c.1",
+      "facet": "market",
+      "key": "statement_for",
+      "tier": "quick",
+      "prompt": "Positioning line, part 1: who is it for?",
+      "control": "pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "5a.0"
+      ]
+    },
+    {
+      "id": "6c.2",
+      "facet": "market",
+      "key": "statement_need",
+      "tier": "quick",
+      "prompt": "Part 2: what are they looking for?",
+      "control": "pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "4a.1"
+      ]
+    },
+    {
+      "id": "6c.3",
+      "facet": "market",
+      "key": "statement_offer",
+      "tier": "quick",
+      "prompt": "Part 3: your business name offers what?",
+      "control": "pick",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "5c.1"
+      ]
+    },
+    {
+      "id": "6c.4",
+      "facet": "market",
+      "key": "statement_how",
+      "tier": "quick",
+      "prompt": "Part 4: in a way that is special how?",
+      "control": "pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "6b.6"
+      ]
+    },
+    {
+      "id": "6c.5",
+      "facet": "market",
+      "key": "statement_category",
+      "tier": "quick",
+      "prompt": "Part 5: unlike other options in which category?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "6c.6",
+      "facet": "personality",
+      "key": "statement_emotion",
+      "tier": "fine-tune",
+      "prompt": "Part 6: customers come away feeling what?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "options": [
+        "reassured",
+        "confident",
+        "looked after",
+        "relieved",
+        "excited",
+        "respected",
+        "informed",
+        "proud",
+        "safe",
+        "valued"
+      ],
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "7a.1",
+      "facet": "personality",
+      "key": "trait_candidates",
+      "tier": "fine-tune",
+      "prompt": "If your business walked into a room, how would people describe it?",
+      "control": "multi-pick",
+      "options_ref": "traits",
+      "inferable_from": [
+        "url",
+        "posts"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "7a.2",
+      "facet": "voice",
+      "key": "informal_register",
+      "tier": "deep",
+      "prompt": "And when it is relaxed and among friends?",
+      "control": "multi-pick",
+      "options_ref": "traits",
+      "inferable_from": [
+        "posts"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "7b.1",
+      "facet": "personality",
+      "key": "proxy",
+      "tier": "deep",
+      "prompt": "If your brand were a well-known person or character, who?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "7b.2",
+      "facet": "personality",
+      "key": "proxy_traits",
+      "tier": "deep",
+      "prompt": "Which of their traits do you share?",
+      "control": "multi-pick",
+      "options_ref": "traits",
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": [
+        "7b.1"
+      ]
+    },
+    {
+      "id": "7c.1",
+      "facet": "personality",
+      "key": "traits",
+      "tier": "quick",
+      "prompt": "We pre-picked 10 traits from how you write today. Keep, swap or add.",
+      "control": "multi-pick",
+      "options_ref": "traits",
+      "max_picks": 10,
+      "inferable_from": [
+        "url",
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "7c.3",
+      "facet": "personality",
+      "key": "traits_ranked",
+      "tier": "fine-tune",
+      "prompt": "Drag your 10 traits into order, most like you first.",
+      "control": "ranked",
+      "options_ref": "traits",
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": [
+        "7c.1"
+      ]
+    },
+    {
+      "id": "7c.4",
+      "facet": "personality",
+      "key": "archetype",
+      "tier": "quick",
+      "prompt": "You come out mostly (type). Slide to adjust the mix.",
+      "control": "archetype",
+      "options_ref": "archetypes",
+      "inferable_from": [
+        "posts",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "7c.1"
+      ]
+    },
+    {
+      "id": "8a.1",
+      "facet": "voice",
+      "key": "traits",
+      "tier": "quick",
+      "prompt": "We sound like... (picked from your top traits)",
+      "control": "multi-pick",
+      "options_ref": "traits",
+      "max_picks": 10,
+      "inferable_from": [
+        "posts",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "8a.2",
+      "facet": "voice",
+      "key": "never_sound_like",
+      "tier": "quick",
+      "prompt": "...but never sound like...",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": [
+        "8a.1"
+      ]
+    },
+    {
+      "id": "9a.3",
+      "facet": "identity",
+      "key": "adjectives",
+      "tier": "fine-tune",
+      "prompt": "Here are the adjectives from everything so far. Strike any that are wrong.",
+      "control": "multi-pick",
+      "options_ref": null,
+      "source_ids": [
+        "9a.3",
+        "9a.7"
+      ],
+      "inferable_from": [
+        "url",
+        "posts",
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "9a.4",
+      "facet": "personality",
+      "key": "feelings",
+      "tier": "quick",
+      "prompt": "How should a customer feel after dealing with you?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "options": [
+        "reassured",
+        "confident",
+        "looked after",
+        "relieved",
+        "excited",
+        "respected",
+        "informed",
+        "proud",
+        "safe",
+        "valued"
+      ],
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "9a.5",
+      "facet": "voice",
+      "key": "words_customers_use",
+      "tier": "fine-tune",
+      "prompt": "What words do customers or staff use about you?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "9a.6",
+      "facet": "identity",
+      "key": "word_pool",
+      "tier": "deep",
+      "prompt": "Any other words or ideas, no filter?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "9b.1",
+      "facet": "identity",
+      "key": "naming_emotion_words",
+      "tier": "deep",
+      "prompt": "Words for the feeling you give customers.",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "9b.2",
+      "facet": "identity",
+      "key": "naming_product_words",
+      "tier": "deep",
+      "prompt": "Plain words for what you do.",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "9b.3",
+      "facet": "identity",
+      "key": "naming_foreign_words",
+      "tier": "deep",
+      "prompt": "Foreign or old words that mean the same thing.",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": [
+        "9b.1",
+        "9b.2"
+      ]
+    },
+    {
+      "id": "9b.4",
+      "facet": "identity",
+      "key": "naming_industry_words",
+      "tier": "deep",
+      "prompt": "Words people search for in your trade.",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "9b.5",
+      "facet": "identity",
+      "key": "naming_shortlist",
+      "tier": "deep",
+      "prompt": "Shortlist names (for a business, product, service or campaign).",
+      "control": "ranked",
+      "options_ref": null,
+      "max_picks": 10,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 1,
+      "changes_content": false,
+      "depends_on": [
+        "9b.1"
+      ]
+    },
+    {
+      "id": "10a.1",
+      "facet": "visual",
+      "key": "has_identity",
+      "tier": "quick",
+      "prompt": "Do you have a logo, colours and fonts already, or do you need a design brief?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "10a.2",
+      "facet": "channels",
+      "key": "content_plan",
+      "tier": "quick",
+      "prompt": "Shall we turn this into a 30-day content plan?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "10a.3",
+      "facet": "channels",
+      "key": "active",
+      "tier": "quick",
+      "prompt": "Which channels should we post on? We suggest these from where your customers are.",
+      "control": "ranked",
+      "options_ref": null,
+      "options": [
+        "Facebook",
+        "Instagram",
+        "LinkedIn",
+        "X",
+        "TikTok",
+        "YouTube",
+        "Google Business Profile",
+        "Email newsletter",
+        "Website blog",
+        "WhatsApp",
+        "Nextdoor"
+      ],
+      "inferable_from": [
+        "posts",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G1.1",
+      "facet": "visual",
+      "key": "palette",
+      "tier": "quick",
+      "prompt": "These are the colours from your logo and site. Which is your main colour, and which are accents?",
+      "control": "hex-list",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G1.2",
+      "facet": "visual",
+      "key": "fonts",
+      "tier": "fine-tune",
+      "prompt": "Which fonts do you use, or which of these feels right?",
+      "control": "font",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G1.3",
+      "facet": "visual",
+      "key": "logo_rules",
+      "tier": "fine-tune",
+      "prompt": "Logo rules: which version goes on dark and light backgrounds, and is there anything people must never do with it?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "doc"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G1.4",
+      "facet": "visual",
+      "key": "image_style",
+      "tier": "quick",
+      "prompt": "Which of these 4 images looks like you? Which would you never use?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G2.1",
+      "facet": "motion",
+      "key": "pace",
+      "tier": "fine-tune",
+      "prompt": "How fast should your videos feel: calm, steady or punchy?",
+      "control": "pick",
+      "options_ref": null,
+      "options": [
+        "calm",
+        "steady",
+        "punchy"
+      ],
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G2.2",
+      "facet": "motion",
+      "key": "narrator_voice",
+      "tier": "fine-tune",
+      "prompt": "Which narrator voice fits?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G2.3",
+      "facet": "motion",
+      "key": "music_mood",
+      "tier": "deep",
+      "prompt": "Music mood: none, gentle, upbeat, cinematic?",
+      "control": "pick",
+      "options_ref": null,
+      "options": [
+        "none",
+        "gentle",
+        "upbeat",
+        "cinematic"
+      ],
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G2.4",
+      "facet": "motion",
+      "key": "caption_style",
+      "tier": "deep",
+      "prompt": "Caption style: which of these looks right?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "answers"
+      ],
+      "impact": 2,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G3.1",
+      "facet": "channels",
+      "key": "cadence",
+      "tier": "quick",
+      "prompt": "How often can you realistically post on each channel?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "posts"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G3.2",
+      "facet": "channels",
+      "key": "emoji_hashtags",
+      "tier": "fine-tune",
+      "prompt": "Emoji and hashtags: none, a few, or plenty? Per channel.",
+      "control": "pick",
+      "options_ref": null,
+      "options": [
+        "none",
+        "a few",
+        "plenty"
+      ],
+      "inferable_from": [
+        "posts"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G3.3",
+      "facet": "channels",
+      "key": "cta",
+      "tier": "quick",
+      "prompt": "What should people do after reading: call, book, visit, reply?",
+      "control": "ranked",
+      "options_ref": null,
+      "options": [
+        "call",
+        "book",
+        "visit",
+        "reply",
+        "buy online",
+        "sign up"
+      ],
+      "inferable_from": [
+        "url"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G3.4",
+      "facet": "channels",
+      "key": "channel_tone",
+      "tier": "fine-tune",
+      "prompt": "Any channel that needs a different tone (for example LinkedIn more formal than Instagram)?",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "posts"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G4.1",
+      "facet": "facts",
+      "key": "verified_facts",
+      "tier": "quick",
+      "prompt": "Here are the facts we found (prices, locations, hours, guarantees). Which are right and current?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G4.2",
+      "facet": "facts",
+      "key": "recheck_interval",
+      "tier": "fine-tune",
+      "prompt": "Which of these change often, and how often should we recheck them?",
+      "control": "pick",
+      "options_ref": null,
+      "options": [
+        "weekly",
+        "monthly",
+        "on change"
+      ],
+      "inferable_from": [],
+      "impact": 3,
+      "changes_content": false,
+      "depends_on": []
+    },
+    {
+      "id": "G4.3",
+      "facet": "facts",
+      "key": "credentials",
+      "tier": "fine-tune",
+      "prompt": "Any accreditations, awards or numbers you are allowed to quote? Add the proof.",
+      "control": "text",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G5.1",
+      "facet": "facts",
+      "key": "claims",
+      "tier": "quick",
+      "prompt": "These claims appear on your site. Which can you prove, and where is the proof?",
+      "control": "confirm",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "doc"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G5.2",
+      "facet": "voice",
+      "key": "banned_terms",
+      "tier": "quick",
+      "prompt": "Any words you must never use for legal or industry reasons (for example \"guaranteed\", \"cheapest\", \"cure\")?",
+      "control": "multi-pick",
+      "options_ref": null,
+      "inferable_from": [
+        "url",
+        "answers"
+      ],
+      "impact": 5,
+      "changes_content": true,
+      "depends_on": []
+    },
+    {
+      "id": "G5.3",
+      "facet": "facts",
+      "key": "aspirational_policy",
+      "tier": "fine-tune",
+      "prompt": "Should aspirational goals (from vision work) ever appear in posts, and how should they be worded?",
+      "control": "pick",
+      "options_ref": null,
+      "options": [
+        "never",
+        "only as \"we aim to\"",
+        "freely"
+      ],
+      "inferable_from": [],
+      "impact": 4,
+      "changes_content": true,
+      "depends_on": []
+    }
+  ],
+  "lists": {
+    "value_words": [
+      "Abundance",
+      "Acceptance",
+      "Accountability",
+      "Advancement",
+      "Adventure",
+      "Advocacy",
+      "Ambition",
+      "Appreciation",
+      "Attractiveness",
+      "Autonomy",
+      "Balance",
+      "Benevolence",
+      "Boldness",
+      "Brilliance",
+      "Calmness",
+      "Caring",
+      "Challenge",
+      "Charity",
+      "Community",
+      "Commitment",
+      "Compassion",
+      "Consistency",
+      "Contribution",
+      "Creativity",
+      "Credibility",
+      "Curiosity",
+      "Daring",
+      "Decisiveness",
+      "Dedication",
+      "Dependability",
+      "Diversity",
+      "Empathy",
+      "Encouragement",
+      "Enthusiasm",
+      "Ethics",
+      "Excellence",
+      "Expressiveness",
+      "Fairness",
+      "Family",
+      "Friendships",
+      "Flexibility",
+      "Freedom",
+      "Fun",
+      "Generosity",
+      "Grace",
+      "Happiness",
+      "Health",
+      "Honesty",
+      "Humility",
+      "Humour",
+      "Inclusiveness",
+      "Independence",
+      "Individuality",
+      "Innovation",
+      "Integrity",
+      "Inspiration",
+      "Intelligence",
+      "Joy",
+      "Kindness",
+      "Knowledge",
+      "Leadership",
+      "Learning",
+      "Love",
+      "Loyalty",
+      "Mindfulness",
+      "Motivation",
+      "Optimism",
+      "Open-Mindedness",
+      "Originality",
+      "Passion",
+      "Performance",
+      "Proactive",
+      "Professionalism",
+      "Quality",
+      "Recognition",
+      "Risk Taking",
+      "Safety",
+      "Security",
+      "Service",
+      "Spirituality",
+      "Stability",
+      "Peace",
+      "Perfection",
+      "Playfulness",
+      "Popularity",
+      "Power",
+      "Proactivity",
+      "Punctuality",
+      "Relationships",
+      "Reliability",
+      "Resilience",
+      "Resourcefulness",
+      "Responsibility",
+      "Responsiveness",
+      "Selflessness",
+      "Simplicity",
+      "Success",
+      "Teamwork",
+      "Trustworthiness",
+      "Understanding",
+      "Uniqueness",
+      "Usefulness",
+      "Versatility",
+      "Wisdom"
+    ],
+    "traits": [
+      "approachable",
+      "collaborative",
+      "cooperative",
+      "eager",
+      "energetic",
+      "enthusiastic",
+      "joyful",
+      "optimistic",
+      "outgoing",
+      "passionate",
+      "creative",
+      "imaginative",
+      "inquisitive",
+      "realistic",
+      "responsible",
+      "spontaneous",
+      "whimsical",
+      "witty",
+      "lively",
+      "curious",
+      "appreciative",
+      "compassionate",
+      "congenial",
+      "conservative",
+      "conscientious",
+      "considerate",
+      "dependable",
+      "fair",
+      "friendly",
+      "reliable",
+      "helpful",
+      "generous",
+      "inclusive",
+      "kind",
+      "calm",
+      "dedicated",
+      "rational",
+      "pleasant",
+      "polite",
+      "thoughtful",
+      "adaptable",
+      "adventurous",
+      "ambitious",
+      "brave",
+      "courageous",
+      "confident",
+      "determined",
+      "driven",
+      "empathetic",
+      "flexible",
+      "independent",
+      "candid",
+      "persistent",
+      "feisty",
+      "resourceful",
+      "tactful",
+      "tough",
+      "tenacious",
+      "gritty",
+      "protective",
+      "articulate",
+      "assertive",
+      "authoritative",
+      "detailed",
+      "disciplined",
+      "dynamic",
+      "efficient",
+      "knowledgeable",
+      "innovative",
+      "organized",
+      "intuitive",
+      "decisive",
+      "precise",
+      "productive",
+      "punctual",
+      "structured",
+      "thorough",
+      "wise",
+      "methodical",
+      "observant",
+      "authentic",
+      "charismatic",
+      "desirable",
+      "graceful",
+      "persuasive",
+      "visionary",
+      "elegant",
+      "eloquent",
+      "expressive",
+      "luxurious",
+      "practical",
+      "exclusive",
+      "refined",
+      "personable",
+      "sexy",
+      "poised",
+      "influential",
+      "noble",
+      "forthcoming"
+    ],
+    "archetypes": [
+      "Excitement",
+      "Sincerity",
+      "Ruggedness",
+      "Competence",
+      "Sophistication"
+    ]
+  },
+  "trait_types": {
+    "Excitement": [
+      "approachable",
+      "collaborative",
+      "cooperative",
+      "eager",
+      "energetic",
+      "enthusiastic",
+      "joyful",
+      "optimistic",
+      "outgoing",
+      "passionate",
+      "creative",
+      "imaginative",
+      "inquisitive",
+      "realistic",
+      "responsible",
+      "spontaneous",
+      "whimsical",
+      "witty",
+      "lively",
+      "curious"
+    ],
+    "Sincerity": [
+      "appreciative",
+      "compassionate",
+      "congenial",
+      "conservative",
+      "conscientious",
+      "considerate",
+      "dependable",
+      "fair",
+      "friendly",
+      "reliable",
+      "helpful",
+      "generous",
+      "inclusive",
+      "kind",
+      "calm",
+      "dedicated",
+      "rational",
+      "pleasant",
+      "polite",
+      "thoughtful"
+    ],
+    "Ruggedness": [
+      "adaptable",
+      "adventurous",
+      "ambitious",
+      "brave",
+      "courageous",
+      "confident",
+      "determined",
+      "driven",
+      "empathetic",
+      "flexible",
+      "independent",
+      "candid",
+      "persistent",
+      "feisty",
+      "resourceful",
+      "tactful",
+      "tough",
+      "tenacious",
+      "gritty",
+      "protective"
+    ],
+    "Competence": [
+      "articulate",
+      "assertive",
+      "authoritative",
+      "detailed",
+      "disciplined",
+      "dynamic",
+      "efficient",
+      "knowledgeable",
+      "innovative",
+      "organized",
+      "intuitive",
+      "decisive",
+      "precise",
+      "productive",
+      "punctual",
+      "structured",
+      "thorough",
+      "wise",
+      "methodical",
+      "observant"
+    ],
+    "Sophistication": [
+      "authentic",
+      "charismatic",
+      "desirable",
+      "graceful",
+      "persuasive",
+      "visionary",
+      "elegant",
+      "eloquent",
+      "expressive",
+      "luxurious",
+      "practical",
+      "exclusive",
+      "refined",
+      "personable",
+      "sexy",
+      "poised",
+      "influential",
+      "noble",
+      "forthcoming"
+    ]
+  },
+  "archetype_notes": {
+    "Excitement": "Upbeat and playful; wants people smiling.",
+    "Sincerity": "Warm, honest and dependable; puts people first.",
+    "Ruggedness": "Bold and outdoorsy; takes on challenges head first.",
+    "Competence": "The expert; clear thinking, solid answers.",
+    "Sophistication": "Polished and stylish; quality you can see."
+  },
+  "quick_order": [
+    "5c.1",
+    "2a.3",
+    "5a.0",
+    "4a.1",
+    "5a.personas",
+    "6b.5",
+    "6b.6",
+    "1c.1",
+    "1d.2",
+    "8a.1",
+    "8a.2",
+    "7c.4",
+    "G1.1",
+    "10a.3",
+    "5a.33",
+    "G5.1"
+  ],
+  "not_asked": [
+    {
+      "id": "5a.14",
+      "reason": "dropped for SMB: dated and unusable as a content rule"
+    },
+    {
+      "id": "5a.24",
+      "reason": "merged into the personas goals field (5a.19)"
+    },
+    {
+      "id": "7c.2",
+      "reason": "derived automatically: each picked trait belongs to an archetype"
+    },
+    {
+      "id": "9a.1",
+      "reason": "process step: inviting a collaborator is a product action, not a brand fact"
+    },
+    {
+      "id": "9a.2",
+      "reason": "derived automatically: the coverage map is the collated view"
+    }
+  ]
+}

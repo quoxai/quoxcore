@@ -16,6 +16,10 @@
  * @returns {string} Correlation ID
  */
 function resolveCorrelationId(req, body) {
+  // 0. A per-turn credential pins the conversation: the receipt files under it, so a conversation's evidence
+  // bundle finds the tool calls an attached agent made (the CLI's own `cli-...` header names one command, not the chat).
+  if (req.user && req.user.turn_id && req.user.conversation_id) return String(req.user.conversation_id);
+
   // 1. CLI/upstream correlation header
   const header = (req.headers['x-quox-correlation'] || '').trim();
   if (header) return header;

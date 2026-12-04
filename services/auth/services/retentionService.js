@@ -71,7 +71,7 @@ const CLEANUP_CONFIGS = {
         dateColumn: 'resolved_at',
         scopeColumn: 'org_id',
         // Only clean resolved items
-        conditions: "status IN ('resolved', 'cancelled', 'expired') AND deleted_at IS NULL"
+        conditions: "status IN ('resolved', 'cancelled', 'expired', 'withdrawn') AND deleted_at IS NULL"
     },
     notification_deliveries: {
         table: 'notification_deliveries',
@@ -466,7 +466,7 @@ export function archiveOldTerminalInboxItems(triggeredBy = 'schedule', archiveDa
               AND archived_at IS NULL
               AND inbox_item_id IN (
                   SELECT id FROM inbox_items
-                  WHERE status IN ('resolved', 'cancelled', 'expired')
+                  WHERE status IN ('resolved', 'cancelled', 'expired', 'withdrawn')
                     AND deleted_at IS NULL
                     AND resolved_at IS NOT NULL
                     AND resolved_at < ?

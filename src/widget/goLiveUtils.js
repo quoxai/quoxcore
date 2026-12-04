@@ -24,5 +24,8 @@ export function publishResultLine(job) {
   }
   const r = job.result || {}
   if (r.published) return r.message || 'Live.'
+  // W19: the answer model failed, so the checks never ran. Show the server's
+  // message as written (it names the count and what to do).
+  if (r.reason === 'scenarios_not_answered' && r.message) return r.message
   return `Not live: ${r.message || r.reason || 'security checks did not pass'}.`
 }

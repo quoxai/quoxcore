@@ -22,7 +22,7 @@
  */
 
 import { formatDetail, printInfo, printWarning } from '../core/output.js';
-import { events, line as glyphLine, printEvent } from '../core/quoxglyph.js';
+import { events, gripeFiledLine, line as glyphLine, printEvent } from '../core/quoxglyph.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { resolveOrgId } from './helpers.js';
 
@@ -50,20 +50,28 @@ export function registerGripeCommands(program, { client, auth }) {
         return;
       }
       printEvent(glyphLine('quox', 'filing gripe via GRIPE'));
-      const data = await askGripe({ client, complaint, repo: options.repo, label: options.label, yes: !!options.yes, orgId });
-
-      if (program.opts().output === 'json') {
-        formatDetail(data, { format: 'json' });
-        return;
-      }
-
-      const r = await settleGripe({ client, data, complaint, options, orgId });
+      // GRIPE-QUEUE: a timeout / network / 5xx saves the gripe locally instead of losing it (/gripes in quox lists it).
+      const { gripeQueue, fileOrQueue } = await import('../quoxon/gripeQueue.js');
+      let rawData = null;
+      const f = await fileOrQueue({
+        text: complaint, repo: options.repo || null, queue: gripeQueue(), queueable: !!options.yes,
+        run: async (key) => {
+          const o = { ...options, idempotencyKey: key, queueRetryable: true };
+          rawData = await askGripe({ client, complaint, repo: options.repo, label: options.label, yes: !!options.yes, orgId });
+          if (program.opts().output === 'json') return { json: true };
+          return settleGripe({ client, data: rawData, complaint, options: o, orgId });
+        },
+      });
+      if (!f.ok && f.queued) { printWarning(`${f.saved} (${f.message})`); process.exitCode = 1; return; }
+      if (!f.ok) throw new Error(f.message);
+      if (f.json) { formatDetail(rawData, { format: 'json' }); return; }
+      const r = f;
       console.log('');
       if (r.superseded) printInfo(SUPERSEDED_MESSAGE);
       else console.log(r.response || '(no response)');
       console.log('');
       for (const n of r.notes) {
-        if (n.kind === 'created') printEvent(events.created('quox', 'issue', n.url));
+        if (n.kind === 'created') { printEvent(gripeFiledLine(n.url, complaint)); console.log(n.url); }
         else if (n.kind === 'info') printInfo(n.text);
         else printWarning(n.text);
       }
@@ -117,7 +125,7 @@ export async function settleGripe({ client, data, complaint, options = {}, orgId
   const notes = [];
   let url = null;
   const det = async () => {
-    const r = await fileDeterministically({ client, complaint, options, orgId, quiet: true });
+    const r = await fileDeterministically({ client, complaint, options, orgId, quiet: true, throwRetryable: !!options.queueRetryable });
     notes.push(...r.notes); if (r.url) url = r.url;
     return r;
   };
@@ -181,7 +189,7 @@ async function promptConfirmPublic(repo) {
   } finally { rl.close(); }
 }
 
-export async function fileDeterministically({ client, complaint, options, orgId, quiet = false, confirmPublic = null }) {
+export async function fileDeterministically({ client, complaint, options, orgId, quiet = false, confirmPublic = null, throwRetryable = false }) {
   const notes = [];
   const say = (n) => { notes.push(n); if (quiet) return; if (n.kind === 'created') printEvent(events.created('quox', 'issue', n.url)); else if (n.kind === 'info') printInfo(n.text); else printWarning(n.text); };
   const repoArg = options.repo || 'quoxai/quox';
@@ -201,9 +209,10 @@ export async function fileDeterministically({ client, complaint, options, orgId,
         owner,
         repo,
         title,
-        body: `## Gripe\n${complaint}\n\n## Context\n- Filed deterministically by \`quox gripe --yes\` (the GRIPE agent run did not file; quox#478 guarantee path)\n- Priority: minor / off-task observation\n\n## Suggested Action\nInvestigate and fix if confirmed.`,
+        body: `${options.idempotencyKey ? `<!-- quox-gripe-key: ${options.idempotencyKey} -->\n` : ''}## Gripe\n${complaint}\n\n## Context\n- Filed deterministically by \`quox gripe --yes\` (the GRIPE agent run did not file; quox#478 guarantee path)\n- Priority: minor / off-task observation\n\n## Suggested Action\nInvestigate and fix if confirmed.`,
         labels: [options.label || 'fleet/qa'],
         ...(orgId ? { org_id: orgId } : {}),
+        ...(options.idempotencyKey ? { idempotency_key: options.idempotencyKey } : {}),
         ...(confirmed ? { confirm_public: true } : {}),
       },
     });
@@ -216,6 +225,8 @@ export async function fileDeterministically({ client, complaint, options, orgId,
     say({ kind: 'warn', text: 'Deterministic file returned no issue URL; treat as NOT filed until you can see the issue.' });
     return { filed: false, notes };
   } catch (err) {
+    // GRIPE-QUEUE: a timeout / network / 5xx is "Quox did not answer", not a refusal; the caller queues it.
+    if (throwRetryable && (err?.status == null || Number(err.status) >= 500)) throw err;
     say({ kind: 'warn', text: `Not filed: the GRIPE run did not file and the deterministic fallback failed too (${err.message}).` });
     return { filed: false, error: err.message, notes };
   }

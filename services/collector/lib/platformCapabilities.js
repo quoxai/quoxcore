@@ -97,6 +97,148 @@ const CAPABILITIES = [
     note: 'SKILLRIGHTS #478 Phase 9: resolved fresh per sync via configResolver.getSetting(orgId, ...) in the skill-pack-sync route wiring (server.js) and enforced by skillPackInstaller.evaluateDistributionPolicy() before any Bastion call. Phase 11 adds require-acceptance, which evaluateDistributionPolicy cannot decide (it is pure): the sync handler checks skillPackAcceptance.hasCurrentAcceptance() before calling installSkillPack, and refuses with acceptance_required naming the offer endpoint. A service credential can never satisfy it: assent binds a person.',
   },
   {
+    // DS-010 (quox#1395): step-up enforcement was an env flag (QUOX_STEP_UP_ENFORCE) that a dev box had set to 0,
+    // so prod-tier approvals cleared with no PIN. It is now an org setting, default ON. Resolution order in every
+    // reader (auth stepUp.js stepUpEnforcedFor, tasks, this service): a stored/default org value wins; only when
+    // the collector cannot be reached do readers fall back to env QUOX_STEP_UP_ENFORCE, and if that is unset: ON.
+    // Changing it is a human org-admin PATCH (requireHumanAdmin) and emits platform.settings.flag.updated.
+    key: 'STEP_UP_ENFORCE',
+    name: 'Require Step-up PIN for Approvals',
+    description: 'Whether approving an agent-raised or high-risk request (shell commands on hosts, VM snapshots, credential leases, objective and checkpoint approvals, policy changes) requires the approver to enter their personal step-up PIN. On by default. Turning it off lets a logged-in session approve those requests with no proof a person is at the keyboard, so leave it on unless you run a disposable test org.',
+    service: 'auth',
+    classification: 'user',
+    type: 'boolean',
+    default: 'true',
+    offOnlyWhen: 'false',
+    group: 'governance',
+    note: 'Replaces the instance env switch QUOX_STEP_UP_ENFORCE, which is now only the fallback when this setting cannot be read. Changes apply within about 30 seconds (auth caches the read).',
+  },
+  {
+    // Q-ORCH GW-P0 item 3 (AssistantQ plan v6.2, owner sitting 2026-11-10 S2): roster enforcement for delegation.
+    // Read per delegation by lib/delegationRosterGuard.js via configResolver.getSetting. Rollout: the scratch org
+    // first, the real org after one clean day, on the owner's word. Off = the edge is only logged (pre-GW-P0 behaviour).
+    key: 'DELEGATION_ROSTER_ENFORCE',
+    name: 'Enforce Agent Delegation Rosters',
+    description: 'Whether an agent that hands work to another agent is limited to the agents on its own team list. On: an agent may only hand work to the agents it is allowed to, and an agent with an empty list may not hand work on at all; refusals are recorded in the evidence trail. Off: hand-offs outside the list are only logged. CommanderQ, the main orchestrator, is not limited by this list (it is limited by the active hat and by each agent\'s own permissions).',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'governance',
+    note: 'GW-P0. Off by default. Chief agents are covered too: each chief may hand work only to the other chiefs of its Chief Team. Changes apply within the settings cache window (configResolver).',
+  },
+  {
+    // QUOXPROPOSALS P1: the per-org switch for handing approved proposals to QuoxFlow
+    // (lib/proposals/dispatcher.js). Off by default; a visible, settable org setting, never env-only.
+    key: 'PROPOSALS_DISPATCH_ENABLED',
+    name: 'Run Approved Proposals in Workflows',
+    description: 'Whether an approved proposal is handed to the workflow that is waiting on it, so the paused workflow carries on. On: each approval is sent to the workflow once, retried with growing waits if the workflow engine is busy, and set aside (recorded, never retried) if the workflow says it cannot take it. Off: approvals are recorded and wait; nothing is sent. Rejections never need this: the workflow reads them itself.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'governance',
+    note: 'QUOXPROPOSALS P1. Off by default. Read fresh for each org on every dispatcher tick (configResolver.getSetting) in lib/proposals/dispatcher.js runTick, so a change applies on the next tick with no restart. What was sent, retried or set aside: quox proposals dispatches.',
+  },
+  {
+    // AQ-9H LADON Phase 2 (plan v6.2 3.1.5, A12): Ladon's per-org daily model cost ceiling (plan key
+    // ladon.cost_ceiling_usd_day). Registered now as a visible, settable org setting (no env-only switch).
+    key: 'LADON_COST_CEILING_USD_DAY',
+    name: 'Ladon Daily Model Cost Ceiling (USD)',
+    description: 'The most Ladon, the office chief of staff, may spend on model calls for this org in one day, in US dollars. The office brief itself makes no model calls; this caps the chat turns where someone asks Ladon about it. Default 1.00.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '1.00',
+    min: 0,
+    max: 1000,
+    group: 'assistantq',
+    note: 'AQ-9H LADON Phase 2: registered (visible on Platform Capabilities, settable with quox settings set and the settings API). Not yet enforced: the per-org spend gate that reads it via configResolver.getSetting lands with the Ladon chat budget work; until then it is a stored value only.',
+  },
+  {
+    // AQ-9H LADON Phase 2 (plan v6.2 3.1.5): which model Ladon runs on (plan key ladon.model). Provider parity:
+    // any configured model id; empty means the house default. Proofs run on --provider anthropic only.
+    key: 'LADON_MODEL',
+    name: 'Ladon Model',
+    description: 'The model Ladon, the office chief of staff, uses when someone talks to it. Leave empty for the house default model.',
+    service: 'collector',
+    classification: 'user',
+    type: 'string',
+    default: '',
+    maxLength: 128,
+    group: 'assistantq',
+    note: 'AQ-9H LADON Phase 2: registered (visible on Platform Capabilities, settable with quox settings set and the settings API). Not yet enforced: the chat path that reads it via configResolver.getSetting lands with the Ladon model selection work; until then Ladon runs on the house default.',
+  },
+  {
+    // AQ-9H LADON Phase 5 (plan v6.2 3.7 and 3.1.5, plan key ladon.batch.max_items): how many low-risk cards a
+    // person may approve together. Visible, settable org setting (no env-only switch).
+    key: 'LADON_BATCH_MAX_ITEMS',
+    name: 'Ladon Approve-Together Limit',
+    description: 'The most approval cards a person may approve together from their office brief (quox approvals approve with several ids, or the approve selected button). Each card is still decided on its own, through the same approval check as a single card; this only caps how many count as one batch. Default 20.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '20',
+    min: 1,
+    max: 200,
+    group: 'assistantq',
+    note: 'AQ-9H LADON Phase 5: read fresh per request via configResolver.getSetting in GET /api/v1/ladon/approvals (lib/ladon/statusApi.js), which marks cards over the limit not batchable (lib/ladon/approvalBatch.js). Never a new decide path: approving stays one inbox respond call per card.',
+  },
+  {
+    // AQ-9H LADON Phase 5 (plan key ladon.batch.risk_ceiling): the highest risk class that may be approved together.
+    // Low is the only value: high-risk and step-up cards are never batched (plan 3.7).
+    key: 'LADON_BATCH_RISK_CEILING',
+    name: 'Ladon Approve-Together Risk Ceiling',
+    description: 'The highest risk class of approval card that may be approved together with others. Only low is offered: a higher-risk card, or any card that needs the step-up PIN, is always approved on its own.',
+    service: 'collector',
+    classification: 'user',
+    type: 'enum',
+    allowedValues: ['low'],
+    default: 'low',
+    group: 'assistantq',
+    note: 'AQ-9H LADON Phase 5: read fresh per request via configResolver.getSetting in GET /api/v1/ladon/approvals (lib/ladon/statusApi.js) by the batch check (lib/ladon/approvalBatch.js). A single allowed value on purpose: the plan never batches above low.',
+  },
+  {
+    // AQ-9H LADON Phase 6 (plan v6.2 3.1.4, plan key ladon.delegations.sweep): the per-org switch for the sweep of
+    // Ladon's durable hand-offs. Off by default; a visible, settable org setting, never env-only.
+    key: 'LADON_DELEGATION_SWEEP_ENABLED',
+    name: 'Ladon Hand-off Follow-up',
+    description: 'Whether Ladon, the office chief of staff, follows up the jobs it handed to another assistant. On: a hand-off with no answer by its deadline is marked late and raised again once, so it shows in quox ladon delegations --late instead of being forgotten; one still unanswered a day later is marked abandoned. Off: hand-offs are still recorded, but nothing marks them late.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'assistantq',
+    note: 'AQ-9H LADON Phase 6: read fresh for each org with open hand-offs on every sweep tick (configResolver.getSetting) in lib/ladon/delegationScheduler.js runSweepTick, so a change applies on the next tick with no restart. The rows live in lucid-world.db (lib/ladon/delegations.js).',
+  },
+  {
+    // QLLAMA-AWARE: how often the collector checks each of an org's Ollama hosts (lib/qllama/hostWatch.js).
+    key: 'QLLAMA_WATCH_INTERVAL_S',
+    name: 'Local Model Host Check Interval (seconds)',
+    description: 'How often Quox checks that each of your Ollama hosts is answering, so LUCID can tell you when one stops or comes back. A host that keeps failing is checked less often, down to once every 15 minutes, and goes back to this interval once it answers. The default is every 60 seconds.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '60',
+    min: 15,
+    max: 3600,
+    group: 'integrations',
+    note: 'QLLAMA-AWARE: resolved fresh per org on every watch tick (configResolver.getSetting) in lib/qllama/hostWatch.js intervalFor(); the watch wakes every 15 s, so a change applies on the next probe with no restart. A non-integer or out-of-range value falls back to 60. Only orgs with the local-inference plugin and at least one host are checked.',
+  },
+  {
+    // AQ-9H LADON Phase 7 gap (2026-11-17): the per-org switch for the commitments at-risk sweep. Off by default,
+    // the same pattern as LADON_DELEGATION_SWEEP_ENABLED; a visible, settable org setting, never env-only.
+    key: 'LADON_AT_RISK_SWEEP_ENABLED',
+    name: 'Ladon At-Risk Promises',
+    description: 'Whether Ladon, the office chief of staff, marks your own open promises as at risk. On: a promise you made that is due within your at-risk window (your brief setting, 48 hours unless you changed it), or already past due, is marked at risk once, so it shows in your brief and counts as slipped in the weekly review. Off: nothing is ever marked at risk.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'assistantq',
+    note: 'AQ-9H LADON Phase 7: read fresh for each org with candidate rows on every sweep tick (configResolver.getSetting) in lib/ladon/atRisk.js runAtRiskTick, so a change applies on the next tick with no restart. Rows live in commitments.db; the window is ladon_brief_settings.at_risk_window_hours in lucid-world.db.',
+  },
+  {
     // SKILLRIGHTS #478 Phase 14 (sealed execution pilot). The design doc names
     // rate limits as a cloning MITIGATION, never a prevention: a sealed skill
     // is an API with a manifest, so anyone entitled to call it can learn what
@@ -219,6 +361,137 @@ const CAPABILITIES = [
     group: 'memory',
   },
   {
+    // NQ-KUMA P5: VIGIL diagnoses a Kuma outage the moment it opens. Kill-flag semantics (default on).
+    key: 'KUMA_AUTO_DIAGNOSE',
+    name: 'Diagnose Kuma Outages Automatically',
+    description: 'When an Uptime Kuma monitor goes down, VIGIL runs outside-in checks (DNS, TCP, HTTP, TLS, keyword) and, when the target is a managed fleet host, read-only host checks through the governed exec boundary, then posts a one-line verdict. Turning it off stops the automatic run for this org; `quox kuma diagnose` still works on demand.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'true',
+    offOnlyWhen: 'false',
+    group: 'integrations',
+    note: 'NQ-KUMA P5: resolved fresh per outage via configResolver.getSetting(orgId, ...) in lib/uptimeKuma/kumaDiagnose.js autoDiagnoseEnabled(); the setting name is kuma.auto_diagnose. Read-only host commands only; a command that would need approval is never sent.',
+  },
+  {
+    // WAZ-10: was the module constant NOTIFY_LEVEL in lib/wazuhAlerts.js.
+    key: 'WAZUH_ALERT_LEVEL',
+    name: 'Wazuh Immediate Alert Level',
+    description: 'The Wazuh rule level from which a new incident pings your inbox straight away (and gets a background read-only diagnosis). Lower-level incidents are still recorded and appear in the Wazuh triage digest. Wazuh levels run from 0 to 15; the default is 12.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '12',
+    min: 1,
+    max: 16,
+    group: 'integrations',
+    note: 'WAZ-10: resolved fresh per alert via configResolver.getSetting(orgId, ...) in lib/wazuhSettings.js notifyLevel(), read by lib/wazuhAlerts.js applyAlert (inbox ping, envelope priority, LUCID salience), buildDigest (the high count) and lib/wazuhDiagnose.js autoDiagnose. A non-integer or out-of-range value falls back to 12.',
+  },
+  {
+    // WAZ P11 slice 2: unowned high Wazuh incident escalation.
+    key: 'WAZUH_UNOWNED_ESCALATE_HOURS',
+    name: 'Wazuh Unowned Incident Escalation (hours)',
+    description: 'How many hours a high or critical Wazuh incident can stay open with nobody assigned before it is escalated once to your inbox. 0 turns escalation off. The default is 4.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '4',
+    min: 0,
+    max: 720,
+    group: 'integrations',
+    note: 'WAZ P11 slice 2: resolved fresh per org per digest tick via configResolver.getSetting(orgId, ...) in lib/wazuhSettings.js unownedEscalateHours(), read by lib/wazuhAlerts.js escalateUnowned (run by lib/wazuhDigestScheduler.js). A non-integer or out-of-range value falls back to 4.',
+  },
+  {
+    // WAZ P12 (owner card 01K84TMTENS3B8FA7MFQ3VXSJX, option a; VULCAN design): optional model triage, off by default.
+    key: 'WAZUH_MODEL_TRIAGE_ENABLED',
+    name: 'Wazuh Model Triage (sends log text to your model provider)',
+    description: 'When on, each new high or critical Wazuh incident (at or above your Wazuh Immediate Alert Level) gets ONE second opinion from your organisation\'s own model provider, shown beside ARGUS\'s rule verdict as "model opinion, from log text". To do that, the incident\'s log text is sent to your own model provider. Secrets are scrubbed first, but hostnames, user names and IP addresses in the log may remain. The opinion never replaces the rule verdict and never files a card, proposal or escalation. Spend is capped per day by Wazuh Model Triage Daily Cost Ceiling. Off by default; only a person who is an org admin can turn it on.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'integrations',
+    note: 'WAZ P12: read per incident by lib/wazuhSettings.js modelTriageEnabled(), which is on only for a STORED org value of true (the settings PATCH requires a human org admin; an env default never enables it). Run by lib/wazuhModelTriage.js after the rule verdict, once per incident (claim before call; a failure is recorded and never retried). Shown only on wazuh_incident_get and quox wazuh incidents show.',
+  },
+  {
+    // WAZ P12: the per-org daily spend cap for the optional model triage above.
+    key: 'WAZUH_MODEL_TRIAGE_COST_CEILING_USD_DAY',
+    name: 'Wazuh Model Triage Daily Cost Ceiling (USD)',
+    description: 'The most the optional Wazuh model triage may spend on model calls for this org in one day (UTC), in US dollars. Each call reserves its largest possible cost before it is made and settles to the real cost after; when the reservation would pass this ceiling the incident is not sent and is marked cap_skipped. 0 means no calls. Default 1.00.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '1.00',
+    min: 0,
+    max: 100,
+    group: 'integrations',
+    note: 'WAZ P12: resolved per call via lib/wazuhSettings.js modelTriageCostCeilingUsd() and enforced by lib/wazuhModelTriage.js (reserve before the call, settle after, in wazuh_model_triage_spend). A non-numeric or out-of-range value falls back to 1.00.',
+  },
+  {
+    // WAZ P12 (slot half): unowned high Wazuh incident escalation also posts to one org slot.
+    key: 'WAZUH_UNOWNED_ESCALATE_SLOT',
+    name: 'Wazuh Unowned Incident Escalation Slot',
+    description: 'A slot in your organisation (for example your on-call session) that also gets one message when a high or critical Wazuh incident is escalated for being unowned. The message names the severity, rule, host, hours unowned and the claim command. Leave empty to escalate to your inbox only.',
+    service: 'collector',
+    classification: 'user',
+    type: 'string',
+    default: '',
+    maxLength: 64,
+    group: 'integrations',
+    note: 'WAZ P12: resolved fresh per org per digest tick via configResolver.getSetting(orgId, ...) in lib/wazuhSettings.js unownedEscalateSlot(), read by lib/wazuhAlerts.js escalateUnowned. Posts only when the name is in the org slot roster (slotTools.slotNamesForOrg) through slotTools.postToSlot; otherwise counted as slot_skipped. The outcome is shown on the incident (`quox wazuh incidents show`, wazuh_incidents unowned_escalation_slot).',
+  },
+  {
+    // WAZ P12 R2: CVE package-upgrade proposals, off by default (VULCAN).
+    key: 'WAZUH_PATCH_PROPOSALS_ENABLED',
+    name: 'Wazuh CVE Package Upgrade Proposals',
+    description: 'When ARGUS rates a Wazuh CVE alert as a fix that is needed, also propose upgrading that one package to its fixed version on the host, as an approval card. Nothing runs until a person approves it with their step-up PIN. Off by default: no proposal is made.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'integrations',
+    note: 'WAZ P12 R2: resolved fresh per incident via configResolver.getSetting(orgId, ...) in lib/wazuhSettings.js patchProposalsEnabled(), read by lib/wazuhAlerts.js proposePatch. Only an explicit true turns it on; when off nothing is recorded on the incident and no card is filed.',
+  },
+  {
+    // WAZ-10: was the module constant DIGEST_EVERY_MS in lib/wazuhDigestScheduler.js.
+    key: 'WAZUH_DIGEST_INTERVAL_HOURS',
+    name: 'Wazuh Triage Digest Interval (hours)',
+    description: 'How often the Wazuh triage digest posts to your inbox, and the window of open incidents it covers. The default is once a day (24).',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '24',
+    min: 1,
+    max: 168,
+    group: 'integrations',
+    note: 'WAZ-10: resolved fresh per org per scheduler tick via configResolver.getSetting(orgId, ...) in lib/wazuhSettings.js digestEveryMs(), read by lib/wazuhDigestScheduler.js (due check, incident window, digest title). The scheduler still wakes every 15 minutes, so a change takes effect on the next tick. A non-integer or out-of-range value falls back to 24.',
+  },
+  {
+    // QLLAMA P6: the per-org model allowlist for the governed model lifecycle on local Ollama hosts.
+    key: 'QLLAMA_MODEL_ALLOWLIST',
+    name: 'Local Models: Allowed Model Digests',
+    description: 'Comma-separated sha256 digests (as `quox llama models --json` shows them), each optionally name@digest. When set, loading or pinning a model whose installed digest is not on the list is refused, and pulling a model needs a name@sha256:<digest> entry for that name (a pulled model whose digest differs is removed again). Empty means no allowlist. Set with `quox settings set QLLAMA_MODEL_ALLOWLIST <digests>` (human org admin).',
+    service: 'collector',
+    classification: 'user',
+    type: 'string',
+    default: '',
+    maxLength: 4096,
+    group: 'security-posture',
+    note: 'QLLAMA P6: read per call via configResolver.getSetting(orgId, ...) in lib/qllama/lifecycle.js policyFor(); an unreadable value or an entry that is not a digest refuses every warm, pin and pull (fail closed). Unload, unpin and rm are not governed by it.',
+  },
+  {
+    // QLLAMA P6: Ollama cloud models (name:...-cloud) run on a remote service, not the org's own machine. Default off.
+    key: 'QLLAMA_ALLOW_CLOUD_MODELS',
+    name: 'Local Models: Allow Ollama Cloud Models',
+    description: 'Ollama cloud models (tags like :cloud or :120b-cloud) send prompts to a remote service instead of running on your own machine. Off (the default) refuses loading, pinning or pulling them through Quox.',
+    service: 'collector',
+    classification: 'user',
+    type: 'boolean',
+    default: 'false',
+    group: 'security-posture',
+    note: 'QLLAMA P6: read per call via configResolver.getSetting(orgId, ...) in lib/qllama/lifecycle.js policyFor(); an unreadable value refuses.',
+  },
+  {
     // BRAIN2-FABLE11 quox#1193 (owner 2026-10-17): opt-in. Facts mined from a
     // member's real chats go ONLY into that member's own personal memory.
     key: 'REFLECTION_MINING_CHATS_ENABLED',
@@ -287,13 +560,13 @@ const CAPABILITIES = [
   {
     key: 'BRAIN_GARDENER_ENABLED',
     name: 'Brain Gardener',
-    description: 'Once a day the brain looks through each person\'s own private notes for exact or near-identical duplicates and long-untouched notes, and proposes archiving them. Every proposal arrives in Approvals and nothing is archived until a person approves it. Archiving only sets the note\'s archived flag (restorable in NotesQ); notes are never deleted. Off by default.',
+    description: 'Once a day the brain looks through each person\'s own private notes for exact or near-identical duplicates and long-untouched notes, and proposes archiving them. Every proposal arrives in Approvals and nothing is archived until a person approves it. Archiving only sets the note\'s archived flag (restorable in NotesQ); notes are never deleted. It also proposes topic tags for untagged private notes, using only tags that person already uses, as one approval per batch (tags are only added). Off by default.',
     service: 'collector',
     classification: 'user',
     type: 'boolean',
     default: 'false',
     group: 'memory',
-    note: 'Enforced in lib/brainGardenerScheduler.js: the daily tick only visits orgs holding a STORED override of true (server.js lists them from org_platform_settings), so the env default alone never enables it. At most 5 proposals per person per day, none repeated within 30 days; title-only duplicates and broken links are never proposed.',
+    note: 'Enforced in lib/brainGardenerScheduler.js: the daily tick only visits orgs holding a STORED override of true (server.js lists them from org_platform_settings), so the env default alone never enables it. At most 5 proposals per person per day, none repeated within 30 days; title-only duplicates and broken links are never proposed. Tag proposals (QORTEX-VNEXT P7, lib/brainTagProposals.js) are one brain_tags_apply batch per person per run, at most 20 notes and 3 tags per note, drawn only from that person\'s own tags.',
   },
   {
     key: 'NOTESQ_REVISION_RETENTION',
@@ -424,6 +697,19 @@ const CAPABILITIES = [
     note: 'BRAIN2-W11 C: used instead of the unsuffixed key when the dense leg ran in the text-embedding-3-large@768 space; same read site as QUOXBRAIN_MIN_COVERAGE.',
   },
   {
+    key: 'BRAIN_SIMILAR_EDGE_FLOOR',
+    name: 'Qortex Similar Notes: Minimum Match',
+    description: 'How alike two notes must be (cosine, 0 to 1) before Qortex links them as similar. Higher means fewer, closer links. Similar links are inferred from the stored note embeddings on this server, nothing is sent out. Default 0.6.',
+    service: 'quoxbrain',
+    classification: 'user',
+    type: 'number',
+    default: '0.6',
+    min: 0,
+    max: 1,
+    group: 'brain2',
+    note: 'QORTEX-VNEXT P2: resolved per edge-job run in quoxbrain (brainConfig.resolveSimilarEdgeFloor, setting > env > 0.6). A changed value forces a full rebuild of the similar edges on the next run. Separate from the search relevance floors. Also `quox brain edges threshold [value]`.',
+  },
+  {
     key: 'QUOXBRAIN_QUERY_EMBED_TIMEOUT_MS',
     name: 'Qortex Query Embed Timeout',
     description: 'How long, in ms, an interactive Qortex search waits for the query embedding before falling back to keyword search for that request. Default 1500ms.',
@@ -515,8 +801,9 @@ const CAPABILITIES = [
     // the next quoxbrain restart — it does not flip a running scheduler on
     // or off live. The Settings UI must say this plainly, not imply it is
     // live.
-    requiresRestart: true,
-    restartNote: 'Stored and audited immediately, and honoured from the next QuoxBrain service restart onward.',
+    // QORTEX 2026-11-14: stale since BRAIN2-W7 104. dreamScheduler.js re-resolves this switch on EVERY tick, so a
+    // stored change starts or stops consolidation without a restart (enrollment is still bounded by QUOXDREAM_ORGS).
+    requiresRestart: false,
   },
   {
     key: 'QUOXDREAM_SEMANTIC_DEDUP',
@@ -580,11 +867,52 @@ const CAPABILITIES = [
   {
     key: 'RESPONSE_CONTRACT_ENABLED',
     name: 'Response Contract Enforcement',
-    description: 'Enforces the structured response contract on agent output before it is returned to the caller.',
+    description: 'Enforces the structured response contract on agent output before it is returned to the caller: a claimed send, task, workflow start or similar action with no successful tool run behind it (including one still held for approval) is removed from the answer. On by default.',
     service: 'collector',
     classification: 'operator',
     type: 'boolean',
+    default: 'true',
+    // QUOXON (owner decision 2026-11-05, "yes turn the contract on"): kill-flag semantics. On with no env var
+    // set; only the literal 'false' turns it off, as an emergency switch. lib/responseContract/contractSwitch.js
+    // is the one reader; /health reports response_contract.enabled.
+    offOnlyWhen: 'false',
+  },
+  {
+    // AQ-9H LADON-P1B (plan v6.2 A9, owner decision S9; owner rule NO hidden/env-only settings): an
+    // INSTANCE-WIDE switch, deliberately NOT an org setting (an org-settable flag would let a customer switch
+    // fake mail on). `instanceOnly: true` means: stored only in the instance scope of org_platform_settings,
+    // never readable or writable per org (lib/platformSettingsStore.js refuses and hides it for real orgs),
+    // never resolved from an env var (evaluateCapability ignores env for it), and written only by a HUMAN
+    // instance admin through PUT /api/v1/admin/fixture-providers (`quox admin scratch-orgs enable|disable`),
+    // never the service-key instance route. Read on every fixture provider call by lib/fixtureProviderGate.js,
+    // which also requires the org to be marked scratch by an instance admin. Unreadable store = off.
+    key: 'FIXTURE_PROVIDERS',
+    name: 'Fixture data for test orgs',
+    description: 'Lets orgs an instance admin marked as test orgs use seeded fake mail and calendar data for proof runs. Never affects other orgs. Off by default; an instance admin turns it on with `quox admin scratch-orgs enable`.',
+    service: 'collector',
+    // 'operator' (not 'user'): it is never an org Settings toggle, so it stays out of SETTABLE_KEYS and the
+    // org flag lists. It is still a real stored, audited setting: platformSettingsStore.setInstanceSetting
+    // accepts instanceOnly entries in the instance scope only.
+    classification: 'operator',
+    type: 'boolean',
     default: 'false',
+    group: 'governance',
+    instanceOnly: true,
+  },
+  {
+    // AQ-9H LADON Phase 3 (journey-ladon-honest-when-blind): a TEST org can make one office brief source fail on
+    // purpose, so a proof run shows Ladon naming what it cannot see. Honoured only when the fixture gate is open
+    // (FIXTURE_PROVIDERS on AND a scratch-marked org; lib/fixtureProviderGate.js); anywhere else it does nothing.
+    key: 'FIXTURE_FAIL_SOURCE',
+    name: 'Test org: make one brief source fail',
+    description: 'For test orgs only (fixture data on and the org marked as a test org by an instance admin): makes one source of the office brief fail on purpose so a proof run can show the brief naming what it cannot see. none (default) fails nothing. Ignored in every other org.',
+    service: 'collector',
+    classification: 'user',
+    type: 'enum',
+    allowedValues: ['none', 'approvals', 'commitments', 'actions', 'goals'],
+    default: 'none',
+    group: 'governance',
+    note: 'Read fresh per brief via configResolver.getSetting(orgId, FIXTURE_FAIL_SOURCE) in lib/lucid/intelligence/briefService.js officeBriefFor, only after checkFixtureProviderGate(orgId).allowed.',
   },
   {
     key: 'HITL_SLA_ALLOW_AUTO_APPROVE',
@@ -834,6 +1162,18 @@ const CAPABILITIES = [
     group: 'security-posture',
   },
   {
+    key: 'SCREENCAP_TLS_INSECURE_ORIGINS',
+    name: 'Browser-Q: Accept Invalid TLS for Dev Origins',
+    description: 'Comma-separated origins (https://host[:port]) whose certificate errors this org\'s Browser-Q sessions may accept (self-signed internal dev hosts). Every other site gets the browser default: a certificate error fails the load. Added to the operator\'s SCREENCAP_TLS_INSECURE_ORIGINS env seed. Set with `quox settings set SCREENCAP_TLS_INSECURE_ORIGINS <origins>` (human org admin).',
+    service: 'screencap',
+    classification: 'user',
+    type: 'string',
+    default: '',
+    maxLength: 1024,
+    group: 'security-posture',
+    note: 'BROWSERQ P0-C: read per new session by services/screencap/lib/sessionManager.js orgTlsOrigins() via configResolver.getSetting (org-stored value only).',
+  },
+  {
     key: 'VITE_AGENTIC_BROWSER_Q',
     name: 'Browser-Q (Agentic Browsing)',
     description: 'Frontend build-time flag gating the entire Browser-Q agentic-browsing surface. Compiled into the frontend build, not currently editable without a redeploy.',
@@ -946,6 +1286,21 @@ const CAPABILITIES = [
     default: 'nomic-embed-text',
     group: 'memory',
     note: 'BRAIN2-FABLE11: read per embed call in lib/ollamaEmbed.js via configResolver.getSetting(orgId, ...). Stamp ollama:<model>@768. Only applies when QUOXCHAT_EMBED_PROVIDER=ollama.',
+  },
+
+  {
+    // QLLAMA P3: how long the local inference call record keeps each row. Visible, settable org setting (no env-only switch).
+    key: 'QLLAMA_INFERENCE_RETENTION_DAYS',
+    name: 'Local Inference Call Record Retention (days)',
+    description: 'How many days Quox keeps its record of local model calls (Ollama, LM Studio, vLLM and registered local sources): model, tokens, latency, speed and outcome per call. Older rows are deleted at most once an hour. Default 30.',
+    service: 'collector',
+    classification: 'user',
+    type: 'number',
+    default: '30',
+    min: 1,
+    max: 3650,
+    group: 'memory',
+    note: 'QLLAMA P3: read per org via configResolver.getSetting in lib/qllama/inferenceCalls.js retentionDaysFor, on the lazy hourly prune that runs from the write path (no timer). A junk or missing value falls back to 30.',
   },
 
   // ─── Phase 24 env audit (2026-08-08), Section 4 — new candidates ────────
@@ -1167,6 +1522,93 @@ const CAPABILITIES = [
     onValue: 'configured',
     offValue: 'unconfigured',
     group: 'memory',
+  },
+  {
+    // QORTEX-VNEXT P7 (2026-11-15): the stored list behind QUOXDREAM_ORGS (house rule: no env-only switches). Set only
+    // by a human instance admin through PUT /api/v1/admin/quoxdream/orgs (`quox brain dream orgs`); the service-key
+    // instance route refuses it (instanceOnly). Read by quoxbrain via GET /api/internal/quoxdream/orgs. The stored
+    // value never resolves through an org's settings. valueHidden (FND_01M84BEPQRDG75JHE0PNDNEJN9): the capabilities
+    // route overlays the stored instance value, which names OTHER orgs, so the list reports only whether it is set;
+    // the instance admin read is GET /api/v1/admin/quoxdream/orgs.
+    key: 'QUOXDREAM_ORG_LIST',
+    name: 'QuoxDream: Enabled Orgs (stored)',
+    description: 'The org id list QuoxDream runs for, set by an instance admin. Wins over the env QUOXDREAM_ORGS; "none" means no org.',
+    service: 'quoxbrain',
+    classification: 'operator',
+    type: 'string',
+    default: 'unset',
+    maxLength: 4000,
+    group: 'memory',
+    instanceOnly: true,
+    valueHidden: true,
+  },
+  {
+    // TRUST-LAYER P1 (FND_01M7XWYZJ7D9KMXW679F8MHS61; owner rule: no hidden env-only settings). The setting the
+    // design calls ward.chain_hash_version. INSTANCE-WIDE (WARD chains are global), instanceOnly: never per org,
+    // never from an env var, written only by a HUMAN instance admin through PUT /api/v1/admin/trust/ward-format
+    // (`quox trust ward-format set 0.2`). Read by services/ward/lib/witness.js through the resolver the collector
+    // injects at initWardHooks (lib/trust/trustSettings.js, 30s cache). 0.1 (pipe chain hash) is the default, so
+    // nothing changes on deploy; once a chain has a 0.2 entry the writer never writes 0.1 on it again.
+    key: 'WARD_CHAIN_HASH_VERSION',
+    name: 'WARD: chain hash format (ward.chain_hash_version)',
+    description: 'The chain hash format new WARD entries are written in. 0.1 is the original pipe format (default); 0.2 is the WARD SPEC v0.2 canonical JSON format that closes the delimiter-injection gap. Existing entries are never rehashed and keep verifying; a chain that has moved to 0.2 stays on 0.2. An instance admin changes it with `quox trust ward-format set 0.2`.',
+    service: 'ward',
+    classification: 'operator',
+    type: 'enum',
+    allowedValues: ['0.1', '0.2'],
+    default: '0.1',
+    group: 'governance',
+    instanceOnly: true,
+  },
+  {
+    // TRUST-LAYER P1 key set (design names: trust.keyset_path). Registry key avoids the word KEY on purpose: it is a
+    // FILE PATH to a signed, public key set, not a credential, but SECRET_NAME_PATTERN would hide a *KEY* name.
+    // Unset = every verifier behaves exactly as before (single pinned WARD key) and says "keyset: not configured".
+    // Written only by a HUMAN instance admin (PUT /api/v1/admin/trust/keyset-config, `quox trust keys config set`),
+    // which refuses a file that does not verify against the pinned root.
+    key: 'TRUST_SIGNER_SET_PATH',
+    name: 'Trust: signed key set file (trust.keyset_path)',
+    description: 'Path, inside the collector, to the signed key set (quox-keyset JSON) every verifier resolves key ids against: active, retired and revoked keys with purposes and validity windows. Unset means verifiers keep using the single pinned WARD key and report "keyset: not configured". Served unauthenticated at /.well-known/quox-keyset.json when set.',
+    service: 'collector',
+    classification: 'operator',
+    type: 'string',
+    default: 'unset',
+    maxLength: 1024,
+    group: 'governance',
+    instanceOnly: true,
+  },
+  {
+    // TRUST-LAYER P1 (design name: trust.root_public_key). The pinned ROOT public key (base64url of the raw 32 byte
+    // Ed25519 key) that must have signed the key set. A public key, not a secret; the registry key avoids the word
+    // KEY for the same reason as TRUST_SIGNER_SET_PATH. The root private key never touches this instance.
+    key: 'TRUST_ROOT_ANCHOR',
+    name: 'Trust: pinned root public key (trust.root_public_key)',
+    description: 'The root public key (base64url, raw 32 byte Ed25519) the key set must be signed by. Pinned out of band; the root never signs artifacts. Unset means no key set is used.',
+    service: 'collector',
+    classification: 'operator',
+    type: 'string',
+    default: 'unset',
+    maxLength: 64,
+    group: 'governance',
+    instanceOnly: true,
+  },
+  {
+    // TRUST-LAYER P2 (design name: trust.signer_mode). Where WARD tips, VOLT bundles and signed reports are signed.
+    // local (default) = the collector signs with its own key file, exactly as before P2. signer = the collector holds
+    // no private key; it asks quox-signer (services/signer, compose profile "signer") with typed requests, and when the
+    // signer cannot sign the artifact is left unsigned with a plain reason (never an ephemeral or HMAC stand-in).
+    // INSTANCE-WIDE, instanceOnly, never from an env var, written only by a HUMAN instance admin through
+    // PUT /api/v1/admin/trust/signer-mode. State: `quox trust signer status`.
+    key: 'TRUST_SIGNER_MODE',
+    name: 'Trust: signer mode (trust.signer_mode)',
+    description: 'Where signatures are made. local (default) signs in the collector with its key file, as before. signer sends typed sign requests to the separate quox-signer service, so the collector holds no private key; if the signer cannot sign, the tip, bundle or report is left unsigned and says why. See `quox trust signer status`.',
+    service: 'collector',
+    classification: 'operator',
+    type: 'enum',
+    allowedValues: ['local', 'signer'],
+    default: 'local',
+    group: 'governance',
+    instanceOnly: true,
   },
   {
     key: 'QUOXFEED_ORGS',
@@ -1404,19 +1846,6 @@ const CAPABILITIES = [
     note: 'VAULT-INTEG P13 slice 2: read call-time via configResolver.getInstanceSetting() in lib/imageStore.js getMaxStorageCount(), called fresh on every saveImage() call — a stored override applies to the very next save, no restart needed.',
   },
   {
-    key: 'GEMINI_CLI_TIMEOUT',
-    name: 'Gemini CLI Tool Timeout (ms)',
-    description: 'How long, in ms, the GEMINI tool executor waits for the gemini CLI before timing out.',
-    service: 'collector',
-    classification: 'user',
-    type: 'number',
-    default: '120000',
-    min: 5000,
-    max: 600000,
-    group: 'integrations',
-    note: 'VAULT-INTEG P13 slice 2: read call-time via configResolver.getInstanceSetting() in lib/toolExecutors/geminiCli.js getGeminiTimeoutMs(), called fresh on every execGemini() call — a stored override applies to the very next tool call, no restart needed.',
-  },
-  {
     key: 'PERPLEXITY_TIMEOUT',
     name: 'Perplexity API Tool Timeout (ms)',
     description: 'How long, in ms, the PERPLEXITY tool executor waits for the Perplexity API before timing out.',
@@ -1459,18 +1888,6 @@ const CAPABILITIES = [
     note: 'VAULT-INTEG P17: settable + audited + effective-resolved via configResolver.getSetting(orgId, ...) in lib/claudeCliDispatcher.js dispatchClaudeCli(), resolved once per call (opts.orgId) and reused for every label site in that call.',
   },
   {
-    key: 'GEMINI_CLI_MODEL',
-    name: 'Gemini CLI Default Model',
-    description: 'Which Gemini model the GEMINI tool executor uses when a caller does not specify one. Defaults to "gemini-2.5-pro".',
-    service: 'collector',
-    classification: 'user',
-    type: 'string',
-    default: 'gemini-2.5-pro',
-    maxLength: 64,
-    group: 'ai-models',
-    note: 'VAULT-INTEG P17: settable + audited + effective-resolved via configResolver.getSetting(orgId, ...) in lib/toolExecutors/geminiCli.js execGemini(), org-scoped when the caller (geminiReview/geminiAnalyze/geminiGenerate) forwards ctx.orgId; falls back to the instance-wide resolution otherwise.',
-  },
-  {
     key: 'PERPLEXITY_MODEL',
     name: 'Perplexity Default Model',
     description: 'Which Perplexity Sonar model callPerplexityApi() uses when a caller does not specify one. Defaults to "sonar".',
@@ -1495,6 +1912,18 @@ const CAPABILITIES = [
     note: 'Read per-org via configResolver.getSetting() in lib/webResearch.js webSearch(). With none, or a missing key or URL, web_search returns no_search_provider and the agents say so plainly. Perplexity tools are separate and untouched.',
   },
   {
+    key: 'RESEARCH_TRUSTED_DOMAINS',
+    name: 'Research Trusted Domains',
+    description: 'Authoritative advisory and standards hosts the research agent may read with web_read once a web_search has run in the conversation, as a comma separated list of host or host/path-prefix entries (a domain matches itself and its real subdomains). Unset or empty means the built-in default list (see lib/researchTrustedDefaults.js). Setting a list replaces the default.',
+    service: 'collector',
+    classification: 'user',
+    type: 'string',
+    default: '',
+    maxLength: 1500,
+    group: 'ai-models',
+    note: 'C3: read per-org via configResolver.getSetting() in lib/researchTools.js web_read and passed to researchProvenance.isSourced(). Empty or unset falls back to the code default (lib/researchTrustedDefaults.js). Only hosts that do not serve user-generated content belong here; path-scope the ones that do (github.com/advisories/ghsa-). Manage with `quox research domains`.',
+  },
+  {
     key: 'RESEARCH_SEARXNG_URL',
     name: 'Research SearXNG Base URL',
     description: 'Base URL of a self-hosted SearXNG instance used when the search provider is searxng, for example http://searxng:8080. It must have the json format enabled.',
@@ -1512,7 +1941,7 @@ const CAPABILITIES = [
     // writes the caller's org; the instance scope is consulted next, then env.
     key: 'ALERTMANAGER_URL',
     name: 'Alertmanager Base URL',
-    description: 'Base URL of the Prometheus Alertmanager the alerts tools read and silence, for example http://alertmanager:9093. http or https only. Leave unset to keep the ALERTMANAGER_URL environment value as the fallback; with neither set the alerts tools say plainly that Alertmanager is not configured.',
+    description: 'Base URL of the Prometheus Alertmanager the alerts tools read and silence, for example http://alertmanager:9093. http or https only. Leave unset to use the instance Alertmanager, which only the instance operator organisation can read; any other organisation without its own value is told monitoring is not configured for it.',
     service: 'collector',
     classification: 'user',
     type: 'string',
@@ -1524,7 +1953,53 @@ const CAPABILITIES = [
     default: '',
     maxLength: 300,
     group: 'integrations',
-    note: 'quox#1061: resolved per call by lib/alertmanagerConfig.js resolveAlertmanagerUrl(orgId): org setting > instance setting > env ALERTMANAGER_URL > legacy monitoring-config.json alertmanager.url > unset. Read by toolExecutors/monitoring.js alertsManage and bastionSshExecutor.js alerts.* tools. An ORG value is checked by lib/monitoringEgressPolicy.js at set and use time (refuses loopback, link-local/metadata, unspecified, localhost and internal service names; resolves DNS and checks every address; RFC1918 LAN targets allowed). Instance and env values are operator controlled and skip that policy. All values: http/https only, no embedded credentials.',
+    note: 'quox#1061: resolved per call by lib/alertmanagerConfig.js resolveAlertmanagerUrl(orgId): org setting > instance setting > env ALERTMANAGER_URL > legacy monitoring-config.json alertmanager.url > unset; the instance, env and legacy layers serve only the instance operator org (fleet.operator_org_id), FND_01M6M9GA5AF135ZPF1R5THSX43. Read by toolExecutors/monitoring.js alertsManage and bastionSshExecutor.js alerts.* tools. An ORG value is checked by lib/monitoringEgressPolicy.js at set and use time (refuses loopback, link-local/metadata, unspecified, localhost and internal service names; resolves DNS and checks every address; RFC1918 LAN targets allowed). Instance and env values are operator controlled and skip that policy. All values: http/https only, no embedded credentials.',
+  },
+  {
+    // HYPERION-NEXT P12 (VULCAN FND_01M84ACSM41ZHF4WM97ZFN3ENW): the instance infra denylist for ORG Proxmox
+    // connections (lib/proxmoxEgressPolicy.js). 'operator', so never org settable: an org admin cannot change it.
+    // Resolved by configResolver.getInstanceSetting (instance scope, then env). valueHidden: the value names this
+    // instance's own networks, so the capabilities API never shows it to organisations.
+    key: 'PROXMOX_ORG_INFRA_CIDRS',
+    name: 'Proxmox: instance infrastructure networks (org connections refused)',
+    description: 'Comma-separated IPv4/IPv6 CIDRs of this instance\'s own infrastructure. An organisation\'s Proxmox connection that resolves into any of them is refused unless an instance admin grants that organisation an exact host:port exception. Empty by default; an instance that runs its own infrastructure on a LAN must set it.',
+    service: 'collector',
+    classification: 'operator',
+    type: 'string',
+    default: '',
+    maxLength: 2000,
+    group: 'integrations',
+    valueHidden: true,
+    note: 'Read on every org Proxmox request by lib/proxmoxEgressPolicy.js (via lib/proxmoxApi.js). The instance operator\'s own connections are not checked. A malformed value refuses every org connection (fail closed).',
+  },
+  {
+    // HYPERION-NEXT P12: per-org exceptions to PROXMOX_ORG_INFRA_CIDRS. Instance-admin only (operator, never org
+    // settable, so no org can self-exempt). valueHidden: it names other organisations and their hosts.
+    key: 'PROXMOX_ORG_INFRA_EXCEPTIONS',
+    name: 'Proxmox: per-organisation infrastructure exceptions',
+    description: 'JSON object {"<orgId>": ["host:port", ...]} letting a named organisation reach exactly that host:port inside the instance infrastructure networks. Exact match only, never a range; it never lifts the loopback, metadata, internal-name, https or port rules.',
+    service: 'collector',
+    classification: 'operator',
+    type: 'string',
+    default: '',
+    maxLength: 4000,
+    group: 'integrations',
+    valueHidden: true,
+    note: 'Read on every org Proxmox request by lib/proxmoxEgressPolicy.js. Malformed JSON means no exceptions (fail closed).',
+  },
+  {
+    // Provider parity: Quox is not Claude-centric. With the execution policy disabled, chat
+    // runs on a provider the org has connected; this names which one when several are.
+    key: 'DEFAULT_CHAT_PROVIDER',
+    name: 'Default Chat Provider',
+    description: 'Which connected LLM provider chat uses by default when the execution policy is disabled and nothing else picks one. Only a provider this org currently has connected is accepted. Leave unset to follow the connected-provider order (OpenAI key, Anthropic key, Claude subscription).',
+    service: 'collector',
+    classification: 'user',
+    type: 'enum',
+    allowedValues: require('./orgPrimaryProvider.js').CHAT_PROVIDER_IDS,
+    default: '',
+    group: 'ai-models',
+    note: 'Resolved per request by lib/llmRoutingPolicy.cjs resolveCollectorPolicyPlan() through lib/orgPrimaryProvider.js resolveOrgPrimaryProvider(); GET /chat/status reports the same result. The connected-provider check runs at set time in the PATCH /api/v1/platform/settings/flags/:key handler. A value naming a provider that later disconnects is ignored at use time (the ladder answers, /chat/status says so), it never fails a turn.',
   },
   {
     key: 'DISCORD_APPLICATION_ID',
@@ -2099,7 +2574,9 @@ const CAPABILITIES = [
  * process.env in every test case.
  */
 function evaluateCapability(entry, env = process.env) {
-  const raw = env[entry.key];
+  // An instanceOnly entry has no env path at all (owner rule: no hidden env fallback): it resolves to its
+  // declared default unless a stored instance-scope setting says otherwise.
+  const raw = entry.instanceOnly ? undefined : env[entry.key];
 
   if (entry.type === 'boolean') {
     const on = entry.offOnlyWhen
@@ -2306,7 +2783,10 @@ function getCapabilities(opts = {}) {
         key: entry.key,
         name: entry.name,
         description: entry.description,
-        value,
+        // HYPERION-NEXT P12: a valueHidden entry (instance infra networks, per-org exceptions) reports only
+        // whether it is set, never its value, to any caller of this list.
+        value: entry.valueHidden ? (on ? '(set, hidden)' : entry.default) : value,
+        ...(entry.valueHidden ? { valueHidden: true } : {}),
         default: entry.default,
         on,
         service: entry.service,

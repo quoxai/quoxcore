@@ -38,7 +38,7 @@ export function paintFrame(f, { ruleColor, labelColor }) {
   const flush = () => { if (run) out += paint(run); run = ''; };
   for (const c of f.cells) {
     const rgb = c.rgb ? c.rgb.map(v => Math.max(0, Math.min(255, Math.round(v / RUN_Q) * RUN_Q))) : null;
-    const st = { rgb, hex: rgb ? null : (c.label ? labelColor : ruleColor) || null, bold: Boolean(c.bold) };
+    const st = { rgb, hex: rgb ? null : (c.hex || (c.label ? labelColor : ruleColor)) || null, bold: Boolean(c.bold) };
     const k = `${rgb ? rgb.join(',') : st.hex}|${st.bold}`;
     if (k !== key) { flush(); key = k; style = st; }
     run += c.t;
@@ -48,10 +48,10 @@ export function paintFrame(f, { ruleColor, labelColor }) {
 }
 
 /** The bottom rule as a strip element, or null when the caller should draw its normal Rule (a plain call, not a component). */
-export function dividerRuleEl({ cols, label, divider, now, ruleColor, labelColor, mono = false, reduced = false, slow = null }) {
+export function dividerRuleEl({ cols, label, extra = null, divider, now, ruleColor, labelColor, mono = false, reduced = false, slow = null }) {
   if (!divider) return null;
   const isSlow = noteFrameGap(slow, divider, now);
-  const f = dividerFrame({ cols, label, d: divider, now, mono, reduced, still: isSlow }); // slow: keep the lit pips, drop the motion
+  const f = dividerFrame({ cols, label, extra, d: divider, now, mono, reduced, still: isSlow }); // slow: keep the lit pips, drop the motion
   if (!f) return null;
   return h(Text, { wrap: 'truncate-end' }, paintFrame(f, { ruleColor, labelColor }));
 }

@@ -12,6 +12,7 @@
  * is handed the terminal, the same way a slot run request is.
  */
 import { spawn } from 'node:child_process';
+import { isWebPty, SHELL_REFUSED } from './webPty.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -133,7 +134,12 @@ const STDIN_HINT = /stdin|end of file|\bEOF\b|password|passphrase|\[y\/n\]|\(y\/
  * result: { code, signal, ms, timedOut, killed, lines, truncated, text, stdinNote }
  * onData(text) is called with accepted output only (capped at MAX_LINES / MAX_BYTES); `text` is the same capped capture.
  */
-export function runBang(plan, { cwd = process.cwd(), env = process.env, timeoutMs, onData = () => {}, graceMs = KILL_GRACE_MS, now = Date.now, shell } = {}) {
+export function runBang(plan, { cwd = process.cwd(), env = process.env, timeoutMs, onData = () => {}, graceMs = KILL_GRACE_MS, now = Date.now, shell, columns } = {}) {
+  if (isWebPty(env)) { // QUOXON web PTY: no local process from a browser terminal
+    return { kill: () => {}, done: Promise.resolve({ code: 126, signal: null, ms: 0, timedOut: false, killed: false, lines: 1, truncated: false, text: `${SHELL_REFUSED}\n` }) };
+  }
+  // The child writes to a pipe, so it cannot see the pane width; COLUMNS tells it (tables fit the TUI, owner 2026-11-07).
+  if (Number(columns) > 0) env = { ...env, COLUMNS: String(Math.floor(Number(columns))) };
   const tmo = Number(timeoutMs ?? env.QUOX_BANG_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
   const t0 = now();
   let file, args;
@@ -187,7 +193,7 @@ export function runBang(plan, { cwd = process.cwd(), env = process.env, timeoutM
 /** The "exit N · 1.2s" footer, plus the plain-words reasons. */
 export function footer(r, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const secs = `${(r.ms / 1000).toFixed(1)}s`;
-  if (r.timedOut) return `timed out after ${Math.round(timeoutMs / 1000)}s and was stopped · ${secs} (QUOX_BANG_TIMEOUT_MS changes the limit)`;
+  if (r.timedOut) return `timed out after ${+(timeoutMs / 1000).toFixed(2)}s · stopped; anything it already started may have completed. Run long commands in a terminal, or set QUOX_BANG_TIMEOUT_MS · ${secs}`;
   if (r.killed) return `stopped (Ctrl+C) · ${secs}`;
   if (r.signal) return `killed by ${r.signal} · ${secs}`;
   return `exit ${r.code} · ${secs}`;

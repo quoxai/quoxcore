@@ -172,8 +172,11 @@ async function buildActivity(orgId, {
   return out;
 }
 
-function registerProxmoxActivityRoutes(app, { auth, getAeeDb = () => null, ...deps }) {
-  app.get('/api/v1/proxmox/activity', auth(), async (req, res) => {
+function registerProxmoxActivityRoutes(app, { auth, getAeeDb = () => null, operatorGate = null, ...deps }) {
+  // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the activity book reads the instance cluster (and its Bastion fallback);
+  // server.js passes operatorOnlyTools.instanceProxmoxRouteGate(), so a foreign org gets 403 not_fleet_operator.
+  const gate = operatorGate || ((_req, _res, next) => next());
+  app.get('/api/v1/proxmox/activity', auth(), gate, async (req, res) => {
     const orgId = (req.user && (req.user.org_id || req.user.orgId)) || null;
     if (!orgId) return res.status(400).json({ error: 'org_required' });
     try { return res.json(await buildActivity(orgId, { aeeDb: getAeeDb(), ...deps })); } catch (e) {

@@ -21,7 +21,7 @@ const { createEmitter } = require('./evidence.js');
 const { normalizeIdentifier, NormalizeError } = require('./normalize.js');
 
 const CHANNELS = ['voice', 'sms', 'email'];
-const PURPOSES = ['service', 'transactional', 'marketing', 'research'];
+const PURPOSES = ['service', 'transactional', 'marketing', 'research', 'personal'];
 const SUBJECTS = ['agent', 'user'];
 const err = (status, error) => ({ status, json: { error } });
 

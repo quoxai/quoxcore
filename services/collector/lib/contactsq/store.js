@@ -220,6 +220,7 @@ function initStore(db) {
   require('./photos.js').initPhotos(db); // contact photos: encrypted per-contact table + contacts.photo_at
   require('./p5.js').initP5(db); // P5: facts, merges, imports (lazy require: p5 depends on this module)
   require('./schemaSync.js').initSync(db); // P7: CardDAV pull-sync sources + links
+  require('./scheduledSends.js').initScheduled(db); // scheduled sends (send_at): durable jobs, encrypted body
   backfillNameTokens(db);
   migrateNames(db);
 }
@@ -335,6 +336,25 @@ function migrate(db) {
       certificate_sha256  TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_contact_erasures ON contact_erasures(org_id, contact_id);
+
+    -- Erasure propagation that could not finish at erase time (AQ-9H: the commitments store was down).
+    -- subject_json holds ids and per-org HMACs of the person's terms only, never a name; it is nulled when done.
+    CREATE TABLE IF NOT EXISTS contact_erasure_followups (
+      erasure_id       TEXT NOT NULL,
+      org_id           TEXT NOT NULL,
+      contact_id       TEXT NOT NULL,
+      target           TEXT NOT NULL,
+      subject_json     TEXT,
+      status           TEXT NOT NULL CHECK (status IN ('pending','done','done_partial','retired_failed')),
+      attempts         INTEGER NOT NULL DEFAULT 0,
+      last_error       TEXT,
+      next_attempt_at  TEXT,
+      result_json      TEXT,
+      created_at       TEXT NOT NULL,
+      completed_at     TEXT,
+      PRIMARY KEY (erasure_id, target)
+    );
+    CREATE INDEX IF NOT EXISTS idx_contact_erasure_followups_due ON contact_erasure_followups(status, next_attempt_at);
 
     -- Retention reaper bookkeeping: one durable row per org (failure accounting, backoff, last result).
     CREATE TABLE IF NOT EXISTS contactsq_retention_state (
@@ -653,12 +673,13 @@ function getContactRow(orgId, id) {
   return getDb().prepare('SELECT * FROM contacts WHERE id = ? AND org_id = ?').get(String(id), orgId) || null;
 }
 
-function listContacts(orgId, { q, status, relationship, limit } = {}) {
-  if (!orgId) throw new Error('listContacts requires orgId');
-  const lim = Math.min(Math.max(parseInt(limit, 10) || 25, 1), 100);
+function listFilter(orgId, { q, status, relationship, org } = {}) {
   const where = ['org_id = ?'];
   const args = [orgId];
-  if (status) { where.push('status = ?'); args.push(status); } else { where.push("status NOT IN ('archived','erased','merged')"); }
+  // the people at one organisation (their primary organisation link); org_id above keeps it inside this org
+  if (org) { where.push('primary_org_contact_id = ?'); args.push(String(org)); }
+  if (status === 'all') { /* every status, including archived and candidates (erased and merged are not people any more) */ where.push("status NOT IN ('erased','merged')"); }
+  else if (status) { where.push('status = ?'); args.push(status); } else { where.push("status NOT IN ('archived','erased','merged')"); }
   if (relationship) { where.push('relationship_primary = ?'); args.push(relationship); }
   if (q) {
     // case-insensitive substring match; escape LIKE wildcards in the term
@@ -666,7 +687,22 @@ function listContacts(orgId, { q, status, relationship, limit } = {}) {
     where.push("(sort_name LIKE ? ESCAPE '\\' OR lower(display_name) LIKE ? ESCAPE '\\')");
     args.push(`%${esc}%`, `%${esc}%`);
   }
-  return getDb().prepare(`SELECT * FROM contacts WHERE ${where.join(' AND ')} ORDER BY sort_name ASC, created_at ASC LIMIT ?`).all(...args, lim);
+  return { where: where.join(' AND '), args };
+}
+
+function listContacts(orgId, { q, status, relationship, org, limit, offset } = {}) {
+  if (!orgId) throw new Error('listContacts requires orgId');
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 25, 1), 100);
+  const off = Math.max(parseInt(offset, 10) || 0, 0);
+  const f = listFilter(orgId, { q, status, relationship, org });
+  return getDb().prepare(`SELECT * FROM contacts WHERE ${f.where} ORDER BY sort_name ASC, created_at ASC LIMIT ? OFFSET ?`).all(...f.args, lim, off);
+}
+
+/** How many rows listContacts would match with no limit (for paging). */
+function countListedContacts(orgId, filter = {}) {
+  if (!orgId) throw new Error('countListedContacts requires orgId');
+  const f = listFilter(orgId, filter);
+  return getDb().prepare(`SELECT COUNT(*) AS n FROM contacts WHERE ${f.where}`).get(...f.args).n;
 }
 
 function identifiersFor(orgId, contactId) {
@@ -1078,7 +1114,7 @@ module.exports = {
   updateContact, addSuppressionForIdentifier, appendConsent, consentsFor, recordDecision, decisionsFor, stats,
   ContactsqError, DEFAULT_SETTINGS, getDb, _useTestDb, _reset,
   getSettings, putSettings,
-  createContact, getContactRow, listContacts, identifiersFor, addIdentifier, archiveContact,
+  createContact, getContactRow, listContacts, countListedContacts, identifiersFor, addIdentifier, archiveContact,
   findContactByIdentifier, addSuppression, checkSuppression, dekFor, bindOf, gid,
   backfillNameTokens, migrateNames, writeNameTokens, isTombstoned, nowIso,
   TOUCHPOINT_SURFACES, TOUCHPOINT_DIRECTIONS, EDGE_TYPES,

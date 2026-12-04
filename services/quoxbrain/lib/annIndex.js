@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto'
 
 const DEFAULT_TIMEOUT_MS = 2500
+const DEFAULT_WRITE_TIMEOUT_MS = 15000
 const COOLDOWN_MS = 30_000
 const PAYLOAD_KEYS = ['org_id', 'scope', 'owner_user_id', 'vault_id', 'kind', 'source_type']
 
@@ -31,19 +32,24 @@ export class AnnError extends Error {
 }
 
 /** Minimal qdrant REST client. fetchFn is injectable for tests. */
-export function createQdrantClient({ url, apiKey, fetchFn = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export function createQdrantClient({ url, apiKey, fetchFn = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS } = {}) {
   const base = String(url || '').replace(/\/+$/, '')
   async function request(method, path, body) {
     if (!base) throw new AnnError('QDRANT_URL not configured', { network: true })
+    // QORTEX-VNEXT P1: writes wait for qdrant to apply them (?wait=true) and
+    // run in the background sync, so they get a longer budget than a search.
+    const isWrite = method === 'PUT' || method === 'PATCH' || method === 'DELETE' || /\/points\/delete\b/.test(path)
+    const budget = isWrite ? writeTimeoutMs : timeoutMs
     let res
     try {
       res = await fetchFn(`${base}${path}`, {
         method,
         headers: { 'content-type': 'application/json', ...(apiKey ? { 'api-key': apiKey } : {}) },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
+        signal: AbortSignal.timeout(budget)
       })
     } catch (err) {
+      if (err?.name === 'TimeoutError') throw new AnnError(`qdrant timed out after ${budget}ms (${method} ${path.split('?')[0]})`, { network: true })
       throw new AnnError(`qdrant unreachable: ${err.message}`, { network: true })
     }
     if (!res.ok) {

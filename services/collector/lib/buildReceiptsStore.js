@@ -55,6 +55,7 @@ const SYSTEM_ORG_ID = 'default';
 // under any org_id string was readable by every caller regardless of their
 // own resolved org.
 const { resolveOrgId } = require('./feedApiHandlers.js');
+const { scrubBuildLogTail } = require('./buildLogScrub.js');
 
 // result vocabulary is intentionally NOT an enum here — see the migration
 // file's comment. The daemon's real call sites use "ok" / "FAIL" /
@@ -101,6 +102,7 @@ function rowToRecord(row) {
     duration_seconds: row.duration_seconds === null || row.duration_seconds === undefined ? null : row.duration_seconds,
     host: row.host || 'unknown',
     org_id: row.org_id || 'default',
+    log_tail: row.log_tail || null,
     created_at: row.created_at,
   };
 }
@@ -109,6 +111,15 @@ function rowToRecord(row) {
 // payload is missing/invalid (validation happens again in the HTTP handler
 // so callers get a proper 400 — this direct function is also used standalone
 // by tests).
+const _logTailCol = new WeakMap();
+function hasLogTailColumn(db) {
+  if (_logTailCol.has(db)) return _logTailCol.get(db);
+  let yes = false;
+  try { yes = db.prepare('PRAGMA table_info(build_receipts)').all().some((c) => c.name === 'log_tail'); } catch { yes = false; }
+  _logTailCol.set(db, yes);
+  return yes;
+}
+
 function recordBuildReceipt(db, payload, { now = () => Date.now(), host = 'unknown' } = {}) {
   if (!db || !isValidReceiptPayload(payload)) return null;
 
@@ -125,17 +136,25 @@ function recordBuildReceipt(db, payload, { now = () => Date.now(), host = 'unkno
     duration_seconds: toNullableInt(payload.duration_seconds ?? payload.duration),
     host: toNullableString(payload.host) || host,
     org_id: toNullableString(payload.org_id) || 'default',
+    log_tail: scrubBuildLogTail(payload.log_tail),
     created_at: now(),
   };
 
-  const info = db.prepare(`
+  // A database that predates the log_tail migration (or a fixture built from 006 alone) still records the
+  // receipt; only the tail is dropped. Never fail a build receipt over an optional column.
+  const withTail = hasLogTailColumn(db);
+  if (!withTail) delete params.log_tail;
+  const info = db.prepare(withTail ? `
+    INSERT INTO build_receipts (target, result, terminal, stream, phase, message, duration_seconds, host, org_id, log_tail, created_at)
+    VALUES (@target, @result, @terminal, @stream, @phase, @message, @duration_seconds, @host, @org_id, @log_tail, @created_at)
+  ` : `
     INSERT INTO build_receipts (target, result, terminal, stream, phase, message, duration_seconds, host, org_id, created_at)
     VALUES (@target, @result, @terminal, @stream, @phase, @message, @duration_seconds, @host, @org_id, @created_at)
   `).run(params);
 
   const row = db.prepare('SELECT * FROM build_receipts WHERE id = ?').get(info.lastInsertRowid);
   const rec = rowToRecord(row);
-  try { require('./lucid/emit.js').buildEvent(rec); } catch { /* LUCID must never break build receipts */ }
+  try { const { log_tail: _lt, ...lucidRec } = rec; require('./lucid/emit.js').buildEvent(lucidRec); } catch { /* LUCID must never break build receipts */ }
   return rec;
 }
 

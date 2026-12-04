@@ -14,6 +14,8 @@
 import React from 'react';
 import { Box, Text, Transform } from 'ink';
 import { graphemes } from './textBuffer.js';
+import { cellWidth } from './cells.js';
+import { safeForeignText } from './foreignText.js';
 import { c, mono, gradient, bulletRole } from './theme.js';
 
 const h = React.createElement;
@@ -63,7 +65,7 @@ export function inlineText(tokens = []) {
   return tokens.map(t => {
     if (t.tokens) return inlineText(t.tokens);
     if (t.type === 'br') return ' ';
-    return t.text ?? t.raw ?? '';
+    return typeof t.text === 'string' ? t.text : typeof t.raw === 'string' ? t.raw : ''; // never an object: it would print [object Object]
   }).join('').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 }
 
@@ -101,10 +103,13 @@ function inline(tokens = [], style = {}, key = 'i') {
         : h(Text, { key: k, color: c('code'), backgroundColor: c('codeBg') }, ' ' + unesc(t.text) + ' ');
       case 'br': return h(Text, { key: k }, '\n');
       case 'link': {
-        const label = inlineText(t.tokens) || t.href;
-        const shown = supportsHyperlinks() ? osc8(t.href, label) : label;
+        // AS-13 (VULCAN): only http(s) is clickable; any other scheme (file:, ssh:, ...) is the plain label.
+        const href = safeForeignText(String(t.href ?? ''));
+        const label = safeForeignText(inlineText(t.tokens)) || href;
+        if (!/^https?:\/\//i.test(href)) return h(Text, { key: k }, label);
+        const shown = supportsHyperlinks() ? osc8(href, label) : label;
         return h(Text, { key: k }, h(Text, { color: c('sky'), underline: true }, shown),
-          label !== t.href ? h(Text, { color: c('muted') }, ` (${t.href})`) : null);
+          label !== href ? h(Text, { color: c('muted') }, ` (${href})`) : null);
       }
       case 'image': return h(Text, { key: k, color: c('dim') }, `[image: ${t.text || t.href}]`);
       case 'escape': return h(Text, { key: k }, t.text);
@@ -116,7 +121,7 @@ function inline(tokens = [], style = {}, key = 'i') {
 }
 
 // ---- tables ----------------------------------------------------------------------------------
-const w = (s) => graphemes(s).length;
+const w = (s) => cellWidth(s); // terminal cells: an emoji status (✅) takes two, so columns line up
 const padTo = (s, n) => s + ' '.repeat(Math.max(0, n - w(s)));
 
 /** Hard-wrap plain text to `width` columns at word boundaries (long words split). Never drops text. Always >= 1 line. */
@@ -127,9 +132,14 @@ export function wrapCell(text, width) {
     let cur = '';
     for (const word of para.split(/\s+/).filter(Boolean)) {
       let g = graphemes(word).map(x => x.text);
-      if (cur && w(cur) + 1 + g.length <= width_) { cur += ' ' + word; continue; }
+      if (cur && w(cur) + 1 + w(word) <= width_) { cur += ' ' + word; continue; }
       if (cur) { out.push(cur); cur = ''; }
-      while (g.length > width_) { out.push(g.slice(0, width_).join('')); g = g.slice(width_); }
+      while (w(g.join('')) > width_) {
+        let n = 0; let cw = 0;
+        while (n < g.length && cw + w(g[n]) <= width_) { cw += w(g[n]); n++; }
+        n = Math.max(1, n);
+        out.push(g.slice(0, n).join('')); g = g.slice(n);
+      }
       cur = g.join('');
     }
     out.push(cur);
@@ -245,7 +255,7 @@ function blocks(tokens = [], cols, depth = 0, key = 'b') {
 
 /** Render markdown text. live = unfinished tail of a streaming answer. */
 export function Markdown({ text, cols, live = false }) {
-  const src = live ? healInline(text) : text;
+  const src = safeForeignText(live ? healInline(text) : text); // QUOXON-RENDER: model/server text: no escape, control or bidi reaches the terminal
   if (!src.trim()) return null;
   const kids = blocks(lex(src), cols).map((el, i) => h(Box, { key: el.key ?? i, marginTop: i ? 1 : 0, flexDirection: 'column' }, el));
   return h(Box, { flexDirection: 'column', width: cols }, ...kids);
@@ -334,7 +344,7 @@ function blockRows(tokens = [], cols, depth = 0) {
 
 /** Rows <Markdown text cols live/> occupies. Pure; mirrors Markdown() above. */
 export function markdownRows(text, cols, live = false) {
-  const src = live ? healInline(text) : text;
+  const src = safeForeignText(live ? healInline(text) : text);
   if (!src.trim()) return 0;
   const rows = blockRows(lex(src), cols);
   return rows.reduce((a, b) => a + b, 0) + Math.max(0, rows.length - 1);

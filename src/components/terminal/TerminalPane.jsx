@@ -7,26 +7,15 @@
 
 import { useMemo, useCallback, useRef } from 'react';
 import TerminalEmbed from './TerminalEmbed';
+import { buildShellWsUrl } from './terminalWsUrl';
 import ErrorNotificationBar from './ErrorNotificationBar';
 import HostKnowledgeCard from './HostKnowledgeCard';
+import HostPicker from './HostPicker';
+import TerminalFontSizeControl, { useTerminalFontSize, TERMINAL_FONT_SIZE_KEY } from './TerminalFontSize';
 import { useTerminalErrorDetection } from '../../hooks/useTerminalErrorDetection';
 import useVimMode from '../../hooks/useVimMode';
 import { trackSessionStart, trackSessionEnd } from '../../services/terminalMemoryBridge';
 import './TerminalPane.css';
-
-/**
- * Build WebSocket URL for a shell session.
- * If sessionId is provided, builds a reconnection URL.
- */
-function buildShellWsUrl(protocol, host, mode, hostId, sessionId) {
-  const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
-  if (sessionId) {
-    return `${wsProto}//${host}/collector/terminal/shell/ws?session=${encodeURIComponent(sessionId)}`;
-  }
-  const params = new URLSearchParams({ mode });
-  if (mode === 'ssh' && hostId) params.set('host', hostId);
-  return `${wsProto}//${host}/collector/terminal/shell/ws?${params.toString()}`;
-}
 
 /**
  * Group hosts by their group field for select optgroups
@@ -48,6 +37,7 @@ export default function TerminalPane({
   sessionId,
   hosts,
   hostsLoading,
+  pinnedHosts = null,
   isFocused,
   showCloseBtn,
   terminalMode,
@@ -65,13 +55,20 @@ export default function TerminalPane({
   reconnectRef,
   isObserver = false,
   observeSessionId = null,
+  observeToken = null,
   visible = true,
   initialCommand = null,
+  allowLocal = false,
 }) {
-  const canConnect = mode === 'local' || !!(mode === 'ssh' && hostId);
+  // Host-local shell is owner only (terminalAccess.canLocal); a local pane
+  // without that access never opens a socket.
+  const canConnect = (mode === 'local' && allowLocal) || !!(mode === 'ssh' && hostId);
 
   // Scroll ref for vim mode navigation (exposed by TerminalEmbed)
   const scrollRef = useRef({ current: null });
+
+  // Text size, a per-viewer preference shared by every /terminal pane.
+  const { fontSize, increase, decrease, reset } = useTerminalFontSize(TERMINAL_FONT_SIZE_KEY);
 
   // Vim keybindings — per-pane NORMAL/INSERT state (disabled for observers)
   const { vimMode, vimKeyHandler } = useVimMode({ enabled: vimEnabled && !isObserver, scrollRef });
@@ -103,14 +100,12 @@ export default function TerminalPane({
     return buildShellWsUrl(location.protocol, location.host, mode, hostId);
   }, [mode, hostId, canConnect]);
 
-  const groupedHosts = useMemo(() => groupHostsByGroup(hosts || []), [hosts]);
-
   const handleModeChange = useCallback((e) => {
     onModeChange(paneId, e.target.value);
   }, [paneId, onModeChange]);
 
-  const handleHostChange = useCallback((e) => {
-    onHostChange(paneId, e.target.value);
+  const handlePickHost = useCallback((id) => {
+    onHostChange(paneId, id);
   }, [paneId, onHostChange]);
 
   const handleConnect = useCallback(() => {
@@ -147,33 +142,30 @@ export default function TerminalPane({
           onChange={handleModeChange}
           disabled={isObserver}
         >
-          <option value="local">Local</option>
+          {allowLocal && <option value="local">Local</option>}
           <option value="ssh">SSH</option>
         </select>
 
         {mode === 'ssh' && (
-          <select
-            className="terminal-pane__select terminal-pane__select--host"
-            value={hostId}
-            onChange={handleHostChange}
-            disabled={hostsLoading || isObserver}
-          >
-            <option value="">
-              {hostsLoading ? 'Loading...' : 'Select host...'}
-            </option>
-            {groupedHosts.map(([group, groupHosts]) => (
-              <optgroup key={group} label={group}>
-                {groupHosts.map(h => (
-                  <option key={h.id} value={h.id}>
-                    {h.id} ({h.ip})
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
+          // P14: the house searchable dropdown; hosts with no pinned key are marked and not pickable.
+          <HostPicker
+            hosts={hosts || []}
+            pinned={pinnedHosts}
+            hostId={hostId}
+            loading={hostsLoading}
+            disabled={isObserver}
+            onPick={handlePickHost}
+          />
         )}
 
         <div className="terminal-pane__spacer" />
+
+        <TerminalFontSizeControl
+          fontSize={fontSize}
+          onIncrease={increase}
+          onDecrease={decrease}
+          onReset={reset}
+        />
 
         {vimEnabled && (
           <span
@@ -209,12 +201,14 @@ export default function TerminalPane({
             wsUrl={null}
             isObserver={true}
             observeSessionId={observeSessionId}
+            observeToken={observeToken}
             onConnect={handleConnect}
             onDisconnect={handleDisconnect}
             onSessionId={handleSessionId}
             clearRef={clearRef}
             scrollRef={scrollRef}
             visible={visible}
+            fontSize={fontSize}
           />
         ) : canConnect && wsUrl ? (
           <TerminalEmbed
@@ -231,6 +225,7 @@ export default function TerminalPane({
             scrollRef={scrollRef}
             visible={visible}
             initialCommand={initialCommand}
+            fontSize={fontSize}
           />
         ) : (
           <div className="terminal-pane__placeholder">

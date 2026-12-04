@@ -26,6 +26,8 @@ import { Envelope } from '../core/envelope.js';
 import { processValue } from '../expression/engine.js';
 import { ulid } from 'ulid';
 import { combineAbortSignals } from './lib/abort-utils.js';
+import { collectorFetch, collectorUnreachableFailure, resolveCollectorRetry, type CollectorRetryOptions } from './lib/collector-client.js';
+import { resolveRunOrg } from './run-org.js';
 
 // STABILITY-AUDITS: fetches carried no AbortSignal at all, so a hung tasks
 // service could block a fetch indefinitely — the overall elapsed-time check
@@ -51,6 +53,8 @@ export interface TeamInvokeExecutorOptions {
   tasksUrl?: string;
   serviceKey?: string;
   pollInterval?: number;
+  /** RUNS: transient tasks/collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 /** Terminal statuses returned by GET /api/objectives/:id */
@@ -67,11 +71,13 @@ export class TeamInvokeExecutor implements NodeExecutor {
   private tasksUrl: string;
   private serviceKey: string;
   private pollInterval: number;
+  private retryOpts: CollectorRetryOptions;
 
   constructor(options?: TeamInvokeExecutorOptions) {
     this.tasksUrl = options?.tasksUrl || process.env.TASKS_URL || 'http://tasks:3104';
     this.serviceKey = options?.serviceKey || process.env.INTERNAL_SERVICE_KEY || '';
     this.pollInterval = options?.pollInterval ?? 3000;
+    this.retryOpts = resolveCollectorRetry(options?.retry);
   }
 
   async execute(
@@ -105,7 +111,13 @@ export class TeamInvokeExecutor implements NodeExecutor {
     // fall back to trigger data (first node input) for direct API executions
     const wfMeta = (context.workflow.metadata ?? {}) as Record<string, unknown>;
     const inputData = (typeof input === 'object' && input !== null) ? input as Record<string, unknown> : {};
-    const orgId = (wfMeta.orgId ?? inputData.orgId ?? 'default') as string;
+    // VULCAN FND_01M7NWBHB39ZQJXAEDJJA891M6: the run's authenticated org wins;
+    // metadata/input naming a different org fails the node before any request.
+    const runOrg = resolveRunOrg(context.orgId, wfMeta.orgId, inputData.orgId);
+    if (!runOrg.ok) {
+      return { success: false, output: null, error: runOrg.error, envelopes: emitted };
+    }
+    const orgId = runOrg.orgId ?? 'default';
     const userId = (wfMeta.userId ?? inputData.userId ?? 'service') as string;
 
     // Emit task envelope — team invocation started
@@ -146,7 +158,7 @@ export class TeamInvokeExecutor implements NodeExecutor {
         createBody.max_tokens = rawConfig.max_tokens;
       }
 
-      const createResponse = await fetch(createUrl, {
+      const createResponse = await collectorFetch(createUrl, () => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -156,7 +168,7 @@ export class TeamInvokeExecutor implements NodeExecutor {
         },
         body: JSON.stringify(createBody),
         signal: requestSignal(),
-      });
+      }), { retry: this.retryOpts, signal: context.cancellationSignal });
 
       if (!createResponse.ok) {
         const errorText = await createResponse.text();
@@ -218,7 +230,7 @@ export class TeamInvokeExecutor implements NodeExecutor {
           };
         }
 
-        const pollResponse = await fetch(pollUrl, {
+        const pollResponse = await collectorFetch(pollUrl, () => ({
           method: 'GET',
           headers: {
             'Content-Type': 'application/json',
@@ -227,7 +239,7 @@ export class TeamInvokeExecutor implements NodeExecutor {
             'X-User-Id': userId,
           },
           signal: requestSignal(),
-        });
+        }), { retry: this.retryOpts, signal: context.cancellationSignal });
 
         if (!pollResponse.ok) {
           // Transient polling errors — treat as still running if not 404
@@ -271,7 +283,7 @@ export class TeamInvokeExecutor implements NodeExecutor {
       if (lastStatus === 'completed') {
         // Re-fetch to get full response (last poll is already cached above
         // but we need the tasks/result fields — they come from the same GET)
-        const finalResponse = await fetch(pollUrl, {
+        const finalResponse = await collectorFetch(pollUrl, () => ({
           method: 'GET',
           headers: {
             'Content-Type': 'application/json',
@@ -280,7 +292,7 @@ export class TeamInvokeExecutor implements NodeExecutor {
             'X-User-Id': userId,
           },
           signal: requestSignal(),
-        });
+        }), { retry: this.retryOpts, signal: context.cancellationSignal });
 
         const final = finalResponse.ok
           ? (await finalResponse.json() as Record<string, unknown>)
@@ -357,15 +369,17 @@ export class TeamInvokeExecutor implements NodeExecutor {
       }
     } catch (err) {
       const durationMs = Date.now() - startTime;
-      const errorMsg = err instanceof Error ? err.message : String(err);
+      const unreachable = collectorUnreachableFailure(err);
+      const errorMsg = unreachable ? unreachable.message : err instanceof Error ? err.message : String(err);
+      const failCode = unreachable ? 'COLLECTOR_UNREACHABLE' : 'TEAM_INVOKE_FAILED';
 
       const errorEnvelope = factory.error(
         taskEnvelope,
         'quox.flow.team.failed',
         {
-          code: 'TEAM_INVOKE_FAILED',
+          code: failCode,
           message: errorMsg,
-          details: { team_id: teamId, duration_ms: durationMs },
+          details: { ...unreachable?.details, team_id: teamId, duration_ms: durationMs },
         }
       );
       emitted.push(errorEnvelope);
@@ -374,8 +388,9 @@ export class TeamInvokeExecutor implements NodeExecutor {
         success: false,
         output: null,
         error: {
-          code: 'TEAM_INVOKE_FAILED',
+          code: failCode,
           message: errorMsg,
+          ...(unreachable ? { details: unreachable.details } : {}),
         },
         envelopes: emitted,
       };

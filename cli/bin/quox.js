@@ -11,6 +11,14 @@ if (!process.env.QUOX_SESSION_ID && process.env.QUOX_SESSION_ID_FILE) {
   try { process.env.QUOX_SESSION_ID = (await import('node:fs')).readFileSync(process.env.QUOX_SESSION_ID_FILE, 'utf8').trim(); } catch { /* turn ended: no session */ }
 }
 
+// ONBOARD-P1: a profile that trusts its server's own certificate (quox connect) makes this run trust it too, via a
+// one-time re-run with NODE_EXTRA_CA_CERTS set for this process tree only. Before anything else loads.
+{
+  const { reexecWithProfileTrust } = await import('../lib/core/profileTrust.js');
+  const code = reexecWithProfileTrust(process.argv.slice(2), process.env);
+  if (code !== null) process.exit(code);
+}
+
 // CORTEX-BENCH: Node's fetch parses HTTP with a WebAssembly module, and V8
 // recompiles it at the optimising tier on a background thread; Node waits for
 // that compile before exiting, adding 350-700ms to every short command after
@@ -167,7 +175,45 @@ if (process.argv.includes('--no-color') || process.env.NO_COLOR) {
 const config = loadConfig(resolveProfileFlagFromArgv(process.argv.slice(2)));
 const auth = createAuth(config);
 const client = createClient(config, auth);
-const ctx = { config, auth, client, program };
+// A client on the SAME user's token for another org the user belongs to (minted per org, window scope, never moves the
+// profile's org). Lazy: nothing is minted unless a verb asks (approvals --org, the "more waiting in <org>" hint).
+let _orgClients = null;
+const clientForOrg = async (orgId) => {
+  if (!_orgClients) {
+    const { createWindowClient } = await import('../lib/quoxon/windowOrg.js');
+    _orgClients = createWindowClient({ config, auth, createClient }).clientForOrg;
+  }
+  return _orgClients(orgId);
+};
+const ctx = { config, auth, client, program, clientForOrg };
+
+// QUOXIDENTITY AS-18 (owner 2026-11-18: "could it even recognise when there has been a restart and offer to do it"):
+// the first INTERACTIVE verb after a boot shows the once-per-boot restore offer and posts it to hitl (shared with
+// Quoxon: one offer per boot id, core/restoreRecord.js). A pipe (the report timer, an agent's tool call) never sees it.
+program.hook('preAction', async (_thisCommand, actionCommand) => {
+  try {
+    const isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY) && !process.env.QUOX_AS;
+    if (!isTTY || !auth.getTokens?.()?.access_token) return;
+    const { cliRebootNotice, rebootOffer } = await import('../lib/core/restoreRecord.js');
+    const { gatherLocal } = await import('../lib/core/sessionResolve.js');
+    const { resolveEndpoint } = await import('../lib/api/endpoints.js');
+    const { hostname } = await import('node:os');
+    const host = hostname();
+    const points = async () => {
+      const ep = resolveEndpoint('v1.liveSessions.restorePoints');
+      const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: 2500, query: { host } });
+      if (!d || !Array.isArray(d.points)) throw new Error((d && d.error) || 'no points');
+      return d.points;
+    };
+    const live = () => new Set(gatherLocal({ native: () => [] }).sessions.map((x) => String(x.name).toLowerCase()));
+    await cliRebootNotice({
+      command: commandPath(actionCommand), isTTY, host,
+      check: () => rebootOffer({ points, live }),
+      post: async (text) => { const ep = resolveEndpoint('v1.slots.say', { name: 'hitl' }); await client.post(ep.path, { service: ep.service, retries: 0, timeout: 2500, body: { text } }); },
+      write: (t) => process.stderr.write(t),
+    });
+  } catch { /* the offer never breaks the verb */ }
+});
 
 // Register all command groups
 // Command groups, in registration order. CORTEX-BENCH (quox#7xx CLI startup):

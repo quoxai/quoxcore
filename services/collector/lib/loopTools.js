@@ -61,14 +61,15 @@ async function quoxplanListStreams(roadmapId = DEFAULT_ROADMAP_ID) {
  * Shared request helper. Mirrors qlarityCall: one readable Error for every
  * failure mode (unreachable, timeout, non-2xx), safe to hand to the model.
  */
-async function collectorCall(method, path, { orgId, body } = {}) {
+async function collectorCall(method, path, { orgId, body, headers: extraHeaders, baseUrl } = {}) {
   if (!orgId) {
     throw new Error('org_context_required: loop tools need an authenticated org context.');
   }
   const sep = path.includes('?') ? '&' : '?';
-  const url = `${COLLECTOR_URL}${path}${sep}org_id=${encodeURIComponent(orgId)}`;
-  const headers = { 'Content-Type': 'application/json' };
-  if (INTERNAL_SERVICE_KEY) headers['X-Service-Key'] = INTERNAL_SERVICE_KEY;
+  const url = `${baseUrl || COLLECTOR_URL}${path}${sep}org_id=${encodeURIComponent(orgId)}`;
+  const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
+  const serviceKey = INTERNAL_SERVICE_KEY || process.env.INTERNAL_SERVICE_KEY || '';
+  if (serviceKey) headers['X-Service-Key'] = serviceKey;
   const hasBody = !['GET', 'HEAD'].includes(method);
 
   let res;
@@ -118,12 +119,44 @@ function summariseEvent(ev) {
   else if (typeof ev.text === 'string') summary = ev.text;
   else if (raw && typeof raw === 'object') summary = summariseRaw(kind, raw);
 
+  const cleanSummary = summary ? String(summary).replace(/\s+/g, ' ').trim().slice(0, 400) : null;
+  const { action, result } = actionAndResult(kind, raw, cleanSummary);
+  const envelopeId = ev.envelope_id || null;
+  const seq = ev.seq ?? null;
+  // LOOPQ-HALT: a ready-made citation. LOOP-Q answered "is that loop OK?" without one seq; the record is only as
+  // useful as it is quotable, so each turn carries the exact string to quote: seq, what it did, the witness id.
+  const what = action || result || cleanSummary || kind || 'event';
+  const cite = `seq ${seq} [${kind || 'event'}] ${String(what).slice(0, 120)} (${envelopeId ? `envelope ${envelopeId}` : 'no envelope id recorded'})`;
   return {
-    seq: ev.seq ?? null,
+    seq,
     kind,
     at,
-    summary: summary ? String(summary).replace(/\s+/g, ' ').trim().slice(0, 400) : null,
+    action,
+    result,
+    envelope_id: envelopeId,
+    cite,
+    summary: cleanSummary,
   };
+}
+
+// What the turn DID (tool calls it made) and what came BACK (tool result, the final result line, or the text it said).
+function actionAndResult(kind, raw, summary) {
+  if (!raw || typeof raw !== 'object') return { action: null, result: null };
+  const content = raw.message && Array.isArray(raw.message.content) ? raw.message.content : [];
+  if (kind === 'assistant') {
+    const tools = content.filter((b) => b && b.type === 'tool_use' && b.name).map((b) => toolCallHint(b));
+    const texts = content.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text);
+    return {
+      action: tools.length ? tools.join(', ') : null,
+      result: texts.length ? texts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 300) : null,
+    };
+  }
+  if (kind === 'user') {
+    const res = content.filter((b) => b && b.type === 'tool_result').map((b) => toolResultHint(b));
+    return { action: null, result: res.length ? res.join(' | ') : null };
+  }
+  if (kind === 'result' || kind === 'seam_error' || kind === 'rate_limit_event') return { action: null, result: summary };
+  return { action: null, result: null };
 }
 
 // Render one short, type-aware line from a claude -p / codex exec stream-json
@@ -210,6 +243,41 @@ function toolResultHint(block) {
   return prefix;
 }
 
+const TERMINAL_LOOP_STATES = ['completed', 'completed_with_errors', 'failed', 'halted', 'interrupted', 'cancelled'];
+
+/**
+ * Which loop does "that loop" mean? Candidates are the org's running loops (the tasks loop list). Ones made from THIS
+ * conversation win, newest first; a loop from elsewhere is used only when it is the single running loop. Anything else is
+ * a question back to the human (no card is filed for a guess).
+ */
+async function resolveLoopToHalt(ctx) {
+  const orgId = ctx && ctx.orgId;
+  const conv = ctx && (ctx.conversationId || ctx.session_id || ctx.sessionId) || null;
+  let list;
+  try {
+    const data = await collectorCall('GET', '/api/v1/loops?limit=50', { orgId, headers: { 'X-Org-Id': orgId } });
+    list = Array.isArray(data && data.loops) ? data.loops : [];
+  } catch (err) {
+    return { ok: false, result: { success: false, error: `could not list the running loops to find the one to halt: ${err.message}` } };
+  }
+  const running = list.filter((l) => !TERMINAL_LOOP_STATES.includes(l.state || l.objective_status));
+  const newestFirst = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || String(b.objective_id).localeCompare(String(a.objective_id));
+  const mine = conv ? running.filter((l) => l.conversation_id === conv).sort(newestFirst) : [];
+  if (mine.length) return { ok: true, objectiveId: mine[0].objective_id };
+  if (running.length === 1) return { ok: true, objectiveId: running[0].objective_id };
+  if (!running.length) {
+    return { ok: false, result: { success: false, error: 'There is no running loop to halt (nothing is running, so no approval was filed). Say so plainly; do not hand the user a command.' } };
+  }
+  return {
+    ok: false,
+    result: {
+      success: false, ambiguous: true,
+      error: `Which loop? ${running.length} loops are running and none is clearly this conversation's. Ask the user which one, then call loop_halt again with its objective_id. No approval was filed.`,
+      candidates: running.sort(newestFirst).slice(0, 10).map((l) => ({ objective_id: l.objective_id, title: l.title || null, turn: l.turn ?? null, created_at: l.created_at || null })),
+    },
+  };
+}
+
 const LOOP_TOOLS = {
 
   loop_sessions: {
@@ -279,6 +347,7 @@ const LOOP_TOOLS = {
           success: true,
           session_id,
           count: events.length,
+          how_to_cite: 'Quote turns by their seq, e.g. "seq 7 (Bash(df -h), envelope 01ABC...)". Every verdict about this loop must name the seq numbers it rests on; each turn\'s `cite` string is ready to quote.',
           turns: events.map(summariseEvent).filter(Boolean),
         };
       } catch (err) {
@@ -294,20 +363,28 @@ const LOOP_TOOLS = {
     // Approval gate runs INSIDE execute — the dispatch stamp lands at the real
     // effect boundary via ctx._markDispatched (approvalGate), not pre-execute.
     gatedInExecute: true,
-    description: "Stop a running loop. This delivers the governed signed kill to the host and is WITNESSED; it is not a soft pause and the loop does not resume. ALWAYS goes through the approval gate: you can only ever propose a halt, a human resolves it, so say plainly that you have requested it rather than reporting the loop as stopped. Establish first (with loop_turns) that the loop actually warrants stopping, and give a specific reason citing what you saw.",
+    description: "Request that a running loop be stopped. This ALWAYS files a governed halt approval card and returns its approval_id, even when the user asked you to stop it directly: you can only ever propose a halt, a human approves it, and on approval the whole LOOP (not just one turn) ends as halted with its witnessed turns kept. Say plainly that you have REQUESTED it and quote the approval_id; never report the loop as stopped, and never tell the user to run a command to halt it themselves. Give the loop by session_id (from loop_sessions) or objective_id (the loop's id); when the user just says 'stop that loop', give neither and it resolves to this conversation's most recent running loop (or the only running loop), and if it is ambiguous it comes back asking which one, with the candidates, and files nothing. If the loop already finished you get a precise error and no card is filed. Establish first (with loop_turns) that the loop actually warrants stopping, and give a specific reason citing the turn seqs you saw.",
     input_schema: {
       type: 'object',
       properties: {
-        session_id: { type: 'string', description: 'The loop session id to halt (from loop_sessions).' },
-        reason: { type: 'string', description: 'Why this loop should stop, citing what you observed in its turns. Witnessed alongside the halt.' },
+        session_id: { type: 'string', description: 'A loop session id to halt (from loop_sessions). Its loop is halted. Give this or objective_id.' },
+        objective_id: { type: 'string', description: "The loop's own id (the objective id the user quotes). Give this or session_id." },
+        reason: { type: 'string', description: 'Why this loop should stop, citing what you observed in its turns (seq numbers). Witnessed alongside the halt.' },
       },
-      required: ['session_id', 'reason'],
+      required: ['reason'],
     },
     execute: async (input, ctx) => {
-      const { session_id, reason } = input || {};
-      if (!session_id || !String(session_id).trim()) return { success: false, error: 'session_id is required' };
+      let { session_id, objective_id, reason } = input || {};
       if (!reason || !String(reason).trim()) {
         return { success: false, error: 'reason is required: a halt is witnessed, and an unexplained halt is not auditable' };
+      }
+      const orgId = ctx && ctx.orgId;
+      if (!(session_id && String(session_id).trim()) && !(objective_id && String(objective_id).trim())) {
+        // "stop that loop": the conversation's most recent running loop, else the single running loop, else ask.
+        const resolved = await resolveLoopToHalt(ctx);
+        if (!resolved.ok) return resolved.result;
+        objective_id = resolved.objectiveId;
+        input = { ...input, objective_id };
       }
       // Tenancy, belt and braces. The interrupt route pins JWT users to their
       // own org, but these tools call as an internal SERVICE caller, which by
@@ -315,29 +392,79 @@ const LOOP_TOOLS = {
       // is actually one of ITS org's sessions before proposing a halt.
       // Without this, an agent that learned a session id from anywhere could
       // propose halting another tenant's loop.
-      try {
-        const list = await collectorCall('GET', '/api/v1/dev-sessions?limit=100', { orgId: ctx && ctx.orgId });
-        const owned = Array.isArray(list && list.sessions) && list.sessions.some((s) => s.id === session_id);
-        if (!owned) {
-          return { success: false, error: `unknown session ${session_id} for this org` };
+      let objectiveId = objective_id && String(objective_id).trim() ? String(objective_id).trim() : null;
+      let session = null;
+      if (session_id && String(session_id).trim()) {
+        try {
+          const list = await collectorCall('GET', '/api/v1/dev-sessions?limit=100', { orgId });
+          session = (Array.isArray(list && list.sessions) ? list.sessions : []).find((s) => s.id === session_id) || null;
+          if (!session) return { success: false, error: `unknown session ${session_id} for this org` };
+        } catch (err) {
+          return { success: false, error: `could not verify the session belongs to this org: ${err.message}` };
         }
-      } catch (err) {
-        return { success: false, error: `could not verify the session belongs to this org: ${err.message}` };
+        objectiveId = objectiveId || session.objective_id || null;
+      }
+      // The loop, not the turn: a runner loop is ONE objective with many short per-turn sessions, so "is it finished"
+      // is the objective's state (tasks applies the org rule), never one finished session's status.
+      let loopFacts = null; // trusted card facts (title, turn), read from the loop itself, never from model input
+      if (objectiveId) {
+        let snap;
+        try {
+          snap = await collectorCall('GET', `/api/v1/loops/${encodeURIComponent(objectiveId)}`, { orgId, headers: { 'X-Org-Id': orgId } });
+        } catch (err) {
+          if (/\((?:403|404)\)/.test(err.message)) return { success: false, error: `unknown loop ${objectiveId} for this org` };
+          return { success: false, error: `could not read the loop ${objectiveId}: ${err.message}` };
+        }
+        const state = snap && (snap.state || snap.objective_status);
+        if (snap && snap.title) loopFacts = { objectiveId, title: snap.title, turn: snap.turn };
+        if (snap && (snap.finished || ['completed', 'completed_with_errors', 'failed', 'halted', 'interrupted', 'cancelled'].includes(state))) {
+          return { success: false, objective_id: objectiveId, error: `loop ${objectiveId} has already finished (state: ${state || 'finished'}); there is nothing to halt and no approval was filed.` };
+        }
+      } else if (session && ['done', 'error'].includes(session.status)) {
+        return { success: false, session_id, error: `session ${session_id} has already finished (status: ${session.status}); there is nothing to halt and no approval was filed.` };
       }
 
       const { withApprovalGate } = require('./approvalGate');
-      return withApprovalGate('loop_halt', input, async () => {
+      // In place, not a copy: the gate stamps approverId and the dispatch marker on this same object, which execute reads back.
+      const cardCtx = ctx || {};
+      cardCtx._loop = { objectiveId, title: null, turn: null, ...(loopFacts || {}), conversationId: cardCtx.conversationId || cardCtx.session_id || null, askedBy: cardCtx.userName || cardCtx.requestedBy || null };
+      const out = await withApprovalGate('loop_halt', input, async () => {
         try {
+          if (objectiveId) {
+            const approverId = ctx && ctx.approverId;
+            const approvalId = input._approvalId;
+            if (!approverId || !approvalId) {
+              return { success: false, error: 'the halt was approved but the approver or approval id is missing from the resume, so nothing was halted; request the halt again.' };
+            }
+            const tasksUrl = String(process.env.TASKS_SERVICE_URL || `http://${process.env.TASKS_HOST || 'tasks'}:${process.env.TASKS_PORT || '3104'}`).replace(/\/$/, '');
+            const data = await collectorCall('POST', `/api/internal/objectives/${encodeURIComponent(objectiveId)}/halt`, {
+              orgId, baseUrl: tasksUrl, headers: { 'X-Org-Id': orgId },
+              body: { approval_id: approvalId, approver_id: approverId, reason },
+            });
+            return { success: true, halted: data && data.status === 'halted', killed: !!(data && data.interrupted), objective_id: objectiveId, session_id: session_id || null, reason, message: data && data.message };
+          }
           const data = await collectorCall(
             'POST',
             `/api/v1/dev-sessions/${encodeURIComponent(session_id)}/interrupt`,
-            { orgId: ctx && ctx.orgId, body: { reason } }
+            { orgId, body: { reason } }
           );
-          return { success: true, session_id, killed: !!(data && data.killed), reason };
+          return { success: true, session_id, killed: !!(data && data.killed), halted: !!(data && data.killed), reason };
         } catch (err) {
           return { success: false, error: err.message };
         }
-      }, ctx || {});
+      }, cardCtx);
+      // Pending: hand LOOP-Q the approval id in the field it should quote, and the right verb to report it with.
+      if (out && out.pending && (out.approvalId || (out._approval && out._approval.id))) {
+        const approvalId = out.approvalId || out._approval.id;
+        return {
+          ...out,
+          approval_id: approvalId,
+          requested: true,
+          target: { objective_id: objectiveId, session_id: session_id || null },
+          message: `Halt REQUESTED, approval id ${approvalId}. Nothing has been stopped yet: the loop keeps running until a person approves the card. Report it as requested and quote the approval id.`,
+        };
+      }
+      return out;
     },
   },
 

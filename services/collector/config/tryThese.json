@@ -1,0 +1,15 @@
+{
+  "note": "Curated, verified things to try. Every entry must resolve to a real TUI slash command (id or alias in tuiSlashRegistry.json) or a real quox CLI leaf (cliCommandTree.json); services/collector/test/tryThese.test.js breaks the build when one is renamed or removed.",
+  "entries": [
+    { "id": "roar", "kind": "tui", "command": "/roar <text>", "hook": "shout one line to every session you hold, signed as you, and watch them all answer" },
+    { "id": "soar", "kind": "tui", "command": "/soar", "hook": "fly over the whole fleet: computers, agents, missions and health in one view" },
+    { "id": "summon", "kind": "tui", "command": "/summon <agent>", "hook": "call an agent into the conversation and talk to it directly" },
+    { "id": "awaken", "kind": "tui", "command": "/awaken <slot>", "hook": "wake a sleeping session with an urgent page that asks it to acknowledge" },
+    { "id": "challenge", "kind": "tui", "command": "/challenge", "hook": "a different AI provider tears into the answer you just got, so you hear the strongest objection before you act" },
+    { "id": "spawn", "kind": "tui", "command": "/spawn 2c 4G 20G 1h for testing", "hook": "a disposable VM from HYPERION in seconds, gone on its own when the timer ends" },
+    { "id": "crystallize", "kind": "tui", "command": "/crystallize", "hook": "turn what you just did into a permanent reusable skill, with rules and tests" },
+    { "id": "aside", "kind": "tui", "command": "/aside <question>", "hook": "a quick side question that stays out of your conversation, like whispering to a friend" },
+    { "id": "afk", "kind": "tui", "command": "/afk, then /back", "hook": "tell every session you are away, then come back to everything that happened, grouped" },
+    { "id": "sitrep-spoken", "kind": "cli", "command": "quox sitrep --spoken", "hook": "your whole situation as sentences you can have read to you, like a morning briefing" }
+  ]
+}

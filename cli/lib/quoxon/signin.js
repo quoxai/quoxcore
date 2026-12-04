@@ -7,7 +7,7 @@
 import React from 'react';
 import { Box, Text } from 'ink';
 import { createSecretBox } from './connect.js';
-import { c, clip } from './theme.js';
+import { c, whole } from './theme.js';
 import { Rule } from './render.js';
 
 const h = React.createElement;
@@ -113,13 +113,13 @@ export function LoginCard({ card, mask, cols, profile }) {
   const cur = (p) => (card.phase === p ? '▏' : '');
   return h(Box, { flexDirection: 'column', width: cols, marginTop: 1 },
     h(Rule, { cols, color: 'sky' }),
-    h(Text, { color: c('sky'), bold: true }, clip(`Ⓠ Sign in to ${profile} · your password goes to the server and is never stored`, cols)),
-    h(Text, { color: c('text') }, clip(`  email     ${card.email}${cur('email')}`, cols)),
-    card.phase !== 'email' ? h(Text, { color: c('text') }, clip(`  password  ${mask || ''}${cur('password')}`, cols)) : null,
-    card.phase === 'mfa' || (card.phase === 'working' && card.mfa) ? h(Text, { color: c('text') }, clip(`  code      ${card.mfa}${cur('mfa')}`, cols)) : null,
-    card.error ? h(Text, { color: c('warn') }, clip(`  ${card.error}`, cols)) : null,
+    h(Text, { color: c('sky'), bold: true }, whole(`Ⓠ Sign in to ${profile} · your password goes to the server and is never stored`)),
+    h(Text, { color: c('text') }, whole(`  email     ${card.email}${cur('email')}`)),
+    card.phase !== 'email' ? h(Text, { color: c('text') }, whole(`  password  ${mask || ''}${cur('password')}`)) : null,
+    card.phase === 'mfa' || (card.phase === 'working' && card.mfa) ? h(Text, { color: c('text') }, whole(`  code      ${card.mfa}${cur('mfa')}`)) : null,
+    card.error ? h(Text, { color: c('warn') }, whole(`  ${card.error}`)) : null,
     h(Text, { color: c('dim') }, card.phase === 'working'
-      ? clip('  ◐ signing in…', cols)
-      : clip(`  ${card.phase === 'mfa' ? 'enter your authenticator code' : card.phase === 'email' ? 'type your email' : 'type your password'} · Enter continue · Esc cancel`, cols)),
+      ? whole('  ◐ signing in…')
+      : whole(`  ${card.phase === 'mfa' ? 'enter your authenticator code' : card.phase === 'email' ? 'type your email' : 'type your password'} · Enter continue · Esc cancel`)),
     h(Rule, { cols, color: 'sky' }));
 }

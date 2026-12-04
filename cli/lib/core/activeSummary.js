@@ -91,7 +91,7 @@ const RANK = { waiting: 0, failing: 1, working: 2, idle: 3 };
 const TUI_TONES = { working: undefined, waiting: undefined, failing: undefined, idle: undefined }; // the row's own glyph carries status; a tone would prefix a second glyph on every wrapped line
 const GROUP_TITLES = { waiting: 'Waiting on you', failing: 'Failing', working: 'Working', idle: 'Idle' };
 
-/** "resident:dev-host-01" -> { name: 'dev-host-01', tag: 'resident' }: the machine prefix becomes a readable tag. */
+/** "resident:hyp-01" -> { name: 'hyp-01', tag: 'resident' }: the machine prefix becomes a readable tag. */
 function readableName(raw) {
   const m = String(raw).match(/^(resident|agent|slot|tmux):(.+)$/i);
   return m ? { name: m[2], tag: m[1].toLowerCase() } : { name: String(raw), tag: null };

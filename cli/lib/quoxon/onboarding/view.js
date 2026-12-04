@@ -18,12 +18,14 @@ import * as T from './copy.js';
 import { matchIntent, yesNo, parseConnect } from './intent.js';
 import { loadJourney, saveJourney, clearJourney, resumeStep } from './journey.js';
 import { pendingRows, runPreflight, preflightPassed, detectOllama, defaultDeps } from './preflight.js';
+import { probeLocalQuox } from './probe.js';
 import { credentialOptions, KEY_PROVIDERS, normaliseOllamaUrl, nextSelectable } from './credential.js';
 import { needsConsent, providerLabel } from '../consent.js';
 import { HelloIntro, helloIntroMs } from '../qmotion.js';
 import { launchEgg } from '../egg.js';
 import { passwordProblem, emailOk, generatePassword } from './finish.js';
 import { dockerOffer } from './dockerOffer.js';
+import { SIGNIN_LINK_WARNING } from '../../core/signinLinkWarning.js';
 
 // FIRSTRUN: a number pick means its example ("1" is "watch my servers"); the request is replayed as the first real turn.
 const requestText = (text) => { const n = /^\s*([1-9])\s*$/.exec(String(text ?? '')); return n && T.EXAMPLES[Number(n[1]) - 1] ? T.EXAMPLES[Number(n[1]) - 1] : text; };
@@ -82,7 +84,7 @@ function CheckRow({ r, cols }) {
     h(Row, { glyph: GLYPH[r.status] || '·', tone: TONE[r.status] || 'dim', name: r.name, body: r.body, tail: r.tail, cols }),
     r.status === 'fail' && r.fix ? h(Box, { paddingLeft: 6, flexDirection: 'column' },
       h(Para, { width: cols - 6, color: c('placeholder'), text: r.fix }),
-      r.link ? h(Text, { color: c('sky') }, clip(r.link, cols - 6)) : null) : null);
+      r.link ? h(Box, { width: Math.max(1, cols - 6) }, h(Text, { color: c('sky'), wrap: 'wrap' }, r.link)) : null) : null); // NO-TRUNCATE: a link is never cut
 }
 
 function InputLine({ text, placeholder, cols, masked = false }) {
@@ -97,12 +99,12 @@ function InputLine({ text, placeholder, cols, masked = false }) {
     masked && text ? h(Text, { color: c('dim') }, `  ${[...text].length} chars`) : null);
 }
 
-const Hint = ({ text, cols }) => h(Box, { paddingLeft: 2 }, h(Text, { color: c('dim') }, clip(text, cols - 2)));
+const Hint = ({ text, cols }) => h(Box, { paddingLeft: 2, width: cols }, h(Text, { color: c('dim'), wrap: 'wrap' }, String(text ?? ''))); // NO-TRUNCATE: wraps
 
 // ---- the view ---------------------------------------------------------------------------------
 export function GettingStarted({
-  columns, version = '0.3.1', cwd = '', welcome = false, animateIntro, earlyInput = null,
-  journeyPath, dryRun = false, runner = null, preflightDeps, runChecks = runPreflight, findOllama = detectOllama,
+  columns, version = '0.7.0', cwd = '', welcome = false, animateIntro, earlyInput = null,
+  journeyPath, dryRun = false, runner = null, preflightDeps, runChecks = runPreflight, findLocal = probeLocalQuox, findOllama = detectOllama,
   requestCredential, broker = null, finisher = null, onExit = () => {}, now = () => Date.now()
 }) {
   const { stdin, setRawMode, isRawModeSupported } = useStdin();
@@ -179,7 +181,7 @@ export function GettingStarted({
 
   function offerLines() {
     const items = [{ kind: 'guide', text: T.OFFER }];
-    items.push({ kind: 'ask', text: T.OFFER_ASK }, { kind: 'dim', text: T.ALREADY });
+    items.push({ kind: 'ask', text: T.OFFER_ASK }, { kind: 'dim', text: T.CHOICES }, { kind: 'dim', text: T.ALREADY });
     push(...items);
     set({ step: 'offer' });
     persist();
@@ -218,11 +220,23 @@ export function GettingStarted({
     if (text.startsWith('/')) { onSlash(text); return; }
     if (s.step === 'ask') return onRequest(text);
     if (s.step === 'offer' || s.step === 'declined') {
+      const pick = text.toLowerCase();
+      if (pick === 'a') { push({ kind: 'user', text }); startPreflight(); return; } // install here: the same flow as yes
+      if (pick === 'b') { push({ kind: 'user', text }, { kind: 'dim', text: T.LOCAL_CHECKING }); useLocal(); return; }
+      if (pick === 'c') { push({ kind: 'user', text }, { kind: 'guide', text: T.CONNECT_ELSEWHERE }); return; }
       const yn = yesNo(text);
       if (yn === true) { push({ kind: 'user', text: text || 'yes' }); startPreflight(); return; }
       if (yn === false) { push({ kind: 'user', text }, { kind: 'guide', text: T.DECLINED }, { kind: 'dim', text: T.DECLINED_HINT }); set({ step: 'declined' }); persist(); return; }
       return onRequest(text); // a new request instead of an answer
     }
+  }
+
+  async function useLocal() {
+    const f = await findLocal();
+    if (!live.current || S.current.done) return;
+    if (!f.found) { push({ kind: 'guide', tone: 'warn', text: T.LOCAL_NONE }); return; }
+    push({ kind: 'guide', tone: 'ok', text: T.localFound(f.url) }, { kind: 'guide', text: T.connectChecking(f.url) });
+    exit({ action: 'connect', url: f.url });
   }
 
   async function startPreflight() {
@@ -446,6 +460,7 @@ export function GettingStarted({
     if (dry) items.push({ kind: 'dim', text: T.FINALE_REPLAY_DRY });
     const url = dashboardUrl || 'https://localhost:3000';
     if (dry || link) items.push({ kind: 'long', text: T.finaleDashboard(link || url), lead: T.FINALE_DASHBOARD_LEAD, value: link || url });
+    if (link) items.push({ kind: 'guide', gap: false, tone: 'warn', text: SIGNIN_LINK_WARNING }); // OWNER 2026-11-24: beside every sign-in link
     else items.push({ kind: 'long', text: T.finaleDashboardPlain(url), lead: T.FINALE_DASHBOARD_LEAD_PLAIN, value: url });
     items.push({ kind: 'guide', gap: false, text: T.FINALE_PROOF });
     if (!dry) items.push({ kind: 'dim', text: T.FINALE_CERT });
@@ -656,7 +671,7 @@ export function GettingStarted({
           const tail = st.earlier ? T.INSTALL_EARLIER : st.status === 'running' && st.startedAt ? fmtS(t - st.startedAt) : st.ms != null ? fmtS(st.ms) : '';
           liveParts.push(h(CheckRow, { key: st.id, r: { ...st, tail }, cols }));
         }
-        if (s.showLog) liveParts.push(h(Box, { key: 'log', flexDirection: 'column', paddingLeft: 4, marginTop: 1 }, ...s.logs.map((l, i) => h(Text, { key: i, color: c('dim') }, clip(l, cols - 4)))));
+        if (s.showLog) liveParts.push(h(Box, { key: 'log', flexDirection: 'column', paddingLeft: 4, marginTop: 1 }, ...s.logs.map((l, i) => h(Box, { key: i, width: Math.max(1, cols - 4) }, h(Text, { color: c('dim'), wrap: 'wrap' }, String(l ?? '')))) /* NO-TRUNCATE: a log line wraps */));
         if (s.step === 'installFail') {
           liveParts.push(h(Box, { key: 'if', paddingLeft: 2, width: cols, marginTop: 1, flexDirection: 'column' },
             h(Para, { width: cols - 2, color: c('fail'), text: T.INSTALL_FAILED(T.STAGES[s.install.failed] || s.install.failed) }),

@@ -9,8 +9,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, renameSy
 import { join } from 'node:path';
 import { homedir, networkInterfaces, hostname as osHostname } from 'node:os';
 
-function getConfigDir() { return join(homedir(), '.config', 'quox'); }
-function getConfigFile() { return join(getConfigDir(), 'config.json'); }
+export function getConfigDir() { return join(homedir(), '.config', 'quox'); }
+export function getConfigFile() { return join(getConfigDir(), 'config.json'); }
 
 // quox#713: cross-process lock around read-merge-write of config.json.
 const LOCK_STALE_MS = 10000;
@@ -40,6 +40,15 @@ function acquireLock(lockFile) {
 }
 function releaseLock(lockFile) { try { unlinkSync(lockFile); } catch { /* already gone */ } }
 const J = (v) => JSON.stringify(v === undefined ? null : v);
+
+function envTokenExpiryMs(token) {
+  try {
+    const payload = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
+    return typeof payload.exp === 'number' ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_CONFIG = {
   version: 1,
@@ -220,7 +229,7 @@ export function deriveServiceUrl(baseUrl, port, service, opts = {}) {
 // only correct source for the flag at ctx-build time.
 // Commands whose remaining argv belongs to another program (`quox claude -p
 // "prompt"` is claude's --print, not quox's --profile).
-const WRAPPED_PROGRAM_COMMANDS = new Set(['claude', 'codex', 'gemini', 'wrap']);
+const WRAPPED_PROGRAM_COMMANDS = new Set(['claude', 'codex', 'wrap']);
 
 export function resolveProfileFlagFromArgv(argv) {
   for (let i = 0; i < argv.length; i++) {
@@ -293,8 +302,10 @@ export function loadConfig(profileOverride) {
   // that create it (login, config profile add) — warn instead of silently
   // proceeding on an empty profile, so a typo'd -p never masquerades as a
   // logged-out state.
+  let vivifiedProfile = null;
   if (profileOverride && config.profiles && !config.profiles[profileOverride]) {
-    process.stderr.write(`Note: profile "${profileOverride}" does not exist yet; it will be created on login.\n`);
+    vivifiedProfile = profileOverride;
+    process.stderr.write(`Note: profile "${profileOverride}" does not exist yet; quox -p ${profileOverride} login --url <server-url> creates it.\n`);
     // Vivify in memory so login's setAuth() has a slot to write (persisted
     // only when a mutation saves); read-only commands just see a logged-out
     // profile, which is the accurate answer. A later save() (e.g. login)
@@ -313,6 +324,9 @@ export function loadConfig(profileOverride) {
     // quox#805: a profile passed explicitly to loadConfig(profile) means "act as
     // that profile's user", same as -p on the CLI (no implicit attach default).
     _explicitProfile: Boolean(profileOverride),
+    // TRUST-LAYER: the -p profile that did not exist on disk and was filled in memory with ANOTHER profile's url
+    // (or the default). login must not send a password there without an explicit --url.
+    _vivifiedProfile: vivifiedProfile,
 
     getActiveProfile() {
       const name = this._effectiveProfile;
@@ -343,6 +357,32 @@ export function loadConfig(profileOverride) {
         url: opts.url || 'http://localhost:3000',
         auth: null,
       };
+      this.save();
+    },
+
+    // ONBOARD-P1 (quox connect): a named profile that is not the active one, created or updated in place.
+    // Never moves the persisted default.
+    getProfile(name) { return this._data.profiles[name] || null; },
+    upsertProfile(name, patch = {}) {
+      let prof = this._data.profiles[name];
+      if (!prof) {
+        prof = this._data.profiles[name] = { url: patch.url || DEFAULT_CONFIG.profiles.local.url, auth: null };
+        this._removedProfiles?.delete(name);
+      }
+      Object.assign(prof, patch);
+      this.save();
+      return prof;
+    },
+    // Put a profile back exactly as it was before upsertProfile (snapshot from getProfile, null = did not exist).
+    restoreProfile(name, snapshot) {
+      if (snapshot == null) {
+        delete this._data.profiles[name];
+        this._removedProfiles.add(name);
+      } else {
+        const cur = this._data.profiles[name] || (this._data.profiles[name] = {});
+        for (const k of Object.keys(cur)) if (!(k in snapshot)) delete cur[k];
+        Object.assign(cur, JSON.parse(JSON.stringify(snapshot)));
+      }
       this.save();
     },
 
@@ -391,7 +431,11 @@ export function loadConfig(profileOverride) {
     getAuth() {
       // Env var override
       if (process.env.QUOX_TOKEN) {
-        return { access_token: process.env.QUOX_TOKEN };
+        // The JWT's own exp is the env token's expiry. Without it auth.isExpired() read every env
+        // token as expired and tried a refresh there is no refresh token for (the dashboard /cli
+        // browser terminal then opened the conversation app signed out). Not verification: the server verifies.
+        const exp = envTokenExpiryMs(process.env.QUOX_TOKEN);
+        return exp ? { access_token: process.env.QUOX_TOKEN, expires_at: exp } : { access_token: process.env.QUOX_TOKEN };
       }
       return this.getActiveProfile()?.auth || null;
     },

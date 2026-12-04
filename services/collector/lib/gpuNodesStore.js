@@ -189,7 +189,12 @@ function recordGpuHeartbeat(db, heartbeat, { now = () => Date.now() } = {}) {
     INSERT INTO gpu_nodes (host_id, org_id, first_enrolled_at, last_seen_at, status, gpu_summary, backends, models_json, util_pct, temp_c)
     VALUES (@host_id, @org_id, @now, @now, @status, @gpu_summary, @backends, @models_json, @util_pct, @temp_c)
     ON CONFLICT(host_id) DO UPDATE SET
-      org_id = @org_id,
+      -- VULCAN FND_01M79513D7033Q2S1MJPFR7RRT: a heartbeat that speaks for no org never moves an org-bound node.
+      org_id = CASE
+        WHEN gpu_nodes.org_id IS NOT NULL AND gpu_nodes.org_id != 'default' AND @org_id = 'default'
+          THEN gpu_nodes.org_id
+        ELSE @org_id
+      END,
       last_seen_at = @now,
       status = @status,
       gpu_summary = @gpu_summary,

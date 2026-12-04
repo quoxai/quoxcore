@@ -16,6 +16,18 @@
  * - composerIndexAt: a click in the composer rows -> a buffer index, through Ink's word wrap.
  */
 import { graphemes, composerFrom } from './textBuffer.js';
+import { ansiCells, wrapCells } from './scrollView.js';
+
+/** The logical line (between newlines) holding buffer index `idx` -> { from, to }; a triple-click selects it. */
+export function lineAt(text, idx) {
+  const t = String(text);
+  const i = Math.max(0, Math.min(idx, t.length));
+  const from = t.lastIndexOf('\n', i - 1) + 1;
+  const nl = t.indexOf('\n', i);
+  return { from, to: nl < 0 ? t.length : nl };
+}
+
+export const MOUSE_HINT = 'Click your draft to place the cursor, drag to select (copies), double-click a word, triple-click a line. Drag over any other text to copy it (it highlights as you drag). The wheel scrolls back through the conversation; Esc or any key returns to live. Shift+drag uses your terminal\'s own selection in most terminals. /mouse off gives native selection back.';
 
 export const MOUSE_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1006h';
 export const MOUSE_OFF = '\x1b[?1006l\x1b[?1002l\x1b[?1000l';
@@ -26,7 +38,7 @@ export const DOUBLE_MS = 400;
 export const DSR_TIMEOUT_MS = 400;
 
 export function mouseOnNote() {
-  return 'Mouse on. Click a ◆ sender to reply, click a card\'s y / n / c to answer, click or drag in your draft to place the cursor or select (Backspace deletes, typing replaces, double-click selects a word). While it is on your terminal sends clicks and the wheel to Quox: hold Shift to select or copy text (Option on macOS Terminal and iTerm2), and use Shift+wheel or the scrollbar to scroll back. /mouse off returns all of it.';
+  return 'Mouse on. Click a ◆ sender to reply, click a card\'s y / n / c to answer, click or drag in your draft to place the cursor or select (Backspace deletes, typing replaces, double-click selects a word, triple-click a line). Drag over any other text to copy it: it highlights as you drag, and the copy is the text as written, wrapped lines joined and frames left out, and commands paste as one line. The wheel scrolls back through the conversation in Quox\'s own view (drag there to copy too); Esc or any key returns to live. Hold Shift to use your terminal\'s own selection instead (Option on macOS Terminal and iTerm2). /mouse off returns all of it.';
 }
 
 // ---- cell widths --------------------------------------------------------------------------------
@@ -53,6 +65,7 @@ function indexToCell(gs, i) { let at = 1; for (let k = 0; k < i && k < gs.length
 const ANSI_RE = /\x1b\[[0-9;?<>=]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]/g;
 const ERASE_RE = /^((?:\x1b\[2K\x1b\[1A)*\x1b\[2K\x1b\[G)/;
 const CLEAR_RE = /\x1b\[2J|\x1bc/;
+const SGR_ONLY = /^\x1b\[[0-9;:]*m$/;
 
 /** Wrap one plain line into rows of at most `cols` cells (what the terminal shows). */
 function wrapRows(line, cols) {
@@ -71,12 +84,15 @@ function wrapRows(line, cols) {
 
 export function createScreenMirror({ columns = () => null, cap = 3000 } = {}) {
   let lines = ['']; // logical lines; the last one is the cursor line
+  let raws = ['']; // the same lines with their SGR colours kept (QUOXON scroll view repaints them)
   let frameLen = 0; // logical lines written by the last write (the live frame, once Ink has written it)
   const append = (text) => {
     const parts = text.replace(ANSI_RE, '').replace(/\r/g, '').split('\n');
+    const rparts = text.replace(ANSI_RE, (m) => (SGR_ONLY.test(m) ? m : '')).replace(/\r/g, '').split('\n');
     lines[lines.length - 1] += parts[0];
-    for (let i = 1; i < parts.length; i++) lines.push(parts[i]);
-    if (lines.length > cap) lines = lines.slice(lines.length - cap);
+    raws[raws.length - 1] += rparts[0];
+    for (let i = 1; i < parts.length; i++) { lines.push(parts[i]); raws.push(rparts[i] ?? parts[i]); }
+    if (lines.length > cap) { lines = lines.slice(lines.length - cap); raws = raws.slice(raws.length - cap); }
     return parts.length - 1;
   };
   const m = {
@@ -88,14 +104,14 @@ export function createScreenMirror({ columns = () => null, cap = 3000 } = {}) {
         const all = [...s.matchAll(/\x1b\[2J|\x1b\[3J|\x1b\[H|\x1bc/g)];
         const last = all[all.length - 1];
         s = s.slice(last.index + last[0].length);
-        lines = ['']; frameLen = 0;
+        lines = ['']; raws = ['']; frameLen = 0;
       }
       const e = ERASE_RE.exec(s);
       if (e) {
         const n = (e[1].match(/\x1b\[2K/g) || []).length;
         const drop = Math.min(n - 1, lines.length - 1);
-        lines.length -= drop;
-        lines[lines.length - 1] = '';
+        lines.length -= drop; raws.length = lines.length;
+        lines[lines.length - 1] = ''; raws[raws.length - 1] = '';
         s = s.slice(e[1].length);
       }
       const plain = s.replace(ANSI_RE, '');
@@ -106,15 +122,18 @@ export function createScreenMirror({ columns = () => null, cap = 3000 } = {}) {
     /** Test helper: Ink repainting its frame as these lines. */
     frame(fl) { m.write(`\x1b[2K\x1b[G${fl.join('\n')}\n`); },
     /** Raw output we cannot place (a hand-over, a child on the terminal): forget what is above. */
-    reset() { lines = ['']; frameLen = 0; },
+    reset() { lines = ['']; raws = ['']; frameLen = 0; },
     /** -> { rows, frameStart, staticRows, frameRows }: wrapped at the current width, cursor line excluded. */
-    snapshot() {
+    snapshot({ cells = false } = {}) {
       const cols = columns();
       const body = lines.slice(0, -1);
       const fl = Math.min(frameLen, body.length);
       const stat = body.slice(0, body.length - fl).flatMap(l => wrapRows(l, cols));
       const fr = body.slice(body.length - fl).flatMap(l => wrapRows(l, cols));
-      return { rows: [...stat, ...fr], frameStart: stat.length, staticRows: stat, frameRows: fr };
+      const snap = { rows: [...stat, ...fr], frameStart: stat.length, staticRows: stat, frameRows: fr };
+      // cellRows: the same rows with their colours, wrapped by the same rule (one-for-one with rows)
+      if (cells) snap.cellRows = raws.slice(0, -1).flatMap(l => wrapCells(ansiCells(l), cols));
+      return snap;
     }
   };
   return m;
@@ -177,8 +196,10 @@ const isPrompt = (r) => /^› /.test(r || '') || r === '›';
 /**
  * A click on frame row `row` (0-based), 1-based column `col` -> the buffer index under it, or null when the row is
  * not one of the composer's. The composer is the "› " row right under a rule, down to the next rule.
+ * `tail` = the label drawn at the right end of the first draft row (the attached target, `to qortex`): it is not
+ * draft text, so it never counts as characters of that row (owner 2026-11-12: clicks on later rows landed early).
  */
-export function composerIndexAt(frameLines, row, col, buf) {
+export function composerIndexAt(frameLines, row, col, buf, tail = '') {
   let top = -1;
   for (let i = frameLines.length - 1; i >= 1; i--) if (isPrompt(frameLines[i]) && isRule(frameLines[i - 1])) { top = i; break; }
   if (top < 0 || row < top) return null;
@@ -195,7 +216,9 @@ export function composerIndexAt(frameLines, row, col, buf) {
     let p = 0; let first = true;
     const rest = () => T.slice(p).some(g => !/\s/.test(g.text)); // trailing spaces never take a row of their own
     while (r < bottom && (first || rest())) {
-      const R = graphemes(String(frameLines[r]).replace(/\s+$/, '')).slice(2);
+      let shown = String(frameLines[r]).replace(/\s+$/, '');
+      if (r === top && tail && shown.endsWith(tail)) shown = shown.slice(0, -tail.length).replace(/\s+$/, '');
+      const R = graphemes(shown).slice(2);
       while (!first && p < T.length && /\s/.test(T[p].text) && R.length && !/\s/.test(R[0].text)) p++;
       const take = Math.min(R.length, T.length - p);
       if (r === row) {

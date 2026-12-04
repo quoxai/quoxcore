@@ -38,6 +38,40 @@ export const calendarq = {
     path: () => `/api/v1/calendarq/changes`,
     tags: ['live-safe'],
   },
+  // AQ-9H LADON-P1B: create a seeded FIXTURE calendar connection (scratch orgs on a fixture-enabled
+  // deployment only; the collector's gate decides). Google connects through the OAuth flow, not here.
+  'calendarq.connections.create': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/calendarq/connections`,
+    tags: ['live-write'],
+  },
+  // AQ-1C part 2: calendar ownership. list shows owner/readers/unclaimed; share/unshare: the
+  // owner (a person) or a human org admin; claim: human org admin only, unclaimed only.
+  'calendarq.connections.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/calendarq/connections`,
+    tags: ['live-safe'],
+  },
+  'calendarq.connections.share': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ connectionId }) => `/api/v1/calendarq/connections/${encodeURIComponent(connectionId)}/share`,
+    tags: ['live-write'],
+  },
+  'calendarq.connections.unshare': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ connectionId }) => `/api/v1/calendarq/connections/${encodeURIComponent(connectionId)}/unshare`,
+    tags: ['live-write'],
+  },
+  'calendarq.connections.claim': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ connectionId }) => `/api/v1/calendarq/connections/${encodeURIComponent(connectionId)}/claim`,
+    tags: ['live-write'],
+  },
   'calendarq.sync': {
     method: 'POST',
     service: 'collector',

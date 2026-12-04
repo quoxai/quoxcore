@@ -33,6 +33,8 @@ const { CORE_DEV_PACK, loadPackFileContents, computePackContentHash, summarizePa
 const { upsertInstalledSkillPack, getSkillPackRecord, SYNC_SUCCESS_REASONS } = require('./devServerSkillPacksStore.js');
 const { computeRightsSha256, hasCurrentAcceptance } = require('./skillPackAcceptance.js');
 const { ensureApprovedInstallCallBastion: defaultEnsureApprovedInstallCallBastion } = require('./packInstallApproval.js');
+const { reportInstallOutcome, isInstallBackedOff, _resetOutcomeStateForTests } = require('./packInstallOutcome.js');
+const { mintInboxItem: defaultMintInboxItem } = require('./inboxMint.js');
 
 // DEVSUITE-SKILLS P6 (2026-08-15): the UPDATE CHANNEL. First-install alone is
 // not a sync story — pack v4 only reached the fleet because a session drove
@@ -51,6 +53,14 @@ const PACK_HASH_CACHE_MS = 60 * 1000;
 // minutes. Transient failures and the normal awaiting-approval case keep the
 // 10-min cadence so a legitimate approval is still picked up promptly.
 const NO_APPROVER_BACKOFF_MS = 6 * 60 * 60 * 1000;
+// Prompt install after approval: a grant can only be minted within ~15 min of
+// the human's approval, but the next drift heartbeat can be hours away. After
+// filing a card, poll (checkOnly, never files) with capped backoff until the
+// card resolves, then run the install straight away. Retires at the window end.
+const APPROVAL_POLL_INTERVAL_MS = 30 * 1000;
+const APPROVAL_POLL_MAX_INTERVAL_MS = 2 * 60 * 1000;
+const APPROVAL_WINDOW_MS = 14 * 60 * 1000;
+const _approvalPollByHost = new Map();
 let _packHashCache = { hash: null, at: 0 };
 const _lastResyncAttemptByHost = new Map();
 const _noApproverBackoffUntil = new Map();
@@ -70,6 +80,9 @@ function _resetResyncStateForTests() {
   _packHashCache = { hash: null, at: 0 };
   _lastResyncAttemptByHost.clear();
   _noApproverBackoffUntil.clear();
+  for (const t of _approvalPollByHost.values()) clearTimeout(t);
+  _approvalPollByHost.clear();
+  _resetOutcomeStateForTests();
 }
 
 /**
@@ -102,15 +115,50 @@ function _defaultAcceptanceGate(db, orgId) {
   };
 }
 
-function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log = console.warn, resolveDistributionPolicy, acceptanceGate, ensureApprovedInstallCallBastion = defaultEnsureApprovedInstallCallBastion, resolveFleetOperatorOrgId }, { isNewRegistration, heartbeat }) {
+function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log = console.warn, resolveDistributionPolicy, acceptanceGate, ensureApprovedInstallCallBastion = defaultEnsureApprovedInstallCallBastion, resolveFleetOperatorOrgId, mintInboxItem = defaultMintInboxItem, approvalPollIntervalMs = APPROVAL_POLL_INTERVAL_MS, approvalWindowMs = APPROVAL_WINDOW_MS }, { isNewRegistration, heartbeat }) {
   const dc = heartbeat && heartbeat.dev_capabilities;
   if (!dc || typeof dc !== 'object') return;
   if (typeof installSkillPack !== 'function' || typeof callBastion !== 'function') return;
+
+  // Eligibility: only real dev servers get the pack. A host that merely runs
+  // quoxagent (production, customer, monitoring) reports dev_capabilities with
+  // nothing enabled; it must never be offered a Claude dev skill pack. A host
+  // that already has a pack record had it before, so drift resync keeps it
+  // current. Resolved lazily (record lookup only when no capability is enabled).
+  const enabledCaps = Array.isArray(dc.enabled_capabilities) ? dc.enabled_capabilities : [];
+  let installReason = null;
+  if (enabledCaps.length > 0) {
+    installReason = `first install: dev capabilities ${enabledCaps.join(', ')} enabled`;
+  } else {
+    let existing = null;
+    try {
+      existing = db ? getSkillPackRecord(db, heartbeat.host_id, CORE_DEV_PACK.packId) : null;
+    } catch {
+      existing = null;
+    }
+    if (!existing) return;
+  }
 
   // quox#609 retirement: if this host is in a no-approver back-off window,
   // skip entirely (both first-registration and drift paths) until it expires.
   const blockedUntil = _noApproverBackoffUntil.get(heartbeat.host_id) || 0;
   if (Date.now() < blockedUntil) return;
+  // A host whose last install FAILED is backed off (hours), so a persistent failure
+  // neither re-attempts nor re-files cards; the incident already says why.
+  if (isInstallBackedOff(heartbeat.host_id)) return;
+
+  // A host that reports its dev profile as unverified would refuse a pack delivered as
+  // a dev job. Say so up front (one incident per day) instead of filing an approval
+  // card whose install can only fail.
+  if (dc.profile_verified === false) {
+    const hostId = heartbeat.host_id;
+    const org = (heartbeat.org_id && heartbeat.org_id !== 'default') ? heartbeat.org_id : null;
+    Promise.resolve(reportInstallOutcome({
+      hostId, orgId: org, pack: CORE_DEV_PACK, log, mintInboxItem, countFailure: false,
+      result: { installed: false, reason: 'profile_unverified', error: 'profile not verified' },
+    })).catch((e) => log('[DEV] pack install outcome report failed for %s: %s', hostId, e && e.message));
+    return;
+  }
 
   if (!isNewRegistration) {
     // Routine heartbeat: only proceed on DRIFT (P6 update channel). Requires
@@ -133,6 +181,7 @@ function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log =
     // A host with NO record never had a confirmed install (or predates the
     // table): treat as drifted so it converges instead of staying dark.
     if (record && record.installed_content_hash === currentHash) return;
+    if (record) installReason = `drift: installed v${record.installed_version || '?'}, current v${CORE_DEV_PACK.version}`;
 
     const nowMs = Date.now();
     const last = _lastResyncAttemptByHost.get(heartbeat.host_id) || 0;
@@ -160,6 +209,70 @@ function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log =
   // callback further down can record against the org the install actually
   // used, even though that org may only be known after an async resolution.
   let resolvedOrgId = orgId;
+
+  const recordConfirmed = (result) => {
+    if (!db) return;
+    const confirmed = !!(result && (result.installed === true || SYNC_SUCCESS_REASONS.has(result.reason)));
+    if (!confirmed) return;
+    try {
+      const pack = CORE_DEV_PACK;
+      const contentHash = computePackContentHash(pack, loadPackFileContents(pack));
+      upsertInstalledSkillPack(db, {
+        hostId: heartbeat.host_id,
+        orgId: resolvedOrgId || heartbeat.org_id || 'default',
+        packId: (result && result.packId) || pack.packId,
+        installedVersion: (result && result.version) || pack.version,
+        installedContentHash: contentHash,
+      });
+    } catch (recErr) {
+      log('[DEV] skill pack record failed for %s: %s', heartbeat.host_id, recErr && recErr.message);
+    }
+  };
+
+  // Bounded poll: triad = failure accounting (errors counted, distinct from
+  // "not yet"), capped backoff, retirement at the window / on success.
+  const startApprovalPoll = (runInstall) => {
+    const hostId = heartbeat.host_id;
+    if (_approvalPollByHost.has(hostId)) return;
+    const deadline = Date.now() + approvalWindowMs;
+    let delay = approvalPollIntervalMs;
+    let failures = 0;
+    const retire = (why) => {
+      _approvalPollByHost.delete(hostId);
+      log('[DEV] pack install approval poll for %s RETIRED: %s (failures %d)', hostId, why, failures);
+    };
+    const tick = async () => {
+      if (Date.now() >= deadline) return retire('approval window elapsed without an approved card; next drift cycle re-files');
+      try {
+        const gate = await ensureApprovedInstallCallBastion({
+          orgId, hostId, pack: CORE_DEV_PACK, baseCallBastion: callBastion, checkOnly: true,
+        });
+        if (gate && gate.approved) {
+          _approvalPollByHost.delete(hostId);
+          log('[DEV] pack install approval for %s resolved; installing now', hostId);
+          let result;
+          try {
+            result = await runInstall(gate.callBastion);
+          } catch (e) {
+            log('[DEV] pack install for %s: FAILED: skill pack install failed: %s', hostId, e && e.message);
+            return;
+          }
+          recordConfirmed(result);
+          return;
+        }
+      } catch (e) {
+        failures += 1;
+        log('[DEV] pack install approval poll for %s error: %s', hostId, e && e.message);
+      }
+      delay = Math.min(delay * 1.5, APPROVAL_POLL_MAX_INTERVAL_MS);
+      const t = setTimeout(tick, delay);
+      if (t.unref) t.unref();
+      _approvalPollByHost.set(hostId, t);
+    };
+    const t = setTimeout(tick, delay);
+    if (t.unref) t.unref();
+    _approvalPollByHost.set(hostId, t);
+  };
 
   Promise.resolve()
     .then(async () => {
@@ -201,8 +314,30 @@ function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log =
       // DEVSUITE B′ (quox#608): the install's Bastion execs are HITL-gated
       // (risky mode). Fold them into ONE human approval — mint/find the
       // approval item, and only install once a human has approved it. Until
-      // then this raises the approval request and returns without pushing
-      // (the next drift heartbeat retries and installs once approved).
+      // then this raises the approval request; a bounded poll (below) runs the
+      // install promptly once it is approved, inside the grant window.
+      // Every attempt reports its outcome (ok / FAILED + reason + one incident). The outcome
+      // line is logged synchronously; only the incident mint is async and unawaited.
+      // A thrown installer error is accounted here (incident, back-off) and re-thrown so the
+      // callers log the FAILED line once; the poll path catches it so a failed install can
+      // never be mistaken for a poll error and re-run.
+      const runInstall = async (installCallBastion) => {
+        let result;
+        try {
+          result = await installSkillPack({ callBastion: installCallBastion }, {
+            hostId: heartbeat.host_id,
+            enabledCapabilities: dc.enabled_capabilities,
+            orgId,
+            distributionPolicy,
+          });
+        } catch (error) {
+          Promise.resolve(reportInstallOutcome({ hostId: heartbeat.host_id, orgId, pack: CORE_DEV_PACK, error, log: () => {}, mintInboxItem })).catch(() => {});
+          throw error;
+        }
+        Promise.resolve(reportInstallOutcome({ hostId: heartbeat.host_id, orgId, pack: CORE_DEV_PACK, result, log, mintInboxItem }))
+          .catch((e) => log('[DEV] pack install outcome report failed for %s: %s', heartbeat.host_id, e && e.message));
+        return result;
+      };
       let installCallBastion = callBastion;
       try {
         const files = loadPackFileContents(CORE_DEV_PACK);
@@ -212,6 +347,7 @@ function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log =
           pack: CORE_DEV_PACK,
           contentHash: computePackContentHash(CORE_DEV_PACK, files),
           fileCount: files.length,
+          reason: installReason,
           baseCallBastion: callBastion,
         });
         if (!gate.approved) {
@@ -221,9 +357,18 @@ function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log =
           if (gate.error && /no assignee found|no approver/i.test(gate.error)) {
             _noApproverBackoffUntil.set(heartbeat.host_id, Date.now() + NO_APPROVER_BACKOFF_MS);
             log('[DEV] skill pack install for %s RETIRED for %dh: org has no owner/admin to approve — add one and it resumes (%s)', heartbeat.host_id, NO_APPROVER_BACKOFF_MS / 3600000, gate.error);
+            return null;
+          }
+          if (gate.away) {
+            log('[DEV] skill pack install for %s HELD: org approvers are away; one fresh card is filed when they are back', heartbeat.host_id);
+            return null;
+          }
+          if (gate.stale) {
+            log('[DEV] pack install approval for %s went stale before it ran (approved at %s); %s', heartbeat.host_id, gate.staleApprovedAt || 'unknown', gate.rateLimited ? 'fresh card already filed within the hour, not filing another' : `filing a fresh one (inbox item ${gate.itemId || (gate.error ? `error: ${gate.error}` : '?')})`);
           } else {
             log('[DEV] skill pack install for %s AWAITING approval (inbox item %s)', heartbeat.host_id, gate.itemId || (gate.error ? `error: ${gate.error}` : '?'));
           }
+          if (!gate.error || gate.itemId) startApprovalPoll(runInstall);
           return null;
         }
         installCallBastion = gate.callBastion;
@@ -231,33 +376,11 @@ function maybeTriggerSkillPackInstall({ installSkillPack, callBastion, db, log =
         log('[DEV] skill pack approval gate failed for %s: %s', heartbeat.host_id, gErr && gErr.message);
         return null;
       }
-      return installSkillPack({ callBastion: installCallBastion }, {
-        hostId: heartbeat.host_id,
-        enabledCapabilities: dc.enabled_capabilities,
-        orgId,
-        distributionPolicy,
-      });
+      return runInstall(installCallBastion);
     })
-    .then((result) => {
-      if (!db) return;
-      const confirmed = !!(result && (result.installed === true || SYNC_SUCCESS_REASONS.has(result.reason)));
-      if (!confirmed) return;
-      try {
-        const pack = CORE_DEV_PACK;
-        const contentHash = computePackContentHash(pack, loadPackFileContents(pack));
-        upsertInstalledSkillPack(db, {
-          hostId: heartbeat.host_id,
-          orgId: resolvedOrgId || heartbeat.org_id || 'default',
-          packId: (result && result.packId) || pack.packId,
-          installedVersion: (result && result.version) || pack.version,
-          installedContentHash: contentHash,
-        });
-      } catch (recErr) {
-        log('[DEV] skill pack record failed for %s: %s', heartbeat.host_id, recErr && recErr.message);
-      }
-    })
+    .then(recordConfirmed)
     .catch((err) => {
-      log('[DEV] skill pack install failed for %s: %s', heartbeat.host_id, err && err.message);
+      log('[DEV] pack install for %s: FAILED: skill pack install failed: %s', heartbeat.host_id, err && err.message);
     });
 }
 

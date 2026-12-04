@@ -104,6 +104,13 @@ function resolveWazuhIndexerConnection(resolved, env = process.env) {
   }
   if (creds && creds.username) user = creds.username;
   if (creds && creds.password) password = creds.password;
+  // WAZ-1: dedicated indexer fields win over the manager API ones; transport/url/ca/insecure are additive.
+  if (creds && creds.indexer_username) user = creds.indexer_username;
+  if (creds && creds.indexer_password) password = creds.indexer_password;
+  const transport = ['auto', 'direct', 'host'].includes(creds && creds.indexer_transport) ? creds.indexer_transport : 'auto';
+  const indexerUrl = (creds && creds.indexer_url) ? String(creds.indexer_url).trim() : '';
+  const ca = (creds && creds.indexer_ca) ? String(creds.indexer_ca) : '';
+  const insecure = !!(creds && /^(true|1|yes)$/i.test(String(creds.indexer_insecure || '')));
 
   // Env vars are the LAST fallback — only used for whichever field the
   // vault didn't provide. Default user stays 'admin' (the Indexer's
@@ -112,7 +119,7 @@ function resolveWazuhIndexerConnection(resolved, env = process.env) {
   if (!user) user = env.WAZUH_INDEXER_USER || 'admin';
   if (!password) password = env.WAZUH_INDEXER_PASSWORD || '';
 
-  return { host, user, password };
+  return { host, user, password, transport, indexerUrl, ca, insecure };
 }
 
 module.exports = { resolveWazuhConnection, resolveWazuhIndexerConnection };

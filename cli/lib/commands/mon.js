@@ -7,6 +7,7 @@
  * quox mon agh-chain leaderboard|agent|events
  * quox mon metrics
  * quox mon config get|cache|grafana
+ * quox mon silences [--all]
  *
  * Backend: services/collector/server.js. See endpoints/mon.js's header for
  * the full auth/org-scoping verification per route family (WP4.3,
@@ -25,6 +26,7 @@
  *     None of the three are org-scoped (single shared config/cache).
  */
 
+import { attachWazuhVerbs } from './wazuh.js';
 import { formatOutput, formatDetail, printSuccess, printWarning, printInfo } from '../core/output.js';
 import { parseJSON } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
@@ -77,8 +79,40 @@ function reportDockerReadFailures(data) {
   return false;
 }
 
+/**
+ * AGH-chain reads answer 202 { status: 'computing' } while the collector builds them in the
+ * background; an empty body then is not data. Says so and returns true (caller stops).
+ */
+function reportComputing(program, data, message) {
+  if (!data || data.status !== 'computing') return false;
+  if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); return true; }
+  printWarning(message);
+  return true;
+}
+
+/**
+ * AGH-chain GET that waits through "computing": a cold read answers 202 { status: 'computing', retry_after_ms }
+ * while the collector builds it in the background, so ask again after retry_after_ms, within AGH_WAIT_BUDGET_MS.
+ * A read that never settles is returned as-is and reportComputing says so (ENGINE-AUDITOR 2026-11-16,
+ * mon-honesty-main-agent ev_mwjbaivw_b073c1: the first 202 was printed and the numbers never came).
+ */
+const AGH_WAIT_BUDGET_MS = 60000;
+const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function getSettled(client, path, opts, sleep) {
+  let data = await client.get(path, opts);
+  for (let waited = 0; data && data.status === 'computing';) {
+    const ms = Math.min(Math.max(Number(data.retry_after_ms) || 2000, 500), 5000);
+    if (waited + ms > AGH_WAIT_BUDGET_MS) break;
+    await sleep(ms);
+    waited += ms;
+    data = await client.get(path, opts);
+  }
+  return data;
+}
+
 export function registerMonCommands(program, ctx) {
   const { client, auth } = ctx;
+  const sleep = typeof ctx.sleep === 'function' ? ctx.sleep : realSleep;
 
   const mon = program
     .command('mon')
@@ -262,147 +296,48 @@ export function registerMonCommands(program, ctx) {
     .command('wazuh')
     .description('Wazuh security monitoring: manager status, agents, alerts, vulnerabilities');
 
-  wazuh
-    .command('status')
-    .description('Show Wazuh manager status')
-    .action(async () => {
-      auth.requireAuth();
-      const ep = resolveEndpoint('mon.wazuh.manager-status.get');
-      const data = await client.get(ep.path, { service: ep.service });
-      formatDetail(data.data || data, { format: program.opts().output, title: 'Wazuh Manager Status' });
-    });
-
-  wazuh
-    .command('agents')
-    .description('List Wazuh agents')
-    .option('--status <status>', 'filter by agent status')
-    .option('--limit <n>', 'max results')
-    .option('--offset <n>', 'result offset')
-    .option('--q <query>', 'query string passed through to the Wazuh API')
-    .action(async (options) => {
-      auth.requireAuth();
-      const ep = resolveEndpoint('mon.wazuh.agents.list');
-      const query = {};
-      if (options.status) query.status = options.status;
-      if (options.limit) query.limit = options.limit;
-      if (options.offset) query.offset = options.offset;
-      if (options.q) query.q = options.q;
-      const data = await client.get(ep.path, { service: ep.service, query });
-      const agents = data.data?.data?.affected_items || data.data?.affected_items || data.data || [];
-      formatOutput({
-        columns: ['id', 'name', 'ip', 'status', 'version'],
-        headers: ['ID', 'Name', 'IP', 'Status', 'Version'],
-        rows: Array.isArray(agents) ? agents : [],
-      }, { format: program.opts().output, emptyMessage: 'No Wazuh agents found.' });
-    });
-
-  wazuh
-    .command('alerts')
-    .description('Query recent Wazuh alerts')
-    .option('--q <query>', 'search text (rule description / agent name / rule groups)')
-    .option('--limit <n>', 'max results (default 50, capped at 500)')
-    .action(async (options) => {
-      auth.requireAuth();
-      const ep = resolveEndpoint('mon.wazuh.alerts.list');
-      const query = {};
-      if (options.q) query.q = options.q;
-      if (options.limit) query.limit = options.limit;
-      const data = await client.get(ep.path, { service: ep.service, query });
-      formatOutput({
-        columns: ['timestamp', 'rule', 'agent', 'level'],
-        headers: ['Time', 'Rule', 'Agent', 'Level'],
-        rows: (data.data || []).map(a => ({
-          timestamp: a.timestamp,
-          rule: a.rule?.description || '',
-          agent: a.agent?.name || '',
-          level: a.rule?.level ?? '',
-        })),
-      }, { format: program.opts().output, emptyMessage: 'No alerts found.' });
-    });
-
-  wazuh
-    .command('vulns')
-    .description('Query current vulnerability states')
-    .option('--agent-id <id>', 'filter by agent ID')
-    .option('--agent-name <name>', 'filter by agent name')
-    .option('--severity <severity>', 'filter by severity')
-    .option('--limit <n>', 'max results (default 100, capped at 1000)')
-    .action(async (options) => {
-      auth.requireAuth();
-      const ep = resolveEndpoint('mon.wazuh.vulnerabilities.list');
-      const query = {};
-      if (options.agentId) query.agent_id = options.agentId;
-      if (options.agentName) query.agent_name = options.agentName;
-      if (options.severity) query.severity = options.severity;
-      if (options.limit) query.limit = options.limit;
-      const data = await client.get(ep.path, { service: ep.service, query });
-      formatOutput({
-        columns: ['agent', 'cve', 'severity', 'score'],
-        headers: ['Agent', 'CVE', 'Severity', 'Score'],
-        rows: (data.data || []).map(v => ({
-          agent: v.agent?.name || '',
-          cve: v.vulnerability?.id || '',
-          severity: v.vulnerability?.severity || '',
-          score: v.vulnerability?.score?.base ?? '',
-        })),
-      }, { format: program.opts().output, emptyMessage: 'No vulnerabilities found.' });
-    });
-
-  wazuh
-    .command('deploy-history')
-    .description('Show Wazuh agent deploy history')
-    .option('--mode <mode>', 'latest|all', 'latest')
-    .option('--limit <n>', 'max results (mode=all only)', '200')
-    .action(async (options) => {
-      auth.requireAuth();
-      const ep = resolveEndpoint('mon.wazuh.deploy-history.list');
-      const data = await client.get(ep.path, { service: ep.service, query: { mode: options.mode, limit: options.limit } });
-      formatOutput({
-        // fleet #385 class sweep: the route returns
-        // { hostname, ip, ssh_user, success, message, deployed_at }, but this
-        // declared hostIp/status/deployedAt — three of four columns rendered
-        // as dashes with no error. `success` is a boolean, so it's mapped to
-        // a readable status rather than printed raw.
-        columns: ['hostname', 'ip', 'status', 'deployed_at'],
-        headers: ['Host', 'IP', 'Status', 'Deployed'],
-        rows: (data.deploys || []).map(d => ({
-          ...d,
-          status: d.success ? 'ok' : (d.message ? `failed: ${String(d.message).slice(0, 40)}` : 'failed'),
-        })),
-      }, { format: program.opts().output, emptyMessage: 'No deploy history found.' });
-    });
+  // Read verbs (status, agents, alerts, vulns, deploy-history) are the top-level `quox wazuh` implementation: one code path.
+  // WAZ-10: the three legacy write verbs keep their flags but run through the SAME governed helpers as
+  // `quox wazuh deploy|deploy-bulk|active-response` (wazuh_* tools, held for a human approval). The old
+  // /api/v1/wazuh write routes are retired (410).
+  const { guard, writeTool, deployOne, WazFail } = attachWazuhVerbs(wazuh, program, { client, auth }, { writes: false });
+  const padId = (i) => (/^\d+$/.test(i) ? i.padStart(3, '0') : i);
+  const refuseTargetOverride = (verb, options) => {
+    if (options.wazuhServer || options.bastionHost) {
+      throw new WazFail(`quox mon wazuh ${verb}: --wazuh-server and --bastion-host are not accepted on the governed path, which always uses the org's configured Wazuh manager and bastion. Drop them, or change the Wazuh plugin configuration. Governed verb: quox wazuh ${verb === 'deploy-agent' ? 'deploy' : verb}`);
+    }
+  };
 
   wazuh
     .command('deploy-agent')
-    .description('Queue a Wazuh agent deploy for one host (HITL-gated — requires HITL Inbox approval)')
+    .description('Install the Wazuh agent on one host (governed wazuh_deploy_agent, held for human approval; same as `quox wazuh deploy`)')
     .requiredOption('--hostname <hostname>', 'target hostname')
     .requiredOption('--host-ip <ip>', 'target host IP')
-    .option('--wazuh-server <ip>', 'Wazuh manager IP (defaults to server config)')
-    .option('--bastion-host <ip>', 'bastion host for the SSH hop')
+    .option('--wazuh-server <ip>', 'not accepted: the governed path uses the org\'s configured Wazuh manager')
+    .option('--bastion-host <ip>', 'not accepted: the governed path uses the org\'s configured bastion')
     .option('--ssh-user <user>', 'SSH user', 'control')
     .option('--ssh-port <n>', 'SSH port', '22')
     .option('--force', 'skip confirmation')
-    .action(async (options) => {
+    .action(guard(async (options) => {
       auth.requireAuth();
-      const confirmed = await confirmOrSkip(program, options, `Queue Wazuh agent deploy to ${options.hostname} (${options.hostIp})? This will require HITL Inbox approval before it runs.`);
+      refuseTargetOverride('deploy-agent', options);
+      const confirmed = await confirmOrSkip(program, options, `Request a Wazuh agent deploy to ${options.hostname} (${options.hostIp})? It is held for human approval before it runs.`);
       if (!confirmed) {
         printInfo('Cancelled.');
         return;
       }
-      const body = { hostname: options.hostname, hostIp: options.hostIp, sshUser: options.sshUser, sshPort: options.sshPort };
-      if (options.wazuhServer) body.wazuhServer = options.wazuhServer;
-      if (options.bastionHost) body.bastionHost = options.bastionHost;
-      const ep = resolveEndpoint('mon.wazuh.deploy-agent');
-      const data = await client.post(ep.path, { service: ep.service, body });
-      printSuccess(`Deploy queued — inbox item ${data.inbox_item_id} (awaiting approval).`);
-    });
+      await deployOne(options.hostname, options.hostIp, {
+        sshUser: options.sshUser && options.sshUser !== 'control' ? options.sshUser : undefined,
+        sshPort: options.sshPort && String(options.sshPort) !== '22' ? options.sshPort : undefined,
+      });
+    }));
 
   wazuh
     .command('deploy-bulk')
-    .description('Queue a Wazuh agent deploy for multiple hosts (HITL-gated — requires HITL Inbox approval)')
-    .requiredOption('--hosts <json>', 'JSON array of {hostname, ip} objects')
-    .option('--wazuh-server <ip>', 'Wazuh manager IP (defaults to server config)')
-    .option('--bastion-host <ip>', 'bastion host for the SSH hop')
+    .description('Install the Wazuh agent on several hosts: one governed wazuh_deploy_agent call and one approval per host (same as `quox wazuh deploy-bulk`)')
+    .requiredOption('--hosts <json>', 'JSON array of {hostname, ip[, sshUser, sshPort]} objects')
+    .option('--wazuh-server <ip>', 'not accepted: the governed path uses the org\'s configured Wazuh manager')
+    .option('--bastion-host <ip>', 'not accepted: the governed path uses the org\'s configured bastion')
     .option('--force', 'skip confirmation')
     .action(async (options) => {
       auth.requireAuth();
@@ -410,40 +345,49 @@ export function registerMonCommands(program, ctx) {
       if (!Array.isArray(hosts) || hosts.length === 0) {
         throw new Error('--hosts must be a non-empty JSON array of {hostname, ip} objects.');
       }
-      const confirmed = await confirmOrSkip(program, options, `Queue Wazuh agent deploy to ${hosts.length} host(s)? This will require HITL Inbox approval before it runs.`);
-      if (!confirmed) {
-        printInfo('Cancelled.');
-        return;
-      }
-      const body = { hosts };
-      if (options.wazuhServer) body.wazuhServer = options.wazuhServer;
-      if (options.bastionHost) body.bastionHost = options.bastionHost;
-      const ep = resolveEndpoint('mon.wazuh.deploy-bulk');
-      const data = await client.post(ep.path, { service: ep.service, body });
-      printSuccess(`Bulk deploy queued for ${data.host_count ?? hosts.length} host(s) — inbox item ${data.inbox_item_id} (awaiting approval).`);
+      await guard(async () => {
+        refuseTargetOverride('deploy-bulk', options);
+        const missing = hosts.filter((h) => !h || !h.hostname || !h.ip).map((h) => (h && h.hostname) || '?');
+        if (missing.length) throw new WazFail(`quox mon wazuh deploy-bulk: every host needs hostname and ip; missing for ${missing.join(', ')}`);
+        const confirmed = await confirmOrSkip(program, options, `Request a Wazuh agent deploy to ${hosts.length} host(s)? Each is held for human approval before it runs.`);
+        if (!confirmed) {
+          printInfo('Cancelled.');
+          return;
+        }
+        let failed = 0;
+        for (const h of hosts) {
+          try { await deployOne(String(h.hostname), String(h.ip), { sshUser: h.sshUser, sshPort: h.sshPort }); } catch (err) {
+            if (!(err instanceof WazFail)) throw err;
+            console.error(err.message); failed++;
+          }
+        }
+        if (failed) process.exitCode = 1;
+      })();
     });
 
   wazuh
     .command('active-response')
-    .description('Trigger a Wazuh active response (HITL-gated — requires HITL Inbox approval)')
+    .description('Run a Wazuh active response (governed wazuh_active_response, held for human approval; same as `quox wazuh active-response`)')
     .requiredOption('--command <command>', 'firewall-block|host-isolate|restart-wazuh-agent')
     .requiredOption('--agents <ids>', 'comma-separated Wazuh agent IDs')
     .requiredOption('--reason <text>', 'justification (min 10 characters)')
     .option('--args <args>', 'comma-separated command arguments')
     .option('--force', 'skip confirmation')
-    .action(async (options) => {
+    .action(guard(async (options) => {
       auth.requireAuth();
-      const agentList = options.agents.split(',').map(a => a.trim()).filter(Boolean);
+      const agentList = options.agents.split(',').map(a => a.trim()).filter(Boolean).map(padId);
       const args = options.args ? options.args.split(',').map(a => a.trim()).filter(Boolean) : [];
-      const confirmed = await confirmOrSkip(program, options, `Trigger active response "${options.command}" on ${agentList.length} agent(s)? This will require HITL Inbox approval before it executes.`);
+      if (!agentList.length) throw new WazFail('quox mon wazuh active-response: --agents needs at least one agent id');
+      if (!options.reason || options.reason.trim().length < 10) throw new WazFail('quox mon wazuh active-response: --reason "<why>" is required, at least 10 characters (the approver sees it)');
+      const confirmed = await confirmOrSkip(program, options, `Request active response "${options.command}" on ${agentList.length} agent(s)? It is held for human approval before it runs.`);
       if (!confirmed) {
         printInfo('Cancelled.');
         return;
       }
-      const ep = resolveEndpoint('mon.wazuh.active-response');
-      const data = await client.post(ep.path, { service: ep.service, body: { command: options.command, agentList, args, reason: options.reason } });
-      printSuccess(`Active response queued — inbox item ${data.inbox_item_id} (awaiting approval).`);
-    });
+      const input = { command: options.command, agent_ids: agentList, reason: options.reason.trim() };
+      if (args.length) input.args = args;
+      await writeTool(`active-response ${agentList.join(',')}`, 'wazuh_active_response', input, `${options.command} ran on ${agentList.length} agent(s)`);
+    }));
 
   // ══════════════════════════════════════════════════════════════════════
   // agh-chain
@@ -460,7 +404,8 @@ export function registerMonCommands(program, ctx) {
     .action(async (options) => {
       auth.requireAuth();
       const ep = resolveEndpoint('mon.agh-chain.leaderboard.list');
-      const data = await client.get(ep.path, { service: ep.service, query: { window: options.window } });
+      const data = await getSettled(client, ep.path, { service: ep.service, query: { window: options.window } }, sleep);
+      if (reportComputing(program, data, 'The leaderboard is computing, try again shortly.')) return;
       formatOutput({
         columns: ['agent_id', 'claims_made', 'claims_verified', 'claims_stripped', 'unfulfilled_promises', 'honesty_rate'],
         headers: ['Agent', 'Claims Made', 'Verified', 'Stripped', 'Unfulfilled', 'Honesty Rate'],
@@ -476,7 +421,8 @@ export function registerMonCommands(program, ctx) {
     .action(async (agentId, options) => {
       auth.requireAuth();
       const ep = resolveEndpoint('mon.agh-chain.leaderboard.get', { agentId });
-      const data = await client.get(ep.path, { service: ep.service, query: { window: options.window } });
+      const data = await getSettled(client, ep.path, { service: ep.service, query: { window: options.window } }, sleep);
+      if (reportComputing(program, data, 'These honesty metrics are computing, try again shortly.')) return;
       formatDetail(data, { format: program.opts().output, title: `Honesty metrics: ${agentId}` });
     });
 
@@ -489,7 +435,8 @@ export function registerMonCommands(program, ctx) {
     .action(async (agentId, options) => {
       auth.requireAuth();
       const ep = resolveEndpoint('mon.agh-chain.leaderboard.events.list', { agentId });
-      const data = await client.get(ep.path, { service: ep.service, query: { window: options.window, guard: options.guard } });
+      const data = await getSettled(client, ep.path, { service: ep.service, query: { window: options.window, guard: options.guard } }, sleep);
+      if (reportComputing(program, data, 'These drill-through events are computing, try again shortly.')) return;
       formatOutput({
         columns: ['event_id', 'run_id', 'ts', 'payload_preview'],
         headers: ['Event', 'Run', 'Time', 'Preview'],
@@ -503,13 +450,24 @@ export function registerMonCommands(program, ctx) {
 
   mon
     .command('metrics')
-    .description('Show Prometheus scrape metrics (collector fleet gauges)')
+    .description('Show the collector\'s Prometheus scrape metrics (instance-scoped fleet gauges: instance operator only)')
     .option('--raw', 'print the raw Prometheus exposition text')
     .action(async (options) => {
       auth.requireAuth();
       const ep = resolveEndpoint('mon.metrics.get');
-      const data = await client.get(ep.path, { service: ep.service });
-      const text = data.text || '';
+      let data;
+      try {
+        data = await client.get(ep.path, { service: ep.service });
+      } catch (err) {
+        const status = err && (err.status ?? err.statusCode);
+        if (status === 403) {
+          console.error('quox mon metrics: refused. The collector metrics are instance-scoped (every fleet host), so only the instance operator can read them; an org admin or member cannot.');
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+      const text = (data && data.text) || '';
 
       if (options.raw || program.opts().output === 'json') {
         if (program.opts().output === 'json') {
@@ -535,6 +493,39 @@ export function registerMonCommands(program, ctx) {
         headers: ['Metric', 'Value'],
         rows,
       }, { format: program.opts().output, emptyMessage: 'No metrics returned.' });
+    });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // silences
+  // ══════════════════════════════════════════════════════════════════════
+
+  mon
+    .command('silences')
+    .description('List Alertmanager silences for your organisation (active only unless --all; read-only)')
+    .option('--all', 'include expired and pending silences')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('mon.silences.list');
+      const data = await client.get(ep.path, { service: ep.service, query: options.all ? { all: '1' } : {} });
+      // An error body is not data: a refused or unconfigured read is an error, never an empty list.
+      if (!data || data.success === false || !Array.isArray(data.silences)) {
+        console.error('Silences read failed: ' + ((data && (data.detail || data.error)) || 'no silences in the response'));
+        process.exitCode = 1;
+        return;
+      }
+      if (program.opts().output === 'json') {
+        console.log(JSON.stringify({ silences: data.silences, count: data.silences.length }, null, 2));
+        return;
+      }
+      const rows = data.silences.map((s) => ({
+        ...s,
+        matchers_text: (s.matchers || []).map((m) => `${m.name}${m.isEqual === false ? '!' : '='}${m.isRegex ? '~' : ''}"${m.value}"`).join(', '),
+      }));
+      formatOutput({
+        columns: ['id', 'state', 'matchers_text', 'endsAt', 'createdBy', 'comment'],
+        headers: ['ID', 'State', 'Matchers', 'Ends', 'Created by', 'Comment'],
+        rows,
+      }, { format: program.opts().output, emptyMessage: options.all ? 'No silences.' : 'No active silences.' });
     });
 
   // ══════════════════════════════════════════════════════════════════════

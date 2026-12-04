@@ -137,10 +137,13 @@ export function getDecision(item) {
     const r = item.response || (item.response_json ? safeParse(item.response_json) : null) || {};
     const action = String(r.action || '').toLowerCase();
     let label; let color;
-    if (APPROVE.includes(action)) { label = 'Approved'; color = 'green'; }
+    // READ-COLD (VULCAN): a card a person sent back as unclear is never done: it waits for the filer to rewrite it.
+    if (item.status === 'returned' || action === 'unclear') { label = 'Returned as unclear'; color = 'amber'; }
+    else if (APPROVE.includes(action)) { label = 'Approved'; color = 'green'; }
     else if (REJECT.includes(action)) { label = 'Rejected'; color = 'red'; }
     else if (item.status === 'expired') { label = 'Expired'; color = 'red'; }
     else if (item.status === 'cancelled') { label = 'Cancelled'; color = 'gray'; }
+    else if (item.status === 'withdrawn') { label = 'Withdrawn'; color = 'gray'; }
     else { label = 'Resolved'; color = 'green'; }
     return {
         label,

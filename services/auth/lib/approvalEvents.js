@@ -44,8 +44,8 @@
  *     mismatch on verification.
  */
 
-import { mkdirSync } from 'node:fs';
-import { sign as edSign } from 'node:crypto';
+import { mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { sign as edSign, createPublicKey } from 'node:crypto';
 import { dirname } from 'node:path';
 import { getDb, prepare } from '../db/index.js';
 import { ulid } from '../utils/helpers.js';
@@ -134,6 +134,21 @@ function ensureSigningKeypair() {
 export function signWithApprovalKey(statement) {
   const kp = ensureSigningKeypair();
   return { signature: edSign(null, Buffer.from(String(statement), 'utf8'), kp.privateKey).toString('base64url'), keyId: kp.keyId };
+}
+
+/**
+ * quox#2061: the PUBLIC half of the same signing key, in the shape of scripts/guards/loosening-attestation-key.json,
+ * so a verifier with no repo checkout (chat's quox_cli) can check a review receipt. Never returns private material.
+ */
+export function getApprovalSigningPublicKey() {
+  // Load-only (VULCAN): a read must never mint the instance key, so this reads the public file and never calls
+  // ensureSigningKeypair. null = no key on disk yet (the caller answers 503).
+  const { pub } = resolveKeyPaths();
+  if (!existsSync(pub)) return null;
+  const publicKey = createPublicKey(readFileSync(pub, 'utf8'));
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  const keyId = Buffer.from(spki).subarray(-32).toString('hex').slice(0, 16); // same derivation as ward/lib/signing.js
+  return { alg: 'ed25519', key_id: keyId, spki_der_b64: Buffer.from(spki).toString('base64') };
 }
 
 /**

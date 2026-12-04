@@ -75,6 +75,7 @@ async function runL7(aoclCtx, opts = {}) {
     c5.toolsUsed = toolsUsed;
     c5.toolExecutions = Array.isArray(r?.toolExecutions) ? r.toolExecutions : [];
   c5.toolOutcomes = Array.isArray(r?.toolOutcomes) ? r.toolOutcomes : []; // #889
+    c5.quoxEvents = Array.isArray(r?.quoxEvents) ? r.quoxEvents : []; // quox chat --no-stream
     c5.model = model;
     c5.tokensUsed = tokensUsed;
     c5.dispatchPath = path;
@@ -95,6 +96,7 @@ async function runL7(aoclCtx, opts = {}) {
     return {
       proceed: false,
       reason: 'l7.dispatch_failed',
+      errorMessage: require('./l7FailureExplain.js').explainL7Failure(err),
       extras: {
         error: err?.message || String(err),
         duration_ms: Date.now() - startedAt,

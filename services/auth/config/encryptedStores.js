@@ -118,6 +118,13 @@ export const ENCRYPTED_STORES = [
         rotate: true,
         note: 'Per-org Ed25519 approval-grant signing keys (lib/approvalGrantSigningKey.js), same utils/encryption.js envelope as CSK. Shipped unregistered, so a master-key rotation would have skipped and orphaned them; caught by the completeness backstop 2026-10-15 (WORKER2).',
     },
+    {
+        table: 'oauth_connect_states',
+        column: 'code_verifier_cipher',
+        idColumn: 'id',
+        rotate: true,
+        note: 'VAULT-OAUTH P6: the PKCE code verifier of an in-flight OAuth consent (lib/oauthConnectState.js), 10 minute life, spent once.',
+    },
 ];
 
 /**

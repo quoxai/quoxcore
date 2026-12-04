@@ -16,6 +16,7 @@
 
 import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
+import { audienceAllowsRequest } from '../lib/turnAudienceRoutes.js'
 
 // Constant-time compare to prevent timing attacks on the service key comparison.
 function safeCompare(a, b) {
@@ -74,6 +75,12 @@ export function authenticate(req, res, next) {
     // (parity with quoxbrain). Tokens with no type claim stay accepted.
     if (decoded.type !== undefined && decoded.type !== 'access') {
       return res.status(401).json({ error: 'Invalid token type' })
+    }
+    // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: an audience-bearing token (the
+    // collector's per-turn tools token) is not a user login; it authenticates
+    // only the memory tool routes in lib/turnAudienceRoutes.js.
+    if (!audienceAllowsRequest(decoded, req.method, req.originalUrl || req.url)) {
+      return res.status(401).json({ error: 'Invalid token' })
     }
     req.user = decoded
     req.user_id = decoded.sub || decoded.user_id || decoded.userId

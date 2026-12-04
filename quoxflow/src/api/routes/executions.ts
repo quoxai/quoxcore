@@ -13,6 +13,7 @@ import { NotFoundError, ErrorCodes } from '../middleware/error-handler.js';
 import { WorkflowStore } from '../stores/workflow-store.js';
 import { resolveOrgScope, SYSTEM_SCOPE, OrgScope } from '../middleware/org-scope.js';
 import { approverPrincipal } from '../middleware/auth.js';
+import { stepUpVerdictFor, deciderRefusalResponse } from '../middleware/decider-gate.js';
 import { ExecutionStore, ExecutionOrgScope } from '../stores/execution-store.js';
 import { ExecutionService } from '../services/execution-service.js';
 import { EnvelopeStore } from '../../store/envelope-store.js';
@@ -95,6 +96,21 @@ function paginated<T>(
       timestamp: new Date().toISOString(),
     },
   });
+}
+
+export interface DeliveredItem { nodeId?: string; nodeName?: string; kind: 'notification' | 'human_task'; title?: string; message?: string }
+const DELIVERY_INTENTS: Record<string, DeliveredItem['kind']> = { 'ops.notification.delivered': 'notification', 'ops.human_task.requested': 'human_task' };
+
+/** What each delivering step (notification:deliver, human:task) sent, in run order, from the run's envelopes. */
+export function deliveredFromEnvelopes(envelopes: Array<{ intent?: string; payload?: unknown }>): DeliveredItem[] {
+  const out: DeliveredItem[] = [];
+  for (const e of envelopes || []) {
+    const kind = e && e.intent ? DELIVERY_INTENTS[e.intent] : undefined;
+    if (!kind) continue;
+    const p = (e.payload || {}) as Record<string, unknown>;
+    out.push({ nodeId: p.nodeId as string | undefined, nodeName: p.nodeName as string | undefined, kind, title: p.title as string | undefined, message: p.message as string | undefined });
+  }
+  return out;
 }
 
 export function createExecutionRoutes(deps: {
@@ -242,11 +258,23 @@ export function createExecutionRoutes(deps: {
       throw new NotFoundError(ErrorCodes.WORKFLOW_NOT_FOUND, `Workflow ${execution.workflowId} not found`);
     }
 
-    const result = await deps.executionService.resume(id, workflow.definition, decision, approverPrincipal(authUser), { async: isAsync });
+    // VULCAN (FND_01M72S7W8Z0TKVTBNV9HQRMPXJ): a JWT caller must carry a live step-up token, as the auth
+    // inbox decide path demands. The service applies it (after the authority check, so an unlisted
+    // caller still hears APPROVER_NOT_AUTHORIZED first).
+    const stepUp = stepUpVerdictFor(c, authUser);
+
+    const result = await deps.executionService.resume(id, workflow.definition, decision, approverPrincipal(authUser), { async: isAsync, stepUp });
     // quoxflow#15: a refused approver is an authorization answer, not a server error. It was returned as a 500
     // wrapping success:true + data.error, so every caller saw a bare 'api_error' and never the reason.
-    if (!result.success && result.error?.code === 'APPROVER_NOT_AUTHORIZED') {
-      return c.json({ success: false, error: { code: result.error.code, message: result.error.message } }, 403);
+    if (!result.success && result.error && ['APPROVER_NOT_AUTHORIZED', 'SELF_APPROVAL_REFUSED', 'STEP_UP_REQUIRED', 'RUN_STARTER_UNKNOWN'].includes(result.error.code)) {
+      return deciderRefusalResponse(c, result.error);
+    }
+    // QUOXPROPOSALS-P1: a proposal gate is decided only by the proposals decision authority.
+    if (!result.success && result.error?.code === 'decision_owned_by_proposals') {
+      return c.json({ success: false, error: { code: result.error.code, message: result.error.message } }, 409);
+    }
+    if (!result.success && result.error?.code === 'RESUME_CONFLICT') {
+      return c.json({ success: false, error: { code: result.error.code, message: result.error.message } }, 409);
     }
     // quox#1037: accepted; the post-gate part continues in the background
     if (isAsync) {
@@ -262,6 +290,8 @@ export function createExecutionRoutes(deps: {
 export function createWorkflowExecuteRoute(deps: {
   workflowStore: WorkflowStore;
   executionService: ExecutionService;
+  /** QUOXON: read the run's delivery envelopes into the sync answer (`delivered`). */
+  envelopeStore?: EnvelopeStore;
 }) {
   const app = new Hono<AppEnv>();
 
@@ -331,8 +361,17 @@ export function createWorkflowExecuteRoute(deps: {
       actor,
     });
 
+    // QUOXON: carry what the run delivered, so a caller checks the real text before calling it a success.
+    let delivered: DeliveredItem[] | undefined;
+    try {
+      const corr = (result as { stored?: { correlationId?: string } }).stored?.correlationId || correlationId;
+      delivered = deps.envelopeStore ? deliveredFromEnvelopes(await deps.envelopeStore.query({ corr }, storeScope)) : undefined;
+    } catch (err) {
+      console.warn('[Executions] delivered read failed:', err instanceof Error ? err.message : err);
+    }
+
     // quoxflow#13: a user cancel is a normal end of the run, not a server error
-    return success(c, result, result.success || result.cancelled ? 200 : 500);
+    return success(c, delivered ? { ...result, delivered } : result, result.success || result.cancelled ? 200 : 500);
   });
 
   return app;

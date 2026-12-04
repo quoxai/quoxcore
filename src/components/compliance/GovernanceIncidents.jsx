@@ -46,13 +46,14 @@ const SEVERITY_COLORS = {
 
 const STATUS_COLORS = {
   open: COLORS.red,
+  assigned: COLORS.cyan,
   investigating: COLORS.amber,
   resolved: COLORS.green,
   closed: COLORS.subtleText,
   false_positive: COLORS.subtleText,
 }
 
-const STATUS_OPTIONS = ['open', 'investigating', 'resolved', 'closed', 'false_positive']
+const STATUS_OPTIONS = ['open', 'assigned', 'investigating', 'resolved', 'closed', 'false_positive']
 
 const RESOLVE_STATUSES = new Set(['resolved', 'closed', 'false_positive'])
 
@@ -574,6 +575,7 @@ export default function GovernanceIncidents() {
             >
               <option value="">all status</option>
               <option value="open">open</option>
+              <option value="assigned">assigned</option>
               <option value="investigating">investigating</option>
               <option value="resolved">resolved</option>
               <option value="closed">closed</option>

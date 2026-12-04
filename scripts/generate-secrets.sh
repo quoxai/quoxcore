@@ -140,7 +140,11 @@ fi
 echo ""
 echo "IMPORTANT: Keep your .env file secure and never commit it to version control."
 echo ""
-echo "Next steps:"
-echo "  1. Review and customize other settings in .env"
-echo "  2. Run: docker compose up -d"
-echo "  3. Open: https://localhost"
+# F3 (ONBOARD-P1): scripts/setup.sh runs this mid-install and does the compose up and prints the real address
+# itself at the end, so these standalone steps would be stale noise in the middle of its run.
+if [ "${QUOX_SETUP_DRIVEN:-0}" != "1" ]; then
+    echo "Next steps:"
+    echo "  1. Review and customize other settings in .env"
+    echo "  2. Run: docker compose up -d"
+    echo "  3. Open: https://localhost"
+fi

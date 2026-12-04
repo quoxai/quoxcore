@@ -30,13 +30,17 @@ function setAuditFn(fn) {
  */
 function emitActionAudit(toolName, ctx, payload) {
   try {
+    // EVIDENCE (2026-10-23): org_id on the envelope so the org's conversation bundle finds it (an envelope with no org is
+    // invisible to it), corr = the conversation the call ran under, and the acting user beside the agent. "Prove my
+    // todo was done" is answered from these: quox.actions.action_add / action_move carry the item id, title and status.
     _storeAuditEnvelope({
       type: 'event',
-      from: `agent.${ctx.agentId || 'action-q'}`,
+      from: ctx.from || `agent.${ctx.agentId || 'action-q'}`,
       to: 'service.collector',
       intent: `quox.actions.${toolName}`,
       corr: ctx.corr || ctx.conversationId || `ACTION_${Date.now()}`,
-      payload,
+      ...(ctx.orgId ? { org_id: ctx.orgId } : {}),
+      payload: { ...payload, ...(ctx.userId ? { user_id: ctx.userId } : {}), ...(ctx.orgId ? { org_id: ctx.orgId } : {}) },
     });
   } catch (_) { /* non-fatal */ }
 }
@@ -235,7 +239,10 @@ async function actionAdd(params, context) {
   const result = {
     success: true,
     item,
-    message: `Added "${title}" to Action Tracker (TODO, ${item.priority} priority)`
+    message: `Added "${title}" to Action Tracker (TODO, ${item.priority} priority)`,
+    // journey-ladon-morning 2026-11-21: "is on your tracker" read as already there. Constant words (no user text).
+    // KEEP IT CONSTANT: putting the title (or any user text) in it reopens the injection ANSWER_RULE_TOOLS exists to stop.
+    answer_rule: 'Say the task was added to the person\'s list as a to-do (use the words added and to-do).',
   };
   emitActionAudit('action_add', context, { item_id: item.id, title, priority: item.priority });
   return result;
@@ -640,7 +647,11 @@ async function actionDelegate(params, context) {
     ? `${item.notes}\n---\nDelegated to objective ${objectiveId}`
     : `Delegated to objective ${objectiveId}`;
 
-  await authRequest('PATCH', `/${id}`, context, {
+  // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: the write goes through the service-key internal route
+  // (as action_update does), never with the caller's token: in a CLI-tools turn that token is the
+  // per-turn tools token, which auth refuses on PATCH /api/orgs/:orgId/actions/:id. The internal
+  // route re-checks active org membership and creator/assignee/admin for context.userId.
+  await internalActionRequest('PATCH', `/${id}`, context, {
     status: 'doing',
     notes: updatedNotes,
     // Store structured metadata in description if notes is display-only
@@ -724,6 +735,7 @@ module.exports = {
   handleActionTool,
   isActionTool,
   setAuditFn,
+  emitActionAudit,
   // Exported for testing
   authRequest
 };

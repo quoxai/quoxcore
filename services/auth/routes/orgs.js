@@ -22,15 +22,15 @@ import { resolveAppBaseUrl } from '../lib/instanceConfigOverrides.js';
 // GTM-A1/B3: the org-creation imports (ulid, scope assistant templates,
 // first-party and eager room provisioning, assistant persistence) moved with
 // that code into lib/orgProvisioning.js. What remains here is deprovisioning,
-// which is still this router's job.
-import { deprovisionRoomForNode, isMatrixRoomsEnabled } from '../lib/matrixProvisioner.js';
+// which is still this router's job (AS-ORGDEL: its effects live in lib/orgDelete.js,
+// shared with the instance-admin delete so the two cannot drift).
 import {
     createOrgWithDefaults,
     resolveAvailableSlug,
     runPostOrgCreationProvisioning,
 } from '../lib/orgProvisioning.js';
-// Retained from main (LICENSE-AUDIT-3): org DEPROVISIONING releases licence slots.
-import { releaseAllOrgSlots, clearEntitlementsCache } from '../lib/entitlements.js';
+// Retained from main (LICENSE-AUDIT-3): org DEPROVISIONING releases licence slots (inside softDeleteOrg).
+import { softDeleteOrg } from '../lib/orgDelete.js';
 import { authenticate, requireOrg } from '../middleware/authenticate.js';
 import { requireCapability, requireAdmin, requireOrgScope } from '../middleware/authorize.js';
 import { Capabilities, OrgRoles, hasRoleLevel } from '../utils/policy.js';
@@ -56,6 +56,8 @@ import {
 import { sendEmail } from '../utils/emailService.js';
 import { emitAndDispatch } from '../utils/teamEventEmitter.js';
 import { humanGrantorOnly } from '../utils/principal.js';
+import { mergeOrgSettings } from '../utils/orgSettingsMerge.js';
+import { getLeaseEnforcementMode } from '../utils/leaseEnforcement.js';
 
 const router = Router();
 
@@ -340,8 +342,14 @@ router.patch('/:orgId', authenticate(), async (req, res) => {
             }
             updates.mfa_policy = mfa_policy;
         }
+        // BROWSERQ P0-B follow-up: MERGE, never replace (utils/orgSettingsMerge.js).
+        let settingsIgnored = [];
         if (settings) {
-            updates.settings_json = JSON.stringify(settings);
+            let existing = {};
+            try { existing = org.settings_json ? JSON.parse(org.settings_json) : {}; } catch { existing = {}; }
+            const { merged, ignored } = mergeOrgSettings(existing, settings, { currentLeaseMode: getLeaseEnforcementMode(orgId) });
+            settingsIgnored = ignored;
+            updates.settings_json = JSON.stringify(merged);
         }
 
         if (Object.keys(updates).length === 0) {
@@ -380,7 +388,13 @@ router.patch('/:orgId', authenticate(), async (req, res) => {
                 plan: updatedOrg.plan,
                 logo_url: updatedOrg.logo_url,
                 mfa_policy: updatedOrg.mfa_policy
-            }
+            },
+            ...(settingsIgnored.length ? {
+                settings_ignored: settingsIgnored,
+                settings_ignored_reason: settingsIgnored.map((k) => (k === 'vault.lease_enforcement'
+                    ? 'vault.lease_enforcement can only be strengthened here; weaken it via PUT /api/orgs/:orgId/vault/lease-enforcement (a person with a step-up PIN)'
+                    : 'browserq.act_site_policy is changed only via PUT /api/orgs/:orgId/browserq/site-policy')).join('; '),
+            } : {}),
         });
 
     } catch (err) {
@@ -417,35 +431,8 @@ router.delete('/:orgId', authenticate(), async (req, res) => {
             });
         }
 
-        // Soft delete the org
-        const db = getDb();
-        db.prepare(`
-            UPDATE orgs SET deleted_at = datetime('now'), updated_at = datetime('now')
-            WHERE id = ?
-        `).run(orgId);
-
-        // Free every licence slot the org held (licensing.orgs.* bands are
-        // otherwise append-only and a dead org's seats block real orgs
-        // forever — 2026-09-18 audit). Non-fatal: deletion must not fail on
-        // licensing bookkeeping.
-        try {
-            const { released } = releaseAllOrgSlots(db, orgId);
-            if (released > 0) clearEntitlementsCache();
-        } catch (slotErr) {
-            console.warn('[Orgs] releaseAllOrgSlots on delete failed (non-fatal):', slotErr.message);
-        }
-
-        // Log deletion
-        logOrgEvent(AuditActions.ORG_DELETE, {
-            type: 'user',
-            id: req.user.id
-        }, orgId, req, { name: org.name });
-
-        // M-ROOMS teardown: retire the org's Matrix room ledger row, non-fatal.
-        if (await isMatrixRoomsEnabled(orgId)) {
-            deprovisionRoomForNode({ orgId, nodeType: 'org', nodeId: orgId, actorId: req.user.id })
-                .catch((err) => console.warn('[MatrixRooms] eager org-room deprovision failed (non-fatal):', err.message));
-        }
+        // Soft delete + licence slots released + org.delete audit + Matrix room teardown (shared helper).
+        await softDeleteOrg(getDb(), { orgId, actorId: req.user.id, req, meta: { name: org.name } });
 
         res.json({
             success: true,

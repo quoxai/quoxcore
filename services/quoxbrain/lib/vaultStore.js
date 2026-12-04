@@ -12,6 +12,7 @@ import { normalizeVector, loadDensePacked, packDenseRows, countDenseEligible, de
 import * as ann from './annIndex.js'
 import { buildNoteIndex, resolveTarget } from './linkResolver.js'
 import { indexedText } from './chunker.js'
+import { orgScopeKey } from './noteEdges.js'
 
 function safeJsonParse(str, fallback) {
   if (!str) return fallback
@@ -53,6 +54,73 @@ export function scopeClause(orgId, userId, { alias = '' } = {}) {
 }
 
 // -----------------------------------------------------------------------------
+// LAYERS (QORTEX-VNEXT P2, migrations/035-vault-layers-ingested-at.sql)
+//
+// Every vault is 'knowledge' or 'systems'. Systems vaults hold machine output
+// (RepoBrain code, git history, QuoxPlan). The brain graph shows knowledge by
+// default; search, context and agent tools are NOT filtered by layer, so
+// agents keep full recall. This is the ONE rule: migration 035 mirrors it in
+// SQL for the backfill, createVault applies it at creation, and push ingest
+// applies it again when the first systems documents arrive (a renamed feed
+// vault). An admin choice (layer_source 'admin') is never overridden.
+// -----------------------------------------------------------------------------
+
+export const VAULT_LAYERS = ['knowledge', 'systems']
+export const DEFAULT_GRAPH_LAYERS = ['knowledge']
+export const SYSTEMS_SOURCE_TYPES = new Set(['repobrain', 'git', 'quoxplan'])
+const SYSTEMS_VAULT_NAMES = new Set(['Codebase (RepoBrain)', 'QuoxPlan', 'Git History'])
+
+export function classifyVaultLayer({ name = '', source_type = '', app = null, noteSourceTypes = [] } = {}) {
+  const lc = (v) => String(v || '').toLowerCase()
+  if (SYSTEMS_SOURCE_TYPES.has(lc(app)) || SYSTEMS_SOURCE_TYPES.has(lc(source_type))) return 'systems'
+  const n = String(name || '')
+  if (SYSTEMS_VAULT_NAMES.has(n) || n.startsWith('Git History:')) return 'systems'
+  if ((noteSourceTypes || []).some((t) => SYSTEMS_SOURCE_TYPES.has(t))) return 'systems'
+  return 'knowledge'
+}
+
+/** Push ingest: an auto-classified vault that receives systems documents
+ * becomes systems. Never touches an admin-chosen layer. Returns true when the
+ * layer changed. */
+export function applyIngestLayerEvidence(vaultId, documents = []) {
+  if (!documents.some((d) => d && SYSTEMS_SOURCE_TYPES.has(d.sourceType))) return false
+  const info = getDatabase().prepare(`UPDATE vaults SET layer = 'systems', updated_at = ?
+    WHERE id = ? AND COALESCE(layer_source, 'auto') = 'auto' AND COALESCE(layer, 'knowledge') <> 'systems'`).run(now(), vaultId)
+  if (info.changes > 0) dropVaultSimilarEdges(vaultId)
+  return info.changes > 0
+}
+
+/** Org admin moves a vault between layers (layer_source becomes 'admin').
+ * Similar edges are computed among knowledge notes only, so the vault's
+ * similar edges and per-note edge state are dropped on any move: moving out
+ * removes them, moving in lets the edge job pick its notes up as new. */
+export function setVaultLayer(vaultId, layer) {
+  if (!VAULT_LAYERS.includes(layer)) throw new Error(`layer must be one of: ${VAULT_LAYERS.join(', ')}`)
+  const db = getDatabase()
+  db.transaction(() => {
+    const prev = db.prepare('SELECT layer FROM vaults WHERE id = ?').get(vaultId)
+    db.prepare("UPDATE vaults SET layer = ?, layer_source = 'admin', updated_at = ? WHERE id = ?").run(layer, now(), vaultId)
+    if (prev && (prev.layer || 'knowledge') !== layer) dropVaultSimilarEdges(vaultId)
+  })()
+  return db.prepare('SELECT * FROM vaults WHERE id = ?').get(vaultId)
+}
+
+function dropVaultSimilarEdges(vaultId) {
+  const db = getDatabase()
+  // Tables arrive in migration 036; tolerate a DB that predates it.
+  const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_edges'").get()
+  if (!has) return
+  db.prepare(`DELETE FROM note_edges WHERE type = 'similar' AND (
+    src_note_id IN (SELECT id FROM notes WHERE vault_id = ?) OR dst_note_id IN (SELECT id FROM notes WHERE vault_id = ?))`).run(vaultId, vaultId)
+  db.prepare('DELETE FROM note_edge_knn WHERE note_id IN (SELECT id FROM notes WHERE vault_id = ?)').run(vaultId)
+  // Layout rows (migration 037): the org layout holds knowledge notes only,
+  // so a move in either direction invalidates the vault's positions; moving
+  // in, its notes are placed again once the edge job has their neighbours.
+  const hasLayout = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_layout'").get()
+  if (hasLayout) db.prepare('DELETE FROM note_layout WHERE note_id IN (SELECT id FROM notes WHERE vault_id = ?)').run(vaultId)
+}
+
+// -----------------------------------------------------------------------------
 // VAULTS
 // -----------------------------------------------------------------------------
 
@@ -69,12 +137,13 @@ export function createVault({ org_id, name, source_type = 'local', source_path, 
   const db = getDatabase()
   const id = ulid()
   const ts = now()
+  const layer = classifyVaultLayer({ name, source_type, app })
 
   db.prepare(`
-    INSERT INTO vaults (id, org_id, name, source_type, source_path, status, note_count, edge_count, scope, owner_user_id, app, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
+    INSERT INTO vaults (id, org_id, name, source_type, source_path, status, note_count, edge_count, scope, owner_user_id, app, layer, layer_source, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, 'auto', ?, ?)
     ON CONFLICT(org_id, source_path) DO NOTHING
-  `).run(id, org_id, name, source_type, source_path, scope, owner_user_id, app, ts, ts)
+  `).run(id, org_id, name, source_type, source_path, scope, owner_user_id, app, layer, ts, ts)
 
   // Whether this INSERT won (new vault) or hit the UNIQUE(org_id, source_path)
   // conflict (already registered), fetch the canonical row either way.
@@ -208,10 +277,28 @@ export function noteId(vault_id, rel_path) {
 // the caller (a push-ingest reader/feed writing FROM a canonical store, or
 // the boot-time rel_path backfill — lib/originBackfill.js) explicitly knows
 // the origin; never guessed here.
+// QORTEX-VNEXT P3: an importer's source URL is kept only when it is an absolute http(s) URL (a javascript: or data:
+// link would become a clickable surface); anything else is dropped to NULL, never guessed.
+const MAX_SOURCE_URL = 2048
+export function cleanSourceUrl(value) {
+  if (typeof value !== 'string') return null
+  const v = value.trim()
+  if (!v || v.length > MAX_SOURCE_URL) return null
+  try {
+    const u = new URL(v)
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null
+  } catch { return null }
+}
+
+// sourceUrl/revised_at (QORTEX-VNEXT P3, migrations/038-chunk-provenance.sql):
+// source_url is where the importer says the note came from (NULL when it did
+// not say; an update without one keeps the known URL). revised_at is stamped
+// only when an update changes content_hash, so an identical re-import never
+// moves it; ingested_at is set once on insert and never changes.
 export function upsertNote({
   vault_id, org_id, rel_path, title, frontmatter, body, word_count = 0, mtime = null, content_hash,
   source_type = 'vault', kind = 'note', occurred_at, scope = 'org', owner_user_id = null, language = null,
-  origin_store = null, origin_id = null
+  origin_store = null, origin_id = null, sourceUrl = null
 }) {
   const db = getDatabase()
   const id = noteId(vault_id, rel_path)
@@ -222,10 +309,12 @@ export function upsertNote({
   const seq = db.prepare('UPDATE ingest_seq_counter SET value = value + 1 WHERE id = 1 RETURNING value').get().value
 
   db.prepare(`
-    INSERT INTO notes (id, vault_id, org_id, rel_path, title, frontmatter, body, word_count, mtime, content_hash, source_type, kind, occurred_at, scope, owner_user_id, language, origin_store, origin_id, created_at, updated_at, ingest_seq)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO notes (id, vault_id, org_id, rel_path, title, frontmatter, body, word_count, mtime, content_hash, source_type, kind, occurred_at, scope, owner_user_id, language, origin_store, origin_id, created_at, updated_at, ingest_seq, ingested_at, source_url)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(vault_id, rel_path) DO UPDATE SET
-      ingest_seq = CASE WHEN notes.content_hash IS excluded.content_hash AND notes.body IS excluded.body AND notes.title IS excluded.title THEN notes.ingest_seq ELSE excluded.ingest_seq END,
+      revised_at = CASE WHEN notes.content_hash IS excluded.content_hash THEN notes.revised_at ELSE excluded.updated_at END,
+      source_url = COALESCE(excluded.source_url, notes.source_url),
+      ingest_seq = CASE WHEN notes.content_hash IS excluded.content_hash AND notes.body IS excluded.body AND notes.title IS excluded.title AND notes.scope IS excluded.scope AND notes.owner_user_id IS excluded.owner_user_id THEN notes.ingest_seq ELSE excluded.ingest_seq END,
       title = excluded.title,
       frontmatter = excluded.frontmatter,
       body = excluded.body,
@@ -234,14 +323,15 @@ export function upsertNote({
       content_hash = excluded.content_hash,
       source_type = excluded.source_type,
       kind = excluded.kind,
-      occurred_at = excluded.occurred_at,
+      -- QORTEX-VNEXT P3: a push without a source time keeps the time already known; it never blanks it.
+      occurred_at = COALESCE(excluded.occurred_at, notes.occurred_at),
       scope = excluded.scope,
       owner_user_id = excluded.owner_user_id,
       language = excluded.language,
       origin_store = excluded.origin_store,
       origin_id = excluded.origin_id,
       updated_at = excluded.updated_at
-  `).run(id, vault_id, org_id, rel_path, title, frontmatter, body, word_count, mtime, content_hash, source_type, kind, resolvedOccurredAt, scope, owner_user_id, language, origin_store, origin_id, ts, ts, seq)
+  `).run(id, vault_id, org_id, rel_path, title, frontmatter, body, word_count, mtime, content_hash, source_type, kind, resolvedOccurredAt, scope, owner_user_id, language, origin_store, origin_id, ts, ts, seq, ts, cleanSourceUrl(sourceUrl))
 
   return id
 }
@@ -295,7 +385,7 @@ export function deleteNote(id, { retract = true } = {}) {
 export function eraseUser(userId, { conversations = [] } = {}) {
   if (typeof userId !== 'string' || !userId.trim()) throw new Error('eraseUser: userId required')
   const db = getDatabase()
-  const out = { vaultsDeleted: 0, notesDeleted: 0, revisionsDeleted: 0, revisionsAnonymised: 0, notesAnonymised: 0, activityRowsDeleted: 0 }
+  const out = { vaultsDeleted: 0, notesDeleted: 0, revisionsDeleted: 0, revisionsAnonymised: 0, notesAnonymised: 0, activityRowsDeleted: 0, mentionsDeleted: 0 }
   const vaults = db.prepare("SELECT id, org_id FROM vaults WHERE scope = 'user' AND owner_user_id = ?").all(userId)
   const inVaults = new Set()
   for (const v of vaults) for (const r of db.prepare('SELECT id FROM notes WHERE vault_id = ?').all(v.id)) inVaults.add(r.id)
@@ -316,11 +406,14 @@ export function eraseUser(userId, { conversations = [] } = {}) {
   db.transaction(() => {
     out.revisionsAnonymised = db.prepare('UPDATE note_revisions SET author_user_id = NULL WHERE author_user_id = ?').run(userId).changes
     out.notesAnonymised = db.prepare('UPDATE notes SET owner_user_id = NULL WHERE owner_user_id = ?').run(userId).changes
+    graphTotalsCache.clear() // visibility changed without a new ingest_seq (QORTEX-VNEXT P1b)
     for (const t of ['usage_events', 'citation_events', 'citation_records', 'capture_drafts', 'relevance_judgements']) {
       out.activityRowsDeleted += db.prepare(`DELETE FROM ${t} WHERE user_id = ?`).run(userId).changes
     }
     out.activityRowsDeleted += db.prepare('DELETE FROM topic_subscriptions WHERE user_id = ?').run(userId).changes
     out.activityRowsDeleted += db.prepare("DELETE FROM notesq_schedules WHERE user_id = ? AND scope = 'user'").run(userId).changes
+    // QORTEX-VNEXT P2 (migration 041, VULCAN review): the user's own entity names recorded as mentions, in every org.
+    out.mentionsDeleted = db.prepare('DELETE FROM entity_mentions WHERE owner_user_id = ?').run(userId).changes
   })()
   return out
 }
@@ -562,6 +655,10 @@ function resolveOneVault(vault_id, changedNoteIds, { crossOnly = false, linkIds 
 /** Stable chunk id — sha1(note_id \0 heading_path \0 ordinal). Stable across
  * re-index when content is unchanged; ordinal disambiguates repeated
  * heading_path values (UNIQUE(note_id, ordinal) is still the DB-level guard). */
+// QORTEX-VNEXT P3: the speaker roles a chunk may carry. Anything else is stored as 'unknown', never guessed.
+export const AUTHOR_ROLES = ['human', 'assistant', 'agent', 'source', 'derived', 'unknown']
+const chunkRole = (c) => (AUTHOR_ROLES.includes(c && c.authorRole) ? c.authorRole : 'unknown')
+
 export function chunkId(note_id, headingPath, ordinal) {
   return createHash('sha1').update(`${note_id}\0${headingPath || ''}\0${ordinal}`).digest('hex')
 }
@@ -587,13 +684,13 @@ export function chunkId(note_id, headingPath, ordinal) {
 export function replaceNoteChunks(note_id, vault_id, org_id, chunks = [], title = '', { scope = 'org', owner_user_id = null, language = null } = {}) {
   const db = getDatabase()
   const insert = db.prepare(`
-    INSERT INTO note_chunks (id, note_id, vault_id, org_id, ordinal, heading_path, text, char_start, char_end, token_count, content_hash, scope, owner_user_id, language)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO note_chunks (id, note_id, vault_id, org_id, ordinal, heading_path, text, char_start, char_end, token_count, content_hash, scope, owner_user_id, language, author_role, said_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const newRows = chunks.map((c) => ({ c, id: chunkId(note_id, c.headingPath, c.ordinal), text: indexedText(c, title) }))
 
   // BRAIN2-W10 H: never throw away embeddings for text that did not change.
-  const old = db.prepare('SELECT id, text, char_start, char_end, scope, owner_user_id, language FROM note_chunks WHERE note_id = ?').all(note_id)
+  const old = db.prepare('SELECT id, text, char_start, char_end, scope, owner_user_id, language, author_role, said_at FROM note_chunks WHERE note_id = ?').all(note_id)
 
   // Fast path: identical chunk set (a metadata-only re-push). Chunks, FTS rows
   // and embeddings stay untouched; only a language change is applied in place.
@@ -603,7 +700,9 @@ export function replaceNoteChunks(note_id, vault_id, org_id, chunks = [], title 
     const same = newRows.every((n) => {
       const o = byId.get(n.id)
       return o && o.text === n.text && o.char_start === n.c.charStart && o.char_end === n.c.charEnd &&
-        o.scope === scope && (o.owner_user_id ?? null) === (owner_user_id ?? null)
+        o.scope === scope && (o.owner_user_id ?? null) === (owner_user_id ?? null) &&
+        // QORTEX-VNEXT P3: a re-import that now names the speaker rewrites the chunk's provenance.
+        (o.author_role || 'unknown') === chunkRole(n.c) && (o.said_at ?? null) === (n.c.saidAt ?? null)
     })
     if (same) {
       db.prepare('UPDATE note_chunks SET language = ? WHERE note_id = ? AND language IS NOT ?').run(language, note_id, language)
@@ -631,7 +730,7 @@ export function replaceNoteChunks(note_id, vault_id, org_id, chunks = [], title 
       insert.run(
         id, note_id, vault_id, org_id, c.ordinal, c.headingPath ?? null,
         text, c.charStart, c.charEnd, c.tokenCount, c.contentHash,
-        scope, owner_user_id, language
+        scope, owner_user_id, language, chunkRole(c), c.saidAt ?? null
       )
       const list = pool.get(text)
       if (list && list.length) {
@@ -774,6 +873,65 @@ export function noteDateConditions(since, until) {
  * intersected with `sources` when both are given. `scopes`/`languages`
  * filter directly against note_chunks' own denormalized columns.
  */
+// -----------------------------------------------------------------------------
+// FIRST MENTION (QORTEX-VNEXT P3): "when did I first propose X". Answers ONLY from chunks a human said with a
+// date (author_role 'human', said_at set), earliest first. Every query term must appear (FTS AND). byMe keeps the
+// caller's own personal notes only (scope 'user', owner = caller): an org note's human speaker is not known to be
+// the caller. When the only matches have no known speaker, it abstains and says so. Same visibility as search.
+// -----------------------------------------------------------------------------
+const FIRST_SCAN_MAX = 2000
+
+// QORTEX-VNEXT P3 import gate (VULCAN FND_01M7N5K0FVDYSJZV8H3965DCXG): who imported a chat export and from where, as
+// the collector's AI-history importer stamps it (frontmatter imported_from / imported_by, from the signed-in caller).
+// Read for ai_history notes only, so another source's frontmatter can never pose as an import label.
+function importProvenance(r) {
+  const none = { imported_from: null, imported_by: null }
+  if (r.source_type !== 'ai_history' || !r.frontmatter) return none
+  let fm
+  try { fm = JSON.parse(r.frontmatter) } catch { return none }
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 200) : null)
+  return { imported_from: str(fm && fm.imported_from), imported_by: str(fm && fm.imported_by) }
+}
+
+export function firstMentions(org_id, user_id, { query, byMe = false, limit = 5 } = {}) {
+  const terms = String(query || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []
+  const words = [...new Set(terms.filter((t) => t.length >= 2))].slice(0, 8)
+  const by = byMe ? 'me' : 'anyone'
+  const empty = { query: String(query || ''), by, first: null, mentions: [], unknown_role_matches: 0, abstained: false, reason: null }
+  if (!words.length) return empty
+  const scoped = scopeClause(org_id, user_id, { alias: 'nc' })
+  const match = words.map((w) => `"${w}"`).join(' ')
+  const rows = getDatabase().prepare(`
+    SELECT nc.note_id, nc.author_role, nc.said_at, nc.scope, nc.owner_user_id, nc.text, n.title, n.rel_path, n.source_type, n.frontmatter
+    FROM note_chunks_fts
+    JOIN note_chunks nc ON nc.rowid = note_chunks_fts.rowid
+    JOIN notes n ON n.id = nc.note_id
+    WHERE note_chunks_fts MATCH ? AND ${scoped.sql} AND nc.author_role = 'human' AND nc.said_at IS NOT NULL
+      ${byMe ? "AND nc.scope = 'user' AND nc.owner_user_id = ?" : ''}
+    ORDER BY nc.said_at ASC
+    LIMIT ?`).all(match, ...scoped.params, ...(byMe ? [user_id] : []), FIRST_SCAN_MAX)
+  // VULCAN review: the human filter and the date order run in SQL before the cap, so the true earliest is never cut.
+  const human = rows
+  const unknown = getDatabase().prepare(`
+    SELECT COUNT(*) AS c FROM (SELECT 1 FROM note_chunks_fts
+      JOIN note_chunks nc ON nc.rowid = note_chunks_fts.rowid
+      WHERE note_chunks_fts MATCH ? AND ${scoped.sql} AND nc.author_role = 'unknown'
+        ${byMe ? "AND nc.scope = 'user' AND nc.owner_user_id = ?" : ''}
+      LIMIT ?)`).get(match, ...scoped.params, ...(byMe ? [user_id] : []), FIRST_SCAN_MAX).c
+  const lim = Math.min(Math.max(Number(limit) || 5, 1), 20)
+  const view = (r) => ({ note_id: r.note_id, title: r.title, rel_path: r.rel_path, author_role: r.author_role, said_at: r.said_at, text: String(r.text).slice(0, 400), ...importProvenance(r) })
+  const mentions = human.slice(0, lim).map(view)
+  const abstained = mentions.length === 0 && unknown > 0
+  return {
+    ...empty,
+    first: mentions[0] || null,
+    mentions,
+    unknown_role_matches: unknown,
+    abstained,
+    reason: abstained ? `${unknown} matching passage(s) have an unknown speaker (imported before speakers were kept), so who said it first cannot be told. Re-import the original export to fill in speakers.` : null
+  }
+}
+
 export function searchChunks(org_id, user_id, { query, limit = 10, offset = 0, vaultIds, kinds, sources, scopes, languages, since, until, maxLimit = 50, deferSnippets = false } = {}) {
   const db = getDatabase()
   if (!query) return []
@@ -872,10 +1030,12 @@ export function searchChunks(org_id, user_id, { query, limit = 10, offset = 0, v
     LIMIT ? OFFSET ?
   ` : null
   let rows
+  let sparsePath = 'full'
   try {
     if (fastSql) {
       rows = db.prepare(fastSql).all(matchQuery, innerLimit, ...params.slice(1))
       if (rows.length < clampedLimit) rows = null
+      else sparsePath = 'fast'
     }
     if (!rows) rows = db.prepare(sql).all(...params)
   } catch (err) {
@@ -956,6 +1116,8 @@ export function searchChunks(org_id, user_id, { query, limit = 10, offset = 0, v
       console.error('[Brain] searchChunks CJK substring fallback error:', err.message)
     }
   }
+  // QORTEX-VNEXT P1: which SQL path served this (read by the slow-context log).
+  Object.defineProperty(rows, 'sparsePath', { value: sparsePath, enumerable: false })
   return rows
 }
 
@@ -1290,7 +1452,7 @@ function fillDenseCache(cacheKey, org_id, model) {
   return setDenseCache(cacheKey, readDenseVectors(org_id, model), denseGen(org_id))
 }
 
-async function fillDenseCacheAsync(cacheKey, org_id, model) {
+async function fillDenseCacheAsync(cacheKey, org_id, model, { syncFallback = true } = {}) {
   const startedGen = denseGen(org_id)
   try {
     return setDenseCache(cacheKey, await readDenseVectorsAsync(org_id, model), startedGen)
@@ -1298,6 +1460,7 @@ async function fillDenseCacheAsync(cacheKey, org_id, model) {
     // Sync in-process fallback ONLY for a cold load (no cache to serve). It
     // blocks the loop, so the failure is logged loudly first.
     if (denseVectorCache.has(cacheKey)) throw err
+    if (!syncFallback) throw err
     console.error(`[Brain] dense worker load FAILED for org ${org_id} (${err.message}); falling back to blocking in-process load`)
     return fillDenseCache(cacheKey, org_id, model)
   }
@@ -1331,19 +1494,61 @@ function loadDenseVectors(org_id, model) {
  * every user of the org). Resolves to the number of
  * vectors warmed; rejects on failure so the caller can log it.
  */
+// QORTEX 2026-12-04 (live 16:10:21Z, unhealthy after restart): the boot warm blocked the main thread twice over. Its
+// `SELECT DISTINCT model ... WHERE org_id = ?` walked every index entry of the org (over 200 s on a 100k+ embedding
+// org), and a dense worker timeout fell back to the blocking in-process load. Models are now found by one index seek
+// per distinct model (same set, same ascending order), and a worker failure at boot fails CLOSED: logged, counted in
+// getDenseLoadStats().bootWarmFailures, cache left cold so the first search loads it through the worker.
+export const ORG_EMBEDDING_MODELS_SQL = `
+  WITH RECURSIVE m(model) AS (
+    SELECT (SELECT MIN(model) FROM chunk_embeddings WHERE org_id = ?)
+    UNION ALL
+    SELECT (SELECT MIN(model) FROM chunk_embeddings WHERE org_id = ? AND model > m.model) FROM m WHERE m.model IS NOT NULL
+  )
+  SELECT model FROM m WHERE model IS NOT NULL
+`
+
 export async function warmDenseCache(org_id) {
   const db = getDatabase()
-  const models = db.prepare('SELECT DISTINCT model FROM chunk_embeddings WHERE org_id = ?').all(org_id).map((r) => r.model)
+  const models = db.prepare(ORG_EMBEDDING_MODELS_SQL).all(org_id, org_id).map((r) => r.model)
   let total = 0
   for (const model of models) {
-    total += (await fillDenseCacheAsync(denseCacheKey(org_id, model), org_id, model)).length
+    try {
+      total += (await fillDenseCacheAsync(denseCacheKey(org_id, model), org_id, model, { syncFallback: false })).length
+    } catch (err) {
+      denseLoadStats.bootWarmFailures += 1
+      console.error(`[Brain] dense worker load FAILED in the boot warm for org ${org_id} model ${model} (${err.message}); cache left cold, the first search loads it through the worker (fail closed, failures ${denseLoadStats.bootWarmFailures})`)
+    }
   }
   return total
 }
 
 /** Orgs that have at least one embedding (drives startup warm). */
+// DEVFLEET CX-1: boot warmed every embedded org in turn (100k vectors in 56s for one org pegged a core). Boot warms
+// only embedded orgs that ran a search or context call in the last `days`; the rest load on their first search.
+export function orgsToWarmAtBoot({ embeddedOrgIds = listEmbeddedOrgIds(), days = 7 } = {}) {
+  const since = new Date(Date.now() - days * 86400000).toISOString()
+  const recent = new Set(getDatabase().prepare(RECENT_SEARCH_ORG_IDS_SQL).all(since).map((r) => r.org_id))
+  return embeddedOrgIds.filter((id) => recent.has(id))
+}
+
+// QORTEX 2026-12-01: exported so test/backfillQueryPlans.test.js can assert the boot org listing's query plans.
+export const RECENT_SEARCH_ORG_IDS_SQL =
+  "SELECT DISTINCT org_id FROM usage_events WHERE surface IN ('search', 'context') AND created_at >= ?"
+
+// A full DISTINCT over chunk_embeddings walked every entry of idx_chunk_embeddings_org_model (33 s at boot on the
+// 2026-12-01 stall). This loose index scan seeks once per distinct org instead: same org set, same ascending order.
+export const EMBEDDED_ORG_IDS_SQL = `
+  WITH RECURSIVE o(org_id) AS (
+    SELECT (SELECT MIN(org_id) FROM chunk_embeddings)
+    UNION ALL
+    SELECT (SELECT MIN(org_id) FROM chunk_embeddings WHERE org_id > o.org_id) FROM o WHERE o.org_id IS NOT NULL
+  )
+  SELECT org_id FROM o WHERE org_id IS NOT NULL
+`
+
 export function listEmbeddedOrgIds() {
-  return getDatabase().prepare('SELECT DISTINCT org_id FROM chunk_embeddings').all().map((r) => r.org_id)
+  return getDatabase().prepare(EMBEDDED_ORG_IDS_SQL).all().map((r) => r.org_id)
 }
 
 /**
@@ -1408,11 +1613,31 @@ export function denseSearchChunks(org_id, queryVector, { scope, ownerUserId = nu
   return scanDenseTail(org_id, model, vectors, queryVector, top, { scope, ownerUserId, limit: clampedLimit, allow })
 }
 
+// QORTEX 2026-11-27 (live stall 16:31Z): the request path must never load a COLD dense cache synchronously. When the
+// qdrant ANN search failed, the packed scan below called loadDenseVectors, whose cache miss reads every org vector on
+// the main thread (fillDenseCache) with no log line; on the dev org that held the event loop for over 45 minutes. A hit
+// keeps loadDenseVectors' behaviour (serve now, refresh in the background); a miss awaits the worker load.
+// VULCAN follow-up (2026-11-27): a worker failure here fails CLOSED (empty dense leg, logged and counted, cache left
+// cold so the next search retries through the worker). QORTEX 2026-12-04: the boot warm fails closed the same way.
+const denseLoadStats = { requestPathFailures: 0, bootWarmFailures: 0 }
+export function getDenseLoadStats() { return { ...denseLoadStats } }
+async function loadDenseVectorsAsync(org_id, model) {
+  const cacheKey = denseCacheKey(org_id, model)
+  if (denseVectorCache.has(cacheKey)) return loadDenseVectors(org_id, model)
+  try {
+    return await fillDenseCacheAsync(cacheKey, org_id, model, { syncFallback: false })
+  } catch (err) {
+    denseLoadStats.requestPathFailures += 1
+    console.error(`[Brain] dense worker load FAILED on the request path for org ${org_id} (${err.message}); serving no dense hits this time (fail closed, failures ${denseLoadStats.requestPathFailures})`)
+    return []
+  }
+}
+
 /** Same result as denseSearchChunks but yields the event loop between tail pages (production path). */
 async function denseSearchChunksPaged(org_id, queryVector, { scope, ownerUserId = null, limit = 30, model = null, filters = null } = {}) {
   if (!Array.isArray(queryVector) || queryVector.length === 0) return []
   const clampedLimit = Math.min(Math.max(Number(limit) || 30, 1), 200)
-  const vectors = loadDenseVectors(org_id, model)
+  const vectors = await loadDenseVectorsAsync(org_id, model)
   if (vectors.length === 0 || vectors.stride === 0) return []
   const allow = resolveDenseFacetAllowSet(org_id, ownerUserId, filters)
   if (allow && allow.size === 0) return setCoverage([], { status: 'complete', fraction: 1 })
@@ -1683,6 +1908,30 @@ export function getGraph(org_id, user_id, vault_id) {
 
 const BRAIN_GRAPH_EDGE_CAP = 4000
 
+// QORTEX-VNEXT P1: getBrainGraph's two union-wide counts (notes visible to the
+// caller, links between visible notes) read every visible row and were about
+// a third of each graph call on a 10k-note corpus. They only change when notes
+// change, so they are cached per (caller, facets) and keyed on the notes
+// table's version (MAX(ingest_seq) + COUNT(*), both index reads). The TTL is a
+// backstop for changes that touch neither, such as a vault's scope edit.
+const GRAPH_TOTALS_TTL_MS = 60_000
+const GRAPH_TOTALS_MAX_ENTRIES = 500
+const graphTotalsCache = new Map()
+
+function readGraphTotals(key, versionKey) {
+  const hit = graphTotalsCache.get(key)
+  if (!hit || hit.versionKey !== versionKey || Date.now() - hit.at > GRAPH_TOTALS_TTL_MS) return null
+  return hit.totals
+}
+
+/** Drop the totals cache in THIS thread (the read pool broadcasts it to its workers). */
+export function clearGraphTotalsCache() { graphTotalsCache.clear() }
+
+function writeGraphTotals(key, versionKey, totals) {
+  if (graphTotalsCache.size >= GRAPH_TOTALS_MAX_ENTRIES) graphTotalsCache.delete(graphTotalsCache.keys().next().value)
+  graphTotalsCache.set(key, { versionKey, totals, at: Date.now() })
+}
+
 // -----------------------------------------------------------------------------
 // BRAIN2-V2 visual (Wave 1) — per-note "lens" decorations for getBrainGraph.
 // Each is a single pass, built ONCE per graph call and then membership/lookup
@@ -1758,16 +2007,15 @@ function buildConsolidatedSet(db, orgId, candidateIds) {
  * post-hoc slice of an in-memory array like the per-vault getGraph/route) —
  * P2.5b-1 explicitly does NOT require highest-degree-first ordering, just a
  * stable cap + `truncated` flag; degree here is informational per-node
- * metadata, not a sort key. Edges are the full set for every vault a
- * returned node belongs to (same as the per-vault graph's contract: an edge
- * may reference a node outside the paginated page).
+ * metadata, not a sort key. Edges are the links between returned nodes
+ * (QORTEX-VNEXT P1); `degree` and `edgesTotal` still count every visible link.
  *
  * @param {string} org_id
  * @param {string} user_id
  * @param {{sources?:string[], scopes?:string[], languages?:string[], limit?:number, offset?:number}} [opts]
  * @returns {{nodes:Array, edges:Array, total:number}}
  */
-export function getBrainGraph(org_id, user_id, { sources, scopes, languages, limit = 800, offset = 0 } = {}) {
+export function getBrainGraph(org_id, user_id, { sources, scopes, languages, layers = DEFAULT_GRAPH_LAYERS, limit = 800, offset = 0 } = {}) {
   const db = getDatabase()
   const scoped = scopeClause(org_id, user_id, { alias: 'n' })
   const conditions = [scoped.sql]
@@ -1786,21 +2034,44 @@ export function getBrainGraph(org_id, user_id, { sources, scopes, languages, lim
     conditions.push(`n.language IN (${languages.map(() => '?').join(',')})`)
     params.push(...languages)
   }
+  // QORTEX-VNEXT P2: layers narrow like every other facet; knowledge only by
+  // default (systems = machine output, opt in with layers=knowledge,systems).
+  const graphLayers = Array.isArray(layers) && layers.length > 0 ? layers : DEFAULT_GRAPH_LAYERS
+  // As a vault-id subquery, not v.layer: the totals and edge counts run without
+  // the vault join so they stay on covering indexes (idx_notes_graph_page holds vault_id).
+  conditions.push(`n.vault_id IN (SELECT id FROM vaults WHERE COALESCE(layer, 'knowledge') IN (${graphLayers.map(() => '?').join(',')}))`)
+  params.push(...graphLayers)
 
   const whereSql = conditions.join(' AND ')
 
-  const total = db.prepare(`
-    SELECT COUNT(*) AS c FROM notes n JOIN vaults v ON v.id = n.vault_id WHERE ${whereSql}
-  `).get(...params).c
+  // Union-wide totals are cached per caller + facets and keyed on a cheap
+  // version of the notes table, so they move the moment a note is added,
+  // edited (ingest_seq) or removed (count). See graphTotalsCache.
+  const totalsKey = JSON.stringify([db.name, org_id, user_id || null, sources || null, scopes || null, languages || null, graphLayers])
+  const version = db.prepare('SELECT MAX(ingest_seq) AS s, COUNT(*) AS c FROM notes').get()
+  const versionKey = `${version.s}:${version.c}`
+  const cachedTotals = readGraphTotals(totalsKey, versionKey)
+  // Covering indexes only (QORTEX-VNEXT P1b): reading note rows to check scope
+  // cost 6.3 s cold on the 45k-note dev brain. The vault join is only needed
+  // for the sources facet (vault names); otherwise idx_notes_graph_page covers it
+  // (scope, org, owner and vault_id for the layers facet).
+  const needsVaultJoin = Array.isArray(sources) && sources.length > 0
+  const needsRow = Array.isArray(languages) && languages.length > 0
+  const total = cachedTotals ? cachedTotals.total : (needsVaultJoin || needsRow
+    ? db.prepare(`SELECT COUNT(*) AS c FROM notes n INDEXED BY idx_notes_graph_page JOIN vaults v ON v.id = n.vault_id WHERE ${whereSql}`).get(...params).c
+    : db.prepare(`SELECT COUNT(*) AS c FROM notes n INDEXED BY idx_notes_graph_page WHERE ${whereSql}`).get(...params).c)
 
   const clampedLimit = Math.min(Math.max(Number(limit) || 800, 1), 2000)
   const safeOffset = Math.max(Number(offset) || 0, 0)
 
+  // INDEXED BY (migration 034): walk notes in page order and stop at the page.
+  // Without it the planner picks the scope indexes and sorts every visible
+  // note (QORTEX-VNEXT P1, test/brainGraphPageIndex.test.js).
   const notes = db.prepare(`
     SELECT n.id, n.title, n.rel_path AS relPath, n.vault_id AS vaultId,
-      v.name AS source, v.source_type AS sourceType, n.scope AS scope, n.language AS language,
+      v.name AS source, v.source_type AS sourceType, COALESCE(v.layer, 'knowledge') AS layer, n.scope AS scope, n.language AS language,
       n.updated_at AS updatedAt
-    FROM notes n
+    FROM notes n INDEXED BY idx_notes_graph_page
     JOIN vaults v ON v.id = n.vault_id
     WHERE ${whereSql}
     ORDER BY n.updated_at DESC, n.id ASC
@@ -1832,20 +2103,46 @@ export function getBrainGraph(org_id, user_id, { sources, scopes, languages, lim
   const vaultPh = vaultIds.map(() => '?').join(',')
   const sSc = scopeClause(org_id, user_id, { alias: 'ns' })
   const tSc = scopeClause(org_id, user_id, { alias: 'nt' })
-  const edgeRows = db.prepare(`
-    SELECT nl.source_note_id, nl.target_note_id, nl.link_type
+  const visibleLinkSql = `
     FROM note_links nl
     JOIN notes ns ON ns.id = nl.source_note_id
     JOIN notes nt ON nt.id = nl.target_note_id
     WHERE nl.vault_id IN (${vaultPh}) AND nl.resolved = 1 AND nl.target_note_id IS NOT NULL
-      AND ${sSc.sql} AND ${tSc.sql}
-  `).all(...vaultIds, ...sSc.params, ...tSc.params)
+      AND ${sSc.sql} AND ${tSc.sql}`
+  const visibleLinkParams = [...vaultIds, ...sSc.params, ...tSc.params]
 
+  // QORTEX-VNEXT P1: select edges FOR the page (both endpoints on it), not
+  // every link in the page's vaults. The old vault-wide read was sliced to
+  // BRAIN_GRAPH_EDGE_CAP before the route kept only in-page edges, so a vault
+  // with more than the cap returned 0 drawable edges, and its cost grew with
+  // the vault instead of the page. Page notes already passed the scope union.
+  const edgeRows = db.prepare(`
+    SELECT nl.source_note_id, nl.target_note_id, nl.link_type
+    FROM note_links nl
+    WHERE nl.resolved = 1 AND nl.source_note_id IN (${tagPh}) AND nl.target_note_id IN (${tagPh})
+  `).all(...noteIds, ...noteIds)
+
+  // Degree keeps its meaning: every visible link touching the node, in or out
+  // of the page. Grouped counts for page ids only, never materialising rows.
   const degree = new Map()
-  for (const e of edgeRows) {
-    degree.set(e.source_note_id, (degree.get(e.source_note_id) || 0) + 1)
-    degree.set(e.target_note_id, (degree.get(e.target_note_id) || 0) + 1)
+  const addDegree = (rows) => {
+    for (const r of rows) degree.set(r.id, (degree.get(r.id) || 0) + r.c)
   }
+  addDegree(db.prepare(`SELECT nl.source_note_id AS id, COUNT(*) AS c ${visibleLinkSql} AND nl.source_note_id IN (${tagPh}) GROUP BY nl.source_note_id`).all(...visibleLinkParams, ...noteIds))
+  addDegree(db.prepare(`SELECT nl.target_note_id AS id, COUNT(*) AS c ${visibleLinkSql} AND nl.target_note_id IN (${tagPh}) GROUP BY nl.target_note_id`).all(...visibleLinkParams, ...noteIds))
+  // Both endpoints visible, checked against the covering page index instead
+  // of joining note rows (9.7 s -> 0.6 s on the live dev brain).
+  // Counted over the whole FILTERED graph (scope union + facets), never the
+  // page's vaults: it is cached per facets, so a page-dependent count leaked
+  // whichever page was asked first (test/brainGraphEdgesTotal.test.js).
+  const visibleIds = needsVaultJoin || needsRow
+    ? `SELECT n.id FROM notes n INDEXED BY idx_notes_graph_page JOIN vaults v ON v.id = n.vault_id WHERE ${whereSql}`
+    : `SELECT n.id FROM notes n INDEXED BY idx_notes_graph_page WHERE ${whereSql}`
+  const edgesTotal = cachedTotals ? cachedTotals.edgesTotal : db.prepare(`SELECT COUNT(*) AS c FROM note_links nl
+    WHERE nl.resolved = 1 AND nl.target_note_id IS NOT NULL
+      AND nl.source_note_id IN (${visibleIds}) AND nl.target_note_id IN (${visibleIds})`)
+    .get(...params, ...params).c
+  if (!cachedTotals) writeGraphTotals(totalsKey, versionKey, { total, edgesTotal })
 
   // BRAIN2-V2 visual (Wave 1) — three per-note "lens" fields. Both are built
   // ONCE per call (not per node): a single-pass citation tally over the org's
@@ -1864,6 +2161,7 @@ export function getBrainGraph(org_id, user_id, { sources, scopes, languages, lim
       vaultId: n.vaultId,
       source: n.source,
       sourceType: n.sourceType,
+      layer: n.layer,
       scope: n.scope,
       language: n.language,
       updatedAt: n.updatedAt,
@@ -1877,8 +2175,377 @@ export function getBrainGraph(org_id, user_id, { sources, scopes, languages, lim
       target: e.target_note_id,
       type: e.link_type
     })),
-    edgesTotal: edgeRows.length,
+    edgesTotal,
     total
+  }
+}
+
+// -----------------------------------------------------------------------------
+// TYPED EDGES (QORTEX-VNEXT P2, migrations/036-note-edges.sql)
+//
+// Inferred `similar` edges live in note_edges under the caller org's layout
+// key; explicit links stay in note_links. Every read and every count joins
+// BOTH endpoints to notes through scopeClause, the same rule as the graph's
+// links. note_edges.org_id is never used as the visibility filter: a shared
+// note is visible to every org, so an edge to it is only shown when the
+// other endpoint is visible too, and only from the caller org's own layout
+// key (org B never sees an edge computed in org A's layout).
+// -----------------------------------------------------------------------------
+
+// co_cited (QORTEX-VNEXT P2, migration 040): notes cited together in one answer; inferred like similar.
+// entity (QORTEX-VNEXT P2, migration 041): notes that both mention the same org-wide entity; inferred like similar.
+export const EDGE_TYPES = ['similar', 'link', 'co_cited', 'entity']
+
+/**
+ * QORTEX-VNEXT P2 (migration 041): which notes mention an entity, by its id or exact name (case-insensitive). Only the
+ * caller's own entities and the org-wide ones (owner __org__) in the caller's org; each note must also be visible to
+ * the caller. -> [{ noteId, title, entityId, entityName, entityType, matchedText, owner }]
+ */
+export function getEntityMentions(org_id, user_id, entity, { limit = 50 } = {}) {
+  const q = String(entity || '').trim()
+  if (!q) return []
+  const db = getDatabase()
+  const cap = Math.min(Math.max(Number(limit) || 50, 1), 200)
+  const s = scopeClause(org_id, user_id, { alias: 'n' })
+  return db.prepare(`
+    SELECT m.note_id AS noteId, n.title AS title, m.entity_id AS entityId, m.entity_name AS entityName, m.entity_type AS entityType,
+      MIN(m.matched_text) AS matchedText, m.owner_user_id AS owner
+    FROM entity_mentions m JOIN notes n ON n.id = m.note_id
+    WHERE m.org_id = ? AND (m.owner_user_id = ? OR m.owner_user_id = '__org__')
+      AND (m.entity_id = ? OR lower(m.entity_name) = lower(?)) AND ${s.sql}
+    GROUP BY m.entity_id, m.note_id
+    ORDER BY n.title
+    LIMIT ?`).all(org_id, String(user_id || ''), q, q, ...s.params, cap)
+}
+
+/** Edges of one note visible to the caller, or null when the note itself is
+ * not visible. */
+export function getNoteEdges(org_id, user_id, noteId, { types = EDGE_TYPES, limit = 50 } = {}) {
+  const db = getDatabase()
+  const anchor = scopeClause(org_id, user_id)
+  const note = db.prepare(`SELECT id, title FROM notes WHERE ${anchor.sql} AND id = ?`).get(...anchor.params, noteId)
+  if (!note) return null
+  const cap = Math.min(Math.max(Number(limit) || 50, 1), 200)
+  const edges = []
+  for (const inferredType of ['similar', 'co_cited', 'entity']) {
+    if (!types.includes(inferredType)) continue
+    const s = scopeClause(org_id, user_id, { alias: 'ns' })
+    const d = scopeClause(org_id, user_id, { alias: 'nd' })
+    const rows = db.prepare(`
+      SELECT e.src_note_id AS src, e.dst_note_id AS dst, e.score AS score, e.method AS method, e.computed_at AS computedAt,
+        ns.title AS srcTitle, nd.title AS dstTitle
+      FROM note_edges e
+      JOIN notes ns ON ns.id = e.src_note_id
+      JOIN notes nd ON nd.id = e.dst_note_id
+      WHERE e.scope_key = ? AND e.type = ? AND (e.src_note_id = ? OR e.dst_note_id = ?)
+        AND ${s.sql} AND ${d.sql}
+      ORDER BY e.score DESC
+      LIMIT ?
+    `).all(orgScopeKey(org_id), inferredType, noteId, noteId, ...s.params, ...d.params, cap)
+    for (const r of rows) {
+      const out = r.src === noteId
+      edges.push({ type: inferredType, inferred: true, noteId: out ? r.dst : r.src, title: out ? r.dstTitle : r.srcTitle, score: r.score, method: r.method, computedAt: r.computedAt, direction: 'both' })
+    }
+  }
+  if (types.includes('link')) {
+    const s = scopeClause(org_id, user_id, { alias: 'ns' })
+    const t = scopeClause(org_id, user_id, { alias: 'nt' })
+    const rows = db.prepare(`
+      SELECT nl.source_note_id AS src, nl.target_note_id AS dst, nl.link_type AS linkType, ns.title AS srcTitle, nt.title AS dstTitle
+      FROM note_links nl
+      JOIN notes ns ON ns.id = nl.source_note_id
+      JOIN notes nt ON nt.id = nl.target_note_id
+      WHERE nl.resolved = 1 AND nl.target_note_id IS NOT NULL AND (nl.source_note_id = ? OR nl.target_note_id = ?)
+        AND ${s.sql} AND ${t.sql}
+      ORDER BY nl.id
+      LIMIT ?
+    `).all(noteId, noteId, ...s.params, ...t.params, cap)
+    for (const r of rows) {
+      const out = r.src === noteId
+      edges.push({ type: 'link', inferred: false, noteId: out ? r.dst : r.src, title: out ? r.dstTitle : r.srcTitle, linkType: r.linkType, score: null, direction: out ? 'out' : 'in' })
+    }
+  }
+  return { note: { id: note.id, title: note.title }, edges }
+}
+
+/** Similar-edge aggregates for the caller, counted from the same
+ * scope-joined rows getNoteEdges reads. */
+export function getEdgeCounts(org_id, user_id) {
+  const db = getDatabase()
+  const s = scopeClause(org_id, user_id, { alias: 'ns' })
+  const d = scopeClause(org_id, user_id, { alias: 'nd' })
+  const from = `FROM note_edges e
+    JOIN notes ns ON ns.id = e.src_note_id
+    JOIN notes nd ON nd.id = e.dst_note_id
+    WHERE e.scope_key = ? AND e.type = 'similar' AND ${s.sql} AND ${d.sql}`
+  const params = [orgScopeKey(org_id), ...s.params, ...d.params]
+  const similarEdges = db.prepare(`SELECT COUNT(*) AS c ${from}`).get(...params).c
+  const notesWithSimilar = db.prepare(`SELECT COUNT(*) AS c FROM (SELECT e.src_note_id AS id ${from} UNION SELECT e.dst_note_id AS id ${from})`).get(...params, ...params).c
+  const coCitedEdges = db.prepare(`SELECT COUNT(*) AS c ${from.replace("e.type = 'similar'", "e.type = 'co_cited'")}`).get(...params).c
+  return { similarEdges, notesWithSimilar, coCitedEdges }
+}
+
+// -----------------------------------------------------------------------------
+// SEMANTIC LAYOUT (QORTEX-VNEXT P2 step 3, migrations/037-note-layout.sql)
+//
+// The org layout (scope_key org:<orgId>) is read at the version named in
+// note_layout_state.current_version (the last COMPLETE build). Every count
+// joins the layout rows to notes through scopeClause, never trusting the
+// stored sizes.
+// -----------------------------------------------------------------------------
+
+/** The current layout version of the caller org (null before the first build). */
+export function currentLayoutVersion(org_id) {
+  const db = getDatabase()
+  const row = db.prepare('SELECT current_version, built_at, method, model FROM note_layout_state WHERE scope_key = ?').get(orgScopeKey(org_id))
+  return row && row.current_version !== null ? { version: row.current_version, builtAt: row.built_at, method: row.method, model: row.model } : null
+}
+
+/** Scope-joined layout counts for the caller: placed notes, knn-placed
+ * notes, and clusters with at least one visible member. */
+export function getLayoutCounts(org_id, user_id) {
+  const cur = currentLayoutVersion(org_id)
+  if (!cur) return { placed: 0, knnPlaced: 0, clusters: 0 }
+  const s = scopeClause(org_id, user_id, { alias: 'n' })
+  const row = getDatabase().prepare(`
+    SELECT COUNT(*) AS placed, COALESCE(SUM(CASE WHEN l.placed_by = 'knn' THEN 1 ELSE 0 END), 0) AS knnPlaced,
+      COUNT(DISTINCT l.cluster_id) AS clusters
+    FROM note_layout l JOIN notes n ON n.id = l.note_id
+    WHERE l.scope_key = ? AND l.layout_version = ? AND ${s.sql}`).get(orgScopeKey(org_id), cur.version, ...s.params)
+  return { placed: row.placed, knnPlaced: row.knnPlaced, clusters: row.clusters }
+}
+
+// -----------------------------------------------------------------------------
+// BRAIN MAP (QORTEX-VNEXT P2 step 4, GET /brain/map)
+//
+// Level of detail over the current org layout: lod 'clusters' (every
+// cluster with a visible member: label, visible size, centroid, top 5 notes
+// by distance to the centroid) or lod 'notes' (placed notes of one cluster,
+// or of the whole layout, bounded, with the typed edges whose BOTH endpoints
+// are in the response). Counters, always present, every one joined to notes
+// through scopeClause:
+//   totalNotes        notes the caller can see, every layer
+//   knowledgeNotes    of those, knowledge layer
+//   systemsNotes      of those, systems layer
+//   rendered          notes in this response (lod clusters: visible members
+//                     of the returned clusters)
+//   filtered          visible notes left out by the layers facet
+//   pendingEmbedding  visible notes in the requested layers with no
+//                     embedded chunk yet
+//   pendingLayout     visible notes in the requested layers that are
+//                     embedded but have no position in the org layout yet
+//                     (new notes before the next layout run, and, until
+//                     per-user overlays exist, personal notes; systems notes
+//                     are never laid out in P2)
+//   edges.link        explicit links, both endpoints visible and in the layers
+//   edges.similar     inferred similar edges of the caller org's layout key,
+//                     both endpoints visible and in the layers
+// -----------------------------------------------------------------------------
+
+export const MAP_LODS = ['clusters', 'notes']
+export const MAP_NOTES_LIMIT_DEFAULT = 500
+export const MAP_NOTES_LIMIT_MAX = 2000
+export const MAP_CLUSTERS_LIMIT_MAX = 500
+
+/** The map's counter aggregates, every one joined to notes through scopeClause. */
+function mapCounterAggregates(db, { org_id, user_id, key, version, sc, mapLayers, lph, inLayers, embedded }) {
+  const agg = db.prepare(`
+    SELECT COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN COALESCE(v.layer, 'knowledge') = 'knowledge' THEN 1 ELSE 0 END), 0) AS knowledge,
+      COALESCE(SUM(CASE WHEN COALESCE(v.layer, 'knowledge') = 'systems' THEN 1 ELSE 0 END), 0) AS systems,
+      COALESCE(SUM(CASE WHEN ${inLayers} THEN 1 ELSE 0 END), 0) AS inLayers,
+      COALESCE(SUM(CASE WHEN ${inLayers} AND l.note_id IS NULL AND NOT ${embedded} THEN 1 ELSE 0 END), 0) AS pendingEmbedding,
+      COALESCE(SUM(CASE WHEN ${inLayers} AND l.note_id IS NULL AND ${embedded} THEN 1 ELSE 0 END), 0) AS pendingLayout
+    FROM notes n JOIN vaults v ON v.id = n.vault_id
+    LEFT JOIN note_layout l ON l.scope_key = ? AND l.layout_version = ? AND l.note_id = n.id
+    WHERE ${sc.sql}`).get(...mapLayers, ...mapLayers, ...mapLayers, key, version, ...sc.params)
+
+  const ns = scopeClause(org_id, user_id, { alias: 'ns' })
+  const nd = scopeClause(org_id, user_id, { alias: 'nd' })
+  const linkCount = db.prepare(`
+    SELECT COUNT(*) AS c FROM note_links nl
+    JOIN notes ns ON ns.id = nl.source_note_id JOIN vaults vs ON vs.id = ns.vault_id
+    JOIN notes nd ON nd.id = nl.target_note_id JOIN vaults vd ON vd.id = nd.vault_id
+    WHERE nl.resolved = 1 AND nl.target_note_id IS NOT NULL AND ${ns.sql} AND ${nd.sql}
+      AND COALESCE(vs.layer, 'knowledge') IN (${lph}) AND COALESCE(vd.layer, 'knowledge') IN (${lph})`)
+    .get(...ns.params, ...nd.params, ...mapLayers, ...mapLayers).c
+  const similarCount = db.prepare(`
+    SELECT COUNT(*) AS c FROM note_edges e
+    JOIN notes ns ON ns.id = e.src_note_id JOIN vaults vs ON vs.id = ns.vault_id
+    JOIN notes nd ON nd.id = e.dst_note_id JOIN vaults vd ON vd.id = nd.vault_id
+    WHERE e.scope_key = ? AND e.type = 'similar' AND ${ns.sql} AND ${nd.sql}
+      AND COALESCE(vs.layer, 'knowledge') IN (${lph}) AND COALESCE(vd.layer, 'knowledge') IN (${lph})`)
+    .get(key, ...ns.params, ...nd.params, ...mapLayers, ...mapLayers).c
+  const coCitedCount = db.prepare(`
+    SELECT COUNT(*) AS c FROM note_edges e
+    JOIN notes ns ON ns.id = e.src_note_id JOIN vaults vs ON vs.id = ns.vault_id
+    JOIN notes nd ON nd.id = e.dst_note_id JOIN vaults vd ON vd.id = nd.vault_id
+    WHERE e.scope_key = ? AND e.type = 'co_cited' AND ${ns.sql} AND ${nd.sql}
+      AND COALESCE(vs.layer, 'knowledge') IN (${lph}) AND COALESCE(vd.layer, 'knowledge') IN (${lph})`)
+    .get(key, ...ns.params, ...nd.params, ...mapLayers, ...mapLayers).c
+  return { agg, linkCount, similarCount, coCitedCount }
+}
+
+export function getBrainMap(org_id, user_id, { lod = 'clusters', cluster = null, limit = null, layers = DEFAULT_GRAPH_LAYERS } = {}) {
+  const db = getDatabase()
+  const key = orgScopeKey(org_id)
+  const mapLayers = Array.isArray(layers) && layers.length > 0 ? layers : DEFAULT_GRAPH_LAYERS
+  const lph = mapLayers.map(() => '?').join(',')
+  const cur = currentLayoutVersion(org_id)
+  const version = cur ? cur.version : -1
+  const sc = scopeClause(org_id, user_id, { alias: 'n' })
+  const inLayers = `COALESCE(v.layer, 'knowledge') IN (${lph})`
+  const embedded = `EXISTS (SELECT 1 FROM note_chunks nc JOIN chunk_embeddings ce ON ce.chunk_id = nc.id WHERE nc.note_id = n.id AND ce.vector IS NOT NULL)`
+
+  // The counter aggregates do not depend on lod, cluster or limit, so they are
+  // cached per caller + layers (graphTotalsCache, 60 s TTL) and keyed on a
+  // cheap version of everything they read: notes (seq, count), vaults
+  // (updated_at, count: a layer move), embeddings (max rowid), the edge state
+  // (last run, last full build, incremental progress) and the layout
+  // (version, placed rows). The similar-edge count joins both
+  // endpoints of every edge and is most of the cost (about 200 ms at 10k).
+  const cacheKey = JSON.stringify(['brain-map', db.name, org_id, user_id || null, mapLayers])
+  const vNotes = db.prepare('SELECT MAX(ingest_seq) AS s, COUNT(*) AS c FROM notes').get()
+  const vVaults = db.prepare('SELECT MAX(updated_at) AS u, COUNT(*) AS c FROM vaults').get()
+  const vEmb = db.prepare('SELECT MAX(rowid) AS r FROM chunk_embeddings').get()
+  const vEdges = db.prepare('SELECT last_run_at AS r, last_full_at AS f, dirty_since_full AS d, co_cited_cursor AS cc FROM note_edge_state WHERE scope_key = ?').get(key)
+  const vLayout = db.prepare('SELECT COUNT(*) AS c FROM note_layout WHERE scope_key = ? AND layout_version = ?').get(key, version)
+  const versionKey = JSON.stringify([vNotes.s, vNotes.c, vVaults.u, vVaults.c, vEmb.r, vEdges?.r ?? null, vEdges?.f ?? null, vEdges?.d ?? null, vEdges?.cc ?? null, vLayout.c, version])
+  const cached = readGraphTotals(cacheKey, versionKey)
+  const { agg, linkCount, similarCount, coCitedCount = 0 } = cached || mapCounterAggregates(db, { org_id, user_id, key, version, sc, mapLayers, lph, inLayers, embedded })
+  if (!cached) writeGraphTotals(cacheKey, versionKey, { agg, linkCount, similarCount, coCitedCount })
+
+  const counters = {
+    totalNotes: agg.total, knowledgeNotes: agg.knowledge, systemsNotes: agg.systems, rendered: 0,
+    filtered: agg.total - agg.inLayers, pendingEmbedding: agg.pendingEmbedding, pendingLayout: agg.pendingLayout,
+    edges: { link: linkCount, similar: similarCount, co_cited: coCitedCount }
+  }
+  const out = { lod, layers: mapLayers, layout: cur, counters }
+  const placedFrom = `FROM note_layout l JOIN notes n ON n.id = l.note_id JOIN vaults v ON v.id = n.vault_id
+    WHERE l.scope_key = ? AND l.layout_version = ? AND ${sc.sql} AND ${inLayers}`
+  const placedParams = [key, version, ...sc.params, ...mapLayers]
+
+  if (lod === 'clusters') {
+    if (!cur) return { ...out, clusters: [] }
+    const cap = Math.min(Math.max(Number(limit) || MAP_CLUSTERS_LIMIT_MAX, 1), MAP_CLUSTERS_LIMIT_MAX)
+    const sizes = db.prepare(`SELECT l.cluster_id AS id, COUNT(*) AS size ${placedFrom} AND l.cluster_id IS NOT NULL GROUP BY l.cluster_id ORDER BY size DESC, l.cluster_id ASC LIMIT ?`)
+      .all(...placedParams, cap)
+    const meta = new Map(db.prepare('SELECT cluster_id, label, terms, cx, cy, cz FROM layout_clusters WHERE scope_key = ? AND layout_version = ?').all(key, version).map((r) => [r.cluster_id, r]))
+    const top = new Map()
+    for (const r of db.prepare(`SELECT id, title, cluster FROM (
+        SELECT n.id AS id, n.title AS title, l.cluster_id AS cluster,
+          ROW_NUMBER() OVER (PARTITION BY l.cluster_id ORDER BY l.cluster_rank IS NULL, l.cluster_rank, n.id) AS rn
+        ${placedFrom} AND l.cluster_id IS NOT NULL) WHERE rn <= 5 ORDER BY cluster, rn`).all(...placedParams)) {
+      if (!top.has(r.cluster)) top.set(r.cluster, [])
+      top.get(r.cluster).push({ id: r.id, title: r.title })
+    }
+    const clusters = sizes.map((c) => {
+      const m = meta.get(c.id) || {}
+      return {
+        id: c.id, label: m.label || `cluster ${c.id + 1}`, terms: safeJsonParse(m.terms, []), size: c.size,
+        centroid: { x: m.cx ?? 0, y: m.cy ?? 0, z: m.cz ?? 0 }, topNotes: top.get(c.id) || []
+      }
+    })
+    counters.rendered = clusters.reduce((s, c) => s + c.size, 0)
+    return { ...out, clusters }
+  }
+
+  // lod 'notes'
+  const cap = Math.min(Math.max(Number(limit) || MAP_NOTES_LIMIT_DEFAULT, 1), MAP_NOTES_LIMIT_MAX)
+  if (!cur) return { ...out, notes: [], edges: [], available: 0 }
+  const clusterSql = cluster === null || cluster === undefined ? '' : ' AND l.cluster_id = ?'
+  const clusterParams = clusterSql ? [cluster] : []
+  const available = db.prepare(`SELECT COUNT(*) AS c ${placedFrom}${clusterSql}`).get(...placedParams, ...clusterParams).c
+  const notes = db.prepare(`
+    SELECT n.id AS id, n.title AS title, v.name AS source, COALESCE(v.layer, 'knowledge') AS layer,
+      l.x AS x, l.y AS y, l.z AS z, l.cluster_id AS cluster, l.placed_by AS placedBy
+    ${placedFrom}${clusterSql}
+    ORDER BY l.cluster_id, l.cluster_rank IS NULL, l.cluster_rank, n.id
+    LIMIT ?`).all(...placedParams, ...clusterParams, cap)
+  // Edges among the returned notes: drive from the source ids; the unary +
+  // keeps SQLite from probing the (src, dst) index once per id PAIR, which
+  // took 3 s at 2000 notes.
+  const idJson = JSON.stringify(notes.map((r) => r.id))
+  const edges = []
+  if (notes.length > 1) {
+    for (const r of db.prepare(`SELECT nl.source_note_id AS s, nl.target_note_id AS t, nl.link_type AS lt FROM note_links nl
+        WHERE nl.resolved = 1 AND nl.source_note_id IN (SELECT value FROM json_each(?)) AND +nl.target_note_id IN (SELECT value FROM json_each(?))
+        ORDER BY nl.id`).all(idJson, idJson)) {
+      edges.push({ source: r.s, target: r.t, type: 'link', inferred: false, linkType: r.lt })
+    }
+    for (const r of db.prepare(`SELECT e.src_note_id AS s, e.dst_note_id AS t, e.score AS score FROM note_edges e
+        WHERE e.scope_key = ? AND e.type = 'similar' AND e.src_note_id IN (SELECT value FROM json_each(?)) AND +e.dst_note_id IN (SELECT value FROM json_each(?))
+        ORDER BY e.score DESC`).all(key, idJson, idJson)) {
+      edges.push({ source: r.s, target: r.t, type: 'similar', inferred: true, score: r.score })
+    }
+  }
+  counters.rendered = notes.length
+  return { ...out, cluster: clusterSql ? cluster : null, available, notes, edges }
+}
+
+// -----------------------------------------------------------------------------
+// BRAIN TIMELINE (QORTEX-VNEXT P2 step 5, GET /brain/timeline)
+//
+// Counts per bucket by notes.source_type and notes.kind, bucketed on
+// occurred_at (when the thing happened). A note whose occurred_at is missing
+// or not a date SQLite can read is counted in unknownTime, never folded into
+// a bucket or into "now". A second series buckets ingested_at (when the note
+// arrived; exact, migration 035). Buckets are UTC: day = the calendar day,
+// week = the Monday that starts the ISO week, month = the 1st. Every count
+// is joined to notes through scopeClause and narrowed by the layers facet.
+// -----------------------------------------------------------------------------
+
+export const TIMELINE_BUCKETS = ['day', 'week', 'month']
+
+function bucketSql(bucket, col) {
+  if (bucket === 'day') return `date(${col})`
+  if (bucket === 'week') return `date(${col}, 'weekday 0', '-6 days')`
+  return `strftime('%Y-%m-01', ${col})`
+}
+
+export function getBrainTimeline(org_id, user_id, { bucket = 'month', layers = DEFAULT_GRAPH_LAYERS } = {}) {
+  if (!TIMELINE_BUCKETS.includes(bucket)) throw new Error(`bucket must be one of: ${TIMELINE_BUCKETS.join(', ')}`)
+  const db = getDatabase()
+  const tlLayers = Array.isArray(layers) && layers.length > 0 ? layers : DEFAULT_GRAPH_LAYERS
+  const sc = scopeClause(org_id, user_id, { alias: 'n' })
+  const where = `${sc.sql} AND COALESCE(v.layer, 'knowledge') IN (${tlLayers.map(() => '?').join(',')})`
+  const params = [...sc.params, ...tlLayers]
+  const occurred = bucketSql(bucket, 'n.occurred_at')
+  const rows = db.prepare(`
+    SELECT ${occurred} AS b, n.source_type AS source, n.kind AS kind, COUNT(*) AS c
+    FROM notes n JOIN vaults v ON v.id = n.vault_id
+    WHERE ${where}
+    GROUP BY b, n.source_type, n.kind`).all(...params)
+  const buckets = new Map()
+  const unknownTime = { total: 0, bySource: {}, byKind: {} }
+  const add = (into, r) => {
+    into.total += r.c
+    const src = r.source || 'unknown'
+    const kind = r.kind || 'unknown'
+    into.bySource[src] = (into.bySource[src] || 0) + r.c
+    into.byKind[kind] = (into.byKind[kind] || 0) + r.c
+  }
+  for (const r of rows) {
+    if (r.b === null) { add(unknownTime, r); continue }
+    if (!buckets.has(r.b)) buckets.set(r.b, { start: r.b, total: 0, bySource: {}, byKind: {} })
+    add(buckets.get(r.b), r)
+  }
+  const ingestedRows = db.prepare(`
+    SELECT ${bucketSql(bucket, 'n.ingested_at')} AS b, COUNT(*) AS c
+    FROM notes n JOIN vaults v ON v.id = n.vault_id
+    WHERE ${where}
+    GROUP BY b`).all(...params)
+  const ingested = { buckets: [], unknownTime: 0 }
+  for (const r of ingestedRows) {
+    if (r.b === null) ingested.unknownTime += r.c
+    else ingested.buckets.push({ start: r.b, total: r.c })
+  }
+  ingested.buckets.sort((x, y) => (x.start < y.start ? -1 : 1))
+  const ordered = [...buckets.values()].sort((x, y) => (x.start < y.start ? -1 : 1))
+  const withTime = ordered.reduce((s, x) => s + x.total, 0)
+  return {
+    bucket, layers: tlLayers, buckets: ordered, unknownTime, ingested,
+    totals: { notes: withTime + unknownTime.total, withTime, unknownTime: unknownTime.total }
   }
 }
 
@@ -2027,18 +2694,103 @@ export function getEmbeddingCoverage(orgId) {
  * briefly in-process because it runs on every hybrid query.
  * @returns {string[]}
  */
+// QORTEX 2026-12-04 (live ~19:00Z, LoopWatchdog: 'event loop blocked ~72072ms; in flight: POST /brain/search'): this
+// ran `SELECT model, COUNT(*) ... WHERE org_id = ? GROUP BY model ORDER BY n DESC` on every cold cache, walking every
+// (org_id, model) index entry of the org (100k+ on a slow disk) on the main thread. Now:
+//   1. the models are found by ORG_EMBEDDING_MODELS_SQL (one index seek per distinct model, as the boot warm does);
+//   2. one model (the common case): no counting at all;
+//   3. several models: a LIMIT-bounded count per model (at most countCap index entries each). While at most one model
+//      reaches the cap the ranking is exact, so the majority choice is the same as the old query's;
+//   4. two or more models at the cap (a large org mid-migration): the bounded counts cannot rank those, so the exact
+//      GROUP BY runs in a worker thread (own read-only connection) and its order replaces the cache entry when it
+//      lands. Trade-off: until then the capped models keep the last exact order seen for the org, or, on a first
+//      ever listing, ascending model name, so one cache window may query the minority space. A worker failure is
+//      logged and counted (getOrgModelCountStats), and the org is backed off: no new worker for 5 min, doubling per
+//      consecutive failure, capped at 60 min, reset on success (worker.terminate() cannot interrupt a running native
+//      query, so retrying every expiry would stack timed-out readers). While backed off the listing keeps the last
+//      exact order (or the bounded counts); each skipped spawn is counted.
 const orgModelsCache = new Map() // orgId -> { models, expiresAt }
+const orgModelsExactOrder = new Map() // orgId -> last exact count-desc order from the worker (tie-break only)
+const orgModelCountsInFlight = new Map() // orgId -> Promise
+const orgModelCountStats = { workerRuns: 0, workerFailures: 0, backedOffSkips: 0 }
+const orgModelCountsBackoff = new Map() // orgId -> { consecutiveFailures, nextAllowedAt }
+const ORG_MODEL_COUNTS_BACKOFF_BASE_MS = 5 * 60 * 1000
+const ORG_MODEL_COUNTS_BACKOFF_CAP_MS = 60 * 60 * 1000
+let orgModelCountsClock = () => Date.now()
 const ORG_MODELS_TTL_MS = 60 * 1000
-export function listOrgEmbeddingModels(orgId, { ttlMs = ORG_MODELS_TTL_MS } = {}) {
+const ORG_MODEL_COUNT_CAP = 1000
+const ORG_MODEL_COUNTS_WORKER_TIMEOUT_MS = 120_000
+export const ORG_MODEL_BOUNDED_COUNT_SQL = 'SELECT COUNT(*) AS n FROM (SELECT 1 FROM chunk_embeddings WHERE org_id = ? AND model = ? LIMIT ?)'
+const ORG_MODEL_EXACT_COUNTS_SQL = 'SELECT model, COUNT(*) AS n FROM chunk_embeddings WHERE org_id = ? GROUP BY model ORDER BY n DESC'
+
+function readOrgModelCountsInWorker(orgId) {
+  const dbPath = getDatabase().name
+  if (!dbPath || dbPath === ':memory:') return Promise.reject(new Error('database is not file-backed; worker cannot open it'))
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const worker = new Worker(new URL('./orgModelCountsWorker.js', import.meta.url), {
+      workerData: { dbPath, org_id: orgId, sql: ORG_MODEL_EXACT_COUNTS_SQL, testFail: process.env.QUOXBRAIN_MODEL_COUNTS_WORKER_TEST_FAIL === '1' }
+    })
+    const finish = (fn, val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      worker.terminate().catch(() => {})
+      fn(val)
+    }
+    const timer = setTimeout(() => finish(reject, new Error(`model counts worker timed out after ${ORG_MODEL_COUNTS_WORKER_TIMEOUT_MS}ms`)), ORG_MODEL_COUNTS_WORKER_TIMEOUT_MS)
+    worker.once('message', (m) => (m && m.error ? finish(reject, new Error(m.error)) : finish(resolve, m.rows)))
+    worker.once('error', (err) => finish(reject, err))
+    worker.once('exit', (code) => finish(reject, new Error(`model counts worker exited (code ${code}) without a result`)))
+  })
+}
+
+function refreshExactOrgModelOrder(orgId, ttlMs) {
+  if (orgModelCountsInFlight.has(orgId)) return
+  const backoff = orgModelCountsBackoff.get(orgId)
+  if (backoff && orgModelCountsClock() < backoff.nextAllowedAt) { orgModelCountStats.backedOffSkips += 1; return }
+  orgModelCountStats.workerRuns += 1
+  const p = readOrgModelCountsInWorker(orgId)
+    .then((rows) => {
+      const models = rows.map((r) => r.model).filter(Boolean)
+      orgModelsExactOrder.set(orgId, models)
+      orgModelsCache.set(orgId, { models, expiresAt: Date.now() + ttlMs })
+      orgModelCountsBackoff.delete(orgId)
+    })
+    .catch((err) => {
+      orgModelCountStats.workerFailures += 1
+      const consecutiveFailures = (orgModelCountsBackoff.get(orgId)?.consecutiveFailures || 0) + 1
+      const waitMs = Math.min(ORG_MODEL_COUNTS_BACKOFF_CAP_MS, ORG_MODEL_COUNTS_BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1))
+      orgModelCountsBackoff.set(orgId, { consecutiveFailures, nextAllowedAt: orgModelCountsClock() + waitMs })
+      console.error(`[Brain] model counts worker FAILED for org ${orgId} (${err.message}); keeping the last order, no new worker for ${Math.round(waitMs / 1000)}s (consecutive ${consecutiveFailures}, failures ${orgModelCountStats.workerFailures})`)
+    })
+    .finally(() => orgModelCountsInFlight.delete(orgId))
+  orgModelCountsInFlight.set(orgId, p)
+}
+
+export function listOrgEmbeddingModels(orgId, { ttlMs = ORG_MODELS_TTL_MS, countCap = ORG_MODEL_COUNT_CAP } = {}) {
   const hit = orgModelsCache.get(orgId)
   if (hit && hit.expiresAt > Date.now()) return hit.models
-  const models = getDatabase().prepare(
-    'SELECT model, COUNT(*) AS n FROM chunk_embeddings WHERE org_id = ? GROUP BY model ORDER BY n DESC'
-  ).all(orgId).map((r) => r.model).filter(Boolean)
+  const db = getDatabase()
+  const found = db.prepare(ORG_EMBEDDING_MODELS_SQL).all(orgId, orgId).map((r) => r.model).filter(Boolean)
+  let models = found
+  if (found.length > 1) {
+    const countStmt = db.prepare(ORG_MODEL_BOUNDED_COUNT_SQL)
+    const counts = new Map(found.map((m) => [m, countStmt.get(orgId, m, countCap).n]))
+    const prior = orgModelsExactOrder.get(orgId) || []
+    const tieRank = (m) => { const i = prior.indexOf(m); return i < 0 ? prior.length : i }
+    models = [...found].sort((a, b) => (counts.get(b) - counts.get(a)) || (tieRank(a) - tieRank(b)) || (a < b ? -1 : a > b ? 1 : 0))
+    if (found.filter((m) => counts.get(m) >= countCap).length > 1) refreshExactOrgModelOrder(orgId, ttlMs)
+  }
   orgModelsCache.set(orgId, { models, expiresAt: Date.now() + ttlMs })
   return models
 }
-export function _resetOrgModelsCache() { orgModelsCache.clear() }
+export function _resetOrgModelsCache() { orgModelsCache.clear(); orgModelsExactOrder.clear(); orgModelCountsBackoff.clear() }
+export function getOrgModelCountStats() {
+  return { ...orgModelCountStats, inFlight: orgModelCountsInFlight.size, backoff: Object.fromEntries([...orgModelCountsBackoff].map(([org, b]) => [org, { ...b }])) }
+}
+export function _setOrgModelCountsClockForTest(fn) { orgModelCountsClock = fn || (() => Date.now()) }
+export async function _orgModelCountsSettledForTest() { await Promise.all([...orgModelCountsInFlight.values()]) }
 
 /**
  * Chunk embedding coverage broken down per org, powers the `embeddings`
@@ -2151,6 +2903,7 @@ export function getBrainSources(org_id, user_id) {
 
   const sourceRows = db.prepare(`
     SELECT v.id AS vaultId, v.name AS name, v.source_type AS sourceType, v.scope AS scope,
+      COALESCE(v.layer, 'knowledge') AS layer, v.layer_source AS layerSource,
       COUNT(n.id) AS noteCount
     FROM vaults v
     LEFT JOIN notes n ON n.vault_id = v.id
@@ -2179,7 +2932,7 @@ export function getBrainSources(org_id, user_id) {
   }
 
   const sources = sourceRows.map((r) => {
-    const out = { vaultId: r.vaultId, name: r.name, sourceType: r.sourceType, scope: r.scope, noteCount: r.noteCount }
+    const out = { vaultId: r.vaultId, name: r.name, sourceType: r.sourceType, scope: r.scope, layer: r.layer, layerSource: r.layerSource || 'auto', noteCount: r.noteCount }
     const langs = langByVault.get(r.vaultId)
     if (langs && langs.length === 1) out.language = langs[0]
     return out
@@ -2506,6 +3259,26 @@ export function clearDreamNoteFailure(orgId, scope, ownerUserId, noteId) {
   db.prepare(
     'DELETE FROM dream_note_failures WHERE org_id = ? AND scope = ? AND owner_user_id = ? AND note_id = ? AND retired_at IS NULL'
   ).run(orgId, scope, ownerKey(ownerUserId), noteId)
+}
+
+// QORTEX-VNEXT P7 (migration 042): QuoxDream for personal notes is opt-in per user, default off. No row means off.
+
+/** @returns {{enabled:boolean, updated_at:string|null}} this user's own personal-notes QuoxDream opt-in in this org. */
+export function getDreamUserOptIn(orgId, userId) {
+  const row = getDatabase()
+    .prepare('SELECT enabled, updated_at FROM dream_user_optin WHERE org_id = ? AND user_id = ?')
+    .get(String(orgId), String(userId))
+  return { enabled: row ? row.enabled === 1 : false, updated_at: row ? row.updated_at : null }
+}
+
+/** Sets one user's own opt-in in one org (upsert). @returns the stored state. */
+export function setDreamUserOptIn(orgId, userId, enabled) {
+  if (!orgId || !userId) throw new Error('setDreamUserOptIn needs an org id and a user id')
+  getDatabase().prepare(`
+    INSERT INTO dream_user_optin (org_id, user_id, enabled, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(org_id, user_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at
+  `).run(String(orgId), String(userId), enabled ? 1 : 0, now())
+  return getDreamUserOptIn(orgId, userId)
 }
 
 // -----------------------------------------------------------------------------
@@ -3223,9 +3996,10 @@ export default {
   listOrgEmbeddingModels,
   getGraph, getBrainGraph, getBrainSources, listNotes, getNote, getTags, searchNotes,
   getNotesSinceCursor, getDreamCursor, setDreamCursor, startDreamRun, finishDreamRun,
-  getDreamCoverage,
+  getDreamCoverage, getDreamUserOptIn, setDreamUserOptIn,
   recordUsageEvent, cleanupOldUsageEvents, getUsage,
   recordCitationEvent, cleanupOldCitationEvents,
   getRecentNotes, getDreamActivity, getRecentlyEmbeddedChunkCount, getDecisionsSince
 }
 export function _denseCacheKeysForTest() { return [...denseVectorCache.keys()] }
+export function _denseGenerationForTest(org_id) { return denseGen(org_id) }

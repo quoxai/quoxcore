@@ -11,6 +11,23 @@ import { resolveOrgId, parseJSON } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { confirmDestructive } from '../core/confirm.js';
 
+// QUOXON (owner decision 2026-11-05, "opt-in yes"): a created workflow is not armed unless --activate was given.
+// Say which, from the engine's own answer (active / trigger_state), never a guess. Silent in --json mode.
+function printArmState(created, fallbackId) {
+  if (getOutputFormat() === 'json' || !created || typeof created !== 'object') return;
+  const id = created.id || fallbackId;
+  const ts = created.trigger_state && typeof created.trigger_state === 'object' ? created.trigger_state : null;
+  const active = ts && typeof ts.active === 'boolean' ? ts.active : created.active;
+  if (typeof active !== 'boolean') return;
+  const nodes = created.definition?.nodes || created.nodes || [];
+  const hasTrigger = Array.isArray(nodes) && nodes.some((n) => n && typeof n.type === 'string' && n.type.startsWith('trigger:'));
+  if (active) {
+    printInfo(ts?.next_run_at ? `Active: its trigger is armed, next run ${ts.next_run_at}.` : 'Active: its trigger is armed.');
+  } else if (hasTrigger) {
+    printInfo(`NOT active: its trigger is not armed, so it will not run on its own. Arm it with: quox trigger workflow-activate ${id}`);
+  }
+}
+
 // Top-level Workflow fields compared for `workflow apply`'s diff-preview
 // (mirrors core/workflow.ts's WorkflowSchema field set, minus `id`).
 const APPLY_DIFF_FIELDS = ['name', 'description', 'notes', 'version', 'nodes', 'edges', 'variables', 'credentials', 'settings', 'metadata'];
@@ -242,10 +259,11 @@ export function registerWorkflowCommands(program, ctx) {
 
   workflow
     .command('create')
-    .description('Create a new workflow in the workflow engine (quoxflow). --steps takes a JSON array of nodes (chained in order) or an object with nodes and optional edges')
+    .description('Create a new workflow in the workflow engine (quoxflow). --steps takes a JSON array of nodes (chained in order) or an object with nodes and optional edges. The workflow is created NOT active (its schedule or trigger is not armed) unless you pass --activate; arm it later with `quox trigger workflow-activate <id>`')
     .requiredOption('--name <name>', 'workflow name')
     .option('--description <desc>', 'description')
     .option('--steps <json>', 'nodes as a JSON array (chained sequentially), or {"nodes":[...],"edges":[...]}')
+    .option('--activate', 'arm the workflow now: register its schedule/webhook/event trigger (default: created inactive)')
     .action(async (options) => {
       auth.requireAuth();
       // #1190: the engine is the one workflow store. Same id shape as `workflow apply`.
@@ -264,12 +282,13 @@ export function registerWorkflowCommands(program, ctx) {
           throw new Error('--steps must be a JSON array of nodes, or an object with a "nodes" array (and optional "edges").');
         }
       }
-      const body = { id, name: options.name, nodes, edges };
+      const body = { id, name: options.name, nodes, edges, activate: options.activate === true };
       if (options.description) body.description = options.description;
       const ep = resolveEndpoint('workflows.applyCreate');
       const res = await client.post(ep.path, { service: ep.service, body });
       const created = res?.data || res;
       printEvent(events.created('quox', 'workflow', `${options.name} (quoxflow) id:${created.id || id}`));
+      printArmState(created, id);
       // #1000: --json gets the saved workflow (the event line is suppressed in json mode, which left nothing)
       if (getOutputFormat() === 'json') formatDetail(created, { format: 'json' });
     });
@@ -288,7 +307,22 @@ export function registerWorkflowCommands(program, ctx) {
       if (options.name) body.name = options.name;
       if (options.description) body.description = options.description;
       if (options.status) body.status = options.status;
-      const data = await client.patch(resolveEndpoint('workflows.update', { orgId, workflowId }).path, { service: resolveEndpoint('workflows.update', { orgId, workflowId }).service, body });
+      // Same order as `workflow get`/`delete`: `list` shows engine (quoxflow) workflows, so try the engine first and
+      // only fall back to the auth store on a 404. Any other engine error (403 etc.) is surfaced, never masked.
+      let data;
+      if (options.status === undefined) {
+        try {
+          const ep = resolveEndpoint('workflows.applyUpdate', { workflowId });
+          const res = await client.put(ep.path, { service: ep.service, body });
+          data = res?.data || res;
+        } catch (err) {
+          if (err.status !== 404) throw err;
+        }
+      }
+      if (data === undefined) {
+        const ep = resolveEndpoint('workflows.update', { orgId, workflowId });
+        data = await client.patch(ep.path, { service: ep.service, body });
+      }
       printEvent(events.updated('quox', 'workflow', workflowId));
       if (getOutputFormat() === 'json') formatDetail(data?.workflow || data, { format: 'json' });
     });
@@ -485,6 +519,7 @@ export function registerWorkflowCommands(program, ctx) {
     .description('Create or update a workflow declaratively from a YAML/JSON file (quoxflow-direct: POST if the file has no id, PUT with a diff-preview if it does)')
     .requiredOption('-f, --file <path>', 'path to a workflow definition file (.yaml/.yml/.json)')
     .option('--force', 'skip the diff-preview confirmation on update')
+    .option('--activate', 'when this creates the workflow, arm its trigger now (default: created inactive). An update never changes whether it is armed: use `quox trigger workflow-activate|workflow-deactivate`')
     .action(async (options) => {
       auth.requireAuth();
       const wf = readDeclarativeFile(options.file);
@@ -538,10 +573,13 @@ export function registerWorkflowCommands(program, ctx) {
       const createEp = resolveEndpoint('workflows.applyCreate');
       // #1000: quoxflow's WorkflowSchema requires an id, so "no id = create" 400'd. Mint one in the
       // engine's own wf-<ms>-<6> shape; the created id is printed, so the file can be given it to update later.
-      const body = wf.id ? wf : { ...wf, id: `wf-${Date.now()}-${Math.random().toString(36).slice(2, 8).padEnd(6, '0')}` };
+      const minted = wf.id ? wf : { ...wf, id: `wf-${Date.now()}-${Math.random().toString(36).slice(2, 8).padEnd(6, '0')}` };
+      // Owner decision 2026-11-05: arming is opt-in; a file's own `activate` key is not an opt-in, only --activate is.
+      const body = { ...minted, activate: options.activate === true };
       const data = await client.post(createEp.path, { service: createEp.service, body });
       const created = data.data || data;
       printEvent(events.created('quox', 'workflow', `${created.name || wf.name || created.id} (quoxflow) id:${created.id}`));
+      printArmState(created, body.id);
       formatDetail(created, { format: program.opts().output });
     });
 
@@ -600,6 +638,7 @@ export function registerWorkflowCommands(program, ctx) {
     .requiredOption('-f, --file <path>', 'path to an n8n workflow export (.yaml/.yml/.json)')
     .option('--generate-ids', 'generate new node/workflow ids instead of reusing the n8n ones')
     .option('--include-positions', 'preserve n8n canvas node positions')
+    .option('--activate', 'arm the imported workflow\'s trigger now (default: imported inactive)')
     .action(async (options) => {
       auth.requireAuth();
       const parsed = readDeclarativeFile(options.file);
@@ -608,6 +647,9 @@ export function registerWorkflowCommands(program, ctx) {
       const importOptions = { ...(parsed?.options || {}) };
       if (options.generateIds) importOptions.generateIds = true;
       if (options.includePositions) importOptions.includePositions = true;
+      // Owner decision 2026-11-05: only --activate arms an import (a wrapped file's own options.activate does not).
+      delete importOptions.activate;
+      if (options.activate) importOptions.activate = true;
 
       const ep = resolveEndpoint('workflows.importN8n');
       const data = await client.post(ep.path, {
@@ -616,6 +658,7 @@ export function registerWorkflowCommands(program, ctx) {
       });
       const result = data.data || data;
       printEvent(glyphLine('quox', 'n8n workflow imported', { result: result.workflow?.id || result.id, status: 'ok' }));
+      printArmState(result.workflow, result.workflow?.id || result.id);
       if (result.warnings?.length) {
         for (const w of result.warnings) printWarning(w);
       }

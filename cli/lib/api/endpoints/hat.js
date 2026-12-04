@@ -63,4 +63,18 @@ export const hat = {
     service: 'auth',
     path: ({ orgId, hatId }) => `/api/orgs/${orgId}/quoxhat/hats/${encodeURIComponent(hatId)}/reset-to-template`,
   },
+  // Merge-upgrade (2026-10-19): 3-way merge of an org-edited built-in onto the current
+  // template. Preview is a dry run (writes nothing); upgrade appends one system-authored
+  // revision (audited quoxhat.hat.template_merged) and refuses a stale preview (409).
+  'hat.upgrade.preview': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId, hatId }) => `/api/orgs/${orgId}/quoxhat/hats/${encodeURIComponent(hatId)}/upgrade-preview`,
+    tags: ['live-safe'],
+  },
+  'hat.upgrade': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, hatId }) => `/api/orgs/${orgId}/quoxhat/hats/${encodeURIComponent(hatId)}/upgrade`,
+  },
 };

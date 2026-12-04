@@ -39,11 +39,37 @@
  * incident creation) so the module is unit-testable without a ward db.
  */
 
+/**
+ * The AEE witness payload_hash recipes. MUST mirror services/ward/lib/hooks.js
+ * wardHookAEE exactly (parity is asserted against the REAL ward hooks in
+ * test/evidenceReconcilerOrgBinding.test.js). The collector image ships ward at
+ * a different relative path than the repo, so the recipe is mirrored here and
+ * the hash fn is injected rather than requiring ward directly.
+ *   'org'     QUOXTRUST F10 (2a4803a99, 2026-09-30): payload_commit + org_id
+ *   'current' payload-bound, pre-F10
+ *   'legacy'  pre-payload-binding, metadata only
+ */
+function aeeWitnessHash(payloadHash, env, recipe) {
+  const o = {
+    id: env.id, v: env.v || '1', ts: env.ts, type: env.type,
+    from: env.from, to: env.to, intent: env.intent, corr: env.corr,
+    reply_to: env.reply_to || null,
+  };
+  if (recipe === 'org' || recipe === 'current') {
+    o.payload_commit = env.payload != null ? payloadHash(env.payload) : null;
+  }
+  if (recipe === 'org') o.org_id = env.org_id || null;
+  return payloadHash(o);
+}
+
 const TERMINAL_INTENT_STATES = ['confirmed', 'failed', 'partial', 'outcome_unknown', 'rejected_before_dispatch'];
 
 const DEFAULTS = {
   completenessBatch: 200,
   integrityPage: 5000,
+  // 2026-11-09: yield (bootYield pacing) after this many verifyReceipt calls in the completeness
+  // pass. Each call is a signed-tip inclusion proof; 200 back to back froze the loop after a boot.
+  completenessYieldEvery: 10,
   backSamples: 3,
   backSampleWindow: 16,
   owedGraceMs: 15 * 60 * 1000,
@@ -80,8 +106,19 @@ function initReconcilerState(db) {
       consecutive_failures INTEGER NOT NULL DEFAULT 0,
       updated_ts           TEXT
     );
+    -- VULCAN FND_01M7JBPK64B9JBEG4E0SS395QF: per chain, the first WARD seq that verified under each witness recipe.
+    -- An entry LATER than a newer recipe's first seq must verify under that recipe or a newer one, so a source whose
+    -- payload changed after binding cannot pass on the metadata-only legacy recipe.
+    CREATE TABLE IF NOT EXISTS evidence_recipe_epoch (
+      chain_id  TEXT NOT NULL,
+      recipe    TEXT NOT NULL,
+      first_seq INTEGER NOT NULL,
+      PRIMARY KEY (chain_id, recipe)
+    );
   `);
 }
+
+const RECIPE_RANK = Object.freeze({ legacy: 0, current: 1, org: 2 });
 
 function createEvidenceReconciler({
   aeeDb = null,
@@ -93,8 +130,16 @@ function createEvidenceReconciler({
   createIncident = null,
   orgId = 'default',
   config = {},
+  yieldFn = null,
+  // COLLECTOR-RES: () => Promise<number>. When given, the open-incident count never runs on the calling thread
+  // (server.js runs it in a sqliteProbeWorker lane); getStatus() serves the last value.
+  countOpenIncidentsAsync = null,
 } = {}) {
   const cfg = { ...DEFAULTS, ...config };
+  // Paced yield between completeness chunks (lib/bootYield.js): the pass uses at most ~1/3 of the loop.
+  // Made per tick: a paced yield measures work since its last call, so one kept across ticks would
+  // count the idle gap between ticks as work and sleep that long.
+  const makeYield = () => (typeof yieldFn === 'function' ? yieldFn : require('./bootYield.js').createPacedYield());
   const enabled = !!(aeeDb && incidentDb && ward && chainId);
   const mkIncident = createIncident || require('./governanceIncidents.js').createIncident;
   // Live (since-boot) count of within-retention missing sources classified as
@@ -143,7 +188,7 @@ function createEvidenceReconciler({
   }
 
   // ---- Direction 1: completeness -----------------------------------------
-  function runCompleteness(nowMs) {
+  async function runCompleteness(nowMs, completenessYield) {
     const st = stateRow('completeness');
     const rows = aeeDb.prepare(
       `SELECT o.rowid AS rid, o.intent_id, o.org_id, o.tool, o.state AS ob_state,
@@ -158,9 +203,14 @@ function createEvidenceReconciler({
 
     let checked = 0, incidents = 0, pending = 0, reheal = 0;
     let newWm = st.watermark;
+    const yieldEvery = Math.max(1, Number(cfg.completenessYieldEvery) | 0);
+    let sinceYield = 0;
 
     for (const row of rows) {
       if (row.ob_state === 'delivered' && row.delivered_envelope_id) {
+        // Bounded synchronous work: hand the loop back every `yieldEvery` inclusion proofs.
+        if (sinceYield >= yieldEvery) { await completenessYield(); sinceYield = 0; }
+        sinceYield += 1;
         const r = ward.verifyReceipt({ sourceKind: 'AEE', sourceId: row.delivered_envelope_id, chainId });
         if (r && r.status === 'WITNESSED') {
           checked++; newWm = row.rid;
@@ -224,13 +274,25 @@ function createEvidenceReconciler({
   }
 
   // ---- Direction 2: integrity ---------------------------------------------
-  function recomputeSourceHash(env, withCommit) {
-    return ward.payloadHash({
-      id: env.id, v: env.v || '1', ts: env.ts, type: env.type,
-      from: env.from, to: env.to, intent: env.intent, corr: env.corr,
-      reply_to: env.reply_to || null,
-      ...(withCommit ? { payload_commit: env.payload != null ? ward.payloadHash(env.payload) : null } : {}),
-    });
+  function noteRecipeEpoch(recipe, seq) {
+    if (!Number.isFinite(seq)) return;
+    aeeDb.prepare(`INSERT INTO evidence_recipe_epoch (chain_id, recipe, first_seq) VALUES (?, ?, ?)
+      ON CONFLICT (chain_id, recipe) DO UPDATE SET first_seq = MIN(first_seq, excluded.first_seq)`).run(chainId, recipe, seq);
+  }
+
+  // The newest recipe whose first verified seq on this chain is BEFORE `seq` (rank 0 = anything goes).
+  function recipeFloorFor(seq) {
+    const rows = aeeDb.prepare('SELECT recipe, first_seq FROM evidence_recipe_epoch WHERE chain_id = ? AND first_seq < ?').all(chainId, seq);
+    let floor = { rank: 0, recipe: 'legacy', firstSeq: null };
+    for (const r of rows) {
+      const rank = RECIPE_RANK[r.recipe];
+      if (Number.isFinite(rank) && rank > floor.rank) floor = { rank, recipe: r.recipe, firstSeq: r.first_seq };
+    }
+    return floor;
+  }
+
+  function recomputeSourceHash(env, recipe) {
+    return aeeWitnessHash((o) => ward.payloadHash(o), env, recipe);
   }
 
   async function sourceCrossCheck(fromSeq, upToSeq) {
@@ -288,15 +350,30 @@ function createEvidenceReconciler({
         });
         continue;
       }
-      const current = recomputeSourceHash(env, true);
-      if (current === entry.payload_hash) continue;
-      const legacy = recomputeSourceHash(env, false);
-      if (legacy === entry.payload_hash) continue; // pre-payload-binding receipt: metadata-only by documented history
+      // F10 org-bound recipe first (env.org_id comes from the decrypted blob or
+      // the SOURCE ROW, never from this WARD entry), then the pre-F10 recipes.
+      let matched = null;
+      for (const recipe of ['org', 'current', 'legacy']) {
+        if (recomputeSourceHash(env, recipe) === entry.payload_hash) { matched = recipe; break; }
+      }
+      if (matched) {
+        // FND_01M7JBPK64B9JBEG4E0SS395QF: an older recipe is accepted only for entries witnessed before the chain's
+        // first entry under a newer recipe (an epoch per chain, never a deploy date).
+        const floor = recipeFloorFor(entry.seq);
+        if (RECIPE_RANK[matched] >= floor.rank) { noteRecipeEpoch(matched, entry.seq); continue; }
+        incidents += raiseIncident({
+          corr: `qtrust:integrity:${chainId}:${entry.seq}`,
+          title: `WARD entry seq ${entry.seq} verifies only under an older witness recipe (${matched}) after this chain moved to '${floor.recipe}' at seq ${floor.firstSeq}`,
+          severity: 'critical',
+          description: `source ${entry.source_id} matches only the '${matched}' recipe, which does not cover what '${floor.recipe}' covers, although the chain witnessed with '${floor.recipe}' from seq ${floor.firstSeq}: the source was likely changed after witnessing`,
+        });
+        continue;
+      }
       incidents += raiseIncident({
         corr: `qtrust:integrity:${chainId}:${entry.seq}`,
         title: `WARD payload_hash DIVERGES from the decrypted source envelope at seq ${entry.seq}`,
         severity: 'critical',
-        description: `recompute (current AND legacy recipe) mismatches the witnessed hash for source ${entry.source_id} — source mutated after witnessing, or the entry was tampered`,
+        description: `recompute (org-bound, current AND legacy recipe) mismatches the witnessed hash for source ${entry.source_id} — source mutated after witnessing, or the entry was tampered`,
       });
     }
     return { sourceChecked, incidents, outOfRetention, knownPreFixLoss };
@@ -383,9 +460,10 @@ function createEvidenceReconciler({
     let completeness = { checked: 0, incidents: 0, pending: 0, reheal: 0 };
     let integrity = { verified: 0, incidents: 0, source_checked: 0, out_of_retention: 0, known_pre_fix_loss: 0 };
 
-    try { completeness = runCompleteness(nowMs); }
+    const completenessYield = makeYield();
+    try { completeness = await runCompleteness(nowMs, completenessYield); }
     catch (e) { failed = true; lastError = `completeness: ${e.message}`; }
-    try { integrity = await runIntegrity(); }
+    try { await completenessYield(); integrity = await runIntegrity(); }
     catch (e) { failed = true; lastError = `${lastError ? lastError + '; ' : ''}integrity: ${e.message}`; }
 
     const tickSt = stateRow('tick');
@@ -403,6 +481,7 @@ function createEvidenceReconciler({
     );
 
     _statusCache = null; // a tick changes state: next status read is fresh
+    openCount.dirty = true; // and the open-incident count is recounted (off-thread when async)
     const progress = (completeness.checked + completeness.incidents + (completeness.reheal || 0) + integrity.verified + integrity.source_checked + integrity.incidents) > 0;
     return { completeness, integrity, failed, progress, last_error: lastError };
   }
@@ -413,6 +492,41 @@ function createEvidenceReconciler({
   // reconciler tick invalidates it so a new incident shows on the next poll.
   const STATUS_CACHE_MS = 30000;
   let _statusCache = null;
+  // COLLECTOR-RES 2026-11-24 17:16:49Z: even as an index range, this count froze the loop 127 s on the first /health
+  // after a boot (it visits every qtrust incident row to read its status, cold page cache). With an async counter the
+  // count runs off-thread: single flight, last value served, refreshed when older than STATUS_CACHE_MS or after a
+  // tick. Before a first count the state is 'pending' (never 'clean'); a failed count is counted and visible
+  // ('unknown'), never read as zero (VULCAN conditions).
+  const openCount = { value: null, at: 0, inflight: null, failures: 0, error: null, dirty: true,
+    consecutiveFailures: 0, lastSuccessAt: 0, firstAttemptAt: 0 };
+  // VULCAN follow-up: one unknown does not page, but a count that keeps failing must not sit on a green health.
+  const COUNT_STUCK_FAILURES = 3;
+  const COUNT_STUCK_MS = 30 * 60000;
+  function countStuck() {
+    if (openCount.consecutiveFailures >= COUNT_STUCK_FAILURES) return true;
+    const since = openCount.lastSuccessAt || openCount.firstAttemptAt;
+    return !!since && Date.now() - since > COUNT_STUCK_MS;
+  }
+  function refreshOpenCount() {
+    if (openCount.inflight) return;
+    if (!openCount.firstAttemptAt) openCount.firstAttemptAt = Date.now();
+    openCount.inflight = new Promise((resolve) => resolve(countOpenIncidentsAsync())) // starts now; a throw rejects
+      .then((n) => {
+        openCount.value = Number(n) || 0;
+        openCount.at = Date.now();
+        openCount.lastSuccessAt = openCount.at;
+        openCount.consecutiveFailures = 0;
+        openCount.error = null;
+        openCount.dirty = false;
+      }, (err) => {
+        openCount.failures += 1;
+        openCount.consecutiveFailures += 1;
+        openCount.error = String((err && err.message) || err).slice(0, 200);
+        openCount.at = Date.now();
+        openCount.dirty = false;
+      })
+      .finally(() => { openCount.inflight = null; _statusCache = null; });
+  }
   function getStatus() {
     if (_statusCache && Date.now() - _statusCache.at < STATUS_CACHE_MS) return _statusCache.value;
     const value = computeStatus();
@@ -425,15 +539,29 @@ function createEvidenceReconciler({
     const integ = stateRow('integrity');
     const tickSt = stateRow('tick');
     let openIncidents = 0;
-    try {
+    let countPending = false;
+    let countFailed = false;
+    let stuck = false;
+    if (typeof countOpenIncidentsAsync === 'function') {
+      if (openCount.dirty || Date.now() - openCount.at >= STATUS_CACHE_MS) refreshOpenCount();
+      if (openCount.value != null) openIncidents = openCount.value;
+      else if (openCount.error) { openIncidents = null; countFailed = true; }
+      else { openIncidents = null; countPending = true; }
+      stuck = countStuck();
+    } else try {
+      // COLLECTOR-RES 2026-11-24: a range, not LIKE. LIKE is case-insensitive so it cannot use idx_incidents_corr;
+      // it walked the whole table and froze the loop 72.5 s on the first /health after a boot. Every writer uses
+      // the lowercase prefix 'qtrust:', so [qtrust:, qtrust;) is the same set (';' sorts right after ':').
       openIncidents = incidentDb.prepare(
-        `SELECT COUNT(*) c FROM governance_incidents WHERE corr LIKE 'qtrust:%' AND status = 'open'`
+        `SELECT COUNT(*) c FROM governance_incidents WHERE corr >= 'qtrust:' AND corr < 'qtrust;' AND status = 'open'`
       ).get().c;
     } catch { openIncidents = 0; }
 
     const checkedTotal = comp.checked_total + integ.checked_total + integ.source_checked_total;
     let state;
-    if (tickSt.consecutive_failures > 0 || openIncidents > 0) state = 'failed';
+    if (tickSt.consecutive_failures > 0 || openIncidents > 0 || stuck) state = 'failed';
+    else if (countFailed) state = 'unknown';
+    else if (countPending) state = 'pending';
     else if (tickSt.last_tick_ts && (Date.now() - Date.parse(tickSt.last_tick_ts)) > cfg.staleAfterMs) state = 'stale';
     else if (checkedTotal === 0) state = 'incomplete'; // mismatches:0 with checked:0 is NOT clean
     else state = 'clean';
@@ -441,6 +569,9 @@ function createEvidenceReconciler({
     return {
       state,
       open_incidents: openIncidents,
+      ...(typeof countOpenIncidentsAsync === 'function'
+        ? { open_incidents_count_failures: openCount.failures, open_incidents_count_stuck: stuck, open_incidents_error: openCount.error, open_incidents_counted_at: openCount.at ? new Date(openCount.at).toISOString() : null }
+        : {}),
       consecutive_failures: tickSt.consecutive_failures,
       last_tick_ts: tickSt.last_tick_ts,
       last_error: tickSt.last_error,
@@ -453,4 +584,8 @@ function createEvidenceReconciler({
   return { tick, getStatus };
 }
 
-module.exports = { createEvidenceReconciler, initReconcilerState, TERMINAL_INTENT_STATES };
+// The open-incident count computeStatus runs synchronously when no async counter is given; server.js runs the same
+// statement off-thread (sqliteProbeWorker) and passes it as countOpenIncidentsAsync.
+const OPEN_QTRUST_INCIDENTS_SQL = `SELECT COUNT(*) c FROM governance_incidents WHERE corr >= 'qtrust:' AND corr < 'qtrust;' AND status = 'open'`;
+
+module.exports = { createEvidenceReconciler, initReconcilerState, TERMINAL_INTENT_STATES, aeeWitnessHash, OPEN_QTRUST_INCIDENTS_SQL };

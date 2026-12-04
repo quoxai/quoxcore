@@ -46,6 +46,8 @@ export function parseAsk(text) {
 export function keysLabel(keys) {
   const k = String(keys || '').trim();
   if (k === 'y/N/c') return 'y yes · n no · c chat';
+  if (k === 'y/N/e/c') return 'y yes · n no · e edit · c chat'; // QUOXON RUN-REQUEST: a recorded run request can be edited
+  if (k === 'run/N/e/c') return 'run run it · n no · e edit · c chat';
   if (k === 'y/N' || k === 'y/n') return 'y yes · n no';
   if (/^\(?Y\/n\)?$/.test(k)) return 'y yes · n no (Enter is yes)';
   return k;
@@ -86,22 +88,27 @@ export function askClock(at = Date.now()) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-/** The one line an ask leaves behind. outcome.kind: yes | no | run | skipped (outcome.cmd) | expired | closed. */
+/** The one line an ask leaves behind. outcome.kind: yes | no | run | skipped (outcome.cmd) | expired | elsewhere (outcome.choice, outcome.at) | closed. */
 export function settledAskLine(question, outcome, at = Date.now()) {
   const q = String(question || '').trim();
   const t = askClock(at);
   switch (outcome?.kind) {
     case 'yes': return `✔ ${q} yes (${t})`;
     case 'run': return `✔ ${q} run (${t})`;
+    case 'background': return `✔ ${q} y, in the background (${t})`; // QUOXON RUN-REQUEST: y runs it detached
+    case 'here': return `✔ ${q} r, here, interactive (${t})`; // r: the terminal handed over
+    case 'edited': return `✎ ${q} edited first (${t})`; // QUOXON RUN-REQUEST: the edited command is asked again below
     case 'no': return `✔ ${q} no (${t})`;
     case 'skipped': return `✔ ${q} skipped, you ran ${String(outcome.cmd || 'a command').split(/\s/)[0]} (${t})`;
     case 'dismissed': return `↷ ${q} offer dismissed (${t})`;
     case 'expired': return `⌛ ${q} expired, not answered (${t})`;
+    // TUI-CARD-SYNC (owner 2026-11-08): answered in another window; the time is when it was answered there, never this settle
+    case 'elsewhere': return `✔ ${q} answered elsewhere (${[outcome.choice || null, Number.isFinite(outcome.at) ? askClock(outcome.at) : null].filter(Boolean).join(', ') || 'by another window'})`;
     default: return `↷ ${q} no longer open (${t})`;
   }
 }
 /** The note tone a settled line is shown in (never dim: no grey text). */
-export const settledAskTone = (kind) => (kind === 'yes' || kind === 'run' ? 'ok' : 'plain');
+export const settledAskTone = (kind) => (kind === 'yes' || kind === 'run' || kind === 'background' || kind === 'here' || kind === 'elsewhere' ? 'ok' : 'plain');
 
 /** What a submitted line does to an open ask: { kind } for an answer, or null (c / free text keeps it open). */
 export function askOutcomeOf(text, { runWord = false } = {}) {

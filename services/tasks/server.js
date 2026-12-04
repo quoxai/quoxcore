@@ -1,5 +1,6 @@
 // QuoxCORE Background Task Service
 // Phase 4.B: Rate limiting, validation, decompose-only flow, AEE envelopes, team_id
+import { deriveMailWatchFallback } from './lib/mailWatchDetect.js'
 import express from 'express'
 import { readFileSync } from 'fs'
 // Safety net: forward async (req,res) handler rejections to the error middleware
@@ -10,14 +11,18 @@ import helmet from 'helmet'
 import { ulid } from 'ulid'
 
 import { initDatabase, getDatabase, closeDatabase } from './db/index.js'
+import { checkCoreLocalAllowed, refusalBody } from './lib/coreLocalGuard.js'
+import { validateEverySeconds, validateDoneCheck, validateWorkspaceKey, maxDurationCapMs } from './lib/loopTurns.js'
 import { isRecognisedLoopBackend, normalizeLoopBackend, availableBackendsPhrase } from './lib/loopProviders.js'
 import { authenticate, requireHumanApprover, requireHumanApproverUnlessSandbox, requireStepUpApprove } from './middleware/auth.js'
 import { decomposeObjective } from './lib/decomposer.js'
 import { computeDAG, checkObjectiveCompletion } from './lib/dagUtils.js'
 import { dispatchObjective } from './lib/objectiveDispatch.js'
+import { checkSafetyGate } from './lib/safetyGate.js'
 import { runBootReconciler, startReaper, stopReaper } from './lib/objectiveReconciler.js'
+import { startOutboxWorker, stopOutboxWorker, backfillRecentObjectives, getDeliveryStates } from './lib/envelopeOutbox.js'
 import { checkBudget } from './lib/budget.js'
-import { validateExitPredicate } from './lib/exitPredicate.js'
+import { validateExitPredicate, normalizeExitPredicate } from './lib/exitPredicate.js'
 import { subscribe, emitProgress } from './lib/progress.js'
 import { validateTeamManifest, installTeam, uninstallTeam, getTeamDefinition, listTeamDefinitions, createTeamInstance, getTeamInstance, updateTeamInstanceStatus, getTeamContext, updateTeamContext } from './lib/teamLoader.js'
 import { installPack as installPackFromManifest, exportTeam } from './lib/packLoader.js'
@@ -30,6 +35,7 @@ import { recordStandingEvent, resolveTaskClass, getStandingWithHistory } from '.
 import { startDreamCycle, getDreamStats, runDreamCycle } from './lib/dreamCycle.js'
 import { saveObjectiveTemplate, listObjectiveTemplates, getObjectiveTemplate, instantiateTemplate } from './lib/objectiveChaining.js'
 import { searchWisdom, getRelevantWisdom, listWisdom, recordWisdom } from './lib/wisdomStore.js'
+import { wisdomSearchIncludesEvents } from './lib/wisdomHygiene.js'
 import { isValidCron, getNextCronRun } from './lib/cronParser.js'
 import { getObjectiveFailureReason } from './lib/failureReason.js'
 import { computeTemporalStats } from './lib/temporalStats.js'
@@ -46,7 +52,9 @@ import { computeInsightStats } from './lib/insightStats.js'
 import { computeFocusStats } from './lib/focusStats.js'
 import { setCurrentFocus, clearCurrentFocus, getCurrentFocus, addOpenLoop, listOpenLoops, resolveOpenLoop, touchEntity, listRecentEntities } from './lib/wsmStore.js'
 import { listPendingCheckpoints } from './lib/pendingCheckpoints.js'
-import { raiseCheckpointInboxItem, closeCheckpointInboxItem, startCheckpointInboxReconciler } from './lib/checkpointInbox.js'
+import { parseFallbackClauses } from './lib/fallbackClauses.js'
+import { raiseCheckpointInboxItem, closeCheckpointInboxItem, startCheckpointInboxReconciler, withdrawObjectiveCheckpoints, userAuthFromRequest } from './lib/checkpointInbox.js'
+import { resumeStagedObjective, rejectGateCheckpoint, retryObjective, GATE_TYPES } from './lib/dagGates.js'
 
 // quox#896: the Approvals card mirroring a checkpoint closes when the checkpoint
 // is decided here. A decision forwarded FROM that card (auth respond) carries
@@ -56,15 +64,74 @@ function settleCheckpointInbox(db, cpId, req, action) {
     db.prepare("UPDATE checkpoints SET inbox_closed_at = datetime('now') WHERE id = ? AND inbox_closed_at IS NULL").run(cpId)
     return
   }
-  closeCheckpointInboxItem(db, cpId, { action, actorType: 'human', actorId: req.user_id })
+  // VULCAN #447 slice 2: the person's own credentials let auth mint the proof that THEY decided.
+  closeCheckpointInboxItem(db, cpId, { action, actorType: 'human', actorId: req.user_id, userAuth: userAuthFromRequest(req) })
     .then((r) => { if (!r.ok) console.warn(`[CheckpointInbox] close failed for ${cpId}: ${r.error || r.status} (reconciler retries)`) })
     .catch((e) => console.warn(`[CheckpointInbox] close error for ${cpId}: ${e.message} (reconciler retries)`))
 }
+import { readLoopEvents, subscribeLoopEvents, validateObserve } from './lib/loopEventLog.js'
+import { buildLoopSnapshot, listLoops, reconcileWard, withHaltedView } from './lib/loopSnapshot.js'
+import { collectorWardCheck } from './lib/loopLive.js'
+// An ended objective's cards leave the inbox (fire and forget; the reconciler sweeps anything missed).
+function withdrawEndedObjectiveCards(db, objectiveId, reason) {
+  withdrawObjectiveCheckpoints(db, objectiveId, { reason })
+    .then((r) => { if (r.failed) console.warn(`[CheckpointInbox] withdraw for ${objectiveId}: ${r.failed} card(s) not closed (reconciler retries)`) })
+    .catch((e) => console.warn(`[CheckpointInbox] withdraw error for ${objectiveId}: ${e.message} (reconciler retries)`))
+}
+import { resolveUserDisplayName } from './lib/userDisplayName.js'
 import { isLoopCheckpointType, recordLoopCheckpointApproval, denyLoopCheckpoint, haltLoopObjective } from './lib/loopCheckpoints.js'
+
+// LOOPQ-HALT: would starting this loop be refused by the kill-switch / DEFCON gate RIGHT NOW? dispatchObjective answers
+// a refusal with {success:false} and leaves the objective `pending` (an E-STOP holds work, it does not destroy it), and
+// the approve/start routes used to answer "starting" BEFORE dispatching, so a refusal was invisible: "approved" on the
+// CLI, `pending` forever. Ask the same gate first, retrying only a TRANSIENT error (the gate failing closed because the
+// collector did not answer in time, common on a loaded box). Returns null when the start may proceed.
+async function loopStartRefusal(objective) {
+  // checkSafetyGate already retries a transient (gateError) verdict on its own schedule; a second retry loop here
+  // multiplied it (3 x ~1.3 s + backoff, 10 s on /start) and timed the honesty tests out on a loaded box.
+  const gate = await checkSafetyGate(objective.org_id, objective.orchestrator_agent_id || 'quox')
+  if (!gate || !gate.blocked) return null
+  return {
+    error: `Dispatch refused: ${gate.reason || 'agent halted'}`,
+    code: 'AGENT_HALTED',
+    safetyGate: { blocked: true, defcon: gate.defcon, agentHalted: gate.agentHalted, gateError: !!gate.gateError },
+  }
+}
+
+
+// LOOPQ-HALT: /start on a loop whose start is refused answers "did NOT start" (never "starting"). True when it replied.
+async function replyIfLoopStartRefused(res, objective) {
+  const refusal = await loopStartRefusal(objective)
+  if (!refusal) return false
+  emitProgress(objective.id, { type: 'objective_dispatch_refused', message: refusal.error })
+  res.json({ status: 'pending', started: false, not_started_reason: refusal.error, code: refusal.code, safetyGate: refusal.safetyGate, message: `The loop did NOT start: ${refusal.error}. Nothing is running; start it again once the cause clears.` })
+  return true
+}
+
+// LOOPQ-HALT: a loop that was approved but never ran (its start was refused, e.g. the safety gate timed out) keeps its
+// approval: starting it again dispatches; it does not raise a second card for the same goal and scope.
+function loopApproved(db, objective) {
+  return objective.execution_mode === 'loop' && objective.status === 'pending' && !!db.prepare(
+    "SELECT 1 FROM checkpoints WHERE objective_id = ? AND checkpoint_type = 'before_start' AND status = 'approved' LIMIT 1"
+  ).get(objective.id)
+}
+
+// LOOPQ-HALT: WHY each tool is in or out ("Bash: the goal runs commands"), so the human is not left to guess why the
+// list is what it is. Written by the loop planner into metadata.scope_why; empty for loops made another way.
+function loopWhy(objective) {
+  try {
+    const why = JSON.parse(objective.metadata || '{}')?.scope_why
+    if (!Array.isArray(why) || !why.length) return ''
+    const lines = why.filter((w) => w && typeof w.tool === 'string' && typeof w.why === 'string').slice(0, 20)
+    return ` Why: ${lines.map((w) => `${w.tool.slice(0, 40)}: ${w.why.slice(0, 120)}${w.in === false ? ' (not included)' : ''}`).join('; ')}.`
+  } catch { return '' }
+}
+
 import { isPluginLicensed } from './lib/licenseGate.js'
 import { recordTurnAndReadFocus, eraseUserWorkingSet } from './lib/turnFocus.js'
 import { implantStatsResponse, implantStatsCollecting, implantStatsUnreachable, implantStatsLicenseRequired } from './lib/implantStats.js'
 import { createTaskEnvelope, TASK_INTENTS } from './lib/envelopes.js'
+import { ARCHIVABLE_STATUSES, MAX_REASON, cleanReason, isNonHumanCaller, liveMemberRole, mayArchive } from './lib/objectiveArchive.js'
 
 // Version resolution: QUOXCORE_VERSION build arg → canonical /app/VERSION file
 // → '0.0.0'. Prevents silently reporting the placeholder when the build arg is
@@ -187,7 +254,9 @@ function validateObjectiveInput(body) {
   }
   if (body.max_duration_ms !== undefined) {
     const v = Number(body.max_duration_ms)
-    if (isNaN(v) || v < 0 || v > 7200000) errors.max_duration_ms = 'max_duration_ms must be 0-7200000'
+    // a MAIL-ONLY watch (the runner polls with no model turns) may run up to 72h; every other loop keeps 2h
+    const cap = maxDurationCapMs(body.done_check)
+    if (isNaN(v) || v < 0 || v > cap) errors.max_duration_ms = `max_duration_ms must be 0-${cap}`
   }
   // MACH-FOLLOWUP WI-D: owner-authored per-objective system_prompt (rides
   // to every decomposed task verbatim — see decomposer.js insertTask)
@@ -214,11 +283,39 @@ function validateObjectiveInput(body) {
       errors.capability_scope = 'capability_scope must be an array of up to 200 non-empty tool-name strings'
     }
   }
+  // QLOOP semantics: the done criterion and the runner-managed cadence. Loop only; refused loudly, never ignored.
+  if (body.until !== undefined && body.until !== null) {
+    if (typeof body.until !== 'string' || !body.until.trim()) errors.until = 'until must be a non-empty string: what "done" means for this loop'
+    else if (body.until.length > 2000) errors.until = 'until must be 2000 characters or fewer'
+    else if (body.execution_mode !== 'loop') errors.until = 'until only applies to a loop (execution_mode "loop")'
+  }
+  if (body.every_seconds !== undefined && body.every_seconds !== null) {
+    const v = validateEverySeconds(body.every_seconds)
+    if (!v.ok) errors.every_seconds = v.error
+    else if (body.execution_mode !== 'loop') errors.every_seconds = 'every_seconds only applies to a loop (execution_mode "loop")'
+  }
+  if (body.workspace !== undefined && body.workspace !== null) {
+    const v = validateWorkspaceKey(body.workspace)
+    if (!v.ok) errors.workspace = v.error
+    else if (body.execution_mode !== 'loop') errors.workspace = 'workspace only applies to a loop (execution_mode "loop")'
+  }
+  if (body.done_check !== undefined && body.done_check !== null) {
+    const v = validateDoneCheck(body.done_check)
+    if (!v.ok) errors.done_check = v.error
+    else if (body.execution_mode !== 'loop') errors.done_check = 'done_check only applies to a loop (execution_mode "loop")'
+  }
+  // QLOOP-LIVE: observer points. Refused loudly when malformed (an ignored observer = an update that never comes).
+  if (body.observe !== undefined && body.observe !== null) {
+    const v = validateObserve(body.observe)
+    if (!v.ok) errors.observe = v.error
+    else if (body.execution_mode !== 'loop') errors.observe = 'observe only applies to a loop (execution_mode "loop")'
+  }
   // QLOOP-ENGINE P1: a malformed exit_predicate must be refused loudly, not
   // silently ignored (an ignored predicate = a loop that never exits on truth).
   if (body.metadata && typeof body.metadata === 'object' && body.metadata.exit_predicate !== undefined) {
     const v = validateExitPredicate(body.metadata.exit_predicate)
     if (!v.ok) errors.exit_predicate = v.error
+    else body.metadata.exit_predicate = normalizeExitPredicate(body.metadata.exit_predicate) // stored canonical
   }
   return Object.keys(errors).length > 0 ? errors : null
 }
@@ -731,12 +828,8 @@ app.get('/api/engine/insight/stats', authenticate, (req, res) => {
 // org's plan does not include WSM (quoxmind-pro / quoxmind-complete).
 app.get('/api/engine/focus/stats', authenticate, async (req, res) => {
   try {
-    // License gate: WSM is part of QuoxMind Pro and above.
-    const licensed = await isPluginLicensed(req.org_id, 'quoxmind-pro')
-    if (!licensed) {
-      return res.json(implantStatsLicenseRequired('quox-focus', 'quoxmind-pro'))
-    }
-
+    // QuoxFocus is a FREE implant (cognitiveImplants.js tier 'free'); its stats
+    // are not licence-gated. Owner decision 2026-11-08. Open-loop writes stay Pro.
     const db = getDatabase()
     const stats = computeFocusStats(db, { orgId: req.org_id, userId: req.user_id })
 
@@ -962,9 +1055,11 @@ function parseObjectiveRow(row) {
 }
 
 // Create objective
-app.post('/api/objectives', authenticate, writeRateLimit, (req, res) => {
+app.post('/api/objectives', authenticate, writeRateLimit, async (req, res) => {
   try {
     const db = getDatabase()
+    // QLOOP: an old client that dropped the mail watch's done_check must not fall back to model-turn polling
+    deriveMailWatchFallback(req.body)
     const { title, description, max_tokens, max_tool_calls, max_duration_ms,
             require_approval_before_start, checkpoint_after_each_task, team_id, corr_id: clientCorrId,
             // STUDY-REV R3: optional re-observe loop
@@ -974,7 +1069,11 @@ app.post('/api/objectives', authenticate, writeRateLimit, (req, res) => {
             // MACH-FOLLOWUP WI-D: owner-authored per-task persona/voice channel
             system_prompt,
             // DEVSUITE-DEVMODE 5c: quoxified-loop creation surface
-            execution_mode, capability_scope, loop_backend } = req.body
+            execution_mode, capability_scope, loop_backend,
+            // QLOOP-LIVE: observer points (stored as metadata.observe)
+            observe,
+            // QLOOP semantics: done criterion + runner-managed cadence
+            until, every_seconds, workspace, done_check } = req.body
 
     // Step 4: Input validation
     const valErrors = validateObjectiveInput(req.body)
@@ -1032,7 +1131,19 @@ app.post('/api/objectives', authenticate, writeRateLimit, (req, res) => {
       if (!isNaN(v) && v >= 1) effectiveMaxIter = Math.min(20, Math.floor(v))
     }
 
-    const metadataJson = metadata != null ? JSON.stringify(metadata) : null
+    // QLOOP-LIVE: observe rides in metadata (validated above), so it is durable with the objective
+    let metadataForRow = metadata
+    if (observe !== undefined && observe !== null) {
+      const ov = validateObserve(observe)
+      metadataForRow = { ...(metadata && typeof metadata === 'object' ? metadata : {}), observe: ov.value }
+    }
+    // on_failure (owner 2026-10-26: "if something goes wrong, save the draft"): a fallback clause in the ask rides on the
+    // objective, whoever created it. A caller-supplied on_failure wins. DAG objectives only (a loop has its own end).
+    if (execution_mode !== 'loop' && !(metadataForRow && typeof metadataForRow === 'object' && metadataForRow.on_failure)) {
+      const onFailure = parseFallbackClauses(`${title}\n${description || ''}`)
+      if (onFailure) metadataForRow = { ...(metadataForRow && typeof metadataForRow === 'object' ? metadataForRow : {}), on_failure: onFailure }
+    }
+    const metadataJson = metadataForRow != null ? JSON.stringify(metadataForRow) : null
 
     // DEVSUITE-DEVMODE 5c: loop mode. Pre-start approval is ALWAYS required
     // for a loop objective (what gets approved: goal text, budget ceiling,
@@ -1043,6 +1154,35 @@ app.post('/api/objectives', authenticate, writeRateLimit, (req, res) => {
     const effectiveMode = execution_mode === 'loop' ? 'loop' : 'dag'
     if (effectiveMode === 'loop') effectiveApproval = 1
     const effectiveLoopBackend = normalizeLoopBackend(loop_backend)
+    // QLOOP (2026-10-25): same rule /start enforces, applied at CREATE so a scopeless loop is never made
+    // (CLI/API path; chat derives a scope itself). An explicit [] is still stored: deny-by-default semantics.
+    if (effectiveMode === 'loop' && !Array.isArray(capability_scope)) {
+      return res.status(400).json({ error: 'A loop objective needs a capability_scope (the tools it may use); none was given, so it could not run. Pass one, e.g. `--capability-scope Read,Grep,Glob` on `quox objective create`, or capability_scope in the API body.' })
+    }
+    // SECURITY containment (2026-10-26): refuse BEFORE the row exists when this org's loop would run core-local
+    // and the org is not on the instance allowlist (lib/coreLocalGuard.js).
+    if (effectiveMode === 'loop') {
+      const cl = await checkCoreLocalAllowed({ orgId: req.org_id, backend: effectiveLoopBackend })
+      if (!cl.allowed) return res.status(cl.unavailable ? 503 : 403).json(refusalBody(cl, req.org_id))
+    }
+    // QLOOP (2026-10-26): one ask makes one loop. A loop whose done_check (or goal, with no done_check) matches a loop this
+    // org created in the last 120s that is still pending/running IS that loop: answer with it instead of a second.
+    if (effectiveMode === 'loop') {
+      const norm = (v) => String(typeof v === 'string' ? v : JSON.stringify(v ?? '')).toLowerCase().replace(/\s+/g, ' ').trim()
+      const dcv = done_check ? validateDoneCheck(done_check) : null
+      // 'since' is a creation timestamp: two creates 8s apart differ there but are the same watch.
+      const dcKey = (list) => { try { return norm((typeof list === 'string' ? JSON.parse(list) : list).map(({ since, ...c }) => c)) } catch { return norm(list) } }
+      const newDc = dcv && dcv.ok ? dcKey(dcv.list) : ''
+      const newGoal = norm(goal_condition || until || '')
+      if (newDc || newGoal) {
+        const recent = db.prepare(`SELECT * FROM objectives WHERE org_id = ? AND execution_mode = 'loop' AND status IN ('pending','running') AND created_at >= datetime('now','-120 seconds') ORDER BY created_at DESC`).all(req.org_id)
+        const twin = recent.find((o) => newDc ? dcKey(o.loop_done_check || '') === newDc : (!o.loop_done_check && norm(o.goal_condition || o.loop_until || '') === newGoal))
+        if (twin) {
+          console.log(`[Objectives] Loop create deduped onto ${twin.id} (org ${req.org_id})`)
+          return res.status(200).json({ ...parseObjectiveRow(twin), deduped: true, message: `Already watching: ${twin.title}` })
+        }
+      }
+    }
     const capabilityScopeJson = Array.isArray(capability_scope)
       ? JSON.stringify(capability_scope.map(t => t.trim()))
       : null
@@ -1077,6 +1217,18 @@ app.post('/api/objectives', authenticate, writeRateLimit, (req, res) => {
       effectiveLoopBackend
     )
 
+    // QLOOP semantics: a loop with a done criterion is run turn by turn until DONE (loopTurns.js). A cadence with no
+    // explicit criterion takes the goal as its criterion: "every N seconds" alone has no end otherwise.
+    if (effectiveMode === 'loop' && (until || every_seconds || done_check)) {
+      const effUntil = (typeof until === 'string' && until.trim() ? until.trim() : (effectiveGoal || String(description || '').trim() || title.trim())).slice(0, 2000)
+      db.prepare('UPDATE objectives SET loop_until = ?, loop_every_seconds = ? WHERE id = ?').run(effUntil, every_seconds || null, id)
+    }
+    // QLOOP: a named durable workspace (so a follow-up loop reaches the same files) and runner-verified done checks.
+    if (effectiveMode === 'loop' && (workspace || done_check)) {
+      const dc = done_check ? validateDoneCheck(done_check) : null
+      db.prepare('UPDATE objectives SET loop_workspace_key = ?, loop_done_check = ? WHERE id = ?').run(workspace || null, dc && dc.ok ? JSON.stringify(dc.list) : null, id)
+    }
+
     // Link instance to objective
     if (teamInstanceId) {
       updateTeamInstanceStatus(teamInstanceId, 'idle', id)
@@ -1105,6 +1257,8 @@ app.get('/api/objectives', authenticate, readRateLimit, (req, res) => {
     // for the old own-objectives-only behavior.
     let sql = 'SELECT * FROM objectives WHERE org_id = ?'
     const params = [req.org_id]
+    // QINTEL: archived objectives (quox objective archive) are hidden unless asked for.
+    if (req.query.include_archived !== 'true') sql += ' AND archived_at IS NULL'
     if (req.query.mine === 'true') {
       sql += ' AND user_id = ?'
       params.push(req.user_id)
@@ -1122,7 +1276,7 @@ app.get('/api/objectives', authenticate, readRateLimit, (req, res) => {
     sql += ' ORDER BY created_at DESC LIMIT ? OFFSET ?'
     params.push(parseInt(limit, 10), parseInt(offset, 10))
 
-    const objectives = db.prepare(sql).all(...params).map(parseObjectiveRow)
+    const objectives = db.prepare(sql).all(...params).map(parseObjectiveRow).map(o => withHaltedView(db, o))
     res.json({ objectives, count: objectives.length })
   } catch (error) {
     console.error('[Objectives] List error:', error)
@@ -1142,6 +1296,10 @@ app.get('/api/objectives/:id', authenticate, readRateLimit, (req, res) => {
     // F4 (QUOXPERTICUS drive): org-scoped read; an agent-owned patrol must be visible to the org's humans or its human gate is unsatisfiable.
     if (objective.org_id !== req.org_id) {
       return res.status(403).json({ error: 'Access denied' })
+    }
+    // QINTEL: an archived objective is read back only when asked for.
+    if (objective.archived_at && req.query.include_archived !== 'true') {
+      return res.status(404).json({ error: 'Objective archived', archived: true, archived_at: objective.archived_at, hint: `It was archived; read it with: quox objective get ${objective.id} --include-archived` })
     }
 
     const tasks = db.prepare('SELECT * FROM tasks WHERE objective_id = ? ORDER BY sequence_num ASC').all(req.params.id)
@@ -1236,10 +1394,56 @@ app.delete('/api/objectives/:id', authenticate, writeRateLimit, (req, res) => {
     `).run(req.params.id)
 
     emitProgress(req.params.id, { type: 'objective_cancelled' })
+    withdrawEndedObjectiveCards(db, req.params.id, 'objective was cancelled')
     res.json({ status: 'cancelled' })
   } catch (error) {
     console.error('[Objectives] Delete error:', error)
     res.status(500).json({ error: error.message })
+  }
+})
+
+// QINTEL (2026-11-18): soft archive an ENDED objective (proof residue, old runs). Person only, live
+// membership, the objective's owner or an org owner/admin; another org's id is not found; idempotent;
+// witnessed by a quox.task.objective.archived envelope. Nothing is deleted. See lib/objectiveArchive.js.
+app.post('/api/objectives/:id/archive', authenticate, writeRateLimit, async (req, res) => {
+  try {
+    if (isNonHumanCaller(req)) {
+      return res.status(403).json({ error: 'human_required', message: 'Archiving an objective is a person\'s action; a service key or agent identity cannot archive' })
+    }
+    const db = getDatabase()
+    const objective = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id)
+    if (!objective || objective.org_id !== req.org_id) return res.status(404).json({ error: 'Objective not found' })
+    const why = cleanReason(req.body?.why)
+    if (!why) return res.status(400).json({ error: 'why_required', message: `Say why in up to ${MAX_REASON} characters (--why "<reason>")` })
+    let member
+    try {
+      member = await liveMemberRole(req.org_id, req.user_id)
+    } catch (err) {
+      console.error('[Objectives] Archive member lookup failed:', err.message)
+      return res.status(503).json({ error: 'membership_unverified', message: 'Your membership could not be checked just now, so nothing was archived. Try again shortly.' })
+    }
+    if (!member || !member.active) return res.status(403).json({ error: 'not_a_member', message: 'Only an active member of this organization can archive its objectives' })
+    if (!mayArchive({ member, objective, userId: req.user_id })) {
+      return res.status(403).json({ error: 'not_allowed', message: 'Only the person who owns this objective, or an org owner or admin, can archive it' })
+    }
+    if (objective.archived_at) return res.json({ ...parseObjectiveRow(objective), already_archived: true })
+    if (!ARCHIVABLE_STATUSES.has(objective.status)) {
+      return res.status(409).json({ error: 'objective_not_ended', status: objective.status, hint: `Only an ended objective can be archived. Cancel it first: quox objective cancel ${objective.id}` })
+    }
+    const changed = db.prepare(`UPDATE objectives SET archived_at = datetime('now'), archived_by = ?, archive_reason = ?
+      WHERE id = ? AND archived_at IS NULL`).run(req.user_id, why, objective.id).changes
+    const updated = db.prepare('SELECT * FROM objectives WHERE id = ?').get(objective.id)
+    if (!changed) return res.json({ ...parseObjectiveRow(updated), already_archived: true })
+    createTaskEnvelope({
+      type: 'event', from: `user.${req.user_id}`, to: 'system',
+      intent: TASK_INTENTS.OBJECTIVE_ARCHIVED,
+      payload: { objective_title: objective.title, prior_status: objective.status, archived_by: req.user_id, why },
+      corrId: objective.corr_id, objectiveId: objective.id, orgId: objective.org_id,
+    })
+    return res.json({ ...parseObjectiveRow(updated), already_archived: false })
+  } catch (error) {
+    console.error('[Objectives] Archive error:', error)
+    if (!res.headersSent) res.status(500).json({ error: error.message })
   }
 })
 
@@ -1264,6 +1468,23 @@ app.post('/api/objectives/:id/start', authenticate, writeRateLimit, async (req, 
       return res.status(400).json({ error: `Cannot start objective with status '${objective.status}'` })
     }
 
+    // QLOOP (2026-10-25): never raise an approval card for a loop the engine will refuse. A loop with a missing or
+    // empty capability_scope used to get its before_start gate, the human approved, and only then did dispatch
+    // fail ("Loop refused: capability_scope is missing"). Refuse here, before any checkpoint or inbox item exists.
+    if (objective.execution_mode === 'loop') {
+      let scopeOk = false
+      try { const parsed = JSON.parse(objective.capability_scope || 'null'); scopeOk = Array.isArray(parsed) && parsed.length > 0 } catch { scopeOk = false }
+      if (!scopeOk) {
+        return res.status(400).json({ error: 'A loop objective needs a non-empty capability_scope (the tools it may use); this one has none, so it cannot run and no approval was raised. Recreate it with a capability_scope.' })
+      }
+    }
+
+    // SECURITY containment (2026-10-26): same refusal at START, before any checkpoint or approval card exists.
+    if (objective.execution_mode === 'loop') {
+      const cl = await checkCoreLocalAllowed({ orgId: objective.org_id, backend: objective.loop_backend })
+      if (!cl.allowed) return res.status(cl.unavailable ? 503 : 403).json(refusalBody(cl, objective.org_id))
+    }
+
     // Step 7: If require_approval_before_start, create pre_start checkpoint (with dedup guard)
     // skip_checkpoint=true bypasses this for programmatic/scheduled objective creation.
     // P0b (DEC-3): the bypass is an approval sink too — skipping a human gate
@@ -1278,7 +1499,7 @@ app.post('/api/objectives/:id/start', authenticate, writeRateLimit, async (req, 
       const { hasActiveSandboxApprovalGrant } = await import('./lib/disposableTestInstance.js')
       skipCheckpoint = await hasActiveSandboxApprovalGrant().catch(() => false)
     }
-    if (objective.require_approval_before_start && !skipCheckpoint) {
+    if (objective.require_approval_before_start && !skipCheckpoint && !loopApproved(db, objective)) {
       const existing = db.prepare(`
         SELECT id FROM checkpoints WHERE objective_id = ? AND checkpoint_type = 'before_start' AND status = 'pending' LIMIT 1
       `).get(objective.id)
@@ -1286,10 +1507,17 @@ app.post('/api/objectives/:id/start', authenticate, writeRateLimit, async (req, 
         return res.json({ status: 'awaiting_approval', checkpoint_id: existing.id, message: 'Awaiting approval (checkpoint already exists)' })
       }
       const cpId = ulid()
+      // QLOOP (2026-10-25): a loop's approval card must show exactly what the human is allowing.
+      let cpDescription = 'Approve to begin task decomposition'
+      if (objective.execution_mode === 'loop') {
+        let scopeList = []
+        try { const p = JSON.parse(objective.capability_scope || '[]'); if (Array.isArray(p)) scopeList = p } catch { /* validated at create */ }
+        cpDescription = `Approve to start this loop. It may use ONLY these tools: ${scopeList.join(', ') || '(none)'}.${loopWhy(objective)} Goal: ${String(objective.goal_condition || objective.title || '').slice(0, 500)}. Turn budget: ${objective.max_iterations || 'default'}.`
+      }
       db.prepare(`
         INSERT INTO checkpoints (id, objective_id, checkpoint_type, status, title, description, created_at)
-        VALUES (?, ?, 'before_start', 'pending', 'Pre-start approval', 'Approve to begin task decomposition', datetime('now'))
-      `).run(cpId, objective.id)
+        VALUES (?, ?, 'before_start', 'pending', 'Pre-start approval', ?, datetime('now'))
+      `).run(cpId, objective.id, cpDescription)
       emitProgress(objective.id, { type: 'checkpoint_created', checkpoint_id: cpId, checkpoint_type: 'before_start' })
       // quox#896: the human waiting point lands in the Approvals inbox now (the reconciler backfills any raise that
       // fails here). Journey story-a 2026-10-17: AWAITED, bounded, so the caller gets the item id in this response and
@@ -1326,6 +1554,7 @@ app.post('/api/objectives/:id/start', authenticate, writeRateLimit, async (req, 
     // the fleet spawn seam lands the default spawner fails LOUD and the
     // objective shows failed, never a phantom running row.
     if (objective.execution_mode === 'loop') {
+      if (await replyIfLoopStartRefused(res, objective)) return
       res.json({ status: 'starting', message: 'Loop dispatch started' })
       try {
         await dispatchObjective(objective.id)
@@ -1336,6 +1565,7 @@ app.post('/api/objectives/:id/start', authenticate, writeRateLimit, async (req, 
           WHERE id = ?
         `).run(`Loop dispatch failed: ${err.message}`, objective.id)
         emitProgress(objective.id, { type: 'objective_failed', reason: err.message })
+        withdrawEndedObjectiveCards(db, objective.id, 'objective failed')
       }
       return
     }
@@ -1356,6 +1586,7 @@ app.post('/api/objectives/:id/start', authenticate, writeRateLimit, async (req, 
         WHERE id = ?
       `).run(`Decomposition failed: ${err.message}`, objective.id)
       emitProgress(objective.id, { type: 'objective_failed', reason: err.message })
+        withdrawEndedObjectiveCards(db, objective.id, 'objective failed')
     }
   } catch (error) {
     console.error('[Objectives] Start error:', error)
@@ -1398,6 +1629,24 @@ app.post('/api/objectives/:id/approve-plan', authenticate, requireHumanApproverU
     }
   } catch (error) {
     console.error('[Objectives] Approve plan error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// OBJECTIVES (2026-10-25): retry a failed / partially completed objective.
+// Failed and skipped steps reset to pending and the plan comes back for
+// approval (same human gate as approve-plan: re-running work is an act).
+app.post('/api/objectives/:id/retry', authenticate, requireHumanApproverUnlessSandbox, writeRateLimit, async (req, res) => {
+  try {
+    const db = getDatabase()
+    const objective = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id)
+    if (!objective) return res.status(404).json({ error: 'Objective not found' })
+    if (objective.org_id !== req.org_id || objective.user_id !== req.user_id) return res.status(403).json({ error: 'Access denied' })
+    const out = await retryObjective(objective.id)
+    if (out.error) return res.status(400).json({ error: out.error })
+    res.json({ status: 'decomposed', steps_reset: out.reset, message: 'Failed and skipped steps reset; approve the plan to run them again' })
+  } catch (error) {
+    console.error('[Objectives] Retry error:', error)
     res.status(500).json({ error: error.message })
   }
 })
@@ -1501,7 +1750,26 @@ app.post('/api/objectives/:id/checkpoints/:cpid/approve', authenticate, requireH
     // F4: HITL checkpoint decisions are ORG-level human acts; owner-scoping made an agent-owned patrol's gate unapprovable by any real operator.
     if (objective.org_id !== req.org_id) return res.status(404).json({ error: 'Objective not found', hint: 'This objective exists but is not in your active organization; switch to the org that owns it (quox org switch <orgId>) and retry.' })
 
-    const checkpoint = db.prepare('SELECT checkpoint_type FROM checkpoints WHERE id = ? AND objective_id = ?').get(req.params.cpid, req.params.id)
+    const checkpoint = db.prepare('SELECT checkpoint_type, status FROM checkpoints WHERE id = ? AND objective_id = ?').get(req.params.cpid, req.params.id)
+
+    // An objective that already ended has nothing to approve: dispatching it would only fail it ("Loop refused", live
+    // 20:37 on a cancelled objective). Refuse, and take its card out of the inbox so it cannot be tried again.
+    if (['cancelled', 'failed', 'aborted'].includes(objective.status)) {
+      withdrawEndedObjectiveCards(db, objective.id, `objective was ${objective.status}`)
+      return res.status(409).json({ error: `objective was ${objective.status}`, objective_status: objective.status, hint: 'Nothing was approved. Create the objective again if you still want it.' })
+    }
+
+    // OBJECTIVES (2026-10-25): approving the plan CARD is approving the plan,
+    // the same dispatch as POST /approve-plan. Dispatch first so a refusal
+    // (E-STOP) leaves the card pending instead of closed-but-unstarted.
+    let planDispatch = null
+    if (checkpoint?.checkpoint_type === 'plan_approval' && checkpoint.status === 'pending' && objective.status === 'decomposed') {
+      planDispatch = await dispatchObjective(objective.id)
+      if (!planDispatch.success) {
+        if (planDispatch.code === 'AGENT_HALTED') return res.status(423).json({ error: planDispatch.error, code: 'AGENT_HALTED', safetyGate: planDispatch.safetyGate })
+        return res.status(500).json({ error: planDispatch.error })
+      }
+    }
 
     const notes = req.body?.notes || null
     const result = db.prepare(`
@@ -1547,6 +1815,23 @@ app.post('/api/objectives/:id/checkpoints/:cpid/approve', authenticate, requireH
       // gate IS the plan review (goal, budget, capability_scope), so approval
       // dispatches straight into the loop branch.
       if (objective.execution_mode === 'loop') {
+        // LOOPQ-HALT: check the start gate BEFORE answering "starting" (see loopStartRefusal). The approval stands, but
+        // if the start is refused the answer says so, in words, instead of printing "approved (starting)" over a
+        // `pending` objective that nothing will ever advance.
+        const refusal = await loopStartRefusal(objective)
+        if (refusal) {
+          emitProgress(objective.id, { type: 'objective_dispatch_refused', message: refusal.error })
+          return res.json({
+            status: 'approved',
+            checkpoint_id: req.params.cpid,
+            objective_status: 'pending',
+            started: false,
+            not_started_reason: refusal.error,
+            code: refusal.code,
+            safetyGate: refusal.safetyGate,
+            hint: `Approved, but the loop did NOT start: ${refusal.error}. Nothing is running. Your approval stands; run \`quox objective start ${objective.id}\` once the cause clears.`,
+          })
+        }
         res.json({ status: 'approved', checkpoint_id: req.params.cpid, objective_status: 'starting' })
         try {
           await dispatchObjective(objective.id)
@@ -1555,6 +1840,7 @@ app.post('/api/objectives/:id/checkpoints/:cpid/approve', authenticate, requireH
           db.prepare(`UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ? WHERE id = ?`)
             .run(`Loop dispatch failed: ${err.message}`, objective.id)
           emitProgress(objective.id, { type: 'objective_failed', reason: err.message })
+          withdrawEndedObjectiveCards(db, objective.id, 'objective failed')
         }
         return
       }
@@ -1567,8 +1853,19 @@ app.post('/api/objectives/:id/checkpoints/:cpid/approve', authenticate, requireH
         db.prepare(`UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ? WHERE id = ?`)
           .run(`Decomposition failed: ${err.message}`, objective.id)
         emitProgress(objective.id, { type: 'objective_failed', reason: err.message })
+        withdrawEndedObjectiveCards(db, objective.id, 'objective failed')
       }
       return
+    }
+
+    // OBJECTIVES (2026-10-25): a DAG stage gate. Once no gate is pending the
+    // paused objective runs its next stage.
+    if (planDispatch) {
+      return res.json({ status: 'approved', checkpoint_id: req.params.cpid, objective_status: 'running' })
+    }
+    if (GATE_TYPES.includes(checkpoint?.checkpoint_type) && objective.status === 'paused' && objective.execution_mode !== 'loop') {
+      const resumed = await resumeStagedObjective(objective.id)
+      return res.json({ status: 'approved', checkpoint_id: req.params.cpid, objective_status: resumed.objective_status || objective.status, resumed: !!resumed.resumed, ...(resumed.waiting ? { waiting_on_checkpoints: resumed.waiting } : {}) })
     }
 
     // QLoop feature 4: a loop_* gate is raised WHILE the session runs, so
@@ -1659,6 +1956,22 @@ app.post('/api/objectives/:id/checkpoints/:cpid/reject', authenticate, requireHu
       })
     }
 
+    // OBJECTIVES (2026-10-25): rejecting the plan card = reject-plan (tasks
+    // dropped, objective back to pending for re-planning).
+    if (checkpoint?.checkpoint_type === 'plan_approval' && checkpoint.status === 'pending' && objective.status === 'decomposed') {
+      db.prepare('DELETE FROM tasks WHERE objective_id = ?').run(objective.id)
+      db.prepare(`UPDATE objectives SET status = 'pending', task_count = 0, tasks_completed = 0, tasks_failed = 0, started_at = NULL, plan_feedback = ? WHERE id = ?`)
+        .run(notes, objective.id)
+      emitProgress(objective.id, { type: 'plan_rejected', message: 'Plan rejected, objective reset to pending' })
+      return res.json({ status: 'rejected', checkpoint_id: req.params.cpid, objective_status: 'pending' })
+    }
+    // OBJECTIVES (2026-10-25): a DAG stage gate rejected: the outward step is
+    // skipped (with the reason) or the run stops.
+    if (GATE_TYPES.includes(checkpoint?.checkpoint_type) && checkpoint.status === 'pending' && objective.status === 'paused' && objective.execution_mode !== 'loop') {
+      const out = await rejectGateCheckpoint(objective.id, req.params.cpid, { reviewer: req.user_id, notes })
+      return res.json({ status: 'rejected', checkpoint_id: req.params.cpid, objective_status: out.objective_status || objective.status })
+    }
+
     // F6-sharp (.131 drive, 2026-08-15): denying a BEFORE_START gate is the
     // human saying "this objective does not run". The old behaviour left the
     // objective 'pending' forever: still counted active, still dedup-blocked
@@ -1672,6 +1985,7 @@ app.post('/api/objectives/:id/checkpoints/:cpid/reject', authenticate, requireHu
         WHERE id = ?
       `).run(`Cancelled: pre-start approval rejected by ${req.user_id}${notes ? `: ${notes}` : ''}`.slice(0, 2000), req.params.id)
       emitProgress(req.params.id, { type: 'objective_failed', message: 'Pre-start approval rejected; objective cancelled' })
+      withdrawEndedObjectiveCards(db, req.params.id, 'objective was cancelled')
       return res.json({ status: 'rejected', checkpoint_id: req.params.cpid, objective_status: 'cancelled' })
     }
 
@@ -1706,6 +2020,33 @@ app.post('/api/internal/quoxperticus/wake', authenticate, writeRateLimit, async 
   }
 })
 
+// LOOPQ-HALT (2026-10-26): the halt a human APPROVED on LOOP-Q's halt card. The human route above needs a human
+// session; the collector holds the human's approval (the card is single-use and fingerprint-bound there) but not their
+// JWT, and a service key must never approve anything. This route is therefore service-only, STOP-only (it can end a
+// loop, never start or approve one), org-scoped, and refuses without the approval id and the approver id, which are
+// written into the loop's own record so the halt is attributable.
+app.post('/api/internal/objectives/:id/halt', authenticate, writeRateLimit, async (req, res) => {
+  try {
+    if (!req.viaServiceKey) return res.status(403).json({ error: 'The approved-halt seam is service-only (the human halt is POST /api/objectives/:id/halt)' })
+    const { approval_id: approvalId, approver_id: approverId, reason } = req.body || {}
+    if (!approvalId || !approverId) return res.status(400).json({ error: 'approval_id and approver_id are required: a halt must name the approved card and the human who approved it' })
+    const db = getDatabase()
+    const objective = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id)
+    if (!objective || objective.org_id !== req.org_id) return res.status(404).json({ error: 'Objective not found' })
+    if (objective.execution_mode !== 'loop') return res.status(400).json({ error: 'Not a loop objective' })
+    const notes = `approved halt card ${String(approvalId).slice(0, 80)}${reason ? `: ${String(reason).slice(0, 300)}` : ''}`
+    const reviewerName = await resolveUserDisplayName(objective.org_id, String(approverId))
+    const outcome = await haltLoopObjective(db, objective, { reviewerId: String(approverId).slice(0, 80), reviewerName, notes })
+    if (!outcome.halted) {
+      return res.status(409).json({ status: 'not_halted', reason: outcome.message, objective_status: objective.status })
+    }
+    return res.json({ status: 'halted', interrupted: outcome.interrupted, objective_status: 'failed', message: outcome.message })
+  } catch (error) {
+    console.error('[Objectives] Approved-halt error:', error)
+    if (!res.headersSent) res.status(500).json({ error: error.message })
+  }
+})
+
 app.post('/api/objectives/:id/halt', authenticate, requireHumanApprover, writeRateLimit, async (req, res) => {
   try {
     const db = getDatabase()
@@ -1715,8 +2056,10 @@ app.post('/api/objectives/:id/halt', authenticate, requireHumanApprover, writeRa
     if (objective.org_id !== req.org_id) return res.status(404).json({ error: 'Objective not found', hint: 'This objective exists but is not in your active organization; switch to the org that owns it (quox org switch <orgId>) and retry.' })
     if (objective.execution_mode !== 'loop') return res.status(400).json({ error: 'Not a loop objective' })
 
+    const reviewerName = await resolveUserDisplayName(objective.org_id, req.user_id)
     const outcome = await haltLoopObjective(db, objective, {
       reviewerId: req.user_id,
+      reviewerName,
       notes: req.body?.notes || null,
     })
     if (!outcome.halted) {
@@ -1748,7 +2091,11 @@ app.get('/api/objectives/:id/envelopes', authenticate, readRateLimit, (req, res)
       SELECT * FROM envelopes WHERE objective_id = ? ORDER BY created_at ASC
     `).all(req.params.id)
 
-    res.json({ envelopes })
+    // EVIDENCE: envelopes the collector has not acked yet (or gave up on) are
+    // marked so objective_evidence says "not delivered: <reason>" rather than a
+    // silent NOT_WITNESSED.
+    const states = getDeliveryStates(envelopes.map(e => e.id))
+    res.json({ envelopes: envelopes.map(e => (states[e.id] ? { ...e, delivery: states[e.id] } : e)) })
   } catch (error) {
     console.error('[Envelopes] List error:', error)
     res.status(500).json({ error: error.message })
@@ -1789,6 +2136,108 @@ app.get('/api/objectives/:id/stream', authenticate, (req, res) => {
   } catch (error) {
     console.error('[SSE] Stream setup error:', error)
     if (!res.headersSent) res.status(500).json({ error: error.message })
+  }
+})
+
+// ==========================================
+// QLOOP-LIVE: observe a loop as it runs. Snapshot, list and the resumable event stream.
+// Org-scoped exactly like GET /api/objectives/:id (404 unknown, 403 other org). The collector
+// exposes these as /api/v1/loops/* (same caller identity forwarded).
+// ==========================================
+function loopObjectiveFor(req, res) {
+  const db = getDatabase()
+  const objective = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id)
+  if (!objective) { res.status(404).json({ error: 'Objective not found' }); return null }
+  if (objective.org_id !== req.org_id) { res.status(403).json({ error: 'Access denied' }); return null }
+  if (objective.execution_mode !== 'loop') { res.status(400).json({ error: 'Not a loop objective' }); return null }
+  return objective
+}
+
+app.get('/api/loops', authenticate, readRateLimit, (req, res) => {
+  try {
+    res.json({ loops: listLoops(getDatabase(), req.org_id, req.query.limit) })
+  } catch (error) {
+    console.error('[Loops] List error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+app.get('/api/loops/:id', authenticate, readRateLimit, async (req, res) => {
+  try {
+    const db = getDatabase()
+    const objective = loopObjectiveFor(req, res)
+    if (!objective) return
+    // A finished loop's receipts can be witnessed after its stream ended: re-ask WARD, bounded, and say if it could not be asked.
+    const recon = ['completed', 'failed', 'cancelled'].includes(objective.status)
+      ? await reconcileWard(db, objective, collectorWardCheck)
+      : { checked: 0, witnessed: 0, error: null }
+    const snap = buildLoopSnapshot(db, objective)
+    res.json({ ...snap, ward_check_error: recon.error })
+  } catch (error) {
+    console.error('[Loops] Snapshot error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+app.get('/api/loops/:id/events', authenticate, (req, res) => {
+  let objective
+  try {
+    objective = loopObjectiveFor(req, res)
+    if (!objective) return
+  } catch (error) {
+    console.error('[Loops] Events setup error:', error)
+    return res.status(500).json({ error: error.message })
+  }
+  const db = getDatabase()
+  const sinceRaw = req.query.since !== undefined ? req.query.since : req.headers['last-event-id']
+  const since = Math.max(0, parseInt(sinceRaw, 10) || 0)
+  const TERMINAL = ['completed', 'failed', 'cancelled', 'aborted']
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  })
+  res.write(': connected\n\n')
+
+  let lastSent = since
+  let closed = false
+  const buffered = []
+  let replaying = true
+  const write = (e) => {
+    if (closed || e.event_seq <= lastSent) return
+    lastSent = e.event_seq
+    res.write(`id: ${e.event_seq}\nevent: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+    if (e.type === 'loop.finished') end()
+  }
+  function end() {
+    if (closed) return
+    closed = true
+    clearInterval(heartbeat)
+    unsubscribe()
+    try { res.end() } catch { /* already gone */ }
+  }
+  // subscribe BEFORE replaying so nothing lands in the gap; buffer until the replay is written
+  const unsubscribe = subscribeLoopEvents(objective.id, (e) => { if (replaying) buffered.push(e); else write(e) })
+  const heartbeat = setInterval(() => {
+    try { res.write(': heartbeat\n\n') } catch { end() }
+  }, 15000)
+  req.on('close', end)
+
+  for (const e of readLoopEvents(db, objective.id, since)) write(e)
+  replaying = false
+  for (const e of buffered) write(e)
+  // a loop that is already over and logged no finish (older than this feature, or its consumer died): end the stream
+  if (!closed) {
+    const row = db.prepare('SELECT status, completed_at FROM objectives WHERE id = ?').get(objective.id)
+    // a loop that JUST ended is still inside its receipt grace: its loop.finished is coming live, so stay open for it
+    const doneMs = row && row.completed_at ? Date.parse(String(row.completed_at).replace(' ', 'T') + 'Z') : NaN
+    const longOver = Number.isNaN(doneMs) || Date.now() - doneMs > 90000
+    if (row && TERMINAL.includes(row.status) && longOver) {
+      const finished = readLoopEvents(db, objective.id, 0).some(e => e.type === 'loop.finished')
+      if (!finished) { res.write(`event: end\ndata: ${JSON.stringify({ objective_id: objective.id, status: row.status, reason: 'no loop.finished was recorded for this loop' })}\n\n`); end() }
+    }
   }
 })
 
@@ -2779,7 +3228,7 @@ app.get('/api/wisdom', authenticate, readRateLimit, (req, res) => {
   try {
     const { q, limit = 10, min_confidence = 0 } = req.query
     const results = q
-      ? searchWisdom(req.org_id, q, { limit: parseInt(limit, 10), minConfidence: parseFloat(min_confidence) })
+      ? searchWisdom(req.org_id, q, { limit: parseInt(limit, 10), minConfidence: parseFloat(min_confidence), includeEvents: wisdomSearchIncludesEvents(req) })
       : listWisdom(req.org_id, { limit: parseInt(limit, 10) })
     res.json({ wisdom: results })
   } catch (err) {
@@ -2887,6 +3336,10 @@ const server = process.env.VITEST ? null : app.listen(PORT, '0.0.0.0', async () 
   // wake checkpoints are raised here within a minute; bounded, backs off).
   startCheckpointInboxReconciler(getDatabase, { baseMs: 60 * 1000 })
   startCalendarReminderPoller()
+  // EVIDENCE: durable envelope outbox to the collector AEE store, then a
+  // bounded idempotent backfill of recent envelopes the collector lacks.
+  startOutboxWorker()
+  backfillRecentObjectives().catch(err => console.error('[Task Service] Envelope backfill failed:', err.message))
   startDreamCycle()
   mindRetirement.start()
   console.log(`[Task Service] Engine: QuoxFlow (${process.env.QUOXFLOW_URL || 'http://quoxflow:3200'})`)
@@ -2908,6 +3361,7 @@ async function shutdown(signal) {
   stopTeamScheduler()
   stopAgentScheduler()
   stopCalendarReminderPoller()
+  stopOutboxWorker()
   stopReaper()
   mindRetirement.stop()
   if (!server) {

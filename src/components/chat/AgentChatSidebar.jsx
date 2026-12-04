@@ -215,7 +215,7 @@ export function AgentChatSidebar({
             {agentRole && (
               <span style={{
                 fontFamily: "'Inter',system-ui,sans-serif",
-                fontSize: 10, color: 'rgba(255,255,255,0.5)',
+                fontSize: 10, color: 'rgba(255,255,255,0.8)',
               }}>
                 {agentRole}
               </span>
@@ -228,7 +228,7 @@ export function AgentChatSidebar({
           <button
             onClick={onToggle}
             style={{
-              background: 'none', border: 'none', color: 'rgba(255,255,255,0.4)',
+              background: 'none', border: 'none', color: 'rgba(255,255,255,0.8)',
               cursor: 'pointer', fontSize: 14, padding: 0, flexShrink: 0,
             }}
           >
@@ -255,7 +255,7 @@ export function AgentChatSidebar({
                 style={{
                   fontFamily: "'Inter',system-ui,sans-serif",
                   fontSize: 12, fontWeight: 600,
-                  color: isActive ? agentColor : 'var(--text-secondary, rgba(255,255,255,0.6))',
+                  color: isActive ? agentColor : 'var(--text-secondary, rgba(255,255,255,0.8))',
                   background: 'none', border: 'none',
                   borderBottom: isActive ? `2px solid ${agentColor}` : '2px solid transparent',
                   padding: '8px 10px 6px',
@@ -330,7 +330,7 @@ export function AgentChatSidebar({
                 <div style={{
                   display: 'flex', flexDirection: 'column', alignItems: 'center',
                   justifyContent: 'center', padding: '32px 16px',
-                  color: 'rgba(255,255,255,0.4)',
+                  color: 'rgba(255,255,255,0.8)',
                   fontFamily: "'Inter',system-ui,sans-serif", fontSize: 12,
                   textAlign: 'center', gap: 8,
                 }}>

@@ -13,6 +13,7 @@
 'use strict';
 
 const { signWebhookPayload } = require('./quoxchatWebhookSigner');
+const { validateOutboundUrlResolved } = require('./channels/baseDriver');
 
 function _isSafeUrl(url) {
   if (typeof url !== 'string') return false;
@@ -22,6 +23,15 @@ function _isSafeUrl(url) {
 async function deliverWebhook({ url, secret, payload, timeoutMs = 5000 } = {}) {
   if (!_isSafeUrl(url)) {
     return { ok: false, error: 'unsafe or invalid URL scheme' };
+  }
+  // SSRF guard: the webhook URL is org-admin-configured, so it must not be
+  // steerable at the cloud metadata endpoint, loopback, link-local, or any
+  // internal/non-routable address. DNS-resolving check, same posture as the
+  // sibling governanceWebhookDispatcher. redirect:'error' below stops a
+  // public URL 302-ing the delivery onto an internal host.
+  const egress = await validateOutboundUrlResolved(url);
+  if (!egress.valid) {
+    return { ok: false, error: `ssrf_blocked: ${egress.error}` };
   }
   const body = JSON.stringify(payload || {});
   const signed = signWebhookPayload({ secret: secret || '', body });
@@ -35,6 +45,7 @@ async function deliverWebhook({ url, secret, payload, timeoutMs = 5000 } = {}) {
         'User-Agent': 'QuoxChat-Webhook/1.0',
       },
       body,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
     return { ok: resp.ok, status: resp.status };

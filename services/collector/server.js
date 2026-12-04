@@ -10,6 +10,9 @@
 const { catalogDefaultModel } = require('./lib/catalogDefaultModel.js'); // QUOXON-MODEL: single no-model Claude default
 const { providerErrorFields } = require('./lib/providerRefusal.js');
 const express = require('express');
+// LAZY-AI-CLI: vendor CLIs a person installed with `quox provider install` live on the collector-data volume;
+// append (never prepend) their bin dir so `claude`/`codex` resolve without a restart and never shadow image binaries.
+require('./lib/providerCli/installer.js').ensureToolsOnPath();
 // Safety net: forward rejections from async (req,res) route handlers to the error
 // middleware instead of hanging the request forever (Express 4 doesn't do this).
 // The collector has ~145 async handlers; an escaped error in any of them would
@@ -98,6 +101,7 @@ const wardHooksModule = loadOptionalModule(
     closeWardHooks: async () => {},
     getHookKeypair: () => null,
     wardHooksStatus: () => ({ ready: false, loadError: 'ward_unavailable', dropped: { aee: 0, aocl: 0, volt: 0 }, droppedTotal: 0 }),
+    startTipPublishBackfill: () => null,
   }),
   'WARD'
 );
@@ -110,14 +114,29 @@ const wardApiModule = loadOptionalModule(
   'WARD'
 );
 const { bucketFleetHealth } = require('./lib/fleetHealthBuckets');
-const { buildTraceListQuery } = require('./lib/traceListQuery');
-const { initWardHooks, wardHookAEE, wardHookAOCL, wardHookVOLT, countersignVoltBundle, closeWardHooks, getHookKeypair, wardHooksStatus } = wardHooksModule;
+const { initWardHooks, wardHookAEE, wardHookAOCL, wardHookVOLT, countersignVoltBundle, closeWardHooks, wardHooksStatus } = wardHooksModule;
+// TRUST-LAYER P2: the governed trust.signer_mode (instance setting TRUST_SIGNER_MODE, default local, 30s cache) and
+// the signer facade. In signer mode getHookKeypair() is the facade (no private key) even if WARD is not loaded, so no
+// signing path can fall back to an ephemeral or HMAC key; in local mode it is WARD's keypair exactly as before.
+const trustSignerMode = require('./lib/trust/trustSettings.js').makeSignerModeResolver();
+const trustSigner = (() => {
+  const { createSignerClient, createSignerFacade } = require('./lib/trust/signerClient.js');
+  const client = createSignerClient();
+  return { client, facade: createSignerFacade({ client }) };
+})();
+function getHookKeypair() {
+  if (trustSignerMode() === 'signer') return trustSigner.facade;
+  return wardHooksModule.getHookKeypair();
+}
 // One ward.db transaction per sync batch (speed audit 2026-10-10); a stub without the module.
 const wardBatch = typeof wardHooksModule.wardBatch === 'function' ? wardHooksModule.wardBatch : (fn) => fn();
 const { mountWardRoutes, getWardApiMountStatus } = wardApiModule;
+// FND_01M6Y17HDE3NHCY65MGPDR1V1S: the /ward/* routes scope chains with the SAME rule the chat path uses.
+const { wardChainScope } = require('./lib/complianceTools.js');
 // P2/W2: witness externally-POSTed AEE envelopes (Matrix room DAG, plugins, …)
 // into WARD — the same intent-fork storeAuditEnvelope uses. Fail-soft.
 const { witnessStoredEnvelope } = require('./lib/witnessStoredEnvelope.cjs');
+const { storeAndWitnessEnvelope, insertEnvelopeRow } = require('./lib/aeeStoreEnvelope.cjs');
 // WARD-RECEIPT-GAP: read-path chain lookup for the /aee/conversation/:corr/bundle
 // receipt — see lib/wardReceiptResolver.js for the full diagnosis and why a
 // lookup (not persist-at-write-time) was chosen.
@@ -174,6 +193,8 @@ const { createApprovalsqStore } = require('./lib/approvalsqStore.js');
 const { normalizePolicy: normalizeApprovalsqPolicy } = require('./lib/approvalsqPolicy.js');
 const { registerApprovalsqRoutes } = require('./lib/approvalsqRoutes.js');
 const { registerFleetStandingGrantRoutes } = require('./lib/fleetStandingGrantRoutes.js');
+const { registerFleetRecipeRoutes } = require('./lib/fleetRecipeRoutes.js');
+const { isFleetReadCommand } = require('./lib/agentTools.js');
 const { registerProxmoxPoolRoutes } = require('./lib/proxmoxPoolRoutes.js');
 const proxmoxOnboard = require('./lib/proxmoxOnboard.js');
 // X-PLUGIN P4: inbound @mention poller — dark unless X_INBOUND_POLL_ENABLED=1
@@ -208,7 +229,7 @@ const { isAllowedWazuhRequest } = require('./lib/wazuhProxyGuard.js');
 const { resolveWazuhConnection, resolveWazuhIndexerConnection } = require('./lib/wazuhCredentials.js');
 const { checkWazuhConfigured } = require('./lib/wazuhConfiguredGuard.js');
 const { resolveProxmoxConnection } = require('./lib/proxmoxCredentials.js');
-const { loadRouterosConfig, saveRouterosConfig, removeRouterosConfig } = require('./lib/routerosConfigStore.js');
+const { loadRouterosConfig, saveRouterosConfig, removeRouterosConfig, loadRouterosTlsPin } = require('./lib/routerosConfigStore.js');
 const routerosTransport = require('./lib/routerosTransport.js');
 
 // MCPB-HARDEN-1a: validate body-supplied org_id/user_id belongs to the tenant
@@ -274,7 +295,7 @@ async function verifyOrgUserMembership(orgId, userId) {
 }
 
 // MCP resource and prompt definitions
-const { buildResourceDefs, buildPromptDefs } = require('./lib/mcpResources.js');
+const { buildResourceDefs, buildPromptDefs, resolveResourceScope: resolveMcpResourceScope } = require('./lib/mcpResources.js');
 
 // Image store for generated images (NanoBanana / Gemini image tools)
 const imageStore = require('./lib/imageStore.js');
@@ -284,13 +305,14 @@ const { canAccessImage } = require('./lib/imageAuthz.js');
 // F07 fix: force the verified caller org onto the outbound QuoxSignal
 // request, never trusting a caller-supplied org_id — see
 // lib/signalOrgScope.js and the /api/v1/signal/* proxy below.
-const { scopeSignalTargetToOrg, scopeSignalBodyToOrg } = require('./lib/signalOrgScope.js');
+const { scopeSignalTargetToOrg, scopeSignalBodyToOrg, signalItemEvidencePath } = require('./lib/signalOrgScope.js');
 
 // Aggregate health — platform-wide health in one response (CLI-2a)
 const { checkServiceHealth, checkOptionalServiceHealth, buildAggregateHealth } = require('./lib/aggregateHealth.js');
 
 // Unified event stream — WebSocket broadcaster for AEE envelopes (CLI-2d)
-const { EventStreamHub } = require('./lib/eventStream.js');
+const { OrgScopedEventStreamHub } = require('./lib/eventStream.js');
+const { authorizeEventStreamUpgrade } = require('./lib/eventStreamGate.cjs'); // VULCAN FND_01M7GP2EEM5GM30AJ321Y3N6MA
 
 // Chat memory pre-flight — auto-recall relevant memories before sending to Claude (CLI-3d)
 const { shouldRunPreflight, buildMemoryPreflight } = require('./lib/chatMemoryPreflight.js');
@@ -302,7 +324,9 @@ const { createArtifact: createSignedArtifact, verifyArtifact: verifySignedArtifa
 const { initArtifactStore, insertArtifact, getArtifact: getStoredArtifact } = require('./lib/artifacts/artifactPersistence.js');
 const { computePlanDiff } = require('./lib/artifacts/planArtifact.js');
 // COMMANDERQ P8: commitment ledger (promises as governed objects).
-const { initCommitmentLedger, insertCommitment, listCommitments, resolveCommitment: resolveLedgerCommitment } = require('./lib/artifacts/commitmentLedger.js');
+// AQ-9H LADON P1a: the volt ledger is now only the one-time migration source (lib/commitments/migrateP8.js);
+// the P8 tools write commitments.db (lib/commitments/p8Wrappers.js).
+const { initCommitmentLedger } = require('./lib/artifacts/commitmentLedger.js');
 // COMMANDERQ P11/B3: calibration self-audit ledger (grounding trend from P3 counts).
 const { initCalibrationLedger, recordCalibration, aggregateCalibration } = require('./lib/artifacts/calibrationLedger.js');
 // COMMANDERQ P7 (B1+B2): outcome-learned routing profile over routing_verdict artifacts.
@@ -335,6 +359,14 @@ const {
   createBackupsSummaryHandler,
   createEvidenceHandler,
 } = require('./lib/qlusterReadApi.js');
+// VULCAN 2026-11-15: bounded AEE conversation reads (keyset pages + 413 for oversized full reads).
+const {
+  MAX_FULL_CONVERSATION_ENVELOPES,
+  parseConversationPageLimit,
+  decodeConversationCursor,
+  readConversationPage,
+  fullConversationTooLarge,
+} = require('./lib/aeeConversationBounds.js');
 
 // Qluster Phase 4 — box-side enrollment / scoped-token security layer +
 // backup access proxy for the external Qluster fleet controller.
@@ -362,6 +394,17 @@ const {
   createGpuEnrollIssueHandler,
   createGpuEnrollExchangeHandler,
 } = require('./lib/gpuEnroll.js');
+// SDK-AGENT-ENROL — per-host, org-bound fleet agent credentials for
+// `quox fleet enrol <host>`. See lib/agentEnroll.js.
+const {
+  ensureAgentEnrollSchema,
+  createAgentEnrollStore,
+  createAgentEnrollIssueHandler,
+  createAgentEnrollExchangeHandler,
+  createAgentEnrollRevokeHandler,
+  agentEnrollExchangeRateLimit,
+  resolveHeartbeatAttribution,
+} = require('./lib/agentEnroll.js');
 // DEVSUITE-DEVMODE Phase 3 — durable dev-server registry. Mirrors the
 // gpu_nodes pattern above: heartbeats carrying a `dev_capabilities` blob
 // (quoxagent's dev.register capability, quoxagent commit 865a17b) UPSERT
@@ -379,7 +422,6 @@ const {
   getSupervisorSettings,
   setSupervisorSettings,
 } = require('./lib/devServersStore.js');
-const { mintInboxItem: mintInboxItemShared } = require('./lib/inboxMint.js');
 // DEVSUITE-HUB Phase 2 — "register as dev server" trigger (`quox dev
 // enable`): constructs + signs (via the auth service's DCSK oracle) +
 // delivers a quoxagent dev.CapabilityProfile onto a target host via
@@ -460,7 +502,7 @@ const { createDocsSearchHandler } = require('./lib/docsRepobrainProxy.js');
 // auto-install the core dev skill pack. See lib/devServerSkillPackTrigger.js
 // and lib/skillPackInstaller.js.
 const { maybeTriggerSkillPackInstall } = require('./lib/devServerSkillPackTrigger.js');
-const { installSkillPack } = require('./lib/skillPackInstaller.js');
+const { installSkillPack, unknownDevCapabilities, echoCapabilityNames, KNOWN_DEV_CAPABILITIES } = require('./lib/skillPackInstaller.js');
 // quox#642 — instance-operator-org fallback: lets a host that heartbeats
 // without an org_id still route its skill-pack-install HITL approval to a
 // human, via an instance_config-configured operator org. See
@@ -471,6 +513,8 @@ const { resolveFleetOperatorOrgId } = require('./lib/fleetOperatorOrg.js');
 // dedicated rate-limit bucket store so it doesn't share budget with the
 // qluster exchange route (see the route registration below).
 const { sha256: voltCanonicalSha256, boundRecord: voltBoundRecord, isOversizedSyncEvent: voltIsOversizedSyncEvent, syncForksChain: voltSyncForksChain, getBoundCounters: voltBoundCounters } = require('./lib/voltEmitter.js');
+const { normalizeJobName } = require('./lib/complianceJobName.js');
+const { scheduleIntervalRefusal, annotateRetiredJob } = require('./lib/complianceSchedule.js');
 const {
   createBackupsListHandler,
   createBackupTriggerHandler,
@@ -499,7 +543,7 @@ const {
   ensure: ensureQlusterDelegationSettings,
   createDelegationSettingsStore,
 } = require('./lib/qlusterDelegationSettings.js');
-const eventStreamHub = new EventStreamHub();
+const eventStreamHub = new OrgScopedEventStreamHub(); // VULCAN FND_01M7GP2EEM5GM30AJ321Y3N6MA: own org only
 
 // GitHub proxy routes — Phase R1 security fix (PAT never reaches browser)
 const githubProxyRoutes = require('./routes/github-proxy.js');
@@ -549,6 +593,17 @@ const requireFleetAllowance = createFleetAllowanceGate({
     return Array.isArray(d) ? d : (d.hosts || d.data || []);
   },
 });
+// VULCAN (PR #1571 review): the instance fleet's HTTP doors (/api/v1/fleet/status|summary|hosts, /api/v1/agents*)
+// go through the same boundary as the fleet_status tool: the operator org or an instance admin reads the fleet,
+// another org gets an honest empty, no org or an unconfirmable check fails closed (lib/operatorOnlyTools.js).
+const { instanceFleetRouteGate, instanceOperatorRouteGate, instanceProxmoxRouteGate, proxmoxEnvFallbackAllowed, instanceOperatorVerdict, operatorOrgVerdict } = require('./lib/operatorOnlyTools.js');
+const { quoxplanDecideRefusal, quoxplanServiceHeaders } = require('./lib/quoxplanDecideGate.js'); // VULCAN FND_01M7GY8GWQ1XHADMRDK2TGKR68
+const { authorizeShellUpgrade, shellPtyEnv } = require('./lib/shellWsGate.cjs'); // VULCAN FND_01M7GM9PR74Y6012AQYJD5202A
+// VULCAN FND_01M7RVSJESDV5W4CN74N238ND6: the sessions list is caller-scoped and observing needs an owner-minted token.
+const { listShellSessionsFor, canMintObserveToken, createObserveTokenStore, authorizeObserver } = require('./lib/shellObserverAuth.cjs');
+const { mayReceiveFleetStream } = require('./lib/fleetWsGate.cjs'); // VULCAN FND_01M7GNG91R46QPTGYCDPSS0CT4
+const { resolveOrgHostForShell, authorizeBastionHostForShell } = require('./lib/shellHostResolve.cjs'); // owner card 01K7GNM0DR0PQF4SRB7R1RR1P1
+const { readOrgSshHostAllowlist, isInstanceOwner, buildShellSshArgs, createOperatorPinnedKeyLookup } = require('./lib/shellSshPolicy.cjs'); // DEVSUITE-TERMINAL P13
 // RES.5 (plan/19): start/stop a plugin's backend container via powers-host.
 const pluginBackendLifecycle = require('./lib/pluginBackendClient.js');
 const { createPluginBackendHandlers } = require('./lib/pluginBackendAdmin.js');
@@ -602,11 +657,19 @@ const xRoutes = require('./routes/xRoutes.js');
 // lensPanel/lensEvidence) to the dashboard. No init() needed — filesystem
 // reads only, nothing here applies a Lens or mutates a finding.
 const quoxlensRoutes = require('./routes/quoxlens.js');
+// CO-P1 (Brand Canon): POST /api/v1/brand/ingest proposes brand facets from a URL, document or text; never writes.
+const brandIngestRoutes = require('./routes/brandIngest.js');
+const contentqRoutes = require('./routes/contentq.js');
 // DISCORD-PRO: status proxy for the Quox Discord Pro daemon (separate repo,
 // ~/quox-discord-pro). Reads the daemon's loopback control API
 // (health + bindings) so the dashboard install/settings surface has one
 // status endpoint to poll. No init() needed: read-only proxy, no store.
 const discordProRoutes = require('./routes/discord-pro.js');
+// NQ-KUMA P2: org-scoped Uptime Kuma monitor management (writes HITL-gated, AEE witnessed).
+const kumaRoutes = require('./routes/kuma.js');
+// DEVSUITE-TERMINAL P12: read-only, owner-only mirrors of dev-box terminal tools (RepoBrain feed, usage, session mail).
+const devboxRoutes = require('./routes/devbox.js');
+const kumaMonitors = require('./lib/uptimeKuma/kumaMonitors.js');
 
 // MON-GOV-INT Phase 1: ticketing config store + dispatcher (Jira first)
 const {
@@ -653,6 +716,8 @@ const {
   isAeeAuthEnforced,
   requireAeeAuth,
   deriveAeeFrom,
+  resolveStoreFrom,
+  filterSessionWitnesses,
   // SEC (2026-08-11) — shared admin-role gate (reads req.user.dashboardRole)
   isAdminUser,
   requireAdminRole,
@@ -688,7 +753,7 @@ const {
 const { buildDirectProviderSystemPrompt } = require('./lib/directProviderPrompt');
 const { executeOpenAICompatibleToolLoop } = require('./lib/openaiInvokeDispatcher.js');
 const { createClaudeTerminalBootstrap } = require('./lib/claudeTerminalBootstrap.js');
-const { buildInternalServiceHeaders } = require('./lib/internalServiceHeaders.js');
+const { buildInternalServiceHeaders, buildScopedServiceHeaders, scopedServiceKey } = require('./lib/internalServiceHeaders.js');
 // SEC-GDPR-SPOOF: timing-safe X-Service-Key verification for service-only
 // routes (GDPR erase/export). See lib/internalServiceAuth.js header comment.
 const { verifyInternalServiceKey, requireInternalServiceKey } = require('./lib/internalServiceAuth.js');
@@ -761,6 +826,7 @@ const statusProbeSql = require('./lib/statusProbeSql.js');
 const providerKeysLib = require('./lib/providerKeys');
 const _claudeKeysCache = new Map();
 const CLAUDE_KEYS_CACHE_TTL = 30 * 1000; // 30 seconds
+const CLAUDE_KEYS_UNAVAILABLE_TTL = 3 * 1000; // a failed vault round is retried within seconds
 
 const AUTH_BASE_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
 
@@ -788,7 +854,7 @@ async function resolveCredentials(orgId, providers, channels = []) {
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ org_id: orgId || 'default', providers, channels }),
       signal: AbortSignal.timeout(5000)
     });
@@ -824,7 +890,7 @@ async function resolveCredentialById(credentialId, orgId) {
   try {
     const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/resolve-by-id`, {
       method: 'POST',
-      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ credential_id: credentialId, org_id: orgId || null }),
       signal: AbortSignal.timeout(5000)
     });
@@ -846,8 +912,8 @@ async function getClaudeKeys(orgId) {
 
   // Try QuoxVault resolver first
   const resolved = await resolveCredentials(orgId, ['claude', 'anthropic']);
+  const result = {};
   if (resolved?.providers) {
-    const result = {};
     if (resolved.providers.claude?.claude_oauth_token) {
       result.claude_oauth_token = resolved.providers.claude.claude_oauth_token;
     }
@@ -856,12 +922,29 @@ async function getClaudeKeys(orgId) {
     } else if (resolved.providers.anthropic?.key) {
       result.anthropic_api_key = resolved.providers.anthropic.key;
     }
-    // Only use vault result if it returned actual credentials — otherwise fall through to legacy
-    if (result.claude_oauth_token || result.anthropic_api_key) {
-      _claudeKeysCache.set(cacheKey, { value: result, checkedAt: now });
-      return result;
+  }
+  // quox#1940: a FAILED resolve (timeout, non-2xx, open breaker) is not "no
+  // vault key". Shared helper in lib/providerKeys.js decides the outcome.
+  const vaultOutcome = providerKeysLib.classifyVaultResolve(
+    resolved, () => !!(result.claude_oauth_token || result.anthropic_api_key));
+  if (vaultOutcome === 'resolved') {
+    _claudeKeysCache.set(cacheKey, { value: result, checkedAt: now });
+    providerKeysLib.recordLastGood('claude', orgId, result);
+    return result;
+  }
+  if (vaultOutcome === 'failed') {
+    providerKeysLib.noteVaultFailure();
+    if (providerKeysLib.isOrgScoped(orgId)) {
+      // Never fall through to the legacy/instance key for an org-scoped call:
+      // last good org keys within the bounded window, else no key. Parked
+      // only briefly so the next caller retries the vault soon.
+      const value = providerKeysLib.lastGoodOnVaultFailure('claude', orgId, '[Claude Keys]');
+      _claudeKeysCache.set(cacheKey, { value, checkedAt: now - CLAUDE_KEYS_CACHE_TTL + CLAUDE_KEYS_UNAVAILABLE_TTL });
+      return value;
     }
-    console.warn('[Claude Keys] Vault resolver returned empty — falling through to legacy');
+  } else {
+    // Vault answered, the org has no Claude credential: legacy fallback as before.
+    providerKeysLib.noteVaultEmpty('claude', orgId, '[Claude Keys] Vault resolver returned empty — falling through to legacy');
   }
 
   // Legacy fallback: direct endpoint
@@ -889,17 +972,18 @@ async function getClaudeKeys(orgId) {
       signal: AbortSignal.timeout(5000)
     });
     if (resp.ok) {
-      const result = await resp.json();
-      _claudeKeysCache.set(cacheKey, { value: result, checkedAt: now });
-      return result;
+      const legacyResult = await resp.json();
+      _claudeKeysCache.set(cacheKey, { value: legacyResult, checkedAt: now });
+      if (vaultOutcome === 'empty') providerKeysLib.recordLastGood('claude', orgId, legacyResult);
+      return legacyResult;
     }
     if (resp.status === 404) {
       console.warn('[Claude Keys] /internal/claude-keys 404 — falling back to getProviderKeys (anthropic_api_key only; no OAuth token equivalent exists there)');
       const providerKeys = await getProviderKeys(orgId);
       if (providerKeys?.anthropic_api_key) {
-        const result = { anthropic_api_key: providerKeys.anthropic_api_key };
-        _claudeKeysCache.set(cacheKey, { value: result, checkedAt: now });
-        return result;
+        const fallbackResult = { anthropic_api_key: providerKeys.anthropic_api_key };
+        _claudeKeysCache.set(cacheKey, { value: fallbackResult, checkedAt: now });
+        return fallbackResult;
       }
     }
   } catch (err) {
@@ -1419,6 +1503,7 @@ async function handleOpenAIChat(req, res, opts) {
     session_id: requestedSessionId,
     selected_agent,
     userId,
+    orgRole, // VULCAN MCP-02: the human caller's org role (lib/roleToolCap.js)
     orgId,
     userAccessToken,
     agentTools = [],
@@ -1489,6 +1574,7 @@ async function handleOpenAIChat(req, res, opts) {
       agentTools,
       providerLabel: 'OpenAI',
       userId,
+      orgRole,
       orgId,
       userAccessToken,
       memory_context,
@@ -1521,7 +1607,7 @@ async function handleOpenAIChat(req, res, opts) {
   const openaiGrounding = require('./lib/groundingContract.js').applyGroundingContract({ stripFakeActivity: true,
     answer: loopResult.content || '',
     evidence: [openaiGroundingEv.text(), userMessage, quox_context || '', memory_context || ''].join('\n'),
-    toolResults: openaiGroundingEv.items(), userMessage, evidenceAvailable: !opts.nativeWebSearch || loopResult.toolsUsed.length > 0,
+    toolResults: openaiGroundingEv.items(), userMessage, conversation: { orgId, userId, sessionId: session_id }, evidenceAvailable: !opts.nativeWebSearch || loopResult.toolsUsed.length > 0,
     tag: `path=openai-nonstream agent=${selected_agent}`,
   });
   const content = openaiGrounding.text;
@@ -1830,51 +1916,36 @@ async function handleGeminiChat(req, res, opts) {
 // via OpenAI-compatible /v1/chat/completions endpoint.
 // ============================================================================
 
-// SEC-LOCAL-INF-ORG: org-scoped store (loaded from SQLite or request) — see
-// lib/localInferenceSourcesStore.js header for why this is no longer a bare
-// process-global Map with no org field.
-const { createLocalInferenceSourcesStore } = require('./lib/localInferenceSourcesStore.js');
-const localInferenceSourcesStore = createLocalInferenceSourcesStore();
+// QLLAMA-P1c: local inference hosts live in the org's QuoxVault (credential
+// types ollama | lmstudio | vllm), not in a process-local Map. See
+// lib/inferenceHosts.js. The binding keeps its old name: it is still the
+// org-scoped store of local inference sources, only now a durable one.
+const inferenceHostsLib = require('./lib/inferenceHosts.js');
+const localInferenceSourcesStore = inferenceHostsLib.createInferenceHosts({
+  vault: inferenceHostsLib.createAuthVaultClient({ authBaseUrl: `${AUTH_BASE_URL}/api` }),
+  resolveCredentialById,
+});
 
 /**
  * Resolve a local inference source configuration.
- * Sources can come from the request body or be pre-registered.
+ * Sources can come from the request body or be pre-registered (a vault host).
  *
- * SEC-LOCAL-INF-ORG-CHAT (quox#599): the pre-registered lookup is now org-
+ * SEC-LOCAL-INF-ORG-CHAT (quox#599): the pre-registered lookup is org-
  * scoped via getForOrg(sourceId, orgId) — `orgId` MUST be the authenticated
  * caller's org (jwtOrgId / resolvedOrgId at the two chat-dispatch call
- * sites below), never a client-supplied value alone. Previously this called
- * getUnscoped(sourceId), so any authenticated org that knew/guessed another
- * org's registered source id could route its chat through that org's
- * inference endpoint + auth token. A missing orgId or a cross-org id both
- * resolve to null (same "not found" either way — no existence disclosure).
+ * sites below), never a client-supplied value alone. A missing orgId or a
+ * cross-org id both resolve to null (same "not found" either way — no
+ * existence disclosure). QLLAMA-P1c: getForOrg resolves through the
+ * org-verified vault (resolveCredentialById) and applies the Ollama egress
+ * rules; a host that fails them comes back with `blocked` set and the chat
+ * path refuses it (no fallback to another provider).
  */
-function resolveLocalSource(sourceId, requestBody, orgId) {
-  // If source config is passed inline in the request, use it directly
-  if (requestBody?.local_source_url) {
-    const ssrf = validateOutboundUrl(requestBody.local_source_url);
-    if (!ssrf.valid) {
-      throw new Error(`blocked_url: local_source_url is not allowed (${ssrf.error})`);
-    }
-    return {
-      id: sourceId || 'inline',
-      baseUrl: requestBody.local_source_url,
-      authToken: requestBody.local_source_token || null,
-      backendType: requestBody.local_backend_type || 'auto',
-      dataResidencyTag: requestBody.local_residency_tag || 'local'
-    };
-  }
-  // Otherwise look up from registered sources — org-scoped.
+async function resolveLocalSource(sourceId, requestBody, orgId) {
+  // QLLAMA-P1c (VULCAN review): no inline source from the request body. A local
+  // source is ONLY one of the caller org's vault hosts, with the Ollama egress rules.
+  void requestBody;
   if (!orgId) return null;
-  return localInferenceSourcesStore.getForOrg(sourceId, orgId);
-}
-
-/**
- * Register a local inference source (called from settings API).
- * SEC-LOCAL-INF-ORG: orgId is now required — see the POST route below.
- */
-function registerLocalSource(source, orgId) {
-  localInferenceSourcesStore.register(source, orgId);
+  return await localInferenceSourcesStore.getForOrg(sourceId, orgId);
 }
 
 async function handleLocalInferenceChat(req, res, opts) {
@@ -1887,6 +1958,7 @@ async function handleLocalInferenceChat(req, res, opts) {
     selected_agent,
     agentTools = [],
     userId,
+    orgRole, // VULCAN MCP-02: the human caller's org role (lib/roleToolCap.js)
     orgId,
     userAccessToken,
     memory_context,
@@ -1910,6 +1982,11 @@ async function handleLocalInferenceChat(req, res, opts) {
   if (source.authToken) {
     headers['Authorization'] = `Bearer ${source.authToken}`;
   }
+  // QLLAMA P3: this turn is local inference, so it is recorded (lib/qllama/inferenceCalls.js).
+  const localInferenceRecord = {
+    provider: ['ollama', 'lmstudio', 'vllm', 'llamacpp'].includes(String(source.backendType || '').toLowerCase()) ? String(source.backendType).toLowerCase() : 'local',
+    hostId: source.credentialId || null,
+  };
 
   try {
     let loopResult;
@@ -1927,12 +2004,14 @@ async function handleLocalInferenceChat(req, res, opts) {
         agentTools,
         providerLabel: `local inference (${source.id})`,
         userId,
+        orgRole,
         orgId,
         userAccessToken,
         memory_context,
         quox_context,
         conversation_history,
         voltRunId,
+        inferenceRecord: localInferenceRecord,
       }, openaiToolLoopDeps());
     } catch (err) {
       if (err.code === 'tool_calling_unsupported') {
@@ -1948,12 +2027,14 @@ async function handleLocalInferenceChat(req, res, opts) {
           agentTools: [],
           providerLabel: `local inference (${source.id})`,
           userId,
+          orgRole,
           orgId,
           userAccessToken,
           memory_context,
           quox_context,
           conversation_history,
           voltRunId,
+          inferenceRecord: localInferenceRecord,
         }, openaiToolLoopDeps());
       } else {
         console.error(`[LocalInference] API error ${err.status || 'unknown'}:`, (err.body || err.message || '').substring(0, 200));
@@ -1966,7 +2047,7 @@ async function handleLocalInferenceChat(req, res, opts) {
 
     // QUOXON-ENGINE classes 2 + 5: the grounding contract on the local-inference path.
     const localGrounding = require('./lib/groundingContract.js').applyGroundingContract({ stripFakeActivity: true,
-      answer: loopResult.content || '', userMessage, toolResults: localGroundingEv.items(),
+      answer: loopResult.content || '', userMessage, toolResults: localGroundingEv.items(), conversation: { orgId, userId, sessionId: session_id },
       evidence: [localGroundingEv.text(), userMessage, quox_context || '', memory_context || ''].join('\n'),
       tag: `path=local-inference agent=${selected_agent}`,
     });
@@ -2040,8 +2121,10 @@ const agents = new Map();
 const _fleetHostNames = require('./lib/fleetHostNames.js').createFleetHostNames({
   load: (...a) => require('./lib/agentTools.js').getFleetRegistryLocal(...a),
   liveIds: () => [...agents.keys()],
+  // VULCAN: handed out per caller through the instance-fleet boundary (the operator org or an instance admin only).
+  refusal: (ctx) => require('./lib/operatorOnlyTools.js').instanceFleetRefusal(ctx),
 });
-const knownFleetHostNames = () => _fleetHostNames.get();
+const knownFleetHostNamesFor = (ctx) => _fleetHostNames.getFor(ctx);
 // QUOXTRUST D2 — per-host_id set of source IPs seen on heartbeats. >1 distinct
 // IP for one host_id ⇒ TWO VMs POST under the same id (clone provisioned without
 // a unique host_id), which makes the collector's keyed-status flap. Diagnostic
@@ -2134,6 +2217,8 @@ try {
   // ad-hoc ALTER try/catch. Covers envelopes, noc_tool_outcomes, and
   // suggestion_dismissals (all three share aeeDb).
   runMigrations({ db: aeeDb, migrationsDir: migrationsDirFor('aee'), log: (m) => console.log(`[AEE] ${m}`) });
+  // QUOXIDENTITY AS-13 (VULCAN ruling): the OCULUS create_inbox_item rate cap and dedupe survive a restart (migration 070).
+  require('./lib/oculusGuard.js').configureInboxCapStore(require('./lib/oculusInboxCapStore.js').createOculusInboxCapStore({ db: aeeDb }));
 
   // QUOXTRUST T3 (D3 durability) — execution ledger: idempotent safety-net table
   // (real schema in migrations/aee/034-execution-intents.sql), then reconcile any
@@ -2172,7 +2257,7 @@ try {
   // Periodic WAL checkpoint every 6 hours
   const walCheckpointTimer = setInterval(() => {
     try {
-      aeeDb.pragma('wal_checkpoint(TRUNCATE)');
+      collectorJobs.run('aee-wal-checkpoint', () => aeeDb.pragma('wal_checkpoint(TRUNCATE)'));
       console.log('[AEE] WAL checkpoint completed');
     } catch (err) {
       console.error('[AEE] WAL checkpoint failed:', err.message);
@@ -2185,6 +2270,15 @@ try {
   console.warn(`[AEE] SQLite initialization failed: ${err.message}`);
   console.warn('[AEE] Running without persistence (in-memory only)');
 }
+
+// Collector wedge 2026-11-12: /health must never run a query on the 11.5 GB
+// aee.db (a saturated disk stalled every liveness probe). The execution-ledger
+// status is read on an unref'd 30 s timer; /health and friends serve the snapshot.
+const { isSnapshotUnhealthy } = require('./lib/ledgerStatusSnapshot.js');
+const execLedgerSnapshot = require('./lib/ledgerStatusSnapshot.js').createLedgerStatusSnapshot({
+  read: () => executionLedger.getExecutionLedgerStatus(aeeDb),
+});
+execLedgerSnapshot.start(30000);
 
 // Initialize SQLite database for VOLT execution traces
 // NB: platformSettingsStore MUST be required before the init block below —
@@ -2243,6 +2337,17 @@ try {
   // org_defcon_state, safety_state_history). Same voltDb, same init-order
   // requirement as platformSettingsStore above.
   killSwitchStore.initKillSwitchStore(voltDb);
+
+  // NQ-KUMA P4: per-org Kuma alert hooks (hashed secrets) + kuma_incidents.
+  require('./lib/uptimeKuma/kumaAlerts.js').initKumaAlertsStore(voltDb);
+  // NQ-KUMA P7: signed SLA reports (kuma_sla_reports).
+  require('./lib/uptimeKuma/kumaSlaReports.js').initKumaSlaStore(voltDb);
+  // WAZ P5: signed Wazuh security posture reports (wazuh_posture_reports).
+  require('./lib/wazuhPostureReports.js').initWazuhPostureStore(voltDb);
+  // WAZ P6: per-org Wazuh integratord alert hooks (hashed secrets) + wazuh_incidents + digest state.
+  require('./lib/wazuhAlerts.js').initWazuhAlertsStore(voltDb);
+  // VULCAN: governed exact-version Wazuh vulnerability exceptions (wazuh_vuln_exceptions), read at alert intake.
+  require('./lib/wazuhVulnExceptions.js').ensure(voltDb);
 
   // SEO-MOAT (owner ruling 2026-09-03): minimal witnessed acceptance
   // verdicts (run_acceptance_verdicts). Same voltDb, same init-order
@@ -2420,6 +2525,7 @@ try {
   const { configure: configureSecurityEngagementTools } = require('./lib/securityEngagementTools.js');
   const { checkFleetMembership: checkFleetMembershipImpl } = require('./lib/securityFleetVerification.js');
   configureSecurityEngagementTools({ db: securityDb, checkFleetMembership: checkFleetMembershipImpl });
+  require('./lib/securityEngagementVerifyTools.js').configure({ db: securityDb, getWardService: typeof getWardService === 'function' ? getWardService : undefined });
   const { configure: configureSecurityCapabilityTools, executeSecurityCapabilityToolAsync } = require('./lib/securityCapabilityTools.js');
   configureSecurityCapabilityTools({ db: securityDb });
   const { configure: configureSecurityFindingsTools } = require('./lib/securityFindingsTools.js');
@@ -2636,8 +2742,8 @@ const complianceStatements = voltDb ? {
   // tag the reports it later generates with the creating caller's org
   // instead of always null.
   insertJob: voltDb.prepare(`
-    INSERT INTO compliance_jobs (id, format, schedule_interval, schedule_day_of_week, schedule_day_of_month, options, status, created_at, next_run, org_id)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now'), ?, ?)
+    INSERT INTO compliance_jobs (id, format, schedule_interval, schedule_day_of_week, schedule_day_of_month, options, status, created_at, next_run, org_id, name)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now'), ?, ?, ?)
   `),
   getJobs: voltDb.prepare('SELECT * FROM compliance_jobs ORDER BY created_at DESC'),
   getJobsByOrg: voltDb.prepare('SELECT * FROM compliance_jobs WHERE org_id = ? ORDER BY created_at DESC'),
@@ -2652,8 +2758,10 @@ const complianceStatements = voltDb ? {
   `),
   // AEE-ORG-1-style read scoping: only this org's reports, never global.
   // No org -> empty (never fabricated/global fallback).
-  getReports: voltDb.prepare('SELECT id, job_id, format, generated_at, period_start, period_end, period_days, summary, status, org_id FROM compliance_reports WHERE (org_id = ? OR org_id IS NULL) ORDER BY generated_at DESC LIMIT ?'),
-  getReport: voltDb.prepare('SELECT * FROM compliance_reports WHERE id = ? AND (org_id = ? OR org_id IS NULL)'),
+  // VULCAN FND_01M6Q6D5KXEGYFWXV0EVVV7E0N: a no-org (legacy/scheduler) report is instance
+  // history; only the operator org reads it (second param 1), never every org.
+  getReports: voltDb.prepare('SELECT id, job_id, format, generated_at, period_start, period_end, period_days, summary, status, org_id FROM compliance_reports WHERE (org_id = ? OR (org_id IS NULL AND ? = 1)) ORDER BY generated_at DESC LIMIT ?'),
+  getReport: voltDb.prepare('SELECT * FROM compliance_reports WHERE id = ? AND (org_id = ? OR (org_id IS NULL AND ? = 1))'),
 } : null;
 
 // AUD-UX-1: SoA assessment prepared statements
@@ -2672,46 +2780,6 @@ const soaStatements = voltDb ? {
     UPDATE soa_assessments SET status = ?, updated_at = datetime('now') WHERE id = ?
   `),
   delete: voltDb.prepare('DELETE FROM soa_assessments WHERE id = ?'),
-} : null;
-
-// TRV-1: Trace persistence prepared statements
-const trvStatements = voltDb ? {
-  // Replay sessions
-  insertReplaySession: voltDb.prepare(`
-    INSERT INTO replay_sessions (id, run_id, status, query, layer_config, mock_config, original_trace, created_at, org_id, user_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-  `),
-  updateReplaySession: voltDb.prepare(`
-    UPDATE replay_sessions SET status = ?, replay_result = ?, completed_at = datetime('now') WHERE id = ?
-  `),
-  getReplaySession: voltDb.prepare('SELECT * FROM replay_sessions WHERE id = ?'),
-  listReplaySessions: voltDb.prepare('SELECT * FROM replay_sessions ORDER BY created_at DESC LIMIT ? OFFSET ?'),
-  countReplaySessions: voltDb.prepare('SELECT COUNT(*) as total FROM replay_sessions'),
-  deleteReplaySession: voltDb.prepare('DELETE FROM replay_sessions WHERE id = ?'),
-  deleteAllReplaySessions: voltDb.prepare('DELETE FROM replay_sessions'),
-
-  // Trace comparisons
-  insertComparison: voltDb.prepare(`
-    INSERT INTO trace_comparisons (id, name, corr_ids, options, result, similarity_score, created_at, org_id, user_id)
-    VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-  `),
-  updateComparison: voltDb.prepare('UPDATE trace_comparisons SET name = ? WHERE id = ?'),
-  getComparison: voltDb.prepare('SELECT * FROM trace_comparisons WHERE id = ?'),
-  listComparisons: voltDb.prepare('SELECT * FROM trace_comparisons ORDER BY created_at DESC LIMIT ? OFFSET ?'),
-  countComparisons: voltDb.prepare('SELECT COUNT(*) as total FROM trace_comparisons'),
-  deleteComparison: voltDb.prepare('DELETE FROM trace_comparisons WHERE id = ?'),
-  deleteAllComparisons: voltDb.prepare('DELETE FROM trace_comparisons'),
-
-  // Correlation cache
-  insertCorrelation: voltDb.prepare(`
-    INSERT OR REPLACE INTO trace_correlations (id, root_run_id, correlation_id, tree, stats, agent_count, handoff_count, created_at, expires_at, org_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-  `),
-  getCorrelationByRun: voltDb.prepare('SELECT * FROM trace_correlations WHERE root_run_id = ? ORDER BY created_at DESC LIMIT 1'),
-  listCorrelations: voltDb.prepare('SELECT * FROM trace_correlations ORDER BY created_at DESC LIMIT ? OFFSET ?'),
-  countCorrelations: voltDb.prepare('SELECT COUNT(*) as total FROM trace_correlations'),
-  deleteCorrelation: voltDb.prepare('DELETE FROM trace_correlations WHERE root_run_id = ?'),
-  deleteExpiredCorrelations: voltDb.prepare("DELETE FROM trace_correlations WHERE expires_at IS NOT NULL AND expires_at < datetime('now')"),
 } : null;
 
 // CRP-BE-3: VOLT Emitter — server-side hash-chained event recording
@@ -2858,14 +2926,44 @@ const aeeStatements = aeeDb ? {
     INSERT OR IGNORE INTO envelopes (id, v, ts, type, "from", "to", intent, corr, reply_to, payload, raw, priority, org_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `),
+  // TODO(FND_01M7B1BZY51QQX8VCYY12QEF5M): not org-scoped; envelopes need an (org_id, id) key (schema change).
   getById: aeeDb.prepare('SELECT * FROM envelopes WHERE id = ?'),
   getByCorr: aeeDb.prepare('SELECT * FROM envelopes WHERE corr = ? ORDER BY ts ASC'),
+  // VULCAN 2026-11-15: the enriched list only reads a conversation's first 20 envelopes; a slot_ corr holds ~40,000
+  // (31.8 s for getByCorr, which blocked the event loop 332 s). Never load a whole conversation to preview it.
+  getFirstByCorr: aeeDb.prepare('SELECT * FROM envelopes WHERE corr = ? ORDER BY ts ASC LIMIT 20'),
+  // FND_01M87HH77YCXJNXW4AF6Z198FT: the enriched list's preview read. Rows of one corr visible to the caller's org,
+  // the SAME rule as lib/aeeOrgReadScope.js envelopeRowVisibleToOrg (own org, NULL, or empty-string org_id), so another
+  // org's envelopes sharing the corr never reach the preview. Three branches, each a SEARCH on idx_envelopes_org_corr_ts
+  // already in ts order; the merge stops after 20 rows. Bind (orgId, corr, corr, corr).
+  // INDEXED BY pins the seek (lib/statusProbeSql.js CORR_PIN precedent): without sqlite_stat1 the planner otherwise
+  // prefers an org-wide index.
+  getFirstByCorrForOrg: aeeDb.prepare(`SELECT * FROM envelopes INDEXED BY idx_envelopes_org_corr_ts WHERE org_id = ? AND corr = ?
+    UNION ALL SELECT * FROM envelopes INDEXED BY idx_envelopes_org_corr_ts WHERE org_id IS NULL AND corr = ?
+    UNION ALL SELECT * FROM envelopes INDEXED BY idx_envelopes_org_corr_ts WHERE org_id = '' AND corr = ?
+    ORDER BY ts ASC LIMIT 20`),
   // BRAIN2-W5 022: org-scoped corr read for Feed / reflection mining.
   getByCorrForOrg: aeeDb.prepare('SELECT * FROM envelopes WHERE corr = ? AND org_id = ? ORDER BY ts ASC'),
   getRecentByCorrForOrg: aeeDb.prepare('SELECT * FROM envelopes WHERE corr = ? AND org_id = ? ORDER BY ts DESC LIMIT ?'),
+  // VULCAN 2026-11-15 (40k-envelope slot corrs froze the event loop): bounded corr reads.
+  // The org predicate mirrors lib/aeeOrgReadScope.js envelopeRowVisibleToOrg exactly:
+  // `!row.org_id || row.org_id === orgId`, i.e. own org, NULL, or empty-string org_id.
+  countByCorrForOrg: aeeDb.prepare("SELECT COUNT(*) AS n FROM envelopes WHERE corr = ? AND (org_id = ? OR org_id IS NULL OR org_id = '')"),
+  // Keyset page: first page passes ts '' and id ''. LIMIT -1 (SQLite: no limit) is used only
+  // after a countByCorrForOrg gate (see getScopedCorrEnvelopes).
+  getByCorrPageForOrg: aeeDb.prepare("SELECT * FROM envelopes WHERE corr = ? AND (org_id = ? OR org_id IS NULL OR org_id = '') AND (ts > ? OR (ts = ? AND id > ?)) ORDER BY ts ASC, id ASC LIMIT ?"),
+  // Trace assembly scope (lib/traceOrgScope.js): strict org match, NULL-org rows excluded.
+  countByCorrStrictOrg: aeeDb.prepare('SELECT COUNT(*) AS n FROM envelopes WHERE corr = ? AND org_id = ?'),
+  // Qluster evidence is read-token gated and corr-addressed with no org (unchanged scope).
+  countByCorr: aeeDb.prepare('SELECT COUNT(*) AS n FROM envelopes WHERE corr = ?'),
+  getByCorrBounded: aeeDb.prepare('SELECT * FROM envelopes WHERE corr = ? ORDER BY ts ASC LIMIT ?'),
   // AEE-CORE-2.3: intent+type histogram for list-row rollup badges.
   // Only plain-text columns — no decryption needed.
   groupedByCorr: aeeDb.prepare('SELECT intent, type, COUNT(*) as n FROM envelopes WHERE corr = ? GROUP BY intent, type'),
+  // FND_01M87HH77YCXJNXW4AF6Z198FT: list-row badges count only the caller org's own rows of a corr (owner decision
+  // 2026-11-24, card 01M87HDN55Z6RDVKKRJN0921Q5). Bind (orgId, corr). INDEXED BY: without sqlite_stat1 the planner picks
+  // idx_envelopes_org_intent for the GROUP BY order, which walks the org's whole history.
+  groupedByCorrForOrg: aeeDb.prepare('SELECT intent, type, COUNT(*) as n FROM envelopes INDEXED BY idx_envelopes_org_corr_ts WHERE org_id = ? AND corr = ? GROUP BY intent, type'),
   // Issue 1.11: Added ESCAPE clause for LIKE query
   query: aeeDb.prepare(`
     SELECT * FROM envelopes
@@ -2908,6 +3006,15 @@ const aeeStatements = aeeDb ? {
       AND org_id = $orgId
     ORDER BY ts DESC
     LIMIT $limit
+  `),
+  // COLLECTOR-RES P0e: ReflectionMining's pattern read. queryOrgScoped with only $after set planned as an org-only
+  // walk of idx_envelopes_org_ts (its `$after IS NULL OR ts >= $after` is not a seekable range), so an org with
+  // fewer than 2000 envelopes in the lookback walked its whole history. Same rows and order, as a real ts range.
+  getRecentEnvelopesForOrgSince: aeeDb.prepare(`
+    SELECT * FROM envelopes INDEXED BY idx_envelopes_org_ts
+    WHERE org_id = ? AND ts >= ?
+    ORDER BY ts DESC
+    LIMIT ?
   `),
   // quox#700: prefix-intent variants (see lib/aeeIntentFilter.js). The intent
   // predicate is an unconditional range, so the planner can use
@@ -3210,6 +3317,10 @@ const aeeStatements = aeeDb ? {
   countEnvelopesByCorr: aeeDb.prepare(`
     SELECT COUNT(*) as count FROM envelopes WHERE corr = ?
   `),
+  // COLLECTOR-RES P0e2: the reflection-mining total count, scoped to the org (seeks idx_envelopes_org_corr_ts).
+  countEnvelopesByCorrForOrg: aeeDb.prepare(`
+    SELECT COUNT(*) as count FROM envelopes WHERE org_id = ? AND corr = ?
+  `),
   countConversations: aeeDb.prepare(`
     SELECT COUNT(*) as total FROM (
       SELECT corr
@@ -3304,67 +3415,65 @@ const aeeStatements = aeeDb ? {
     WHERE reply_to IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM envelopes p WHERE p.id = envelopes.reply_to)
   `),
-  // MCPB-HARDEN-3D: per-session tool-call history for session detail drawer.
-  // Filters by session_id stored in the JSON payload, returning tool execution
-  // envelopes in reverse-chronological order.
-  getSessionCalls: aeeDb.prepare(`
-    SELECT id, ts, type, intent, payload, "from"
-    FROM envelopes
-    WHERE json_extract(payload, '$.session_id') = ?
-      AND intent IN ('aocl.tool.execute', 'ops.tool.executed')
-    ORDER BY ts DESC
-    LIMIT ?
-  `),
+  // MCPB-HARDEN-3D + VULCAN FND_01M6V4PZPA6EFN9YSEGEYAND4Z: per-session tool-call history, scoped to the
+  // caller's org (lib/mcpSessionCalls.js owns the SQL and the handler).
+  getSessionCalls: require('./lib/mcpSessionCalls.js').prepareSessionCalls(aeeDb),
 } : null;
 
-// TRUST-GATE-1.18f: production wiring for the reflection mining scheduler —
-// queries the collector's own aeeDb directly (same process as the AEE
-// store, unlike the memory service, so no HTTP round-trip is needed here).
-function reflectionMiningRowToEnvelope(row) {
-  let payload = {};
-  try { payload = JSON.parse(row.payload); } catch { payload = {}; }
-  return { id: row.id, ts: row.ts, type: row.type, from: row.from, to: row.to, intent: row.intent, corr: row.corr, reply_to: row.reply_to, payload };
-}
+// TRUST-GATE-1.18f: production wiring for the reflection mining scheduler (also The Feed's conversation source).
+// COLLECTOR-RES P0e: these were synchronous better-sqlite3 reads on the event loop (a 50.97 s block on 2026-11-24
+// while mining ran for 4 orgs). The same statements now run in the probe worker on the 'reflection-mining' lane,
+// read-only (lib/reflectionMiningReads.js); payload parsing is time-sliced. Same rows, same returned shapes.
+const reflectionMiningAee = aeeStatements ? require('./lib/reflectionMiningReads.js').createOffThreadStatements({
+  dbPath: AEE_DB_PATH,
+  sources: {
+    getActiveConversationsSinceForOrg: aeeStatements.getActiveConversationsSinceForOrg.source,
+    countEnvelopesByCorrForOrg: aeeStatements.countEnvelopesByCorrForOrg.source,
+    getRecentByCorrForOrg: aeeStatements.getRecentByCorrForOrg.source,
+    getByCorrForOrg: aeeStatements.getByCorrForOrg.source,
+    getRecentEnvelopesForOrgSince: aeeStatements.getRecentEnvelopesForOrgSince.source,
+  },
+}) : null;
+const { rowsToEnvelopes: reflectionMiningRowsToEnvelopes } = require('./lib/reflectionMiningReads.js');
 
-function reflectionMiningListIdleConversations({ orgId, after }) {
-  if (!aeeStatements) return [];
+async function reflectionMiningListIdleConversations({ orgId, after }) {
+  if (!reflectionMiningAee) return [];
+  // COLLECTOR-RES P0e2: no org, no read. The scheduler always supplies one; the old unscoped fallback
+  // (getActiveConversationsSince) could only be reached by a wiring bug, and then it read every org.
+  if (!orgId) return [];
   // TRUST-GATE-1.26: watermark pushed into SQL (see getActiveConversationsSince
   // note). The original `count > 1` meant "the conversation has more than one
   // envelope IN TOTAL" — recent_count only counts post-watermark envelopes,
   // so conversations with exactly one NEW envelope get their total checked
-  // via the cheap idx_corr count before being excluded.
-  // quox#518: org-scoped when an orgId is supplied (the scheduler always
-  // supplies one) — the unscoped path survives only as a defensive fallback.
-  const rows = orgId
-    ? aeeStatements.getActiveConversationsSinceForOrg.all(after, orgId, after, orgId)
-    : aeeStatements.getActiveConversationsSince.all(after, after);
+  // via the cheap (org_id, corr) count before being excluded.
+  const rows = await reflectionMiningAee.getActiveConversationsSinceForOrg.all(after, orgId, after, orgId);
+  // P0e: the per-corr total counts go to the worker in batches, not one main-thread call each.
+  // P0e2: counted within the org, so another org's envelope on the same corr never makes it a conversation.
+  const single = rows.filter(r => !(r.recent_count > 1));
+  const counts = await reflectionMiningAee.countEnvelopesByCorrForOrg.getMany(single.map(r => [orgId, r.corr]));
+  const totalByCorr = new Map(single.map((r, i) => [r.corr, counts[i].count]));
   return rows
     .filter(r => {
       if (r.recent_count > 1) return true;
-      return aeeStatements.countEnvelopesByCorr.get(r.corr).count > 1;
+      return totalByCorr.get(r.corr) > 1;
     })
     .map(r => ({ corr: r.corr, lastTs: r.last_ts }));
 }
 
-const { getConversationEnvelopesForOrg } = require('./lib/aeeOrgReadScope');
-function reflectionMiningGetConversationEnvelopes({ orgId, corr, limit }) {
-  if (!aeeStatements) return [];
+const { getConversationEnvelopesForOrgAsync } = require('./lib/aeeOrgReadScope');
+async function reflectionMiningGetConversationEnvelopes({ orgId, corr, limit }) {
+  if (!reflectionMiningAee) return [];
   // BRAIN2-W5 022: scope by org as well as corr (no org => no rows). limit: newest-window read (2026-10-16).
-  return getConversationEnvelopesForOrg(aeeStatements, { orgId, corr, limit }).map(reflectionMiningRowToEnvelope);
+  return reflectionMiningRowsToEnvelopes(await getConversationEnvelopesForOrgAsync(reflectionMiningAee, { orgId, corr, limit }));
 }
 
-function reflectionMiningQueryRecentEnvelopes({ orgId, after }) {
-  if (!aeeStatements) return [];
-  // quox#518: org-scoped when an orgId is supplied — pattern detection and
-  // proactive alerts must read THIS tenant's envelopes, not the instance's.
-  if (orgId) {
-    return aeeStatements.queryOrgScoped.all({
-      type: null, intent: null, from: null, to: null,
-      after, before: null, corr: null, orgId, limit: 2000,
-    }).map(reflectionMiningRowToEnvelope);
-  }
-  return aeeStatements.query.all(null, null, null, null, null, null, null, null, after, after, null, null, 2000)
-    .map(reflectionMiningRowToEnvelope);
+async function reflectionMiningQueryRecentEnvelopes({ orgId, after }) {
+  if (!reflectionMiningAee) return [];
+  // quox#518: pattern detection and proactive alerts read THIS tenant's envelopes, not the instance's.
+  // COLLECTOR-RES P0e2: no org, no read (the unscoped query fallback is gone).
+  if (!orgId) return [];
+  // P0e: a real (org_id, ts) range (getRecentEnvelopesForOrgSince), same rows and order as queryOrgScoped gave.
+  return reflectionMiningRowsToEnvelopes(await reflectionMiningAee.getRecentEnvelopesForOrgSince.all(orgId, after, 2000));
 }
 
 // WebSocket clients for real-time updates
@@ -3545,35 +3654,32 @@ function storeAuditEnvelope(envelope) {
       payload: envelope.payload
     });
 
-    aeeStatements.insert.run(
-      id,
-      envelope.v || '1',
-      ts,
-      envelope.type,
-      envelope.from,
-      envelope.to,
-      envelope.intent,
-      envelope.corr || `AUDIT_${Date.now()}`,
-      envelope.reply_to || null,
-      encryptedPayload,
-      encryptedRaw,
-      envelope.priority || 'normal',  // EVD-1c: AEE spec requires priority
-      orgId
-    );
-
-    // WARD: witness this envelope (fire-and-forget, SPEC §10.3)
-    // ORG-VIEW-SCOPE: pass the already-derived orgId (AEE-ORG-1 choke point
-    // above) through as a row attribute/tag on the ward_entries row — never
-    // affects chain/seq/hash selection.
-    const intent = envelope.intent || '';
-    if (intent.startsWith('aocl.')) {
-      wardHookAOCL({ ...envelope, id, ts, org_id: orgId });
-    } else {
-      wardHookAEE({ ...envelope, id, ts, org_id: orgId });
-    }
+    // FND_01M7B1BZY51QQX8VCYY12QEF5M: the same insert-and-check /aee/store uses. INSERT OR IGNORE drops a
+    // duplicate supplied id (the WP4.1b outbox re-emit) with changes 0; that is NOT witnessed again and NOT
+    // answered stored:true. The row keeps the defaults this path always wrote (v '1', corr AUDIT_<ms>,
+    // priority 'normal' for EVD-1c); the stored payload/raw are the fields encrypted above.
+    const result = storeAndWitnessEnvelope({
+      insertStmt: aeeStatements.insert,
+      envelope: { ...envelope, id, ts, v: envelope.v || '1', corr: envelope.corr || `AUDIT_${Date.now()}` },
+      orgId,
+      encrypt: () => ({ payload: encryptedPayload, raw: encryptedRaw }),
+      // WARD: witness this envelope (fire-and-forget, SPEC §10.3), only once the row was written.
+      // ORG-VIEW-SCOPE: pass the already-derived orgId (AEE-ORG-1 choke point
+      // above) through as a row attribute/tag on the ward_entries row — never
+      // affects chain/seq/hash selection.
+      witness: () => {
+        const intent = envelope.intent || '';
+        if (intent.startsWith('aocl.')) {
+          wardHookAOCL({ ...envelope, id, ts, org_id: orgId });
+        } else {
+          wardHookAEE({ ...envelope, id, ts, org_id: orgId });
+        }
+      },
+    });
+    if (!result.stored) return { stored: false, reason: 'not_stored', id };
 
     // CLI-2d: Broadcast to unified event stream (fire-and-forget)
-    eventStreamHub.broadcast({ ...envelope, id, ts });
+    eventStreamHub.broadcast({ ...envelope, id, ts }, { orgId }); // VULCAN FND_01M7GP2EEM5GM30AJ321Y3N6MA: own org only
 
     // WP4.1b: confirmed delivery signal — the evidence outbox settles a
     // receipt debt ONLY on this. Additive; every pre-4.1b caller ignores it.
@@ -3622,7 +3728,7 @@ const QUOXAGENT_API = process.env.QUOXAGENT_API_URL || 'http://172.18.0.1:9847/a
 // Events/sessions may now carry org_id; callers pass the org they resolved
 // (jwtOrgId, authResult.user.org_id) so agent-stream rows stop landing in
 // the untagged bucket the P2 read-scope close hid from tenants.
-const { buildAgentEventEnvelope, buildAgentSessionEnvelope } = require('./lib/agentEventEnvelope.js');
+const { buildAgentEventEnvelope, buildAgentSessionEnvelope, wsUserOrgId } = require('./lib/agentEventEnvelope.js');
 
 function emitAgentSession(session) {
   // 1. Push to QuoxAgent WebSocket stream
@@ -3807,12 +3913,20 @@ function ensureWardAttachedForPrune() {
  */
 let _aeePruneRunning = false;
 async function pruneAEEDatabase() {
-  if (!aeeDb) return;
+  if (!aeeDb) return { ok: false, skipped: true, reason: 'no_aee_db' };
   if (!ensureWardAttachedForPrune()) {
     console.warn('[Audit] Retention prune SKIPPED — ward.db not attached (fail-safe, evidence protection)');
-    return;
+    return { ok: false, reason: 'ward_not_attached' };
   }
-  if (_aeePruneRunning) return;
+  {
+    // WARD group commit: witnesses still queued are not in ward_entries yet; never prune past them.
+    const gate = await require('./lib/wardQueueGate.cjs').settleWardQueueForPrune(getWardService);
+    if (!gate.ok) {
+      console.warn(`[Audit] Retention prune SKIPPED — WARD witnesses still queued (${gate.reason}${gate.pending ? `, ${gate.pending}` : ''}); fail-safe, evidence protection`);
+      return { ok: false, reason: gate.reason };
+    }
+  }
+  if (_aeePruneRunning) return { ok: false, skipped: true, reason: 'already_running' };
   _aeePruneRunning = true;
   const t0 = Date.now();
   try {
@@ -3820,46 +3934,74 @@ async function pruneAEEDatabase() {
     if (fleetDeleted + oldDeleted > 0) {
       console.log(`[Audit] Retention prune (witnessed-exempt): ${fleetDeleted} fleet snapshots, ${oldDeleted} old envelopes deleted (${Date.now() - t0}ms)`);
     }
+    return { ok: true };
   } catch (err) {
     console.warn('[Audit] Retention prune failed:', err.message);
+    return { ok: false, reason: `error: ${String(err.message || err).slice(0, 200)}` };
   } finally {
     _aeePruneRunning = false;
   }
 }
 
-// Run retention on startup and then daily
-// First run delayed 5 min (was 10 s): a boot-triggered prune must not re-arm a wedge on every restart.
-const pruneStartupTimer = setTimeout(pruneAEEDatabase, 300000);
-if (pruneStartupTimer.unref) pruneStartupTimer.unref();
-const pruneDailyTimer = setInterval(pruneAEEDatabase, 24 * 60 * 60 * 1000);
-if (pruneDailyTimer.unref) pruneDailyTimer.unref();
-
-/**
- * MON-GOV retention — purge resolved/closed/false_positive incidents
- * after 730 days so the operational-response table stays bounded.
- * Open + investigating incidents are never auto-purged.
- */
-function pruneGovernanceIncidents() {
-  if (!voltDb) return;
-  try {
-    const cutoff = new Date(Date.now() - 730 * 24 * 60 * 60 * 1000).toISOString();
-    const deleted = voltDb.prepare(`
-      DELETE FROM governance_incidents
-      WHERE status IN ('resolved', 'closed', 'false_positive')
-        AND COALESCE(resolved_at, updated_at) < ?
-    `).run(cutoff).changes;
-    if (deleted > 0) {
-      console.log(`[MON-GOV] retention prune: ${deleted} closed incidents older than 730 days deleted`);
+// Run retention nightly, never because of a boot. 2026-11-09: the 5-min-after-boot run re-armed the
+// prune storm on every deploy (68 s of 88 s CPU, 16.7 s loop blocks), and a plain 24 h setInterval
+// restarts on every boot (8 deploys a day = never runs). A 15-min tick asks decidePruneRun(): nightly
+// quiet window (02:00-04:00 UTC), a jittered 30-60 min settle after boot, failure backoff, and at most
+// once per window, all from state persisted in aee_gc_state (lib/aeePruneSchedule.js).
+if (aeeDb && process.env.NODE_ENV !== 'test') {
+  const { decidePruneRun, recordPruneOutcome } = require('./lib/aeePruneSchedule.js');
+  const pruneBootMs = Date.now();
+  const pruneSettleMs = 30 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000);
+  const pruneTick = setInterval(async () => {
+    try {
+      const d = decidePruneRun({ db: aeeDb, now: Date.now(), bootMs: pruneBootMs, settleMs: pruneSettleMs });
+      if (!d.run) return;
+      const out = await pruneAEEDatabase();
+      const state = recordPruneOutcome(aeeDb, { ...out, now: Date.now() });
+      if (!out.ok && !out.skipped) {
+        console.warn(`[Audit] Retention prune FAILED (${out.reason}); consecutive failures ${state.failCount}, next attempt after ${new Date(state.nextAttemptMs).toISOString()}`);
+      }
+    } catch (err) {
+      console.warn('[Audit] Retention prune tick failed:', err.message);
     }
-  } catch (err) {
-    console.warn('[MON-GOV] retention prune failed:', err.message);
-  }
+  }, 15 * 60 * 1000);
+  if (pruneTick.unref) pruneTick.unref();
 }
 
-const govPruneStartupTimer = setTimeout(pruneGovernanceIncidents, 15000);
-if (govPruneStartupTimer.unref) govPruneStartupTimer.unref();
-const govPruneDailyTimer = setInterval(pruneGovernanceIncidents, 24 * 60 * 60 * 1000);
-if (govPruneDailyTimer.unref) govPruneDailyTimer.unref();
+// MON-GOV retention (resolved/closed/false_positive incidents older than 730 days), never because of a boot.
+// 2026-11-09: a boot-armed setTimeout (15 s after every boot) ran one synchronous DELETE that planned as a full
+// SCAN of governance_incidents on a saturated disk and froze the loop for ~128 s. A 15-min tick asks
+// decideIncidentPruneRun(): quiet window (01:00-02:00 UTC, clear of the AEE prune and the MON-GOV baseline),
+// a jittered 30-60 min settle after boot, failure backoff, at most once per window, all persisted in
+// governance_incident_prune_state. The delete walks rowid in bounded chunks, yields between them, and resumes
+// from a persisted cursor (lib/governanceIncidentPrune.js).
+if (process.env.NODE_ENV !== 'test') {
+  const { decideIncidentPruneRun, recordIncidentPruneOutcome, pruneGovernanceIncidentsChunked } = require('./lib/governanceIncidentPrune.js');
+  const incPruneBootMs = Date.now();
+  const incPruneSettleMs = 30 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000);
+  let incPruneRunning = false;
+  const incPruneTick = setInterval(async () => {
+    if (!voltDb || incPruneRunning) return;
+    try {
+      const d = decideIncidentPruneRun({ db: voltDb, now: Date.now(), bootMs: incPruneBootMs, settleMs: incPruneSettleMs });
+      if (!d.run) return;
+      incPruneRunning = true;
+      const t0 = Date.now();
+      const out = await pruneGovernanceIncidentsChunked(voltDb, { now: Date.now() });
+      const state = recordIncidentPruneOutcome(voltDb, { ...out, now: Date.now() });
+      if (out.ok) {
+        console.log(`[MON-GOV] retention prune: ${out.rows} closed incidents older than 730 days deleted in ${out.chunks} chunks (${Date.now() - t0}ms${out.complete ? '' : ', time box reached, resumes next window'})`);
+      } else {
+        console.warn(`[MON-GOV] retention prune FAILED (${out.reason}) after ${out.rows} deleted; consecutive failures ${state.failCount}, next attempt after ${new Date(state.nextAttemptMs).toISOString()}`);
+      }
+    } catch (err) {
+      console.warn('[MON-GOV] retention prune tick failed:', err.message);
+    } finally {
+      incPruneRunning = false;
+    }
+  }, 15 * 60 * 1000);
+  if (incPruneTick.unref) incPruneTick.unref();
+}
 
 // ============================================================================
 // SSE Streaming Infrastructure for Chat
@@ -4038,18 +4180,92 @@ app.use('/api/v1/qluster/delegate', express.json({
   verify: (req, res, buf) => { req.rawBody = buf.toString(); }
 }));
 
+// NQ-KUMA P4: the Uptime Kuma alert hook gets its own small body limit, parsed BEFORE the blanket
+// 1mb parser (which then no-ops). The receiver itself is mounted before the authenticated /api/v1/kuma router.
+app.post('/api/v1/kuma/hooks/:hookId', require('./lib/uptimeKuma/kumaAlerts.js').hookBodyParser(express), (req, res, next) => next());
+// WAZ P6: the Wazuh alert hook gets its own 64kb body limit, parsed BEFORE the blanket parser (POST /:hookId only).
+app.use('/api/v1/wazuh/hooks', require('./lib/wazuhAlerts.js').hookBodyRouter(express));
+
+// QLLAMA P4: qllama's telemetry push (lib/qllama/pushRoutes.js). The pre-chain runs BEFORE the blanket 1mb parser:
+// push-token auth (401, no detail), per-token rate limit (429), then its own 256 KB JSON parser (413 before parsing).
+// The handler is registered with the other llama routes below. Allowlisted in utils/collectorAuthGate.js.
+const QLLAMA_INGEST_PATH = require('./lib/qllama/pushRoutes.js').INGEST_PATH;
+const qllamaPushTokens = aeeDb ? require('./lib/qllama/pushTokens.js').createPushTokenStore({ db: aeeDb }) : null;
+const qllamaTelemetry = aeeDb ? require('./lib/qllama/telemetry.js').createTelemetryStore({ db: aeeDb }) : null;
+// QLLAMA P7: background Ollama embeds (backfill, bulk knowledge, tool index) defer while the host's fresh
+// telemetry reports memory, swap or battery pressure. Merged into the deps quoxchat init wires (configureOllamaEmbed
+// merges), so boot order does not matter. No telemetry store -> no hostHealth -> nothing is ever deferred.
+if (qllamaTelemetry) {
+  require('./lib/ollamaEmbed.js').configureOllamaEmbed({ hostHealth: require('./lib/qllama/telemetry.js').createHostHealth(qllamaTelemetry) });
+  // QLLAMA P7: chat admission slots = the host's NUM_PARALLEL as its pushed telemetry shows it (else 1).
+  require('./lib/qllama/admission.js').configureAdmission({ telemetry: qllamaTelemetry });
+}
+const qllamaPush = qllamaPushTokens && qllamaTelemetry
+  ? require('./lib/qllama/pushRoutes.js').createQllamaPushHandlers({ tokens: qllamaPushTokens, telemetry: qllamaTelemetry })
+  : require('./lib/qllama/pushRoutes.js').unavailableHandlers();
+app.post(QLLAMA_INGEST_PATH, ...qllamaPush.ingestPre(express), (req, res, next) => next());
+
+// CO-P1: brand ingest takes a file up to 10 MB decoded (~14 MB base64 JSON), past the blanket 1 MB parser. Its own
+// parser runs first (the blanket one then no-ops), behind auth so an anonymous caller never gets a large parse.
+app.use(brandIngestRoutes.INGEST_PATH, requireServiceOrUserAuth(), brandIngestRoutes.ingestBodyParser(express));
 app.use(express.json({ limit: '1mb' }));
 
 // INCIDENT-700: names the blocking route in our own log (see lib/eventLoopWatchdog.js).
-const loopWatchdog = require('./lib/eventLoopWatchdog').create();
+// COLLECTOR-RES P0b: every background job runs through one runner (lib/jobs/jobRunner.js) so a block names the job,
+// and blocks + job runs persist in collector-runtime.db on the data volume (a rebuild keeps them; finding E9).
+const COLLECTOR_BOOT_ID = `${new Date().toISOString()}-${process.pid}`;
+const COLLECTOR_BOOT_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
+let collectorRuntimeStore = null;
+try {
+  collectorRuntimeStore = require('./lib/jobs/runtimeStore.js').openRuntimeStore(path.join(path.dirname(AEE_DB_PATH), 'collector-runtime.db'));
+  collectorRuntimeStore.recordBoot(COLLECTOR_BOOT_ID, COLLECTOR_BOOT_STARTED_AT, process.env.QUOX_BUILD_COMMIT || null);
+} catch (err) {
+  console.warn('[CollectorRuntime] runtime store unavailable, blocks and job runs are logged only:', err.message);
+}
+const collectorJobs = require('./lib/jobs/jobRunner.js').createJobRunner({
+  record: (run) => collectorRuntimeStore?.recordRun(COLLECTOR_BOOT_ID, run),
+});
+// COLLECTOR-RES P0b2: lib/* scheduler ticks attribute their work through lib/jobs/defaultRunner.js runAttributed().
+require('./lib/jobs/defaultRunner.js').setDefaultRunner(collectorJobs);
+const loopWatchdog = require('./lib/eventLoopWatchdog').create({
+  jobsDuring: collectorJobs.jobsDuring,
+  onBlockRecord: (b) => collectorRuntimeStore?.recordBlock(COLLECTOR_BOOT_ID, b),
+});
 loopWatchdog.start();
 app.use(loopWatchdog.middleware);
 app.get('/api/internal/loop-watchdog', loopWatchdog.handler);
+// COLLECTOR-RES P0c: boot state machine (booting -> catching_up -> serving, plus degraded; lib/jobs/bootState.js). Boot
+// catch-up jobs (collectorJobs.catchup) wait for its serving gate: port open and loop p99 < 200 ms for 60 s.
+const collectorBootState = require('./lib/jobs/bootState.js').createBootState({
+  store: collectorRuntimeStore,
+  bootId: COLLECTOR_BOOT_ID,
+  startedAt: COLLECTOR_BOOT_STARTED_AT,
+  jobs: collectorJobs,
+  onServing: () => collectorJobs.pumpCatchup(),
+});
+collectorJobs.setCatchupGate(() => collectorBootState.catchupAllowed());
+const collectorBootStateTimer = setInterval(() => collectorBootState.tick(), 5000);
+collectorBootStateTimer.unref();
 
 // COLLECTOR-AUTH #52 — default-deny auth gate, registered before every route
 // so allowlist completeness is provable by construction (docs/STREAM_COLLECTOR_AUTH_PLAN.md §3).
 // Defaults to SHADOW mode (log-only, never rejects) until COLLECTOR_AUTH_ENFORCE=enforce.
 const collectorAuthGate = require('./utils/collectorAuthGate');
+// Heartbeat-auth watch: one org incident when previously-good hosts get only 401s (lib/heartbeatAuthWatch.js).
+const heartbeatAuthWatch = require('./lib/heartbeatAuthWatch.js').createHeartbeatAuthWatch({
+  resolveOrgId: () => require('./lib/fleetOperatorOrg.js').resolveFleetOperatorOrgId(),
+  // Durable previously-good hosts: tables written only by successful heartbeats.
+  knownHosts: () => {
+    const m = new Map();
+    if (typeof aeeDb === 'undefined' || !aeeDb) return m;
+    for (const tbl of ['dev_servers', 'gpu_nodes']) {
+      try { for (const r of aeeDb.prepare(`SELECT host_id, last_seen_at FROM ${tbl}`).all()) m.set(r.host_id, r.last_seen_at); } catch { /* table may not exist */ }
+    }
+    return m;
+  },
+});
+collectorAuthGate.setHeartbeatObserver(heartbeatAuthWatch);
+setInterval(() => { heartbeatAuthWatch.evaluate().catch((e) => console.warn('[heartbeat-auth-watch] evaluate failed:', e && e.message)); }, 60 * 1000).unref();
 app.use(collectorAuthGate);
 console.log(`[collector-auth] gate registered mode=${process.env.COLLECTOR_AUTH_ENFORCE === 'enforce' ? 'enforce' : 'shadow'}`);
 
@@ -4174,6 +4390,15 @@ app.get('/api/v1/roadmap', (req, res) => {
 // second instance here is safe and avoids reordering the existing
 // DEVSUITE-SLOTS block just to satisfy this route's earlier position.
 const agentSlotBindings = require('./lib/agentSlotBindings.js').createAgentSlotBindingsStore({ getDb: () => aeeDb });
+// QUOXIDENTITY AS-4 (owner 2026-11-12): an agent's address is CORE and free. The per-slot routes an
+// address needs (read, say, wait/SSE, checkout, heartbeat, release, control) pass an UNLICENSED org
+// only for a slot bound to an agent in that org; ad-hoc slots keep the quoxslots licence. Fails closed.
+const requireAgentSlotAllowance = require('./lib/agentSlotFreeAllowance.js').createAgentSlotAllowanceGate({
+  isPluginLicensed: isPluginLicensedForOrg,
+  licenseVerdict: licenseVerdictForOrg,
+  resolveOrgId: resolveLicenceOrgId,
+  getBindingBySlot: (args) => agentSlotBindings.getBindingBySlot(args),
+});
 // quox#1171: a user-made agent may slot_say only into its admin-bound slot (lib/slotTools.js).
 require('./lib/slotTools.js').configureSlotAgentScope({
   isOrgCustomAgent: (args) => require('./lib/agentIdResolver.js').isUserMadeOrgAgent(args),
@@ -4247,14 +4472,42 @@ app.post('/api/v1/agent-attach/detach', requireServiceOrUserAuth(), createAgentA
     requireAuth: requireServiceOrUserAuth(),
     resolveOrgId: (req) => resolveInboxqOrgId(req),
     isPluginLicensed: isPluginLicensedForOrg,
-    // codex F04: approving/denying a filing proposal is a human decision.
-    // requireHumanAdmin rejects agent tokens + service keys and sends its own
-    // response; adapt it to (req,res,next) for the resolve route.
+    // codex F04: the human org admin gate for InboxQ's governance leaves (claim, tls-pin,
+    // cleanup apply/undo). requireHumanAdmin rejects agent tokens + service keys and sends
+    // its own response; adapted to (req,res,next).
     requireHuman: (req, res, next) => { if (requireHumanAdmin(req, res)) next(); },
+    // AQ-9E-14 (member decide): approving/denying a proposal is the mailbox OWNER's decision as
+    // a verified human, whatever their org role (the owner check runs in the handler). Not
+    // requireHumanAdmin: that left a member's own proposals undecidable by anyone.
+    requireHumanActor: (req, res, next) => { if (requireHumanActor(req, res)) next(); },
+    // AQ-1C part 2: who may change mailbox ownership (share/unshare: owner as a person or a
+    // human org admin; claim: human org admin via requireHuman above).
+    isHumanAdmin,
+    isHumanActor: (req) => deriveActorType(req) === 'human',
     audit: (e) => storeAuditEnvelope({ from: 'agent.inboxq', to: 'audit.system', ...e }),
     llmForOrg: buildInboxqClassifierLlm,
+    // VAULT-OAUTH P2: /api/internal/inboxq/connect/{probe,account} are the auth service's connect form only.
+    requireServiceKey: requireInternalServiceKey,
   });
   console.log('[inboxq] governed routes registered at /api/v1/inboxq/*');
+  // AQ-9E-14: an InboxQ write proposal (not a draft) is ONE record in the shared Approvals
+  // queue and in `quox mail proposals`: it mints a kind 'approval' card for the mailbox owner
+  // whose decision calls back /api/internal/inboxq/proposals/:id/decided (verified there),
+  // and a decision taken in InboxQ closes the card. Wired module-wide so the agent tools'
+  // proposals (lib/inboxqTools.js) mirror too, not only the HTTP routes.
+  {
+    const inboxqApprovals = require('./lib/inboxq/approvalsQueue.js');
+    require('./lib/inboxq/api.js').configureApprovalsQueue({
+      createApprovalItem: (fields) => inboxqApprovals.mintProposalApprovalItem(fields),
+      closeApprovalItem: (args) => inboxqApprovals.closeApprovalItemViaAuth(args),
+      notifyApprovalNotApplied: (args) => inboxqApprovals.mintDecisionNotAppliedNotice(args),
+      // AQ-9E (VULCAN): a withdrawn proposal's card closes as 'withdrawn', never approve/deny.
+      closeApprovalItemAsWithdrawn: (args) => inboxqApprovals.withdrawApprovalItemViaAuth(args),
+    });
+  }
+  // quox#1514: a queued reply draft follows its held email_send (approved+sent -> applied,
+  // send error -> failed, denied/expired/withdrawn -> denied), whichever surface decided it.
+  require('./lib/toolApprovalStore.js').onFinalized(require('./lib/inboxq/api.js').syncDraftFromToolApproval);
 
   // INBOXQ-AGENT (P2b): the agent tool satellite (lib/inboxqTools.js) calls
   // inboxq/api.js's pure handlers in-process and needs the SAME
@@ -4280,7 +4533,7 @@ app.post('/api/v1/agent-attach/detach', requireServiceOrUserAuth(), createAgentA
   // master, registered in envRegistry); then only orgs whose inboxq_settings
   // opt in are synced at their own cadence. The triad lives in syncAccount.
   const { createInboxqScheduler } = require('./lib/inboxq/scheduler.js');
-  const { fetchSince: inboxqFetchSince } = require('./lib/inboxq/imap.js');
+  const { fetchSince: inboxqFetchSince } = require('./lib/inboxq/providers/index.js'); // AQ-9H LADON-P1B: imap or gated fixture
   const { classify: inboxqClassify } = require('./lib/inboxq/classify.js');
   const { resolveEmailCredential } = require('./lib/inboxq/credential.js');
   const inboxqScheduler = createInboxqScheduler({
@@ -4305,8 +4558,14 @@ try {
     requireAuth: requireServiceOrUserAuth(),
     resolveOrgId: (req) => resolveCalendarqOrgId(req),
     isPluginLicensed: isPluginLicensedForOrg,
+    // AQ-1C part 2: calendar ownership leaves (claim is human org admin only).
+    requireHuman: (req, res, next) => { if (requireHumanAdmin(req, res)) next(); },
+    isHumanAdmin,
+    isHumanActor: (req) => deriveActorType(req) === 'human',
     audit: (e) => storeAuditEnvelope({ from: 'agent.calendarq', to: 'audit.system', ...e }),
     oauthCallbackRateLimiter: calendarqOauthCallbackLimiter,
+    // VAULT-OAUTH P6: the auth service's Google consent callback registers a person's calendar.
+    requireServiceKey: requireInternalServiceKey,
   });
   console.log('[calendarq] governed routes registered at /api/v1/calendarq/*');
 
@@ -4316,6 +4575,14 @@ try {
   // same DI pattern as lib/inboxqTools.js's setInboxqToolsAuditFn.
   const { setCalendarqToolsAuditFn } = require('./lib/calendarqTools.js');
   setCalendarqToolsAuditFn((e) => storeAuditEnvelope({ from: 'agent.calendarq', to: 'audit.system', ...e }));
+  // AQ-9H LADON Phase 6: the ladon_prep tool witnesses quox.ladon.prep.composed through the same closure.
+  require('./lib/ladon/prep.js').setLadonPrepAuditFn((e) => storeAuditEnvelope(e));
+  // AQ-9H LADON Phase 6 slice 3: the ladon_debrief tool witnesses quox.ladon.debrief.proposed through the same closure.
+  require('./lib/ladon/debrief.js').setLadonDebriefAuditFn((e) => storeAuditEnvelope(e));
+  // AQ-9H LADON Phase 7 slice 1: the ladon_review tool witnesses quox.ladon.review.composed through the same closure and
+  // counts the person's receipts in aee.db (read only; aeeDb is resolved at call time, null while storage is down).
+  require('./lib/ladon/reviewService.js').setLadonReviewAuditFn((e) => storeAuditEnvelope(e));
+  require('./lib/ladon/reviewService.js').setLadonReviewDeps({ getAeeDb: () => aeeDb });
 
   // L2-C1 U2: background sync scheduler. DARK unless CALENDARQ_SYNC_ENABLED=1
   // (env master, registered in envRegistry) — see lib/calendarq/scheduler.js
@@ -4346,6 +4613,12 @@ try {
   });
   // NOTESQ agent tools consume the SAME notesqCall the routes use (no second path).
   require('./lib/notesqTools.js').setNotesqToolsCall(notesqCall);
+  // QINTEL-R3: an intel note evidence ref is checked through the SAME notesqCall (caller's org and visibility).
+  require('./lib/intel/store.js').setAsyncRefCheck(require('./lib/intel/refCheck.js').createNoteRefCheck({ getNotesqCall: () => notesqCall }));
+  // AQ-9H LADON Phase 6 slice 3: ladon debrief reads the person's note through the SAME notesqCall (licence, visibility).
+  require('./lib/ladon/debrief.js').setLadonDebriefNotesCall(notesqCall);
+  // QINTEL-R4: investigation briefings read the investigation's notes through the SAME notesqCall.
+  require('./lib/reports/adapters.js').setReportsNotesCall(notesqCall);
   // AQ-9D P5: record agent-edit accept/reject outcomes to the wisdom store.
   require('./lib/toolApprovalStore.js').onFinalized(require('./lib/notesqWisdom.js').recordOutcome);
   // NOTESQ scheduled notes (AQ-9D P4): server-side loop, claims per period in quoxbrain.
@@ -4363,6 +4636,27 @@ try {
   // Cortex's brain_save/update/delete write NotesQ notes directly; same evidence shape.
   require('./lib/notesq/evidence.js').setNotesAudit((e) => storeAuditEnvelope({ to: 'audit.system', ...e }));
   console.log('[notesq] governed routes registered at /api/v1/notesq/*');
+  // BLOG-DRAFT: submit a blog draft (a NotesQ note in blog-drafts) + hand it to the publisher slot. Never publishes.
+  {
+    const { createBlogDrafts } = require('./lib/blogDrafts.js');
+    const { registerBlogDraftRoutes } = require('./lib/blogDraftRoutes.js');
+    const { mintInboxItem } = require('./lib/inboxMint.js');
+    const blogDrafts = createBlogDrafts({
+      notesCall: notesqCall,
+      say: (orgId, slot, text) => require('./lib/slotTools.js').postToSlot(orgId, slot, text),
+      mintInbox: (fields) => mintInboxItem(fields),
+      audit: (e) => storeAuditEnvelope({ to: 'audit.system', ...e }),
+    });
+    registerBlogDraftRoutes(app, {
+      requireAuth: requireServiceOrUserAuth(),
+      resolveOrgId: (req) => resolveNotesqOrgId(req),
+      deriveActorType,
+      isHumanAdmin,
+      drafts: blogDrafts,
+    });
+    require('./lib/blogDraftTools.js').setBlogDraftsForTools(blogDrafts);
+    console.log('[blog-draft] governed routes registered at /api/v1/blog/drafts');
+  }
 }
 
 // CONTACTSQ: governed contacts layer (/api/v1/contactsq/*), P0. Encrypted at
@@ -4396,6 +4690,9 @@ try {
   require('./lib/contactsq/identity.js').setService(contactsqService);
   // P4 retention reaper: wall-clock armed (default 03:15 UTC), NEVER run at boot; per-org kill switch is the
   // retention_reaper_enabled setting (Settings tab / `quox contacts settings`). See lib/contactsq/retention.js.
+  // Scheduled sends (send_at): the delivery closure is the same ledgered path contacts_send uses; the 30s tick is wall-clock
+  // armed, never boot-triggered, and never sends twice (see lib/contactsq/scheduledSends.js).
+  contactsqService.scheduledSends.setDeliverFactory(require('./lib/contactsqTools.js').buildSendDeliver);
   require('./lib/contactsq/scheduler.js').createContactsqScheduler({ service: contactsqService }).start();
   console.log('[contactsq] governed routes registered at /api/v1/contactsq/*');
 } catch (e) {
@@ -4480,74 +4777,79 @@ app.get('/api/v1/observability/tool-turns', requireAuth(), (req, res) => {
 
 // AGH-CHAIN-4: per-agent honesty leaderboard endpoints.
 const { aghChainOrgId } = require('./lib/aghChainOrg.js');
-app.get('/api/v1/agh-chain/leaderboard', requireServiceOrUserAuth(), (req, res) => {
-  try {
-    const orgId = aghChainOrgId(req);
-    if (!orgId) return res.status(403).json({ error: 'org_id required' });
-    const window = req.query.window || '24h';
-    if (!['24h', '7d', '30d'].includes(window)) {
-      return res.status(400).json({ error: 'window must be 24h, 7d, or 30d' });
-    }
-    const result = honestyRollup.getOrgLeaderboard(orgId, window);
-    return res.json(result);
-  } catch (e) {
-    return res.status(500).json({ error: String(e?.message || e) });
-  }
-});
-
-app.get('/api/v1/agh-chain/leaderboard/:agentId', requireServiceOrUserAuth(), (req, res) => {
-  try {
-    const orgId = aghChainOrgId(req);
-    if (!orgId) return res.status(403).json({ error: 'org_id required' });
-    const window = req.query.window || '24h';
-    if (!['24h', '7d', '30d'].includes(window)) {
-      return res.status(400).json({ error: 'window must be 24h, 7d, or 30d' });
-    }
-    const result = honestyRollup.getAgentMetrics(orgId, req.params.agentId, window);
-    return res.json(result);
-  } catch (e) {
-    return res.status(500).json({ error: String(e?.message || e) });
-  }
-});
-
-app.get('/api/v1/agh-chain/leaderboard/:agentId/events', requireServiceOrUserAuth(), (req, res) => {
-  try {
-    const orgId = aghChainOrgId(req);
-    if (!orgId) return res.status(403).json({ error: 'org_id required' });
-    const window = req.query.window || '24h';
-    const guardKind = req.query.guard || 'claims_stripped';
-    if (!['24h', '7d', '30d'].includes(window)) {
-      return res.status(400).json({ error: 'window must be 24h, 7d, or 30d' });
-    }
-    const events = honestyRollup.getDrillThroughEvents(orgId, req.params.agentId, window, guardKind);
-    return res.json({ events, window, agent_id: req.params.agentId });
-  } catch (e) {
-    return res.status(500).json({ error: String(e?.message || e) });
-  }
-});
+// None of these compute on the request path: a miss answers 202 'computing' and kicks a chunked,
+// single-flight background refresh (2026-11-09: the inline compute froze the collector 126 s).
+const aghChainReads = require('./lib/chainGuards/honestyLeaderboardRoute.js')
+  .createAghChainReadHandlers({ rollup: honestyRollup, orgIdOf: aghChainOrgId });
+app.get('/api/v1/agh-chain/leaderboard', requireServiceOrUserAuth(), aghChainReads.leaderboard);
+app.get('/api/v1/agh-chain/leaderboard/:agentId', requireServiceOrUserAuth(), aghChainReads.agentMetrics);
+app.get('/api/v1/agh-chain/leaderboard/:agentId/events', requireServiceOrUserAuth(), aghChainReads.drillThrough);
 
 // AGH-CHAIN honesty ledger: recent corrections feed (chain_verification_applied
 // events specifically — see honestyRollup.getRecentCorrections doc comment).
-app.get('/api/v1/agh-chain/corrections', requireServiceOrUserAuth(), (req, res) => {
-  try {
-    const orgId = aghChainOrgId(req);
-    if (!orgId) return res.status(403).json({ error: 'org_id required' });
-    const window = req.query.window || '7d';
-    if (!['24h', '7d', '30d'].includes(window)) {
-      return res.status(400).json({ error: 'window must be 24h, 7d, or 30d' });
-    }
-    const limit = Math.min(parseInt(req.query.limit) || 20, 100);
-    const corrections = honestyRollup.getRecentCorrections(orgId, window, limit);
-    return res.json({ corrections, window });
-  } catch (e) {
-    return res.status(500).json({ error: String(e?.message || e) });
-  }
-});
+app.get('/api/v1/agh-chain/corrections', requireServiceOrUserAuth(), aghChainReads.corrections);
 
 // SETEC S2: Instance settings page data. Authenticated (default-deny gate), then
 // human + instance-admin only inside the handler; see routes/instanceSettings.js.
 app.get('/api/v1/admin/instance-settings', requireServiceOrUserAuth(),
   require('./routes/instanceSettings').createInstanceSettingsHandler({ isHumanAdmin }));
+
+// LAZY-AI-CLI: `quox provider install claude-code|codex` (routes/providerCli.js). The user's own server downloads the
+// vendor's npm package into the collector-data volume; human instance admin only; audited start and finish; the
+// Claude probe is re-read after an install so claude_cli flips with no restart.
+const providerCliHandlers = require('./routes/providerCli.js').createProviderCliHandlers({
+  installer: require('./lib/providerCli/installer.js').createProviderCliInstaller(),
+  audit: storeAuditEnvelope,
+  refreshClaudeProbe: () => getClaudeCliHealth({ timeoutMs: 15000, force: true }),
+  checkInstanceAdmin: (req) => require('./lib/pluginBackendAdmin.js').checkInstanceAdmin(req, { isHumanAdmin }),
+  getDecision: async (req, id) => {
+    const org = req.user?.org_id; const authz = req.headers?.authorization;
+    if (!org || !authz) return null;
+    const r = await fetch(`${process.env.AUTH_SERVICE_URL || 'http://auth:3101'}/api/orgs/${encodeURIComponent(org)}/decisions/${encodeURIComponent(id)}`, { headers: { authorization: authz }, signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return null;
+    return (await r.json())?.decision || null;
+  },
+  newId: () => `PCLI_${Date.now().toString(36).toUpperCase()}_${require('crypto').randomBytes(5).toString('hex').toUpperCase()}`,
+});
+app.get('/api/v1/providers/cli', requireServiceOrUserAuth(), (req, res) => providerCliHandlers.status(req, res));
+app.get('/api/v1/providers/cli/jobs/:id', requireServiceOrUserAuth(), (req, res) => providerCliHandlers.job(req, res));
+app.get('/api/v1/providers/cli/:tool/plan', requireServiceOrUserAuth(), (req, res) => providerCliHandlers.plan(req, res));
+app.post('/api/v1/providers/cli/:tool/install', requireServiceOrUserAuth(), (req, res) => providerCliHandlers.install(req, res));
+
+// QUOXON terminal login: `quox provider login|status|logout claude` and /claude in quoxon (routes/claudeLogin.js).
+// The SAME sign-in the Settings web terminal (/terminal/ws) performs: the claude binary, RUNTIME_HOME_DIR and its
+// ~/.claude/.credentials.json, driven through `claude auth login` so a remote server can be signed in from a
+// terminal. Human instance admin only (agents 403), audited, the pasted code never logged. Closures are late-bound:
+// the PTY loader and runtime home are defined further down this file.
+const claudeRuntimeAuth = require('./lib/claudeLogin.js').createRuntimeClaudeAuth({
+  getNodePty: () => getNodePty(), cwd: () => resolveTerminalCwd(RUNTIME_HOME_DIR), home: () => RUNTIME_HOME_DIR, user: () => RUNTIME_USER,
+});
+const claudeLoginHandlers = require('./routes/claudeLogin.js').createClaudeLoginHandlers({
+  broker: require('./lib/claudeLogin.js').createClaudeLoginBroker({
+    spawn: claudeRuntimeAuth.spawn,
+    newId: () => `CLAUDE_LOGIN_${Date.now().toString(36).toUpperCase()}_${require('crypto').randomBytes(4).toString('hex').toUpperCase()}`,
+  }),
+  readStatus: claudeRuntimeAuth.readStatus,
+  logout: claudeRuntimeAuth.logout,
+  credentialStatus: () => validateCliCredentials(),
+  providerHealth: (orgId) => { const h = require('./lib/providerHealth.js'); return h.getProviderHealth(orgId).map((e) => ({ ...e, line: h.healthLine(e) })); },
+  checkInstanceAdmin: (req) => require('./lib/pluginBackendAdmin.js').checkInstanceAdmin(req, { isHumanAdmin }),
+  audit: storeAuditEnvelope,
+  onSignedIn: async () => {
+    // A new account is not the limited one: clear the instance limit record, the CLI cooldown and the refresh probe
+    // cache so chat uses it on the next turn. A still-limited account re-records on its first refused turn.
+    require('./lib/providerHealth.js').observeSuccess({ provider: 'anthropic' });
+    require('./lib/llmFailover.cjs').clearProviderCooldown('anthropic', 'oauth_cli');
+    _cliRefreshCache = { result: null, checkedAt: 0 };
+    await getClaudeCliHealth({ timeoutMs: 15000, force: true });
+  },
+});
+app.get('/api/v1/providers/claude/status', requireServiceOrUserAuth(), (req, res) => claudeLoginHandlers.status(req, res));
+app.post('/api/v1/providers/claude/login', requireServiceOrUserAuth(), (req, res) => claudeLoginHandlers.loginStart(req, res));
+app.get('/api/v1/providers/claude/login/:id', requireServiceOrUserAuth(), (req, res) => claudeLoginHandlers.loginPoll(req, res));
+app.post('/api/v1/providers/claude/login/:id/code', requireServiceOrUserAuth(), (req, res) => claudeLoginHandlers.loginCode(req, res));
+app.delete('/api/v1/providers/claude/login/:id', requireServiceOrUserAuth(), (req, res) => claudeLoginHandlers.loginCancel(req, res));
+app.post('/api/v1/providers/claude/logout', requireServiceOrUserAuth(), (req, res) => claudeLoginHandlers.logout(req, res));
 
 // AGH-CHAIN honesty ledger: flag-state chip. Behind the default-deny gate via
 // requireServiceOrUserAuth() (same pattern as the leaderboard endpoints above —
@@ -4575,7 +4877,7 @@ app.get('/api/v1/agh-chain/status', requireServiceOrUserAuth(), (req, res) => {
     memory: process.env.MEMORY_SERVICE_URL || 'http://memory:3103',
     tasks: process.env.TASKS_SERVICE_URL || 'http://tasks:3104',
     quoxflow: process.env.QUOXFLOW_URL || 'http://quoxflow:3200',
-    quoxbrain: process.env.QUOXBRAIN_URL || 'http://quoxbrain:3106',
+    quoxbrain: require('./lib/brainAddress.js').brainUrl(),
     quoxplan: require('./lib/quoxplanUrl.js').resolveQuoxplanUrl(),
     quoxseo: process.env.QUOXSEO_URL || 'http://quoxseo:3110',
     qlarity: process.env.QLARITY_URL || 'http://qlarity:3109',
@@ -4673,7 +4975,20 @@ app.get('/api/v1/platform/capabilities', requireServiceOrUserAuth(), (req, res) 
     }
     // quox#1065: a service caller may name its org via X-Org-Id (quox#524 rule).
     const orgId = platformCapabilities.capabilitiesCallerOrgId(req);
-    const settings = orgId ? platformSettingsStore.listOrgSettings(voltDb, orgId) : null;
+    let settings = orgId ? platformSettingsStore.listOrgSettings(voltDb, orgId) : null;
+    // AQ-9H LADON-P1B: an instanceOnly entry shows the INSTANCE value (never an org row) so the Platform
+    // Capabilities view reports the switch the fixture gate actually reads.
+    if (settings) {
+      settings = { ...settings };
+      for (const c of platformCapabilities.CAPABILITIES) {
+        if (!c.instanceOnly) continue;
+        delete settings[c.key];
+        try {
+          const v = platformSettingsStore.getOrgSettingRaw(voltDb, platformSettingsStore.INSTANCE_SCOPE_ORG_ID, c.key);
+          if (v !== undefined && v !== null) settings[c.key] = v;
+        } catch { /* unreadable = default (off) */ }
+      }
+    }
     const capabilities = platformCapabilities.getCapabilities({ classification, settings });
     return res.json({ capabilities });
   } catch (e) {
@@ -4714,42 +5029,11 @@ app.get('/api/v1/platform/settings/flags', requireServiceOrUserAuth(), (req, res
   }
 });
 
-app.patch('/api/v1/platform/settings/flags/:key', requireServiceOrUserAuth(), (req, res) => {
-  // P0a (b): governance-critical write — a service key or agent mcp_token must
-  // NOT flip an org platform flag; require a real human admin (this also keeps
-  // the `from: human.<id>` audit label below honest). settings_set (agentTools)
-  // forwards the user's own JWT, so a human-admin-driven change still works.
-  if (!requireHumanAdmin(req, res)) return;
-  try {
-    const orgId = req.user?.org_id;
-    if (!orgId) return res.status(403).json({ error: 'org_id required' });
-    // VAULT-INTEG P17: same sentinel guard as the GET above — the instance
-    // scope is not writable through the org-scoped PATCH under any actor.
-    if (orgId === platformSettingsStore.INSTANCE_SCOPE_ORG_ID) {
-      return res.status(404).json({ error: 'not_found' });
-    }
-    const { key } = req.params;
-    const { value } = req.body || {};
-    // VAULT-INTEG P14 slice 1: shape/constraint validation (boolean, or now
-    // string/number/enum per the entry's declared type) lives in ONE place
-    // — platformCapabilities.validateSettingValue(), enforced inside
-    // setOrgSetting() below — rather than a boolean-only pre-check here.
-    if (value === undefined || value === null) {
-      return res.status(400).json({ error: 'value is required' });
-    }
-    const result = platformSettingsStore.setOrgSetting(voltDb, orgId, key, value, {
-      actorId: req.user?.id,
-      actorLabel: req.user?.email || req.user?.id,
-    });
-    const effective = platformSettingsStore.getEffectiveFlag(voltDb, orgId, key);
-    auditOp('platform.settings.flag.updated', {
-      org_id: orgId, key, old_value: result.old_value, new_value: result.new_value, actor_id: req.user?.id,
-    }, { from: `human.${req.user?.id || 'unknown'}` });
-    return res.json({ ok: true, ...result, effective });
-  } catch (e) {
-    return res.status(400).json({ error: e.message });
-  }
-});
+// VULCAN (ENG_01M72R5765F2YC6W13D9CS6PW4): handler lives in lib/platformSettingsFlagPatch.js so its
+// governance gate is tested against the real store.
+app.patch('/api/v1/platform/settings/flags/:key', requireServiceOrUserAuth(), require('./lib/platformSettingsFlagPatch').createFlagPatchHandler({
+  voltDb, platformSettingsStore, requireHumanAdmin, auditOp, checkDefaultChatProviderConnected,
+}));
 
 // History for one org's settings changes (or one key, via ?key=). Same
 // admin gate as the PATCH above — the audit trail is an admin surface.
@@ -4817,9 +5101,17 @@ app.get('/api/v1/platform/settings/instance/flags', requireInstanceServiceKey, (
   }
 });
 
+// VULCAN KNOWN GAP (ENG_01M72R5765F2YC6W13D9CS6PW4): this instance-scope write is service-key only, so it
+// cannot carry a step-up PIN and is NOT covered by the weakening-flag gate (lib/governanceStepUp.js
+// WEAKENING_FLAGS) that guards the org-scoped PATCH. A service-key holder can weaken those keys here.
 app.put('/api/v1/platform/settings/instance/flags/:key', requireInstanceServiceKey, (req, res) => {
   try {
     const { key } = req.params;
+    // AQ-9H LADON-P1B: an instanceOnly switch (FIXTURE_PROVIDERS) is a human instance-admin decision, written
+    // only through its own route (PUT /api/v1/admin/fixture-providers). A service key never flips it.
+    if (platformCapabilities.CAPABILITIES.some((c) => c.key === key && c.instanceOnly)) {
+      return res.status(403).json({ error: 'human instance admin only' });
+    }
     const { value } = req.body || {};
     if (value === undefined || value === null) {
       return res.status(400).json({ error: 'value is required' });
@@ -5018,85 +5310,56 @@ app.post('/api/v1/artifacts/plan/:id/diff', requireServiceOrUserAuth(), async (r
   }
 });
 
-// ===== COMMANDERQ P8: commitment ledger. A promise = a signed `commitment`
-// artifact (immutable evidence) + a mutable ledger row (open → fulfilled |
-// escalated | cancelled) so Q can find overdue promises and chase/escalate.
-app.post('/api/v1/commitments', requireServiceOrUserAuth(), async (req, res) => {
-  try {
-    const body = req.body || {};
-    const orgId = resolveRequestOrgId(req);
-    const createdBy = req.user?.id ? `human.${req.user.id}` : 'agent.quox';
-    const corr = resolveCorrelationId(req, body);
-    const cbody = (body.body && typeof body.body === 'object') ? body.body : body;
-    const result = await createSignedArtifact('commitment', { status: 'open', ...cbody }, {
-      orgId, createdBy, corr, getHookKeypair, storeAuditEnvelope,
-      toolsUsed: Array.isArray(body.tools_used) ? body.tools_used : [],
-      evidenceRefs: Array.isArray(body.evidence_refs) ? body.evidence_refs : [],
-      sourceTurn: body.session_id || corr || null,
-    });
-    if (result.error) return res.status(400).json({ error: result.error, errors: result.errors });
-    try { insertArtifact(voltDb, result.artifact); insertCommitment(voltDb, result.artifact); }
-    catch (e) { console.warn('[Commitment] persist failed (non-fatal):', e.message); }
-    return res.json({
-      commitment_id: result.artifact.artifact_id,
-      status: 'open',
-      signature: { sig_type: result.artifact.signature.sig_type, key_id: result.artifact.signature.key_id },
-      verify: verifySignedArtifact(result.artifact, { getHookKeypair }),
-    });
-  } catch (err) {
-    console.error('[Commitment/create] error:', err.message);
-    return res.status(500).json({ error: 'commitment_create_failed', message: err.message });
-  }
-});
-
-app.get('/api/v1/commitments', requireServiceOrUserAuth(), async (req, res) => {
-  try {
-    const orgId = resolveRequestOrgId(req);
-    const filter = typeof req.query.filter === 'string' ? req.query.filter : 'open';
-    const rows = listCommitments(voltDb, orgId, { filter });
-    return res.json({ filter, count: rows.length, commitments: rows });
-  } catch (err) {
-    return res.status(500).json({ error: 'commitment_list_failed', message: err.message });
-  }
-});
-
-app.post('/api/v1/commitments/:id/resolve', requireServiceOrUserAuth(), async (req, res) => {
-  try {
-    const body = req.body || {};
-    const orgId = resolveRequestOrgId(req);
-    const r = resolveLedgerCommitment(voltDb, req.params.id, orgId, body.status, body.note);
-    if (!r.ok) return res.status(r.error === 'not_found' ? 404 : 400).json(r);
-    // Evidence the resolution (WARD-witnessed; counts/status only, no note text).
-    try {
-      storeAuditEnvelope({
-        type: 'event',
-        from: req.user?.id ? `human.${req.user.id}` : 'agent.quox',
-        to: 'system.collector',
-        intent: 'quox.commitment.resolved',
-        corr: resolveCorrelationId(req, body),
-        reply_to: null,
-        org_id: orgId,
-        payload: { commitment_id: req.params.id, status: body.status, note_len: (body.note || '').length },
+// ===== AQ-9H LADON P1a: commitments.db (plan v6.2 section 3.1.1). A commitment is a
+// promise WITH a counterparty and the verbatim source line, per person. Its own SQLite file
+// beside aee.db, backed up as commitments_db. /api/v1/commitments is lib/commitments/api.js:
+// principal from the signed-in user or the trusted invocation only, body principal 400, the
+// x-org-id service path reads counts only. The COMMANDERQ P8 tools (commitment_create|list|
+// resolve) keep their names as in-process wrappers writing agent_promise rows; their old
+// HTTP block (non-fatal insert, note text in the escalation card) is gone.
+try {
+  const commitmentsStore = require('./lib/commitments/store.js');
+  commitmentsStore.openCommitmentsDb(Database, AEE_DB_PATH);
+  commitmentsStore.setAudit(storeAuditEnvelope);
+  const { registerCommitmentsRoutes } = require('./lib/commitments/api.js');
+  registerCommitmentsRoutes(app, {
+    requireAuth: requireServiceOrUserAuth(),
+    // A JWT/MCP caller is locked to its token's org; only a service-key caller names one (x-org-id), and
+    // never through the body (an add body naming an org is refused by the store). No fallback org.
+    resolveOrgId: (req) => (req.user && req.user.org_id) || (req.service ? (req.headers['x-org-id'] || (req.query && req.query.org_id) || null) : null),
+  });
+  // AQ-9H LADON P2: GET /api/v1/ladon/status (`quox ladon status`): feed state, last brief, the caller's counts.
+  // Same auth and org lock as the commitments routes; the LUCID journal is read at request time (unknown if not ready).
+  require('./lib/ladon/statusApi.js').registerLadonStatusRoutes(app, {
+    requireAuth: requireServiceOrUserAuth(),
+    resolveOrgId: (req) => (req.user && req.user.org_id) || (req.service ? (req.headers['x-org-id'] || (req.query && req.query.org_id) || null) : null),
+    // Phase 6 prep: the calendar-q licence the calendarq routes enforce, and the quox.ladon.prep.composed witness.
+    isPluginLicensed: isPluginLicensedForOrg,
+    audit: (e) => storeAuditEnvelope(e),
+    // Phase 7 slice 1: `quox ladon close` / `quox ladon review` count the person's receipts in aee.db (read only).
+    getAeeDb: () => aeeDb,
+    listFeeds: (orgId) => {
+      const journal = require('./lib/lucid/journal.js');
+      return { feeds: journal.listFeeds(orgId), expected: journal.listExpected(orgId) };
+    },
+  });
+  // New P8 artifacts carry hashes only (p8Wrappers.js builds the body); signing failure fails the call.
+  require('./lib/commitments/p8Wrappers.js').setP8Deps({
+    signArtifact: async (body, ctx) => {
+      const result = await createSignedArtifact('commitment', body, {
+        orgId: ctx && ctx.orgId, createdBy: (ctx && ctx.agentId) ? `agent.${String(ctx.agentId).toLowerCase()}` : 'agent.quox',
+        corr: body.commitment_id, getHookKeypair, storeAuditEnvelope, toolsUsed: [], evidenceRefs: [],
+        sourceTurn: (ctx && (ctx.conversationId || ctx.session_id)) || null,
       });
-    } catch (_) { /* evidence best-effort */ }
-    // Escalation surfaces to a human via the inbox.
-    let escalation_filed = false;
-    if (body.status === 'escalated') {
-      try {
-        const { fileInboxCard } = require('./lib/commanderqWriteTools.js');
-        const card = await fileInboxCard({
-          orgId, kind: 'approval', title: 'Commitment escalated',
-          bodyMd: `A commitment was escalated${body.note ? `: ${body.note}` : '.'}`,
-          payload: { commitment_id: req.params.id, kind_detail: 'commitment_escalation', what: { action: 'decide escalated commitment', target: `commitment ${req.params.id}`, summary: `decide on escalated commitment ${req.params.id}${body.note ? `: ${String(body.note).slice(0, 140)}` : ''}` } },
-        });
-        escalation_filed = !!(card && card.ok);
-      } catch (e) { console.warn('[Commitment] escalation card failed (non-fatal):', e.message); }
-    }
-    return res.json({ ...r, escalation_filed });
-  } catch (err) {
-    return res.status(500).json({ error: 'commitment_resolve_failed', message: err.message });
-  }
-});
+      if (result.error) throw new Error(`commitment artifact refused: ${result.error}`);
+      insertArtifact(voltDb, result.artifact);
+      return { artifact_id: result.artifact.artifact_id };
+    },
+  });
+  console.log('[commitments] commitments.db open; governed routes registered at /api/v1/commitments');
+} catch (e) {
+  console.error('[commitments] store or routes NOT registered, refusing to serve this surface open:', e?.message);
+}
 
 // COMMANDERQ P11/B3: calibration self-audit — how grounded are CommanderQ's
 // live-state claims (from P3's per-turn counts)? Read-only, org-scoped.
@@ -5159,24 +5422,10 @@ app.post('/api/v1/commanderq/contactability/check', requireServiceOrUserAuth(), 
 // state. Actual opt-in is a human act via the grant route below.
 app.post('/api/v1/commanderq/contactability/policy/propose', requireServiceOrUserAuth(), async (req, res) => {
   try {
-    const body = req.body || {};
-    const orgId = resolveRequestOrgId(req);
-    const recipient = String(body.recipient || '').trim();
-    const channel = String(body.channel || '').trim();
-    if (!recipient || !channel) return res.status(400).json({ error: 'recipient_and_channel_required' });
-    let filed = false;
-    try {
-      const { fileInboxCard } = require('./lib/commanderqWriteTools.js');
-      const card = await fileInboxCard({
-        orgId,
-        kind: 'approval',
-        title: `Contactability opt-in — ${recipient} via ${channel}`.slice(0, 120),
-        bodyMd: `An agent proposes recording contact consent for **${recipient}** on **${channel}**.\n\nPurpose: ${String(body.purpose || 'unspecified').slice(0, 300)}\nProposed quiet hours: ${body.quiet_start || '—'}–${body.quiet_end || '—'}, caps: min ${body.min_interval_minutes || 0}m / max ${body.max_per_day || 0}/day.\n\nApprove ONLY with a lawful basis and the recipient's actual opt-in. Approving grants consent; declining leaves contact denied-by-default.`,
-        payload: { kind_detail: 'contactability_optin', recipient, channel, proposed: body, what: { action: 'record contact consent', target: `${recipient} via ${channel}`, summary: `record that ${recipient} opted in to contact on ${channel}` } },
-      });
-      filed = !!(card && card.ok);
-    } catch (e) { console.warn('[Contactability] propose card failed (non-fatal):', e.message); }
-    return res.json({ proposed: true, approval_filed: filed, note: 'No consent recorded. A human must grant opt-in; contact stays denied by default until then.' });
+    const { fileInboxCard } = require('./lib/commanderqWriteTools.js');
+    const { proposeOptin } = require('./lib/contactability/proposeOptin.js');
+    const out = await proposeOptin({ orgId: resolveRequestOrgId(req), body: req.body, fileInboxCard });
+    return res.status(out.status).json(out.json);
   } catch (err) {
     return res.status(500).json({ error: 'contactability_propose_failed', message: err.message });
   }
@@ -5439,7 +5688,7 @@ async function handleTripwireIncident(incident, orgId, { actor = 'agent.quox', c
     } else {
       try {
         const { sendNotification } = require('./lib/notificationService');
-        const rr = await sendNotification({ channel: 'telegram', recipient: tg.recipient, title: 'CommanderQ alert', message: `${purpose} (${trigger})`, priority: 'high', orgId });
+        const rr = await sendNotification({ channel: 'telegram', recipient: tg.recipient, title: 'CommanderQ alert', message: `${purpose} (${trigger})`, priority: 'high', orgId, severity: incident.severity, kind: incident.category });
         telegram = rr && rr.success ? 'sent' : `unavailable:${(rr && rr.error) || 'unknown'}`;
       } catch (e) { telegram = `error:${e.message}`; }
     }
@@ -5686,7 +5935,30 @@ app.delete('/api/v1/plugins/:pluginId/storage/:key', requireServiceOrUserAuth(),
 // never touch an approval item; the watcher (started below, OFF unless
 // QUOX_APPROVALSQ_WATCHER is set) only places calls so a human decides.
 const approvalsqStore = voltDb ? createApprovalsqStore(voltDb) : null;
-registerApprovalsqRoutes(app, { getStore: () => approvalsqStore, auth: requireServiceOrUserAuth });
+registerApprovalsqRoutes(app, {
+  getStore: () => approvalsqStore,
+  auth: requireServiceOrUserAuth,
+  // `quox approvals call-me`: human org admin flips the stale-approval phone watcher policy.
+  callMe: pluginStorageStatements ? {
+    requireHumanAdmin,
+    pluginStorageOrg: requirePluginStorageOrg({ isPluginLicensed: isPluginLicensedForOrg }),
+    readPolicy: (orgId) => {
+      const row = pluginStorageStatements.get.get(approvalsqWatcher.POLICY_PLUGIN_ID, orgId, approvalsqWatcher.POLICY_KEY);
+      if (!row) return null;
+      try { return JSON.parse(row.value); } catch { return null; }
+    },
+    writePolicy: (orgId, policy) => pluginStorageStatements.set.run(approvalsqWatcher.POLICY_PLUGIN_ID, orgId, approvalsqWatcher.POLICY_KEY, JSON.stringify(policy)),
+    watcherStatus: () => approvalsqWatcher.getApprovalsqWatcherStatus(),
+    emit: (intent, orgId, payload, actor) => storeAuditEnvelope({
+      type: 'event',
+      from: `human.${actor || 'unknown'}`,
+      to: 'system.approvalsq',
+      intent,
+      corr: `approvalsq-call-me:${orgId}`,
+      payload: { orgId, org_id: orgId, ...payload },
+    }),
+  } : null,
+});
 app.get('/api/v1/plugins/:pluginId/storage', requireServiceOrUserAuth(), requirePluginStorageOrg({ isPluginLicensed: isPluginLicensedForOrg }), (req, res) => {
   if (!pluginStorageStatements) return res.status(503).json({ error: 'Storage not available' });
   const rows = pluginStorageStatements.all.all(req.params.pluginId, req.pluginStorageOrgId);
@@ -5698,9 +5970,72 @@ app.get('/api/v1/plugins/:pluginId/storage', requireServiceOrUserAuth(), require
 // Fleet standing grants (owner decision 2026-10-13): org-admin pre-approved ssh_exec lanes.
 registerFleetStandingGrantRoutes(app, { auth: requireServiceOrUserAuth, requireHumanAdmin });
 // Proxmox disposable VM pool (DEVFLEET-P10): org from the verified caller only; host commands ride the governed ssh_exec boundary.
-registerProxmoxPoolRoutes(app, { auth: requireServiceOrUserAuth, requireHumanAdmin, requireHumanActor });
+// VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the pool runs on the instance operator's cluster; a foreign org gets 403 not_fleet_operator.
+registerProxmoxPoolRoutes(app, { auth: requireServiceOrUserAuth, requireHumanAdmin, requireHumanActor, operatorGate: instanceProxmoxRouteGate() });
+// Fleet hardware health (HYPERION-NEXT P10): bare-metal IPMI / RAID / SMART reads, org from the verified caller only.
+// The hardware is the instance operator's: reads sit behind the fleet gate (another org sees an empty fleet), refresh
+// behind the operator gate (another org is refused and nothing runs). Refresh runs allowlisted reads only.
+let fleetHwPoller = null;
+let fleetHwWeekly = null;
+require('./lib/fleetHw/routes.js').registerFleetHwRoutes(app, {
+  auth: requireServiceOrUserAuth,
+  readGates: [requireFleetAllowance('bastion-fleet'), instanceFleetRouteGate(() => ({ count: 0, overall: { fault: 0, warn: 0, ok: 0, unknown: 0 }, hosts: [], events: [] }))],
+  writeGates: [requireFleetAllowance('bastion-fleet'), instanceOperatorRouteGate('The fleet hardware check')],
+  // Parts list writes (POST/PATCH /api/v1/fleet/hw/parts) also need a human caller, the same check as the VM pool lease.
+  requireHumanActor,
+  getPoller: () => fleetHwPoller,
+  // HYPERION-NEXT P11: the weekly report schedule (operator gate; PUT needs a human org admin, send-now a human).
+  requireHumanAdmin,
+  getWeeklyScheduler: () => fleetHwWeekly,
+});
+// HYPERION-NEXT P13 S1 (quoxbastion#50): the org's own Bastion binding, STORE ONLY (nothing routes to it yet).
+// Org from req.user only; set/clear human org admin only, refused for the operator org, TLS + egress checked before
+// storing, AEE-witnessed; the token never leaves the vault through these routes.
+require('./lib/fleetBastion/bindingRoutes.js').registerFleetBastionBindingRoutes(app, {
+  auth: requireServiceOrUserAuth,
+  requireHumanAdmin,
+  operatorVerdict: (ctx) => operatorOrgVerdict(ctx), // the org only: an instance admin of another org is not the operator
+  emit: (intent, orgId, payload, actor) => storeAuditEnvelope({
+    type: 'event',
+    from: `human.${actor || 'unknown'}`,
+    to: 'system.fleet_bastion',
+    intent,
+    corr: `fleet-bastion:${orgId}`,
+    payload: { orgId, org_id: orgId, ...payload },
+  }),
+});
+// HYPERION-NEXT P13 S2: `quox fleet bastion test`. Any signed-in member of the org (a read); org from req.user only.
+// Calls the org's OWN Bastion through the resolver (operator org: refused, never the instance Bastion) and the pinned
+// client (egress + TLS verdict on every call, capped). The token is in no response, log line or event.
+require('./lib/fleetBastion/testRoute.js').registerFleetBastionTestRoute(app, {
+  auth: requireServiceOrUserAuth,
+  resolverDeps: { operatorVerdict: (ctx) => operatorOrgVerdict(ctx) }, // the org only (TRUST-LAYER second review of S2)
+  emit: (intent, orgId, payload, actor) => storeAuditEnvelope({
+    type: 'event',
+    from: `user.${actor || 'unknown'}`,
+    to: 'system.fleet_bastion',
+    intent,
+    corr: `fleet-bastion:${orgId}`,
+    payload: { orgId, org_id: orgId, ...payload },
+  }),
+});
+// HYPERION-NEXT P13 S4: `quox fleet bastion approval-key`. A human org admin reads THEIR OWN org's approval-grant
+// PUBLIC key (base64 + fingerprint + key id) to switch on the bound Bastion's approval gate. Org from req.user only;
+// the collector reads auth's internal public-key route with its own service key. A read, AEE-witnessed.
+require('./lib/fleetBastion/approvalKeyRoute.js').registerFleetBastionApprovalKeyRoute(app, {
+  auth: requireServiceOrUserAuth,
+  requireHumanAdmin,
+  emit: (intent, orgId, payload, actor) => storeAuditEnvelope({
+    type: 'event',
+    from: `human.${actor || 'unknown'}`,
+    to: 'system.fleet_bastion',
+    intent,
+    corr: `fleet-bastion:${orgId}`,
+    payload: { orgId, org_id: orgId, ...payload },
+  }),
+});
 // HYPERION activity (DEVFLEET-P15): read-only VMs, holders, node load and recent ops. Org from the verified caller only.
-require('./lib/proxmoxActivity.js').registerProxmoxActivityRoutes(app, { auth: requireServiceOrUserAuth, getAeeDb: () => aeeDb, callBastion: devServerHeartbeatCallBastion });
+require('./lib/proxmoxActivity.js').registerProxmoxActivityRoutes(app, { auth: requireServiceOrUserAuth, getAeeDb: () => aeeDb, callBastion: devServerHeartbeatCallBastion, operatorGate: instanceProxmoxRouteGate() });
 // Proxmox onboarding (DEVFLEET-ONBOARD): cert fetch, token test, vault save. Human org admin only; org from the verified caller only.
 proxmoxOnboard.registerProxmoxOnboardRoutes(app, {
   auth: requireServiceOrUserAuth,
@@ -5755,6 +6090,38 @@ function storageHealth() {
 // "slow" to "nothing can be written" inside a single build.
 const MIN_FREE_BYTES = 1024 * 1024 * 1024;
 
+// COLLECTOR-RES P0c: readiness, separate from /health (liveness, unchanged). In memory only, never a DB. Public like
+// /health (utils/collectorAuthGate.js PUBLIC_EXACT), so it carries the boot state and its timestamps only; loop
+// numbers, jobs and catch-up live behind /api/v1/collector/runtime. 200 while booting (once listening), catching_up
+// and serving; 503 only when degraded.
+app.get('/health/ready', (req, res) => {
+  const r = collectorBootState.ready();
+  res.status(r.status).json(r.body);
+});
+
+// COLLECTOR-RES P0c: the runtime read behind `quox collector status|jobs` (lib/jobs/runtimeRoute.js). Operator sees
+// everything; an org admin sees global loop numbers, boot state and only its own org's job runs; a member gets 403.
+app.get('/api/v1/collector/runtime', requireServiceOrUserAuth(), require('./lib/jobs/runtimeRoute.js').createCollectorRuntimeHandler({
+  bootState: collectorBootState,
+  jobs: collectorJobs,
+  store: collectorRuntimeStore,
+  watchdog: loopWatchdog,
+  operatorVerdict: instanceOperatorVerdict,
+  isAdminUser,
+  // FND_01M87HH77 follow-up: the counter is defined next to /aee/store (later in this file); read at request time.
+  noOrgServiceWrites: () => (typeof noOrgServiceWrites === 'object' ? { store: noOrgServiceWrites.store, sync: noOrgServiceWrites.sync, envelopes: noOrgServiceWrites.envelopes, last_at: noOrgServiceWrites.last_at } : null),
+  // COLLECTOR-RES 2026-12-01: feed-ingest's gate counters (ticks skipped while the loop was degraded, forced runs).
+  feedScheduler: () => require('./lib/feedScheduler.js').getSchedulerStatus(),
+  // COLLECTOR-RES P3b: the conversation read model (mode for everyone who can read this route; every org's backfill
+  // state and the drain backlog for the operator; only its own org's progress for an org admin).
+  readModel: {
+    mode: () => convReadModelMode,
+    orgStates: () => (convSummaryBackfill ? convSummaryBackfill.orgStates() : []),
+    orgState: (orgId) => (convSummaryBackfill ? convSummaryBackfill.orgState(orgId) : null),
+    drainStatus: () => (convSummaryDrain ? convSummaryDrain.drainStatus() : null),
+  },
+}));
+
 app.get('/health', (req, res) => {
   const storage = storageHealth();
   // QUOXTRUST T3 (D3): a non-zero audit-write failure count means receipts are
@@ -5766,8 +6133,12 @@ app.get('/health', (req, res) => {
   // QUOXTRUST T3 — a crash left an external effect whose outcome we cannot know
   // (outcome_unknown) is a durability breach that a human must reconcile; surface
   // it and downgrade, same as a dropped audit receipt.
-  const execLedger = executionLedger.getExecutionLedgerStatus(aeeDb);
+  // Served from the timer-refreshed snapshot: liveness never queries the AEE ledger DB.
+  const execLedger = execLedgerSnapshot.get();
   const execUnknown = execLedger.outcome_unknown > 0;
+  // A snapshot that never refreshed, whose refresh threw, or that is >120 s old
+  // is a ledger we cannot read: degraded, never served as healthy.
+  const execLedgerUnhealthy = isSnapshotUnhealthy(execLedger);
   // QUOXTRUST WP4.2 — the reconciliation tripwire: a failed reconciliation
   // (broken chain window, unprovable receipt, source divergence — open
   // qtrust incidents — or a failing tick) downgrades health. 'incomplete'
@@ -5787,7 +6158,7 @@ app.get('/health', (req, res) => {
     // A KNOWN-bad storage probe OR any dropped audit receipt OR any unreconciled
     // ambiguous effect OR a failed evidence reconciliation downgrades this.
     // Unknown storage stays healthy rather than inventing an outage.
-    status: (storage.ok === false || auditDropping || execUnknown || reconFailed || wardWitnessOutage) ? 'degraded' : 'healthy',
+    status: (storage.ok === false || auditDropping || execUnknown || execLedgerUnhealthy || reconFailed || wardWitnessOutage) ? 'degraded' : 'healthy',
     service: 'quox-collector',
     version: RESOLVED_VERSION,
     agents_connected: agents.size,
@@ -5802,6 +6173,11 @@ app.get('/health', (req, res) => {
     // that booted in shadow mode (would-deny logging without denying). Pure
     // read of the fail-closed resolver (lib/enforcementPosture.js) — an auth
     // outage reads as 'enforce' there by design, never looser.
+    // QUOXON (owner decision 2026-11-05): the response contract is on by default; an explicit
+    // RESPONSE_CONTRACT_ENABLED=false is the only off switch. Report which, so a deploy check can see it.
+    response_contract: (() => {
+      try { return require('./lib/responseContract/contractSwitch.js').responseContractStatus(); } catch (e) { return { enabled: null, error: e.message }; }
+    })(),
     auth_gate_posture: (() => {
       try {
         const { isEnforced } = require('./lib/enforcementPosture.js');
@@ -5815,14 +6191,15 @@ app.get('/health', (req, res) => {
     // would 401. The per-host names are on the internal route
     // /api/internal/fleet/heartbeat-auth (INTERNAL_SERVICE_KEY-gated).
     heartbeat_auth_coverage: (() => {
-      const c = { scoped: 0, internal: 0, other: 0, none: 0, total: agents.size };
+      const c = { host: 0, scoped: 0, internal: 0, other: 0, none: 0, total: agents.size };
       for (const a of agents.values()) {
-        const k = ['scoped', 'internal', 'other', 'none'].includes(a && a.heartbeat_auth) ? a.heartbeat_auth : 'none';
+        const k = ['host', 'scoped', 'internal', 'other', 'none'].includes(a && a.heartbeat_auth) ? a.heartbeat_auth : 'none';
         c[k] += 1;
       }
       c.would_blackout = c.other + c.none;
       c.enforced = process.env.HEARTBEAT_REQUIRE_AGENT_KEY === 'true';
       c.agent_service_key_set = !!process.env.AGENT_SERVICE_KEY;
+      c.auth_rejections = heartbeatAuthWatch.snapshot(); // counts only, no host names
       return c;
     })(),
     uptime_seconds: Math.floor(process.uptime())
@@ -5836,7 +6213,7 @@ app.get('/health', (req, res) => {
 app.get('/api/internal/fleet/heartbeat-auth', (req, res) => {
   const hosts = [];
   for (const [host, a] of agents.entries()) {
-    const k = ['scoped', 'internal', 'other', 'none'].includes(a && a.heartbeat_auth) ? a.heartbeat_auth : 'none';
+    const k = ['host', 'scoped', 'internal', 'other', 'none'].includes(a && a.heartbeat_auth) ? a.heartbeat_auth : 'none';
     const addrs = heartbeatSrcAddrs.has(host) ? Array.from(heartbeatSrcAddrs.get(host)) : [];
     hosts.push({ host_id: host, heartbeat_auth: k, last_seen_ms_ago: a && a.received_at ? Date.now() - a.received_at : null, src_addrs: addrs, dup_host_id: addrs.length > 1 });
   }
@@ -5845,6 +6222,7 @@ app.get('/api/internal/fleet/heartbeat-auth', (req, res) => {
     enforced: process.env.HEARTBEAT_REQUIRE_AGENT_KEY === 'true',
     agent_service_key_set: !!process.env.AGENT_SERVICE_KEY,
     total: hosts.length,
+    auth_rejections: { ...heartbeatAuthWatch.snapshot(), hosts: heartbeatAuthWatch.detail() },
     would_blackout: hosts.filter(h => h.heartbeat_auth === 'other' || h.heartbeat_auth === 'none').map(h => h.host_id),
     dup_host_ids: hosts.filter(h => h.dup_host_id).map(h => ({ host_id: h.host_id, src_addrs: h.src_addrs })),
     hosts,
@@ -5879,8 +6257,22 @@ const HEALTH_CACHE_TTL = 5000; // 5 seconds
 // #914: the Qluster read token, or the caller's own user/service auth (a signed-in owner's `quox status`).
 app.get('/api/v1/health/aggregate', require('./lib/resourceStats.js').readTokenOr(requireServiceOrUserAuth()), async (req, res) => {
   const now = Date.now();
+  // VULCAN FND_01M71D6KXP402M7CE1NGH0GVVZ: the body is the instance's and is cached for every caller, so each
+  // response is scoped to the caller: a user outside the operator org (and not an instance admin) keeps service
+  // health but not the operator's fleet, sessions/spend, vault, memory or AEE counts. Service key / read token
+  // callers are instance-level and see the whole body.
+  const scoped = async (body) => {
+    if (!req.user) return body;
+    let refusal;
+    try {
+      refusal = await require('./lib/operatorOnlyTools.js').instanceFleetRefusal({ orgId: req.user.org_id || req.user.orgId, userId: req.user.id });
+    } catch (e) {
+      refusal = { success: false, error: String((e && e.message) || e) };
+    }
+    return require('./lib/aggregateHealth.js').scopeAggregateForCaller(body, refusal);
+  };
   if (_healthCache && (now - _healthCacheTime) < HEALTH_CACHE_TTL) {
-    return res.json(_healthCache);
+    return res.json(await scoped(_healthCache));
   }
 
   try {
@@ -6028,7 +6420,7 @@ app.get('/api/v1/health/aggregate', require('./lib/resourceStats.js').readTokenO
 
     _healthCache = result;
     _healthCacheTime = now;
-    res.json(result);
+    res.json(await scoped(result));
   } catch (err) {
     res.status(500).json({ error: 'Failed to aggregate health', detail: err.message });
   }
@@ -6097,7 +6489,12 @@ app.get(
   createEvidenceHandler({
     getBundle: async (corr) => {
       if (!aeeDb || !corr) return null;
-      const rows = aeeStatements.getByCorr.all(corr);
+      // VULCAN 2026-11-15: count first; an oversized corr is refused (413) without loading rows.
+      const total = aeeStatements.countByCorr.get(corr).n;
+      if (!total) return null;
+      const tooLarge = fullConversationTooLarge(total);
+      if (tooLarge) return { tooLarge: true, count: tooLarge.count, max: tooLarge.max };
+      const rows = aeeStatements.getByCorrBounded.all(corr, MAX_FULL_CONVERSATION_ENVELOPES);
       const envelopes = rows.map((r) => decryptEnvelopeRow(r)).filter(Boolean);
       if (envelopes.length === 0) return null;
       envelopes.sort((a, b) => (a.ts || '').localeCompare(b.ts || ''));
@@ -6199,6 +6596,9 @@ if (aeeDb) {
     // Fleet standing grants share aee.db; every create/use/revoke is an AEE envelope.
     require('./lib/fleetStandingGrants.js').ensure(aeeDb);
     require('./lib/fleetStandingGrants.js').setEmitter((envelope) => storeAuditEnvelope(envelope));
+    // Fleet recipes (BASTION-JANUS P3) share aee.db (already in the backup manifest); add/remove/run are AEE envelopes.
+    require('./lib/fleetRecipes.js').ensure(aeeDb);
+    require('./lib/fleetRecipes.js').setEmitter((envelope) => storeAuditEnvelope(envelope));
     // Proxmox VM pool (DEVFLEET-P10) shares aee.db; every pool op is an AEE envelope.
     require('./lib/proxmoxPoolStore.js').ensure(aeeDb);
     require('./lib/proxmoxPool.js').setEmitter((envelope) => storeAuditEnvelope(envelope));
@@ -6207,6 +6607,23 @@ if (aeeDb) {
     // VM Doctor (DEVFLEET-DOCTOR): org-scoped diagnosis reports + the quox.proxmox.doctor evidence envelope.
     require('./lib/proxmoxDoctorStore.js').ensure(aeeDb);
     require('./lib/proxmoxDoctor.js').setEmitter((envelope) => storeAuditEnvelope(envelope));
+    // Fleet hardware health (HYPERION-NEXT P10): org-scoped reports + SEL events + DIMM baselines, the
+    // quox.fleet.hw.collect evidence envelope, and the poller (OFF unless FLEET_HW_POLL=1; interval only, no boot tick).
+    require('./lib/fleetHw/store.js').ensure(aeeDb);
+    // HYPERION-NEXT P13 S1: the per-org Bastion binding (one row per org; no secret in it).
+    require('./lib/fleetBastion/bindingStore.js').ensure(aeeDb);
+    require('./lib/fleetHw/collect.js').setEmitter((envelope) => storeAuditEnvelope(envelope));
+    fleetHwPoller = require('./lib/fleetHw/poller.js').createFleetHwPoller({
+      collect: (orgId, opts) => require('./lib/fleetHw/collect.js').collect(orgId, opts),
+      resolveOrg: () => require('./lib/fleetOperatorOrg.js').resolveFleetOperatorOrgId(),
+    });
+    fleetHwPoller.start();
+    // HYPERION-NEXT P11: weekly hardware report delivery to the operator org inbox, on the org's own schedule
+    // (default off). Only arms when FLEET_HW_WEEKLY=1; interval only, a restart never sends a report.
+    fleetHwWeekly = require('./lib/fleetHw/weeklySchedule.js').createWeeklyReportScheduler({
+      resolveOrg: () => require('./lib/fleetOperatorOrg.js').resolveFleetOperatorOrgId(),
+    });
+    fleetHwWeekly.start();
     // One-shot (no timer): rehearsals left 'running' by a previous process get their twin and snapshot cleaned up and are marked error.
     require('./lib/proxmoxRehearse.js').getRehearser().recoverAtBoot().catch((e) => console.warn('[ProxmoxRehearse] boot recovery failed:', e && e.message));
     // Reap expired leases + warm to target every 5 min for enabled orgs. Interval only, no boot-time tick (loop hygiene).
@@ -6246,11 +6663,212 @@ if (aeeDb) {
     console.warn('[LUCID] journal init failed:', lucidErr.message);
   }
   try {
+    // LUCID-INTELLIGENCE World Model (LI-1): its own lucid-world.db beside aee.db, never lucid.db.
+    const worldStore = require('./lib/lucid/intelligence/worldStore.js');
+    worldStore.openWorldDb(Database, AEE_DB_PATH);
+    worldStore.setAudit(storeAuditEnvelope);
+    // LI-2 shadow insights: a bounded server-side worker (no model, no notifications) over the
+    // orgs LUCID already hears from. Checkpointed, so an org with nothing new costs nothing.
+    const insightStore = require('./lib/lucid/intelligence/insightStore.js');
+    insightStore.ensureInsightTables();
+    insightStore.startShadowWorker({
+      journal: require('./lib/lucid/journal.js'),
+      orgsFn: () => (lucidDb ? lucidDb.prepare('SELECT DISTINCT org_id FROM aware_feeds').all().map((r) => r.org_id) : []),
+    });
+  } catch (worldErr) {
+    console.warn('[LUCID] world model store init failed:', worldErr.message);
+  }
+  try {
+    // QUOXPROPOSALS P0: its own proposals.db beside aee.db. decide() is the only receipt writer.
+    const proposalsStore = require('./lib/proposals/store.js');
+    proposalsStore.openProposalsDb(Database, AEE_DB_PATH);
+    proposalsStore.setAudit(storeAuditEnvelope);
+    // QUOXPROPOSALS P1: hand approved operations to QuoxFlow (paused approval gates). Per org and
+    // OFF by default: PROPOSALS_DISPATCH_ENABLED is a visible org setting (Platform Capabilities,
+    // `quox settings set`), read fresh on every tick, so an org with it off is never touched.
+    const proposalsDispatcher = require('./lib/proposals/dispatcher.js');
+    require('./lib/proposals/dispatchScheduler.js').createDispatchScheduler({
+      runTick: () => proposalsDispatcher.runTick(proposalsStore.handle(), {
+        isEnabled: (orgId) => configResolver.getSetting(orgId, 'PROPOSALS_DISPATCH_ENABLED').on === true,
+        post: (args) => proposalsDispatcher.postProposalDecision(args),
+        // QUOXPROPOSALS P2a: approved quoxplan_handoff proposals create their stream in QuoxPlan.
+        // Through the governed /api/v1/quoxplan proxy, entitlement-gated for the proposal's org (ROADY-2).
+        quoxplan: require('./lib/proposals/handoffExecutor.js').createGovernedQuoxplanHandoffClient({ entitlementGate: requirePluginEntitlement('quoxplan') }),
+      }),
+    }).start();
+    // QUOXPROPOSALS P4: one navigation-only inbox card per proposal revision for the org's deciders (owners and
+    // admins), closed as informational when the proposal is decided, expires or is superseded. Always on: a card
+    // decides nothing, and auth's own notification routing is what carries it to email or chat channels.
+    const proposalsInboxCards = require('./lib/proposals/inboxCards.js');
+    require('./lib/proposals/dispatchScheduler.js').createDispatchScheduler({
+      label: 'inbox card',
+      runTick: () => proposalsInboxCards.defaultRunner().tick(),
+    }).start();
+  } catch (proposalsErr) {
+    console.warn('[Proposals] store init failed:', proposalsErr.message);
+  }
+  try {
+    // QINTEL-R3: the intelligence model (watch targets) in its own intel.db beside aee.db. Evidence stays where it
+    // already lives: research_read, aee_envelope, opportunity and finding refs are checked in the caller's org, never
+    // copied (note refs: setAsyncRefCheck beside notesqCall above).
+    const intelStore = require('./lib/intel/store.js');
+    intelStore.openIntelDb(Database, AEE_DB_PATH);
+    intelStore.setAudit(storeAuditEnvelope);
+    intelStore.setRefCheck(require('./lib/intel/refCheck.js').createRefCheck({
+      getAeeDb: () => aeeDb,
+      getProposalsDb: () => require('./lib/proposals/store.js').handle(),
+      getSecurityDb: () => securityDb,
+    }));
+  } catch (intelErr) {
+    console.warn('[Intel] store init failed:', intelErr.message);
+  }
+  try {
+    // QINTEL phase 1: the org's own lens library (a name plus one question, versioned, append-only history) in its
+    // own lens-library.db beside aee.db (backup-quox.sh lens_library_db).
+    const lensLibraryStore = require('./lib/lensLibrary/store.js');
+    lensLibraryStore.openLensLibraryDb(Database, AEE_DB_PATH);
+    lensLibraryStore.setAudit(storeAuditEnvelope);
+  } catch (lensLibraryErr) {
+    console.warn('[LensLibrary] store init failed:', lensLibraryErr.message);
+  }
+  try {
+    // QINTEL-R4 OutcomeMeasurement: its own outcomes.db beside aee.db and proposals.db (backup-quox.sh outcomes_db).
+    const outcomesStore = require('./lib/outcomes/store.js');
+    outcomesStore.openOutcomesDb(Database, AEE_DB_PATH);
+    outcomesStore.setAudit(storeAuditEnvelope);
+  } catch (outcomesErr) {
+    console.warn('[Outcomes] store init failed:', outcomesErr.message);
+  }
+  try {
+    // AQ-9H LADON P3: one office brief a day per opted-in person (lucid-world.db, leased, witnessed,
+    // delivered to their inbox). No startup-triggered run: the first tick is one interval after boot.
+    if (require('./lib/lucid/intelligence/worldStore.js').isReady()) {
+      require('./lib/ladon/briefStore.js').ensureBriefTables();
+      const ladonBriefScheduler = require('./lib/ladon/briefScheduler.js');
+      ladonBriefScheduler.setAudit(storeAuditEnvelope);
+      ladonBriefScheduler.createBriefScheduler().start();
+    } else {
+      console.warn('[ladon brief] scheduler not started: the LUCID world model store is not ready');
+    }
+  } catch (ladonBriefErr) {
+    console.warn('[ladon brief] scheduler not started:', ladonBriefErr.message);
+  }
+  try {
+    // QINTEL-R4 QuoxReports: its own reports.db beside aee.db (backup-quox.sh reports_db). Append-only: a report renders
+    // its sources at cited revisions and is never canonical state.
+    const reportsStore = require('./lib/reports/store.js');
+    reportsStore.openReportsDb(Database, AEE_DB_PATH);
+    reportsStore.setAudit(storeAuditEnvelope);
+  } catch (reportsErr) {
+    console.warn('[Reports] store init failed:', reportsErr.message);
+  }
+  try {
+    // AQ-9H LADON Phase 7 slice 2: the daily close and weekly review on each opted-in person's schedule
+    // (lucid-world.db, leased, witnessed, delivered to their inbox). Content is the slice 1 composer over aee.db
+    // receipts. No startup-triggered run: the first tick is one interval after boot.
+    if (require('./lib/lucid/intelligence/worldStore.js').isReady()) {
+      require('./lib/ladon/rhythmStore.js').ensureRhythmTables();
+      const ladonRhythmScheduler = require('./lib/ladon/rhythmScheduler.js');
+      ladonRhythmScheduler.setAudit(storeAuditEnvelope);
+      ladonRhythmScheduler.createRhythmScheduler({ getAeeDb: () => aeeDb }).start();
+    } else {
+      console.warn('[ladon rhythm] scheduler not started: the LUCID world model store is not ready');
+    }
+  } catch (ladonRhythmErr) {
+    console.warn('[ladon rhythm] scheduler not started:', ladonRhythmErr.message);
+  }
+  try {
+    // AQ-9H LADON Phase 6 slice 2 (plan 3.1.4): Ladon's durable hand-offs (lucid-world.db). The store witnesses
+    // quox.ladon.delegation.* through storeAuditEnvelope. The sweep (late, re-raise once, abandon) runs per org only
+    // while LADON_DELEGATION_SWEEP_ENABLED is on (a visible org setting, read fresh each tick). No startup-triggered
+    // work: the first tick comes after a 2 min settle.
+    if (require('./lib/lucid/intelligence/worldStore.js').isReady()) {
+      const ladonDelegations = require('./lib/ladon/delegations.js');
+      ladonDelegations.ensureDelegationTables();
+      ladonDelegations.setAudit((e) => storeAuditEnvelope(e));
+      const ladonDelegationSweep = require('./lib/ladon/delegationScheduler.js');
+      ladonDelegationSweep.createDelegationSweepScheduler({ runTick: () => ladonDelegationSweep.runSweepTick() }).start();
+    } else {
+      console.warn('[ladon delegations] sweep not started: the LUCID world model store is not ready');
+    }
+  } catch (ladonDelegErr) {
+    console.warn('[ladon delegations] sweep not started:', ladonDelegErr.message);
+  }
+  try {
+    // AQ-9H LADON Phase 7 gap (2026-11-17): the commitments at-risk sweep. An open i_owe promise due inside the
+    // person's at-risk window (brief setting, default 48 h) or past due becomes at_risk once, through
+    // transitions.applyTransition as a service (witness quox.commitments.at_risk, ids only). Runs per org only while
+    // LADON_AT_RISK_SWEEP_ENABLED is on (a visible org setting, read fresh each tick). No startup-triggered work: the
+    // first tick comes after a 2 min settle.
+    if (require('./lib/lucid/intelligence/worldStore.js').isReady()) {
+      const ladonAtRisk = require('./lib/ladon/atRisk.js');
+      require('./lib/ladon/atRiskScheduler.js').createAtRiskScheduler({ runTick: () => ladonAtRisk.runAtRiskTick() }).start();
+    } else {
+      console.warn('[ladon at-risk] sweep not started: the LUCID world model store is not ready');
+    }
+  } catch (ladonAtRiskErr) {
+    console.warn('[ladon at-risk] sweep not started:', ladonAtRiskErr.message);
+  }
+  try {
+    // AQ-9H LADON Phase 6 slice 4: the scratch-only fixture member fixture-stall (lib/ladon/fixtureStall.js) is
+    // registered ONLY while the instance setting "Fixture data for test orgs" is on; each call re-checks the gate.
+    const { TOOL_DEFS: fsTools, AGENT_TOOLS: fsAgents } = require('./lib/agentTools.js');
+    if (require('./lib/ladon/fixtureStall.js').registerFixtureStall({ TOOL_DEFS: fsTools, AGENT_TOOLS: fsAgents })) {
+      console.warn('[fixtures] fixture-stall registered: fixture data for test orgs is on (scratch orgs only, Ladon only)');
+    }
+  } catch (fixtureStallErr) {
+    console.warn('[fixtures] fixture-stall not registered:', fixtureStallErr.message);
+  }
+  try {
     // Heartbeat the in-process LUCID feeds (calls, security findings, agent runs) for orgs LUCID knows.
     require('./lib/lucid/emit.js').startHeartbeats(() =>
       lucidDb.prepare('SELECT DISTINCT org_id FROM aware_feeds').all().map((r) => r.org_id));
   } catch (hbErr) {
     console.warn('[LUCID] heartbeats not started:', hbErr.message);
+  }
+  try {
+    // QLLAMA-AWARE: watch every org's Ollama hosts server-side and tell LUCID (feed `qllama`) when one stops
+    // or starts answering. Hosts are listed WITHOUT a user session through auth's credential-scoped,
+    // metadata-only /internal/inference-hosts, each id re-checked through the org-verified resolve-by-id
+    // (lib/inferenceHosts.js listForService); resolves are cached 5 min so a 60 s watch is not a vault
+    // decrypt per minute. A non-2xx from auth is a FAILURE (counted), never an empty list. First tick after a
+    // 60 s settle, then one tick at a time; interval per org = QLLAMA_WATCH_INTERVAL_S (default 60).
+    const qllamaHostWatchLib = require('./lib/qllama/hostWatch.js');
+    const qllamaAuthPost = async (path, body) => {
+      const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/${path}`, {
+        method: 'POST',
+        headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body || {}),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) throw new Error(`auth ${path} answered HTTP ${resp.status}`);
+      return resp.json();
+    };
+    const qllamaWatchHosts = inferenceHostsLib.createInferenceHosts({
+      vault: null,
+      resolveCredentialById: qllamaHostWatchLib.createResolveCache(resolveCredentialById),
+      listHostRefs: async (orgId) => {
+        const d = await qllamaAuthPost('inference-hosts', { org_id: orgId });
+        if (!d || !Array.isArray(d.hosts)) throw new Error('auth inference-hosts returned no host list');
+        return d.hosts;
+      },
+    });
+    qllamaHostWatchLib.createHostWatch({
+      hosts: qllamaWatchHosts,
+      listOrgs: async () => {
+        const d = await qllamaAuthPost('inference-host-orgs', {});
+        if (!d || !Array.isArray(d.org_ids)) throw new Error('auth inference-host-orgs returned no org list');
+        return d.org_ids;
+      },
+      licenseVerdict: (orgId, pluginId) => licenseVerdictForOrg(orgId, pluginId),
+      emit: (ev) => require('./lib/lucid/emit.js').emit(ev),
+      journal: require('./lib/lucid/journal.js'),
+      getSetting: (orgId, key) => configResolver.getSetting(orgId, key),
+      // P4 push-aware polling: a host pushing fresh telemetry is not probed over HTTP (null = probe as before).
+      ...(qllamaTelemetry ? { telemetry: qllamaTelemetry } : {}),
+    }).start();
+  } catch (qllamaWatchErr) {
+    console.warn('[QLLAMA-AWARE] host watch not started:', qllamaWatchErr.message);
   }
   try {
     // The Herald: LUCID speaks first (approvals inbox first; slot and call are host-side steps).
@@ -6285,6 +6903,43 @@ if (aeeDb) {
     console.warn('[LUCID] synth not started:', synthErr.message);
   }
   try {
+    // LI-2 optional model reasoner: plain wording + PROPOSED goal links stored beside each insight.
+    // Off unless the org sets reasoner=true AND has the LUCID cloud-processing opt-in (synth=true).
+    // The model call is the Claude subscription path (no tools, system actor), never a metered key.
+    const reasoner = require('./lib/lucid/intelligence/insightReasoner.js');
+    reasoner.ensureReasonerTables();
+    reasoner.startReasonerWorker({
+      orgsFn: () => (lucidDb ? lucidDb.prepare('SELECT DISTINCT org_id FROM aware_feeds').all().map((r) => r.org_id) : []),
+      complete: reasoner.cliComplete({
+        // Resolved at call time: these are defined further down this file.
+        dispatch: (...args) => require('./lib/claudeCliDispatcher.js').dispatchClaudeCli(...args),
+        tokenFn: async (orgId) => resolveCliOAuthToken(await getClaudeKeys(orgId)),
+        depsFn: () => ({
+          spawnFn: require('child_process').spawn,
+          fetchFn: fetch,
+          fsWriteFile: require('fs').writeFileSync,
+          fsUnlink: (p) => { try { require('fs').unlinkSync(p); } catch { /* temp file already gone */ } },
+          getClaudeCliHealth,
+          isValidUUID,
+          sanitizeErrorForUser,
+          voltEmitter,
+          persistVoltContent,
+          storeAuditEnvelope,
+          emitAgentSession,
+          emitAgentEvent,
+          extractVoiceSummary,
+          generateEnvelopeId,
+          runtimeHomeDir: RUNTIME_HOME_DIR,
+          runtimeUser: RUNTIME_USER,
+          collectorPort: process.env.COLLECTOR_PORT || 9848,
+          mcpEnabled: false,
+        }),
+      }),
+    });
+  } catch (reasonerErr) {
+    console.warn('[LUCID] insight reasoner not started:', reasonerErr.message);
+  }
+  try {
     ensureQlusterDelegationSettings(aeeDb);
     console.log('[Qluster] delegation settings store ensured on aee.db');
   } catch (sErr) {
@@ -6316,6 +6971,12 @@ if (aeeDb) {
     console.log('[GPU] gpu_enroll_tokens schema ensured on aee.db');
   } catch (geErr) {
     console.warn('[GPU] gpu_enroll_tokens schema init failed:', geErr.message);
+  }
+  // QLLAMA P3: the local inference call record (inference_calls, migrations/aee/078). Fire-and-forget writes.
+  try {
+    require('./lib/qllama/inferenceCalls.js').configureInferenceCalls({ db: aeeDb });
+  } catch (icErr) {
+    console.warn('[QLLAMA] inference_calls recorder init failed:', icErr.message);
   }
 }
 
@@ -6370,6 +7031,48 @@ app.post(
     witnessWard: wardHookVOLT,
     canonicalHash: voltCanonicalSha256,
   })
+);
+
+// ============================================================================
+// SDK-AGENT-ENROL — fleet agent enrolment INTO the caller's org with a
+// per-host credential. See lib/agentEnroll.js.
+//   - enroll/issue + enroll/revoke: a HUMAN org admin; the org is the
+//     session's (req.user.org_id), never the body. Service keys and agent
+//     tokens are refused in the handler (isHumanAdmin).
+//   - enroll/exchange: UNauthed (the single-use, host-bound token IS the
+//     credential), rate-limited 5/min per socket peer (never
+//     X-Forwarded-For) on its own bucket store, allowlisted in
+//     utils/collectorAuthGate.js PUBLIC_EXACT.
+//   - the gate accepts the minted key on POST /api/v1/heartbeat only.
+// Each step is witnessed with an AEE envelope via storeAuditEnvelope; the
+// token and key never enter the envelope.
+// ============================================================================
+let agentEnrollStore = null;
+if (aeeDb) {
+  try {
+    ensureAgentEnrollSchema(aeeDb);
+    agentEnrollStore = createAgentEnrollStore(aeeDb);
+    collectorAuthGate.setAgentCredentialVerifier((key, hostId) => agentEnrollStore.verify(key, hostId));
+    console.log('[AgentEnrol] agent_enroll_tokens/agent_credentials schema ensured on aee.db');
+  } catch (aeErr) {
+    console.warn('[AgentEnrol] schema init failed:', aeErr.message);
+  }
+}
+const agentEnrollExchangeRateLimitStore = new Map();
+app.post(
+  '/api/v1/agents/enroll/issue',
+  requireServiceOrUserAuth(),
+  createAgentEnrollIssueHandler({ getStore: () => agentEnrollStore, witness: storeAuditEnvelope })
+);
+app.post(
+  '/api/v1/agents/enroll/exchange',
+  agentEnrollExchangeRateLimit({ store: agentEnrollExchangeRateLimitStore }),
+  createAgentEnrollExchangeHandler({ getStore: () => agentEnrollStore, witness: storeAuditEnvelope })
+);
+app.post(
+  '/api/v1/agents/enroll/revoke',
+  requireServiceOrUserAuth(),
+  createAgentEnrollRevokeHandler({ getStore: () => agentEnrollStore, witness: storeAuditEnvelope })
 );
 
 app.get(
@@ -6469,6 +7172,15 @@ app.post('/api/internal/agent-tools/invalidate-cache', requireInternalServiceKey
 // its credential resolver cache is cleared (every vault credential write), so
 // a new, rotated or deleted credential reaches the next chat turn instead of
 // waiting out the 60 s TTL. Body { org_id } drops one org; no org_id drops all.
+// MCP-07 (FND_01M6V4Q4PX374N2SGA477X4EZY): auth calls this when a qmcp_ token is revoked, so the collector's
+// 60 s positive cache drops it at once instead of honouring a revoked token. Body { token_id } drops that token;
+// none drops all. Service key only; returns only a count.
+app.post('/api/internal/mcp/tokens/invalidate', requireInternalServiceKey, (req, res) => {
+  const tokenId = req.body && typeof req.body.token_id === 'string' && req.body.token_id ? req.body.token_id : undefined;
+  const dropped = require('./utils/httpAuth.js').invalidateMcpTokenCache({ tokenId });
+  res.json({ ok: true, dropped });
+});
+
 app.post('/api/internal/connectors/invalidate-tools-cache', requireInternalServiceKey, (req, res) => {
   const orgId = req.body && typeof req.body.org_id === 'string' && req.body.org_id ? req.body.org_id : undefined;
   invalidateAvailableToolsCache(orgId);
@@ -6946,11 +7658,23 @@ function classifyHeartbeatAuth(req) {
 }
 
 app.post('/api/v1/heartbeat', (req, res) => {
-  const heartbeat = req.body;
-
-  if (!heartbeat.host_id) {
+  if (!req.body || !req.body.host_id) {
     return res.status(400).json({ error: 'Missing host_id' });
   }
+  // SDK-AGENT-ENROL: a heartbeat the gate authenticated with a per-host
+  // credential (req.agentCredential) takes its org FROM the credential; a
+  // different self-asserted body org_id is ignored and logged. Shared-key and
+  // unauthenticated heartbeats pass through unchanged.
+  // TODO(VULCAN): shared AGENT_SERVICE_KEY / INTERNAL_SERVICE_KEY heartbeats
+  // still self-assert org_id (see hbOrg below); tightening that is a separate
+  // VULCAN call.
+  const hbAttribution = resolveHeartbeatAttribution(req, req.body, {
+    activeCredentialOrg: agentEnrollStore ? (h) => agentEnrollStore.activeCredentialOrg(h) : undefined,
+  });
+  if (hbAttribution.refused) {
+    return res.status(hbAttribution.refused === 'host_enrolment_check_failed' ? 503 : 401).json({ error: hbAttribution.refused });
+  }
+  const heartbeat = hbAttribution.heartbeat;
 
 
   const now = Date.now();
@@ -6968,7 +7692,8 @@ app.post('/api/v1/heartbeat', (req, res) => {
     // (survives enforce via the userGate fall-through, but is the shared god-key
     // — weaker posture); 'other'/'none' = neither, so this host WOULD BLACK OUT
     // when the belt closes. Observability only — never changes the ack below.
-    heartbeat_auth: classifyHeartbeatAuth(req),
+    // SDK-AGENT-ENROL: 'host' = a per-host enrolment credential.
+    heartbeat_auth: hbAttribution.authClass === 'host' ? 'host' : classifyHeartbeatAuth(req),
     status: {
       ...heartbeat.status,
       connection: 'connected'
@@ -6992,8 +7717,12 @@ app.post('/api/v1/heartbeat', (req, res) => {
   // longer drops the GPU fleet (the Map above is a cache over this). Only
   // agents carrying gpu_devices are persisted; best-effort, never blocks the
   // heartbeat ack.
+  // VULCAN FND_01M79513D7033Q2S1MJPFR7RRT: the GPU and dev-server registries and the install trigger see the heartbeat's
+  // org only when it authenticated with the scoped agent key or the internal key (lib/heartbeatTrust.js).
+  const { heartbeatWithTrustedOrg, trustedHeartbeatOrg, devHeartbeatForTrigger } = require('./lib/heartbeatTrust.js');
+  const trustedHb = heartbeatWithTrustedOrg(heartbeat, agentData.heartbeat_auth);
   if (aeeDb) {
-    try { recordGpuHeartbeat(aeeDb, heartbeat, { now: () => now }); } catch (gErr) { console.warn('[GPU] gpu_nodes upsert failed:', gErr.message); }
+    try { recordGpuHeartbeat(aeeDb, trustedHb, { now: () => now }); } catch (gErr) { console.warn('[GPU] gpu_nodes upsert failed:', gErr.message); }
   }
 
   // DEVSUITE-DEVMODE Phase 3: dev_capabilities heartbeats UPSERT into the
@@ -7006,7 +7735,7 @@ app.post('/api/v1/heartbeat', (req, res) => {
   // wait on a remote Bastion exec call.
   if (aeeDb) {
     try {
-      const devResult = recordDevServerHeartbeat(aeeDb, heartbeat, { now: () => now });
+      const devResult = recordDevServerHeartbeat(aeeDb, trustedHb, { now: () => now });
       if (devResult) {
         maybeTriggerSkillPackInstall(
           {
@@ -7019,7 +7748,8 @@ app.post('/api/v1/heartbeat', (req, res) => {
             // quox#642: fallback for hosts with no attributed org.
             resolveFleetOperatorOrgId,
           },
-          { isNewRegistration: !!devResult.isNewRegistration, heartbeat }
+          // Route by the org the dev-server row is bound to (e.g. by an admin's dev enable) before any heartbeat claim.
+          { isNewRegistration: !!devResult.isNewRegistration, heartbeat: devHeartbeatForTrigger(trustedHb, devResult) }
         );
       }
     } catch (dErr) { console.warn('[DEV] dev_servers upsert failed:', dErr.message); }
@@ -7029,7 +7759,7 @@ app.post('/api/v1/heartbeat', (req, res) => {
   // QUOXMIND #1110: a concern is attributed to the heartbeat's org only when the heartbeat
   // presented the agent or internal key, so QuoxSense never shows an org a spoofed host.
   try {
-    const hbOrg = (agentData.heartbeat_auth === 'scoped' || agentData.heartbeat_auth === 'internal') && typeof heartbeat.org_id === 'string' ? heartbeat.org_id : null;
+    const hbOrg = trustedHeartbeatOrg(heartbeat, agentData.heartbeat_auth);
     recordSignalHeartbeat(heartbeat.host_id, heartbeat.resources, { orgId: hbOrg });
   } catch { /* non-blocking */ }
 
@@ -7088,6 +7818,13 @@ app.post('/api/internal/dev-profiles/enable', requireServiceOrUserAuth(), async 
 
   if (!hostId) {
     return res.status(400).json({ error: 'bad_request', message: 'host_id is required' });
+  }
+  // quox#1946: an unknown capability name is the caller's mistake, so a 400 that names it and lists the valid
+  // ones, before anything is issued (it used to surface as a 500 from inside the issuer).
+  const unknownCaps = unknownDevCapabilities(capabilities);
+  if (unknownCaps.length) {
+    const shown = echoCapabilityNames(unknownCaps);
+    return res.status(400).json({ error: 'unknown_capability', message: `Unknown dev capability: ${shown.join(', ')}${unknownCaps.length > shown.length ? ' …' : ''}. Valid: ${KNOWN_DEV_CAPABILITIES.join(', ')}.`, unknown: echoCapabilityNames(unknownCaps), valid: [...KNOWN_DEV_CAPABILITIES] });
   }
 
   try {
@@ -7253,7 +7990,8 @@ app.post('/api/internal/dev-profiles/enable', requireServiceOrUserAuth(), async 
               if (!resp.ok) throw new Error(`signing oracle returned ${resp.status}`);
               return resp.json();
             },
-            deliverFn: (targetHost, command) => devServerHeartbeatCallBastion(targetHost, command, 30000),
+            // AS-0: envelope as Bastion stdin (see devSessionsDeps above).
+            deliverFn: (targetHost, command, opts) => require('./lib/bastionSshExecutor.js')._internal.callBastion(targetHost, command, null, 30000, opts),
           });
           return Number(out && out.count) || 0;
         },
@@ -7298,7 +8036,7 @@ app.get('/api/internal/dev-profiles/public-key/:orgId', requireServiceOrUserAuth
 });
 
 // Get all agents
-app.get('/api/v1/agents', (req, res) => {
+app.get('/api/v1/agents', instanceFleetRouteGate(() => ({ count: 0, agents: [] })), (req, res) => {
   const now = Date.now();
   const agentList = [];
 
@@ -7331,7 +8069,7 @@ app.get('/api/v1/agents', (req, res) => {
 });
 
 // Get single agent
-app.get('/api/v1/agents/:hostId', (req, res) => {
+app.get('/api/v1/agents/:hostId', instanceFleetRouteGate(null), (req, res) => {
   const agent = agents.get(req.params.hostId);
   if (!agent) {
     return res.status(404).json({ error: 'Agent not found' });
@@ -7918,6 +8656,10 @@ app.post('/api/v1/build-receipts', requireLicence('quoxbuild', 'QuoxBuild'), cre
 }));
 app.get('/api/v1/build-receipts', requireLicence('quoxbuild', 'QuoxBuild'), createBuildReceiptsListHandler({ getDb: () => aeeDb }));
 app.get('/api/v1/build-status', requireLicence('quoxbuild', 'QuoxBuild'), createBuildStatusHandler({ getDb: () => aeeDb }));
+// DEVSUITE-TERMINAL P12: the LIVE local build queue (what is building now, what is queued), read from the
+// daemon's atomic status mirror in the host home (never the daemon's scratch dir). Operator org or instance
+// admin AND an admin/owner role; honest not-reporting and stale states. See lib/buildQueueLive.js.
+app.get('/api/v1/build-queue/live', requireServiceOrUserAuth(), ...require('./lib/buildQueueLive.js').buildQueueLiveMiddleware());
 
 // G2d slice 2 — durable backup/restore receipts. POST is the engine-side
 // call (quoxagent's dev.backup / dev.restore executor posts the outcome of a
@@ -7935,6 +8677,8 @@ app.post('/api/v1/backup-receipts', createBackupReceiptCreateHandler({
 }));
 app.get('/api/v1/backup-receipts', createBackupReceiptsListHandler({ getDb: () => aeeDb }));
 app.get('/api/v1/backup-status', createBackupStatusHandler({ getDb: () => aeeDb }));
+// TRUST-LAYER AUDITUS-A: `quox trust audit` (run every trust check, store org-scoped, WARD-witness). lib/trustAudit/routes.js.
+require('./lib/trustAudit/routes.js').mountTrustAuditRoutes(app, { auth: requireServiceOrUserAuth, limiter: toolLimiter, getDb: () => aeeDb, emitEnvelope: (e) => storeAuditEnvelope(e), getWard: async () => (await wardApiModule.getWardService?.()) || null, collectorBaseUrl: `http://127.0.0.1:${PORT}`, signerStatus: () => require('./lib/trust/signerStatus.js').signerStatus({ client: trustSigner.client, getWard: async () => (await wardApiModule.getWardService?.()) || null }) });
 
 // QUOXPERTICUS-REVISIT P3 — the dev.sessions list-sessions invoke, hoisted
 // out of the bare block below (var, not const/let: this file runs as plain
@@ -8048,13 +8792,50 @@ var devSessionsListInvoke = null;
     invoke: ({ orgId, hostId, method, input }) => devSessionsProxy.deliverDevSessionsInvoke({
       orgId, hostId, method, input,
       signFn: devBuildSignFn,
-      deliverFn: devBuildDeliverFn,
+      // AS-0 (VULCAN review): the envelope goes as Bastion STDIN (callBastion
+      // sends it with X-Service-Key and fails on a missing stdin_sha256 ack),
+      // never inside the logged exec command.
+      deliverFn: (targetHost, command, opts) => require('./lib/bastionSshExecutor.js')._internal.callBastion(targetHost, command, null, 45000, opts),
     }),
     emitEnvelope: (envelope) => storeAuditEnvelope(envelope),
+    // AS-0: the keys route requires a HUMAN org owner/admin (or a resident on its own host).
+    isHumanAdmin,
+    // AS-0 (VULCAN review): resident send-keys is re-verified LIVE (uncached) against the
+    // auth resident registry, and pinned to the session its slot holds interactively here.
+    verifyResidentIdentity: ({ orgId, agentId }) => require('./lib/agentIdResolver.js').fetchResidentIdentityOrgScoped({ orgId, agentId }),
+    // AS-0 (VULCAN review round 2): the pin is OWNERSHIP, not a caller-written slot
+    // record. The resident must have CREATED the session (dev_session_owners,
+    // recorded server-side at new-session) on its own host, and no slot held by
+    // another identity may name it. See lib/devSessionOwners.js.
+    isWardedSession: ({ orgId, hostId, sessionId, residentIdentity }) => !!orgId && devSessionOwnersAccess({ orgId, hostId, sessionId, residentIdentity }),
+    recordSessionOwner: (rec) => devSessionOwners.recordOwner(rec),
+    // AS-0 (VULCAN round 2, name aliasing): before a by-id send, the agent's own
+    // list-sessions must show the id naming exactly one live session, with the
+    // name recorded at creation (lib/devSessionOwners.js checkListedSession).
+    verifySessionTarget: async ({ orgId, hostId, sessionId }) => {
+      const listing = await devSessionsDeps.invoke({ orgId, hostId, method: 'list-sessions', input: {} });
+      const owner = devSessionOwners.getOwner({ orgId, hostId, sessionId });
+      // VULCAN round 2b: verifyListedTarget also fails closed when the agent omits tmux truth.
+      return devSessionOwnersLib.verifyListedTarget(listing, sessionId, owner && owner.session_name);
+    },
   };
   // QUOXPERTICUS-REVISIT P3: expose list-sessions (host-scoped, org
   // resolved by the caller) to the slot checkout route's resident gate.
   devSessionsListInvoke = ({ orgId, hostId }) => devSessionsDeps.invoke({ orgId, hostId, method: 'list-sessions', input: {} });
+  // DEV-SERVERS chat (rung 2): the read-only dev_* agent tools run the SAME handlers as the routes above
+  // in-process, as a user request for the turn's org (never a service request), so the org-scope guards apply.
+  {
+    const devServerTools = require('./lib/devServerTools.js');
+    const listH = createDevServersListHandler({ getDb: () => aeeDb });
+    const packH = createSkillPackStatusHandler({ getDb: () => aeeDb, callBastion: devServerHeartbeatCallBastion, getDevServer });
+    const sessH = devSessionsProxy.createTmuxListHandler(devSessionsDeps);
+    devServerTools.configureDevServers({
+      listServers: (orgId) => devServerTools.runHandler(listH, { orgId }),
+      packStatus: (orgId, hostId) => devServerTools.runHandler(packH, { orgId, params: { hostId } }),
+      sessionsList: (orgId, hostId) => devServerTools.runHandler(sessH, { orgId, params: { hostId } }),
+    });
+  }
+
   app.get('/api/v1/dev-sessions/tmux/:hostId', requireServiceOrUserAuth(), devSessionsProxy.createTmuxListHandler(devSessionsDeps));
   app.post('/api/v1/dev-sessions/tmux/:hostId', requireServiceOrUserAuth(), devSessionsProxy.createTmuxNewHandler(devSessionsDeps));
   app.post('/api/v1/dev-sessions/tmux/:hostId/:sessionId/keys', requireServiceOrUserAuth(), devSessionsProxy.createTmuxSendKeysHandler(devSessionsDeps));
@@ -8133,7 +8914,7 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
   // (pinned contract). capability_scope is audit-only here: enforcement lives
   // in args plus the tasks side. tool_access is what the agent needs, so it
   // must not be dropped.
-  const { host_id, backend, payload, args, max_duration_ms, max_turns, capability_scope, tool_access, objective_id, approval_item_id } = req.body || {};
+  const { host_id, backend, payload, args, max_duration_ms, max_turns, capability_scope, tool_access, objective_id, approval_item_id, workspace_key } = req.body || {};
   const orgId = resolveRequestOrgId(req);
   // CORE-LOCAL (QuoxPlan #2873, 2026-08-20): host_id is OPTIONAL now. With a
   // host, the loop runs on that governed fleet host exactly as before; with
@@ -8152,8 +8933,14 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
     return res.status(400).json({ error: "api-kind backend 'openai' runs in the collector, not on a fleet host" });
   }
   const hostId = host_id || 'core-local';
+  // SECURITY containment (2026-10-26): host-less and api-backend spawns execute inside this container; only
+  // allowlisted orgs may (lib/coreLocalSpawnGate.js). Fleet-host spawns are unaffected.
+  if (!host_id || isApiBackend) {
+    const gate = await require('./lib/coreLocalSpawnGate.js').checkCoreLocalSpawn(orgId);
+    if (!gate.ok) return res.status(gate.status).json(gate.body);
+  }
 
-  const { id, ingestToken } = devLoopSessions.createLoopSession(aeeDb, { orgId, hostId, backend });
+  const { id, ingestToken } = devLoopSessions.createLoopSession(aeeDb, { orgId, hostId, backend, objectiveId: objective_id });
   // The collector stamps the session id it just minted onto tool_access, so
   // the agent's tool calls are attributable to this exact loop session.
   const toolAccessResult = devLoopSpawner.normalizeToolAccess(tool_access, id);
@@ -8163,6 +8950,7 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
   }
   try {
     let agentSessionId;
+    let workspaceDir = null;
     if (isApiBackend) {
       // API-kind delivery: the model loop runs in-process; its tools go ONLY
       // through the governed chokepoint (openaiToolLoopDeps), its turns self-ingest
@@ -8199,6 +8987,16 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
         devLoopSessions.markLoopSessionError(aeeDb, id, 'tool_access is not supported for core-local loops yet');
         return res.status(400).json({ error: 'tool_access is not supported for core-local loops yet (spawn on a dev server for tool-enabled loops)', session_id: id });
       }
+      // QLOOP (2026-10-26): ONE durable workspace per objective (or per the key the user named), org-scoped, shared by all
+      // its turns and surviving restarts. A key that is not a safe path segment is refused, never sanitised into another dir.
+      const loopWorkspace = require('./lib/loopWorkspace.js');
+      const wsKey = workspace_key || objective_id || id;
+      workspaceDir = loopWorkspace.workspacePath(orgId, wsKey);
+      if (!workspaceDir) {
+        devLoopSessions.markLoopSessionError(aeeDb, id, `workspace key "${String(wsKey).slice(0, 80)}" is not usable`);
+        return res.status(400).json({ error: 'workspace must be 1-64 characters: letters, digits, dot, dash, underscore, starting with a letter or digit', session_id: id });
+      }
+      loopWorkspace.ensureWorkspace(workspaceDir);
       ({ agentSessionId } = coreLocal.startCoreLocalLoop({
         sessionRef: id,
         ingestToken,
@@ -8207,6 +9005,7 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
         args: Array.isArray(args) ? args : [],
         maxDurationMs: Number(max_duration_ms) || 0,
         maxTurns: Number(max_turns) || 0,
+        workdir: workspaceDir,
         collectorUrl: `http://127.0.0.1:${PORT}`,
       }));
     } else {
@@ -8261,6 +9060,17 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
     }
 
     devLoopSessions.setAgentSessionId(aeeDb, id, agentSessionId);
+    // QLOOP durability: a core-local loop dies with this process, so remember how it was spawned and let boot
+    // recovery (lib/coreLocalRecovery.js) resume it from its last witnessed turn.
+    if (!host_id && !isApiBackend) {
+      try {
+        devLoopSessions.setSpawnParams(aeeDb, id, {
+          backend, payload: payload || '', args: Array.isArray(args) ? args : [],
+          maxTurns: Number(max_turns) || 0, maxDurationMs: Number(max_duration_ms) || 0, resumes: 0,
+          workdir: workspaceDir,
+        });
+      } catch (spErr) { console.warn(`[CoreLoop] ${id}: could not record spawn params (restart will end this loop, not resume it): ${spErr.message}`); }
+    }
     storeAuditEnvelope({
       type: 'event',
       from: req.user ? `human.${req.user.id || req.user.sub || 'unknown'}` : 'system.tasks',
@@ -8307,7 +9117,7 @@ app.post('/api/v1/dev-sessions/spawn', requireServiceOrUserAuth(), async (req, r
     } catch (aoclErr) {
       console.error(`[DevLoop] AOCL spawn envelope failed for ${id}:`, aoclErr.message);
     }
-    res.status(201).json({ session_id: id, agent_session_id: agentSessionId, status: 'streaming' });
+    res.status(201).json({ session_id: id, agent_session_id: agentSessionId, status: 'streaming', ...(workspaceDir ? { workspace: workspaceDir } : {}) });
   } catch (err) {
     // A spawn that didn't spawn must be a visibly failed session, never a
     // phantom streaming row.
@@ -8335,7 +9145,7 @@ app.post('/api/v1/dev-sessions/:id/events', (req, res) => {
     // durability, but it must be visible in the logs.
     for (const ev of result.newEvents || []) {
       try {
-        storeAuditEnvelope({
+        const witnessed = storeAuditEnvelope({
           type: 'event',
           from: `host.${result.session.host_id}`,
           to: `host.${result.session.host_id}`,
@@ -8349,6 +9159,8 @@ app.post('/api/v1/dev-sessions/:id/events', (req, res) => {
             org_id: result.session.org_id || null,
           },
         });
+        // LOOPQ-HALT: keep the witnessing envelope id on the event row so loop_turns can be cited by it.
+        if (witnessed && witnessed.stored && witnessed.id) devLoopSessions.setEventEnvelopeId(aeeDb, req.params.id, ev.seq, witnessed.id);
       } catch (witnessErr) {
         console.error(`[DevLoop] Turn witness failed for ${req.params.id} seq ${ev.seq}:`, witnessErr.message);
       }
@@ -8426,6 +9238,14 @@ app.get('/api/v1/dev-sessions/:id/events', requireServiceOrUserAuth(), (req, res
     console.error('[DevLoop] Event read failed:', err.message);
     res.status(500).json({ error: 'read failed' });
   }
+});
+
+// QLOOP-LIVE: observe a loop as it runs (snapshot, list, resumable SSE) + the service-only receipt check the
+// tasks runner uses to report receipts going WITNESSED. Events live in tasks; identity is forwarded, not re-derived.
+require('./lib/loopsRoutes.js').registerLoopsRoutes(app, {
+  auth: requireServiceOrUserAuth(),
+  tasksUrl: () => process.env.TASKS_SERVICE_URL || `http://${process.env.TASKS_HOST || 'tasks'}:${process.env.TASKS_PORT || '3104'}`,
+  wardVerify: (orgId, envelopeId) => require('./lib/parityReadTools.js').PARITY_READ_TOOLS.ward_verify.execute({ envelope_id: envelopeId }, { orgId }),
 });
 
 // DEVSUITE-HUB dev.sessions window: org-scoped session listing, optionally
@@ -8553,6 +9373,7 @@ app.post('/api/v1/dev-sessions/:id/interrupt', requireServiceOrUserAuth(), async
 // default-deny allowlist. No licence gate (Sessions is core).
 // ============================================================================
 const liveSessionsStore = require('./lib/liveSessionsStore.js');
+const { attachLeaseActive, attachLeaseSession } = require('./lib/attachLeaseLiveness.js');
 
 app.post('/api/v1/live-sessions/report', requireServiceOrUserAuth(), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
@@ -8561,10 +9382,50 @@ app.post('/api/v1/live-sessions/report', requireServiceOrUserAuth(), (req, res) 
   const v = liveSessionsStore.validateReportBody(req.body);
   if (!v.ok) return res.status(400).json({ error: v.error });
   try {
-    res.json({ ok: true, ...liveSessionsStore.reportSessions(aeeDb, { orgId, host: v.host, sessions: v.sessions }) });
+    // AS-20: principal, resident mark and holder person all come from the credential, never the body.
+    res.json({ ok: true, ...liveSessionsStore.reportSessions(aeeDb, { orgId, host: v.host, sessions: v.sessions, principal: liveSessionsStore.registeringPrincipal(req.user),
+      residentHost: liveSessionsStore.residentHostOf(req.user), holder: liveSessionsStore.holderOf(req) }), dropped: v.dropped });
   } catch (err) {
     console.error('[LiveSessions] report failed:', err.message);
     res.status(500).json({ error: 'report failed' });
+  }
+});
+
+// QUOXIDENTITY AS-20 (owner 2026-11-19): a session sets its OWN small status (`quox sessions status set`). Same auth
+// and org resolution as report. Only the principal that registered the row may write (then host, name, pane pid);
+// text is bounded and made inert there. Read back through GET /api/v1/live-sessions (self_status).
+app.post('/api/v1/live-sessions/status', requireServiceOrUserAuth(), async (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  const orgId = resolveSlotOrgId(req);
+  if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
+  const v = liveSessionsStore.validateStatusBody(req.body);
+  if (!v.ok) return res.status(400).json({ error: v.error });
+  try {
+    // VULCAN CHANGE: first check, the AUTHENTICATED principal that registered the row (never the body); the
+    // org+host+name+pid match inside setSessionStatus stays as the second. set_by is the credential's own label.
+    let a = liveSessionsStore.authorizeStatusWrite(aeeDb, { orgId, host: v.host, name: v.name, principals: liveSessionsStore.principalsOf(req.user) });
+    if (!a.ok && a.code === 'not_own') {
+      // AS-20 live defect (VULCAN-approved): a row the host's resident registered may be written by the attached agent
+      // (credential agent_id = row agent, attach lease ACTIVE on auth) or by the holder person. Lease asked only for an
+      // attach token; fails closed.
+      const leaseOk = req.user && req.user.attach_lease_id ? await attachLeaseActive({ orgId, user: req.user }) : false;
+      // AS-25 (2026-11-27): the session the lease was attached in and its holder person, from auth (never the body), bind
+      // an attached session to its OWN row whoever registered it; asked only when the lease is active; null fails closed.
+      const leaseSession = leaseOk ? await attachLeaseSession({ orgId, user: req.user }) : null;
+      a = liveSessionsStore.authorizeDelegatedStatusWrite(aeeDb, { orgId, host: v.host, name: v.name, user: req.user,
+        leaseSession, person: liveSessionsStore.holderOf(req), attachLeaseActive: leaseOk });
+    }
+    if (!a.ok && a.code === 'not_found') return res.status(404).json({ error: 'not_found', message: `${v.name} on ${v.host} is not in the live-session register` });
+    if (!a.ok && a.reason === 'lease_inactive') return res.status(403).json({ error: 'not_own', message: `the attach lease of ${String(req.user.agent_id)} is not active (expired or detached), so it cannot set the status of ${v.name} on ${v.host}; attach again` });
+    if (!a.ok) return res.status(403).json({ error: 'not_own', message: `${v.name} on ${v.host} was registered by another login, and this login is neither the agent attached to it nor the person holding it` });
+    v.fields.set_by = liveSessionsStore.setByLabel(req.user);
+    const r = liveSessionsStore.setSessionStatus(aeeDb, { orgId, host: v.host, name: v.name, pids: v.pids, fields: v.fields });
+    if (!r.ok && r.code === 'not_found') return res.status(404).json({ error: 'not_found', message: `${v.name} on ${v.host} is not in the live-session register` });
+    if (!r.ok) return res.status(403).json({ error: 'not_own', message: `${v.name} on ${v.host} is not the calling session` });
+    res.json({ ok: true, host: v.host, name: v.name, status: r.status });
+  } catch (err) {
+    console.error('[LiveSessions] status failed:', err.message);
+    res.status(500).json({ error: 'status failed' });
   }
 });
 
@@ -8577,6 +9438,22 @@ app.get('/api/v1/live-sessions', requireServiceOrUserAuth(), (req, res) => {
   } catch (err) {
     console.error('[LiveSessions] list failed:', err.message);
     res.status(500).json({ error: 'list failed' });
+  }
+});
+
+// QUOXIDENTITY AS-18: the durable restore record for ONE host (?host=), read by `quox sessions restore` after a
+// reboot. Same auth and org resolution as the register above; fails closed; a host is required.
+app.get('/api/v1/live-sessions/restore-points', requireServiceOrUserAuth(), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  const orgId = resolveSlotOrgId(req);
+  if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
+  const host = typeof req.query.host === 'string' ? req.query.host.trim() : '';
+  if (!host || host.length > 128) return res.status(400).json({ error: 'host is required (up to 128 chars)' });
+  try {
+    res.json({ host, points: liveSessionsStore.listRestorePoints(aeeDb, { orgId, host }) });
+  } catch (err) {
+    console.error('[LiveSessions] restore points failed:', err.message);
+    res.status(500).json({ error: 'restore points failed' });
   }
 });
 
@@ -8669,13 +9546,44 @@ app.get('/api/v1/live-sessions', requireServiceOrUserAuth(), (req, res) => {
         return away.mapSituation(v.situation, ctx.sinceMs);
       },
       decisions: async () => {
-        const base = (process.env.QUOXBRAIN_URL || 'http://quoxbrain:3106').replace(/\/$/, '');
+        const base = require('./lib/brainAddress.js').brainUrl();
         const d = await getJson(`${base}/brain/decisions?since=${encodeURIComponent(new Date(ctx.sinceMs).toISOString())}`, req, ctx);
         return { items: away.mapDecisions(listOf(d, 'decisions')) };
       },
       turns: async () => ({ items: away.failedTurns(aee(), ctx) }),
       activity: async () => ({ activity: away.agentActivity(aee(), ctx) }),
     }),
+  });
+}
+
+// ============================================================================
+// AWAY MODE slice 1 (owner card 01K7JFEGU7THVMC24W0JK06NN9 = a): `quox away on|off|status|digest`. A PERSON records
+// an away window and the lanes they sign (aee.db away_windows, migration 076; witnessed quox.away.on/off). Lanes are
+// RECORDED and SHOWN only: nothing reads them to allow anything yet. The digest route reads the inbox with the
+// CALLER'S OWN bearer (as GET /api/v1/away does); the away_digest chat tool reads it with the service key for the
+// turn's org (as inbox_pending does). Run requests and live sessions come from aee.db, filtered by org.
+// ============================================================================
+{
+  const awayMode = require('./lib/awayMode.js');
+  const awayStore = awayMode.createAwayModeStore({ getDb: () => aeeDb });
+  awayMode.setDefaultStore(awayStore);
+  awayMode.setDefaultDb(() => aeeDb);
+  require('./lib/awayModeRoutes.js').registerAwayModeRoutes(app, {
+    getStore: () => (aeeDb ? awayStore : null),
+    auth: requireServiceOrUserAuth,
+    resolveOrgId: resolveSlotOrgId,
+    audit: (e) => storeAuditEnvelope(e),
+    getDb: () => aeeDb,
+    fetchInboxFor: (req) => async (orgId) => {
+      const headers = { Accept: 'application/json' };
+      if (req.headers.authorization) headers.Authorization = req.headers.authorization;
+      else if (req.service && process.env.INTERNAL_SERVICE_KEY) { headers['X-Service-Key'] = process.env.INTERNAL_SERVICE_KEY; headers['X-Org-Id'] = orgId; }
+      else throw new Error('no credential to forward');
+      const r = await fetch(`${AUTH_SERVICE_URL}/api/orgs/${encodeURIComponent(orgId)}/inbox?status=open&limit=200`, { headers, signal: AbortSignal.timeout(6000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      return Array.isArray(d && d.items) ? d.items : (Array.isArray(d) ? d : []);
+    },
   });
 }
 
@@ -8691,22 +9599,47 @@ app.get('/api/v1/live-sessions', requireServiceOrUserAuth(), (req, res) => {
 // cadence to be worth a WARD entry per beat).
 // ============================================================================
 const devSlots = require('./lib/devSlotsStore.js').createDevSlotsStore({ getDb: () => aeeDb });
+// AS-0 (VULCAN review round 2): server-side record of who created each dev-sessions tmux session.
+const devSessionOwnersLib = require('./lib/devSessionOwners.js');
+const devSessionOwners = devSessionOwnersLib.createDevSessionOwnersStore({ getDb: () => aeeDb });
+function devSessionOwnersAccess({ orgId, hostId, sessionId, residentIdentity }) {
+  const owner = devSessionOwners.getOwner({ orgId, hostId, sessionId });
+  const slots = devSlots.listSlots({ orgId });
+  return devSessionOwnersLib.residentSessionAccess({ owner, slots, hostId, sessionId, residentIdentity }).ok;
+}
 const { readThroughOf } = require('./lib/devSlotsStore.js');
+const { HOLDER_SESSION_RE } = require('./lib/devSlotsStore.js');
+const HOLDER_SESSION_ERROR = 'holder_session must start with a letter, digit or underscore, then letters, digits and . _ : @ # - only (no spaces, quotes or shell characters), up to 128';
 // PRESENCE (owner 2026-10-16): /afk, /sleep, /back. Per (org, user) in aee.db; read by slot responses,
 // slot list, quox presence, the presence_get tool, turn context and approval-request responses.
 // Approvals still queue exactly as before: presence never approves, denies or skips anything.
 const userPresenceLib = require('./lib/userPresence.js');
-const userPresence = userPresenceLib.createUserPresenceStore({ getDb: () => aeeDb });
+// DND fan-out (owner 2026-10-28, "sleep means sleep"): while the owner is sleeping, push notifications and slot bridge
+// mirrors are queued (lib/presenceHold.js) and delivered as ONE digest per channel when presence returns.
+let presenceHold = null;
+const userPresence = userPresenceLib.createUserPresenceStore({
+  getDb: () => aeeDb,
+  onBack: ({ orgId }) => (presenceHold ? presenceHold.flush({ orgId, send: (d) => (d.channel === 'slot-bridge'
+    ? renderSlotLineToBridge({ slotId: d.extra && d.extra.slotId, slotName: d.recipient, text: d.message, from: 'quox-digest', rooms: (d.extra && d.extra.rooms) || [] })
+      .then((r) => ({ success: !r.error && (r.results || []).some((x) => x && x.ok !== false), error: r.error }))
+    : require('./lib/notificationService').sendNotification({ ...d, bypassHold: true })) }) : null),
+});
 userPresenceLib.setDefaultStore(userPresence);
+{
+  const presenceHoldLib = require('./lib/presenceHold.js');
+  presenceHold = presenceHoldLib.createPresenceHold({ getDb: () => aeeDb, presenceStore: userPresence });
+  presenceHoldLib.setDefaultHold(presenceHold);
+  require('./lib/notificationService').setPresenceGate(presenceHoldLib.createGate(presenceHold));
+}
 require('./lib/userPresenceRoutes.js').registerUserPresenceRoutes(app, {
-  getStore: () => (aeeDb ? userPresence : null), auth: requireServiceOrUserAuth, resolveOrgId: resolveSlotOrgId,
+  getStore: () => (aeeDb ? userPresence : null), getHold: () => (aeeDb ? presenceHold : null), auth: requireServiceOrUserAuth, resolveOrgId: resolveSlotOrgId,
   audit: (e) => storeAuditEnvelope(e),
 });
 // PRESENCE clears ONLY through the explicit POST /api/v1/presence/activity, called by the interactive TUI or a PIN step-up.
 // Never implicitly on chat or approval routes: proof runs and agents drive `quox -p moo chat` with the owner's JWT all day.
 /** human_presence for a response about one slot: set only when that slot's human is away. Never throws. */
-function humanPresenceForSlot(orgId, slotName) {
-  try { return aeeDb ? userPresenceLib.slotPresenceField(userPresence.forSlot({ orgId, slot: slotName })) : null; } catch { return null; }
+function humanPresenceForSlot(orgId, slotName, away) {
+  try { return aeeDb ? userPresenceLib.slotPresenceField(userPresence.forSlot({ orgId, slot: slotName, away })) : null; } catch { return null; }
 }
 /** [OWNER PRESENCE] for a chat turn in this org; '' when nobody is away. Never throws. */
 function presenceContextBlock(orgId) {
@@ -8726,6 +9659,12 @@ require('./lib/slotTools.js').configureSlotActions({
     if (!(await isPluginLicensedForOrg(orgId, 'quoxslots'))) return { ok: false, code: 'unlicensed' };
     return withSlotRoom(createSlotWithEffects({ orgId, name, notes, actor }));
   },
+  // AS-0 (VULCAN round 2b): this in-process checkout does NOT run checkoutGuards, and
+  // does not need to: it never passes a host_id, so the hold it makes has host_id NULL.
+  // The dev-sessions pin (residentSessionAccess) only counts holds whose host_id equals
+  // the target host, and checkoutGuards is a no-op without a host (no live-session gate,
+  // no ownership check). It therefore can neither grant nor forge a hold on a tmux
+  // session. If this tool ever accepts a host_id, route it through checkoutGuards first.
   checkout: async ({ orgId, name, holderSession, holderKind, holderIdentity, create, actor }) => {
     if (!aeeDb) return { ok: false, code: 'storage_unavailable' };
     if (!(await isPluginLicensedForOrg(orgId, 'quoxslots'))) return { ok: false, code: 'unlicensed' };
@@ -8749,7 +9688,7 @@ const { runCheckoutSideEffects } = require('./lib/devSlotCheckoutEffects.js');
 // DEVSUITE-SLOTS phase 4: derive a Matrix room per slot through the existing
 // M-ROOMS provisioning path (auth's /api/internal/matrix/provision-node,
 // node_type 'dev_slot'). Fail-soft by contract, see devSlotMatrixProvision.js.
-const { provisionSlotRoom: provisionSlotRoomRaw, deprovisionSlotRoom, relaySlotMessage, renderSlotLineToBridge, probeBridgeRoom, isDiscordWebhook, isSlotsOwnPuppetSender } = require('./lib/devSlotMatrixProvision.js');
+const { provisionSlotRoom: provisionSlotRoomRaw, deprovisionSlotRoom, relaySlotMessage, relaySlotMessageResult, renderSlotLineToBridge, probeBridgeRoom, isDiscordWebhook, isSlotsOwnPuppetSender } = require('./lib/devSlotMatrixProvision.js');
 // QUOXON-MESH: every room provision goes through one tracker (deduped per slot, waitable, and the delivery
 // point for a say that landed before the room existed; lib/devSlotRoomTracker.js).
 const slotRoomTracker = require('./lib/devSlotRoomTracker.js').createSlotRoomTracker({
@@ -8768,14 +9707,29 @@ async function withSlotRoom(result) {
 // Matrix room at the same call sites, EXCEPT retire keeps the channel (owner
 // decision; see the module header). All calls fail-soft.
 const devSlotDiscord = require('./lib/devSlotDiscordProvision.js');
+const slotDiscordLib = require('./lib/devSlotDiscordEnabled.js');
+const { resolveSlotBridgeRooms } = require('./lib/slotBridgeEnvFallback.js');
 // DEVSUITE-SLOTS phase 5: the say/read message cache (see the migration
 // file + devSlotMessagesStore.js header — a CACHE of the room, not the
 // truth; no server-side Matrix timeline-read precedent exists yet).
 const devSlotMessages = require('./lib/devSlotMessagesStore.js').createDevSlotMessagesStore({ getDb: () => aeeDb });
-const { deriveSlotAuthor, deriveCallerIdentity, deriveSayIdentity, deriveOnBehalfOf, validateSlotLabel, checkSlotSayAuthor, checkFromSlot, resolveFromSlot, validateRunCommand } = require('./lib/devSlotMessagesStore.js');
+// Journey #3 (2026-10-19): agent_directory's recent_reports reads the agent's own posts in the slot it is bound to.
+require('./lib/parityReadTools.js').setParityReadDeps({
+  readAgentSlotPosts: async (orgId, agentId) => {
+    const b = agentSlotBindings.getBinding({ orgId, agentId });
+    if (!b || !b.slot_name) return { slot: null, posts: [] };
+    const slot = devSlots.getSlot({ orgId, name: b.slot_name });
+    if (!slot) return { slot: b.slot_name, posts: [] };
+    return { slot: slot.name, posts: devSlotMessages.listMessages({ orgId, slotId: slot.id, limit: 50 }) || [] };
+  },
+});
+const { deriveSlotAuthor, deriveCallerIdentity, deriveSayIdentity, deriveOnBehalfOf, validateSlotLabel, checkSlotSayAuthor, checkFromSlot, resolveFromSlot, validateRunCommand, validateRunFlag, sanitizeRunWhy } = require('./lib/devSlotMessagesStore.js');
 // QUOXIDENTITY DEFECT #2: CommanderQ must defer to a held slot's own voice
 // rather than front-run it. See lib/commanderQHeldSlotDefer.js.
-const { checkHeldMatrixSlotDefer } = require('./lib/commanderQHeldSlotDefer.js');
+// quox#1985: and never auto-reply in any slot room unless @mentioned.
+const { checkSlotRoomDefer } = require('./lib/commanderQHeldSlotDefer.js');
+// quox#1987: report the say's Matrix room outcome back to the sender.
+const { deliverSayToRoom } = require('./lib/slotSayRoomDelivery.js');
 // QUOXIDENTITY DEFECT #1: Matrix inbound was never ingested. See
 // lib/devSlotInboundByRoom.js.
 const { handleInboundByRoom } = require('./lib/devSlotInboundByRoom.js');
@@ -8786,7 +9740,8 @@ const devSlotRoomMembers = require('./lib/devSlotRoomMembers.js').createDevSlotR
 const devSlotWait = require('./lib/devSlotWait.js').createDevSlotWait({ devSlots, devSlotMessages });
 // DEVSUITE-SLOTS phase 9: governed, org-scoped bridge-room config, replacing
 // QUOX_SLOT_BRIDGE_ROOM / QUOX_SLOT_DISCORD_ROOM as the primary source (env
-// vars kept as a fallback only — see no-env-only-config in CLAUDE.md).
+// vars kept as a fallback only — see no-env-only-config in CLAUDE.md). The env fallback is the
+// instance operator org's only (lib/slotBridgeEnvFallback.js, VULCAN FND_01M77DDA34FV49D25YCQRSQHM3).
 const devSlotBridges = require('./lib/devSlotBridgesStore.js').createDevSlotBridgesStore({ getDb: () => aeeDb });
 // NO-ENV-ONLY-CONFIG: the per-org QLarity origin allowlist, replacing the
 // install-wide QLARITY_ALLOWLIST env var as the thing a CUSTOMER can manage.
@@ -8799,6 +9754,8 @@ require('./lib/allowlistedFetchTool.js').configureAllowlistedFetch({
   store: agentFetchAllowlist,
   audit: (e) => storeAuditEnvelope(e),
 });
+// DEVFLEET: per-org dev-server registry behind `quox server list|mark|go` (routes mounted with the allowlist routes below).
+const devServerRegistryStore = require('./lib/devServerRegistryStore.js').createDevServerRegistryStore({ getDb: () => aeeDb });
 // SDK-TEAM #5002: web_search reads the same allowlist for an admin-named private SearXNG origin.
 require('./lib/webResearch.js').configureWebResearch({ store: agentFetchAllowlist, audit: (e) => storeAuditEnvelope(e) });
 
@@ -8815,8 +9772,14 @@ app.get('/api/v1/slots', requireServiceOrUserAuth(), requireLicence('quoxslots',
   try {
     // PRESENCE: which humans are away, and on each human slot (hitl, triage-q, a window's own) who is.
     let humans = [];
-    try { humans = userPresence.list({ orgId }).map((p) => ({ who: p.who, state: p.state, away: p.away, since: p.since, note: p.note, slots: p.slots })); } catch { humans = []; }
-    const slots = devSlots.listSlots({ orgId }).map((sl) => { const hp = humanPresenceForSlot(orgId, sl.name); return hp ? { ...sl, human_presence: hp } : sl; });
+    let away;
+    try {
+      const people = userPresence.list({ orgId });
+      away = people.filter((p) => p.away);
+      humans = people.map((p) => ({ who: p.who, state: p.state, away: p.away, since: p.since, note: p.note, slots: p.slots }));
+    } catch { humans = []; away = undefined; }
+    // One presence read for the whole listing (away), not one per slot.
+    const slots = devSlots.listSlots({ orgId }).map((sl) => { const hp = humanPresenceForSlot(orgId, sl.name, away); return hp ? { ...sl, human_presence: hp } : sl; });
     res.json({ slots, humans });
   } catch (err) {
     console.error('[DevSlots] list failed:', err.message);
@@ -8868,22 +9831,29 @@ async function retireSlotAndMaybeDeleteChannel({ orgId, name, actor, deleteChann
 const devSlotBroadcast = require('./lib/devSlotBroadcast.js').createDevSlotBroadcast({
   getDb: () => aeeDb,
   devSlots,
-  devSlotMessages: { appendMessage: (a) => devSlotMessages.appendMessage(a) },
+  devSlotMessages: { appendMessage: (a) => devSlotMessages.appendMessage(a), listeners: (a) => devSlotMessages.listeners(a) },
   relay: ({ slot, text, from }) => relaySlotMessage({ roomId: slot.matrix_room_id, slotId: slot.id, slotName: slot.name, text, from }),
 });
 app.post('/api/v1/slots/broadcast', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), async (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
-  const { text, from, slots, priority, ack } = req.body || {};
+  const { text, from, slots, priority, ack, active, dry_run: dryRun } = req.body || {};
   const labelCheck = validateSlotLabel(from);
   if (!labelCheck.ok) return res.status(400).json({ error: labelCheck.error });
   if (slots !== undefined && slots !== null && !Array.isArray(slots)) return res.status(400).json({ error: 'slots must be an array of names' });
   try {
     const identity = deriveCallerIdentity(req);
     const sender = deriveSlotAuthor(req, labelCheck.value);
-    const r = await devSlotBroadcast.broadcast({ orgId, text, from: sender, identity, slots, priority: priority || 'normal', ack: ack === true });
+    // SLOT-FROM: stamp the sender's reply slot on every fan-out copy (same verified rule as say).
+    const bcFromSlot = resolveFromSlot({
+      fromSlot: (req.body || {}).from_slot, identity, holderSession: (req.body || {}).holder_session,
+      getSlot: (n) => devSlots.getSlot({ orgId, name: n }),
+      listSlots: () => devSlots.listSlots({ orgId }),
+    });
+    const r = await devSlotBroadcast.broadcast({ orgId, text, from: sender, identity, fromSlot: bcFromSlot.value, slots, priority: priority || 'normal', ack: ack === true, active: active === true, dryRun: dryRun === true });
     if (!r.ok) return res.status(r.status || 400).json({ error: r.error });
+    if (r.dry_run) return res.json(r); // nothing sent: no audit envelope, no presence lookup
     storeAuditEnvelope({
       type: 'event', from: `session.${sender}`, to: 'audit.system', intent: 'quox.slot.broadcast', corr: r.id,
       payload: { org_id: orgId, broadcast_id: r.id, from: sender, author_identity: identity, priority: r.priority, ack: r.ack, recipients: r.deliveries.map((d) => d.slot), text_length: String(text).length },
@@ -9012,15 +9982,8 @@ function createSlotWithEffects({ orgId, name, notes, actor }) {
     .catch((err) => console.warn(`[DevSlots] room provision for ${name} failed (non-fatal): ${err.message}`));
   // Item 5: the channel follows the SLOT, so it is born here. Same
   // fail-soft contract as the room; a later checkout heals a miss.
-  devSlotDiscord.provisionSlotDiscordChannel({ slotName: name })
-    .then((ch) => {
-      if (!ch) return;
-      devSlots.setSlotDiscord({ orgId, name, channelId: ch.channelId, webhookUrl: ch.webhookUrl });
-      // #574: announce the write-back (was silent on success).
-      console.log(`[DevSlotDiscord] slot ${name} channel provisioned and written back: ${ch.channelId}`);
-      return devSlotDiscord.updateSlotDiscordStatus({ channelId: ch.channelId, slotName: name, state: 'free' });
-    })
-    .catch((err) => console.warn(`[DevSlots] discord provision for ${name} failed (non-fatal): ${err.message}`));
+  // QUOXIDENTITY AS-4: only when the slot's Discord is on (new slots: off).
+  slotDiscordLib.runCreateDiscordEffect({ result, orgId, name, devSlots, devSlotDiscord });
   return result;
 }
 
@@ -9039,6 +10002,12 @@ app.post('/api/v1/slots', requireServiceOrUserAuth(), requireLicence('quoxslots'
 
   try {
     if (retire) {
+      // FND_01M772PBVFC4HGBBVQ97F4AZFE: retiring is a hard delete, and a deleted name can be
+      // re-created and held by `checkout --create`. A HELD (or stale) slot is only retired by a
+      // human org owner/admin; requireAdminRole alone also passes service keys and qmcp_ tokens.
+      const heldRefusal = require('./lib/slotReleaseHandler.js').retireHeldSlotRefusal(
+        devSlots.getSlot({ orgId, name }), req, isHumanAdmin);
+      if (heldRefusal) return res.status(heldRefusal.status).json({ error: heldRefusal.error });
       const r = await retireSlotAndMaybeDeleteChannel({ orgId, name, actor, deleteChannel: deleteChannel === true });
       if (!r.ok) return res.status(404).json({ error: 'unknown slot' });
       return res.json({ slot: r.slot, ...(r.channel ? { channel: r.channel } : {}) });
@@ -9057,35 +10026,35 @@ app.post('/api/v1/slots', requireServiceOrUserAuth(), requireLicence('quoxslots'
   }
 });
 
-app.post('/api/v1/slots/:name/checkout', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), async (req, res) => {
+app.post('/api/v1/slots/:name/checkout', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), async (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
   const { holder_session, holder_kind, host_id, force, create, take } = req.body || {};
   if (!holder_session) return res.status(400).json({ error: 'holder_session is required' });
+  // VULCAN HOLD (AS-7 paste injection): refused before any guard or write (the store refuses too).
+  if (!HOLDER_SESSION_RE.test(String(holder_session))) return res.status(400).json({ error: HOLDER_SESSION_ERROR });
 
   // QUOXPERTICUS-REVISIT P3: an interactive checkout naming a dev host must
   // name a REAL tmux session on that host, not just any string. Untouched
   // for every other checkout (no host, human free-text sessions, loop/
   // resident kind) — see devSlotsResidentGate.js's own doc comment.
-  try {
-    const gate = await devSlotsResidentGate.checkResidentSessionGate(
-      { getServer: (hostId) => getDevServer(aeeDb, hostId), listSessions: devSessionsListInvoke },
-      { orgId, hostId: host_id, holderKind: holder_kind, holderSession: holder_session }
-    );
-    if (!gate.ok) {
-      return res.status(409).json({
-        error: 'session not found',
-        message: gate.message,
-        detail: { code: gate.code, host_id, holder_session },
-      });
-    }
-  } catch (err) {
-    // A gate that cannot even run must never silently become a refusal —
-    // that would turn an internal bug into every interactive checkout on
-    // every dev host failing. Log and proceed, same fail-open posture as a
-    // transport error inside the gate itself.
-    console.warn(`[DevSlots] resident session gate failed (non-fatal): ${err.message}`);
+  // AS-0 (VULCAN review round 2): every pre-checkout guard runs in ONE place
+  // (lib/devSessionOwners.js checkoutGuards): the live-session gate FAILS CLOSED
+  // (503 when unverified or thrown, 409 when not live), and a resident may only
+  // name, on its own dev.sessions host, a tmux session it CREATED (a slot record
+  // is caller-written, so it is never proof of ownership).
+  {
+    const guardRefusal = await devSessionOwnersLib.checkoutGuards({
+      req, orgId, body: { holder_session, holder_kind, host_id },
+      deps: {
+        getServer: (hostId) => getDevServer(aeeDb, hostId),
+        listSessions: devSessionsListInvoke,
+        getOwner: (q) => devSessionOwners.getOwner(q),
+        checkResidentSessionGate: devSlotsResidentGate.checkResidentSessionGate,
+      },
+    });
+    if (guardRefusal) return res.status(guardRefusal.status).json(guardRefusal.body);
   }
 
   try {
@@ -9101,6 +10070,7 @@ app.post('/api/v1/slots/:name/checkout', requireServiceOrUserAuth(), requireLice
     });
     if (!result.ok) {
       if (result.code === 'bad_name') return res.status(400).json({ error: 'name must match /^[a-z0-9-]{1,32}$/' });
+      if (result.code === 'bad_session') return res.status(400).json({ error: HOLDER_SESSION_ERROR });
       if (result.code === 'not_found') return res.status(404).json({ error: 'unknown slot' });
       // An assignment now actually protects the slot. Name the assignee and
       // the override, so this reads as a decision rather than a mystery.
@@ -9162,43 +10132,25 @@ app.post('/api/v1/slots/:name/checkout', requireServiceOrUserAuth(), requireLice
   }
 });
 
-app.post('/api/v1/slots/:name/release', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
-  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
-  const orgId = resolveSlotOrgId(req);
-  if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
-  const { holder_session, force } = req.body || {};
-
-  try {
-    const result = devSlots.releaseSlot({
-      orgId, name: req.params.name, holderSession: holder_session, force: !!force,
-      holderIdentity: deriveCallerIdentity(req),
-      memberKey: callerFromReq(req).memberKey,
-    });
-    if (!result.ok) {
-      if (result.code === 'not_found') return res.status(404).json({ error: 'unknown slot' });
-      if (result.code === 'forbidden') return res.status(403).json({ error: 'only the holder (or force) can release this slot' });
-      return res.status(500).json({ error: 'release failed' });
-    }
-    storeAuditEnvelope({
-      type: 'event', from: `session.${holder_session || 'unknown'}`, to: 'audit.system', intent: 'quox.slot.release',
-      corr: result.slot.id,
-      payload: { org_id: orgId, name: req.params.name, holder_session: holder_session || null, force: !!force },
-    });
-    // Item 5: the card flips back to free. Release never touches the tmux
-    // session or the channel itself; only the status changes.
-    if (result.slot.discord_channel_id) {
+// FND_01M772PBVFC4HGBBVQ97F4AZFE: release is proven by the caller's VERIFIED identity
+// (or attach member key), never the body's holder_session; force is a HUMAN org
+// owner/admin override only. See lib/slotReleaseHandler.js.
+const slotReleaseHandler = require('./lib/slotReleaseHandler.js').createSlotReleaseHandler({
+  getDb: () => aeeDb, devSlots, resolveSlotOrgId, deriveCallerIdentity, callerFromReq, isHumanAdmin,
+  storeAuditEnvelope: (envelope) => storeAuditEnvelope(envelope),
+  // Item 5: the card flips back to free. Release never touches the tmux
+  // session or the channel itself; only the status changes.
+  onReleased: ({ slot, name }) => {
+    if (slot && slot.discord_channel_id && slotDiscordLib.isSlotDiscordEnabled(slot)) {
       devSlotDiscord.updateSlotDiscordStatus({
-        channelId: result.slot.discord_channel_id, slotName: req.params.name, state: 'free',
-      }).catch((err) => console.warn(`[DevSlots] discord status for ${req.params.name} failed (non-fatal): ${err.message}`));
+        channelId: slot.discord_channel_id, slotName: name, state: 'free',
+      }).catch((err) => console.warn(`[DevSlots] discord status for ${name} failed (non-fatal): ${err.message}`));
     }
-    res.json({ slot: result.slot });
-  } catch (err) {
-    console.error('[DevSlots] release failed:', err.message);
-    res.status(500).json({ error: 'release failed' });
-  }
+  },
 });
+app.post('/api/v1/slots/:name/release', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => slotReleaseHandler(req, res));
 
-app.post('/api/v1/slots/:name/heartbeat', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+app.post('/api/v1/slots/:name/heartbeat', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
@@ -9221,6 +10173,21 @@ app.post('/api/v1/slots/:name/heartbeat', requireServiceOrUserAuth(), requireLic
     console.error('[DevSlots] heartbeat failed:', err.message);
     res.status(500).json({ error: 'heartbeat failed' });
   }
+});
+
+// QUOXIDENTITY AS-4 (owner 2026-11-12): Discord is off by default for new slots. `quox slot discord <slot> on|off`:
+// on provisions or heals the channel, off stops the bridge and deletes nothing. Human org admin only; witnessed
+// (quox.slot.discord). Licensed only (VULCAN AS-4 review): turning Discord on provisions a channel in the operator's
+// guild, so it is NOT part of the free agent address and does not take the agent-slot allowance.
+app.post('/api/v1/slots/:name/discord', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotDiscordToggle(req, res).catch((err) => {
+    console.error('[DevSlots] discord toggle failed:', err.message);
+    if (!res.headersSent) res.status(500).json({ error: 'discord toggle failed' });
+  });
+});
+const slotDiscordToggle = slotDiscordLib.createSlotDiscordToggleHandler({
+  devSlots, devSlotDiscord, audit: (e) => storeAuditEnvelope(e), resolveOrgId: resolveSlotOrgId, requireHumanAdmin,
 });
 
 // DEVSUITE-SLOTS "Option B" assign model (plan v2 note #2831): the owner
@@ -9264,7 +10231,8 @@ app.post('/api/v1/slots/claim', requireServiceOrUserAuth(), requireLicence('quox
   if (!session) return res.status(400).json({ error: 'session is required' });
 
   try {
-    const claimed = devSlots.claimForSession({ orgId, session, holderKind: holder_kind, hostId: host_id });
+    // FND_01M772PBVFC4HGBBVQ97F4AZFE: bind the claim to the verified caller so it can release it.
+    const claimed = devSlots.claimForSession({ orgId, session, holderKind: holder_kind, hostId: host_id, holderIdentity: deriveCallerIdentity(req) });
     for (const slot of claimed) {
       storeAuditEnvelope({
         type: 'event', from: `session.${session}`, to: 'audit.system', intent: 'quox.slot.checkout',
@@ -9514,27 +10482,67 @@ app.put('/api/v1/slots/bridges/:platform', requireServiceOrUserAuth(), requireLi
 // say never races the appservice); `inbound` (service-key bridge callers,
 // wired up in a later phase) only writes the cache row — the text already
 // landed in the room some other way. `messages` reads the cache.
-app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), async (req, res) => {
+// /slots/:name/say, run requests (comments kept here so the route body stays compact):
+// - SLOT-RUN: an optional command for the human to run in their own terminal. Validated and stored verbatim; the
+//   collector NEVER executes it (the quox TUI shows it in full and asks first).
+// - VULCAN: the why of a run request is shown beside a command a person may run: inert text only (no ESC/C0/C1
+//   controls, bidi overrides or zero-width characters), for the stored line and every relay of it alike.
+// - QUOXON RUN-REQUEST (owner 2026-11-11): run_interactive is the sender's hint that the command needs the human's
+//   terminal (`--interactive`).
+// - RUN-TTY (2026-11-14): run_needs_terminal (`--needs-terminal`, a strict boolean via validateRunFlag): it prompts, so
+//   the human's window runs it in their terminal on y, never in the background. Stored only with run.
+// - VULCAN: a run say names, server-side, the ONE identity that may decide it: the person holding the target slot.
+//   No person holding it, no run card (refused before anything is stored).
+// - QUOXON RUN-REQUEST: a run say opens its durable record (requester = the message's server-derived identity).
+// - Label validation (migrations/aee/022): from_label is caller-chosen free text and stays that way, but
+//   unbounded/unfiltered text lands on every rendered surface (CLI tables, bridge lines, the dashboard). Reject
+//   rather than silently mangle it.
+// QUOXIDENTITY AS-21: the say handler is also named, so a scheduled message (lib/slotScheduledMessages.js) is delivered
+// through exactly this code path (same validation, envelope, relay and bridges), replayed as its author.
+let slotSayHandler = null;
+// SLOTS resilience (2026-11-20): `quox slot say` retries across a collector restart with ONE idempotency_key per
+// say; a retry whose first attempt landed replays that result instead of posting twice (lib/slotSayIdempotency.js).
+const { createSayIdempotency, normalizeIdempotencyKey } = require('./lib/slotSayIdempotency.js');
+const slotSayIdem = createSayIdempotency();
+app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), slotSayHandler = async (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
-  const { text, from } = req.body || {};
-  if (!text || !String(text).trim()) return res.status(400).json({ error: 'text is required' });
+  // QUOXIDENTITY AS-13: a person's typed attach request (lib/slotAttachRequests.js), checked before anything else;
+  // its text is written server-side, so any client text is ignored for this kind.
+  const attach = slotAttachLib.checkAttachRequestBody(req, req.body);
+  if (!attach.ok) return res.status(attach.status).json({ error: attach.error, message: attach.message });
+  const { from } = req.body || {};
+  // VULCAN: the take-over wording appears only when the person's typed takeover is set.
+  const rawText = !attach.value ? (req.body || {}).text
+    : attach.value.takeover === true ? slotAttachLib.attachRequestText(req, attach.value.agent, { takeover: attach.value.takeover === true })
+      : slotAttachLib.attachRequestText(req, attach.value.agent);
+  if (!rawText || !String(rawText).trim()) return res.status(400).json({ error: 'text is required' });
 
-  // Label validation (migrations/aee/022): from_label is caller-chosen free
-  // text and stays that way, but unbounded/unfiltered text lands on every
-  // rendered surface (CLI tables, bridge lines, the dashboard). Reject
-  // rather than silently mangle it.
   const labelCheck = validateSlotLabel(from);
   if (!labelCheck.ok) return res.status(400).json({ error: labelCheck.error });
-  // SLOT-RUN: an optional command for the human to run in their own terminal. Validated and stored
-  // verbatim; the collector NEVER executes it (the quox TUI shows it in full and asks first).
   const runCheck = validateRunCommand(req.body && req.body.run);
   if (!runCheck.ok) return res.status(400).json({ error: runCheck.error });
+  const text = runCheck.value ? sanitizeRunWhy(rawText) : rawText;
+  if (!String(text).trim()) return res.status(400).json({ error: 'text is required' });
+  // READ-COLD (owner 2026-11-18): a run request's why must make sense to the person deciding it, read cold. Refused
+  // before anything is stored, so no run card is ever opened for it.
+  if (runCheck.value) {
+    const gaps = slotRunLib.runWhyReadColdGaps(text);
+    if (gaps.length) return res.status(422).json({ error: 'read_cold', gaps, message: `Not filed: a person reading this cold could not act on it. ${gaps.join('; ')}. Rewrite and file again.` });
+  }
+  const rawInteractive = req.body ? req.body.run_interactive : undefined;
+  if (rawInteractive !== undefined && rawInteractive !== null && typeof rawInteractive !== 'boolean') return res.status(400).json({ error: 'run_interactive must be true or false' });
+  const runInteractive = rawInteractive === true;
+  const tty = validateRunFlag(req.body, 'run_needs_terminal'); if (!tty.ok) return res.status(400).json({ error: tty.error });
+  const idemKey = normalizeIdempotencyKey(req.body && req.body.idempotency_key);
+  if (!idemKey.ok) return res.status(400).json({ error: idemKey.error });
+  let sayIdemToken = null;
 
   try {
     const slot = devSlots.getSlot({ orgId, name: req.params.name });
     if (!slot) return res.status(404).json({ error: 'unknown slot' });
+    if (attach.value) { const tgt = slotAttachLib.checkAttachTarget(slot); if (!tgt.ok) return res.status(tgt.status).json({ error: tgt.error, message: tgt.message }); }
     // QUOXON-MESH: a slot whose room is still provisioning (just created) no longer refuses the say. The
     // line is stored and pushed to listeners now; only its Matrix room copy waits for the room.
     const roomPending = !slot.matrix_room_id;
@@ -9586,6 +10594,12 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('
       });
     }
 
+    // Dedupe a retried say (checked only AFTER the holder gate, so a key never reveals another caller's reply).
+    const seen = slotSayIdem.begin({ orgId, slotId: slot.id, identity, key: idemKey.value });
+    if (seen.state === 'replay') return res.json({ ...seen.response, presence: sayPresence(), ...humanPresenceFields(), idempotent_replay: true });
+    if (seen.state === 'pending') return res.status(503).set('Retry-After', '2').json({ error: 'say_in_progress', message: 'this say is still being stored; retry shortly' });
+    sayIdemToken = seen.token;
+
     const author = roomMember ? devSlotRoomMembers.senderFor(roomMember) : deriveSlotAuthor(req, labelCheck.value);
 
     // SLOTS-REPLY: the sender's own slot (its reply address), kept only when this
@@ -9598,9 +10612,25 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('
     });
     const fromSlotFields = { from_slot: fromSlot.value, ...(fromSlot.dropped ? { from_slot_dropped: fromSlot.dropped } : {}) };
 
+    const decider = runCheck.value ? slotRunLib.resolveRunDecider(slot) : { ok: true, identity: null };
+    // QUOXIDENTITY AS-10(e): no PERSON holds the slot, so an org OWNER decides it (live roles; refused for an owner's
+    // own request, a requester with no person, and an org with no owner). A slot a person holds keeps its holder.
+    let ownerDecided = null;
+    if (!decider.ok) {
+      if (!slotRunLib.OWNER_FALLBACK_CODES.has(decider.code)) { slotSayIdem.abort(sayIdemToken); return res.status(409).json({ error: decider.message, code: decider.code }); }
+      ownerDecided = await slotRunLib.checkOwnerRunOpen({ req, orgId, memberRole: orgOwnerLookup.memberRole, activeOwnerCount: orgOwnerLookup.activeOwnerCount });
+      if (!ownerDecided.ok) { slotSayIdem.abort(sayIdemToken); return res.status(ownerDecided.status).json({ error: ownerDecided.message, code: ownerDecided.code }); }
+    }
+    const deciderIdentity = decider.identity;
     const stored = devSlotMessages.appendMessage({
       orgId, slotId: slot.id, slotName: slot.name, from: author, authorIdentity: identity, text, source: 'say', fromSlot: fromSlot.value, run: runCheck.value,
+      runInteractive: Boolean(runCheck.value) && runInteractive, runNeedsTerminal: tty.value,
+      attachAgent: attach.value ? attach.value.agent : null, attachRequesterUserId: attach.value ? attach.value.requesterUserId : null,
+      attachTakeover: Boolean(attach.value && attach.value.takeover === true),
     });
+    slotSayIdem.complete(sayIdemToken, { ok: true, message: stored, ...fromSlotFields, bridges: [] });
+    if (runCheck.value && ownerDecided) slotRunStore.createOwnerDecided({ orgId, slotId: slot.id, slotName: slot.name, message: stored, requesterUserId: ownerDecided.requesterUserId });
+    else if (runCheck.value) slotRunStore.create({ orgId, slotId: slot.id, slotName: slot.name, message: stored, deciderIdentity });
 
     storeAuditEnvelope({
       type: 'event', from: `session.${author}`, to: 'audit.system', intent: 'quox.slot.say',
@@ -9609,32 +10639,59 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('
         org_id: orgId, name: req.params.name, from: author, author_identity: identity, from_slot: fromSlot.value, text_length: String(text).length,
         ...(onBehalfOf ? { on_behalf_of: onBehalfOf } : {}),
         ...(runCheck.value ? { run_request: true, run_length: runCheck.value.length } : {}),
+        ...(attach.value ? { attach_request: true, agent: attach.value.agent, message_id: stored.id, ...(attach.value.takeover === true ? { takeover: true } : {}) } : {}),
+        ...(ownerDecided ? { run_decider_role: 'owner', requester_user_id: ownerDecided.requesterUserId } : {}),
       },
     });
 
-    // Relay into the slot room and fan to the owner's bridge (set-relay), both
-    // fire-and-forget: the witnessed record is the cache row + envelope above.
+    // DND (owner 2026-10-28): the slot line above is the record. While the owner sleeps, the PUSH mirror to the
+    // bridges (Telegram/Discord/Matrix) is queued for the morning digest instead. Exception: critical + security.
+    try {
+      const dnd = presenceHold && aeeDb ? presenceHold.decide({ orgId, channel: 'slot-bridge', severity: req.body && req.body.severity, kind: req.body && req.body.kind }) : { hold: false };
+      if (dnd.hold) {
+        const firstLine = String(text).split('\n')[0].slice(0, 120);
+        const bcfg = await resolveSlotBridgeRooms({ orgId, bridgeCfg: devSlotBridges.getBridgeRooms({ orgId }) });
+        const rooms = [bcfg.telegram, slotDiscordLib.slotDiscordRoom({ slot, bridgeDiscord: bcfg.bridgeDiscord, envDiscord: bcfg.envDiscord })].filter(Boolean);
+        presenceHold.hold({ orgId, channel: 'slot-bridge', recipient: slot.name, title: `${slot.name}: ${firstLine}`, message: text,
+          severity: req.body && req.body.severity, kind: req.body && req.body.kind, source: 'slot.say', extra: { slotId: slot.id, rooms } });
+        return res.json(Object.assign({ ok: true, message: stored, ...fromSlotFields, bridges: rooms.map(() => ({ ok: null, held: true, reason: 'owner sleeping: queued for the morning digest' })), presence: sayPresence() }, humanPresenceFields()));
+      }
+    } catch (err) { console.error('[DevSlots] DND hold failed, sending normally:', err.message); }
+
+    // Relay into the slot room and fan to the owner's bridge (set-relay). Neither
+    // fails the say (the witnessed record is the cache row + envelope above), but
+    // quox#1987: the room outcome (delivered | queued_in_memory | failed | pending)
+    // is reported back as room_delivery so the CLI can tell the sender.
+    const roomDelivery = deliverSayToRoom({
+      roomPending,
+      enqueue: () => {
+        const q = slotRoomTracker.enqueue(slot.id, { slotId: slot.id, slotName: slot.name, text, from: labelCheck.value });
+        if (!q.queued) console.warn(`[DevSlots] say for ${slot.name} not queued for its room (${q.reason}); stored and pushed only`);
+        return q;
+      },
+      relay: () => relaySlotMessageResult({ roomId: slot.matrix_room_id, slotId: slot.id, slotName: slot.name, text, from: labelCheck.value }),
+    }).catch((err) => {
+      console.warn(`[DevSlots] say room delivery for ${slot.name} failed: ${err.message}`);
+      return { status: 'failed', reason: 'the room relay failed' };
+    });
     if (roomPending) {
-      const q = slotRoomTracker.enqueue(slot.id, { slotId: slot.id, slotName: slot.name, text, from: labelCheck.value });
-      if (!q.queued) console.warn(`[DevSlots] say for ${slot.name} not queued for its room (${q.reason}); stored and pushed only`);
       // Kick (or join) provisioning so the queue drains; deduped per slot, fail-soft.
       provisionSlotRoom({ orgId, slotId: slot.id, label: `Slots > ${slot.name}` })
         .then((roomId) => { if (roomId) devSlots.setSlotRoomId({ orgId, name: slot.name, roomId }); })
         .catch((err) => console.warn(`[DevSlots] room provision on say for ${slot.name} failed (non-fatal): ${err.message}`));
-    } else {
-      relaySlotMessage({ roomId: slot.matrix_room_id, slotId: slot.id, slotName: slot.name, text, from: labelCheck.value })
-        .catch((err) => console.warn(`[DevSlots] say relay for ${slot.name} failed (non-fatal): ${err.message}`));
     }
     // Phase 9: resolve bridge rooms from the governed org-scoped store first,
-    // env vars only as a fallback when no row exists for that org/platform.
-    const bridgeCfg = devSlotBridges.getBridgeRooms({ orgId });
+    // env vars only as a fallback when no row exists for that org/platform, and (VULCAN
+    // FND_01M77DDA34FV49D25YCQRSQHM3) only for the instance operator's org: the env rooms are the operator's.
+    const bridgeCfg = await resolveSlotBridgeRooms({ orgId, bridgeCfg: devSlotBridges.getBridgeRooms({ orgId }) });
     const bridgeRooms = [
-      bridgeCfg.telegram || process.env.QUOX_SLOT_BRIDGE_ROOM,
+      bridgeCfg.telegram,
       // Item 5: a slot with its OWN channel posts there, not into the shared
       // org bridge channel; the design is per-slot exactly so multiple
       // sessions never chime into one channel at once. Org bridge and env
       // stay as fallbacks for slots that predate their channel.
-      slot.discord_webhook_url || bridgeCfg.discord || process.env.QUOX_SLOT_DISCORD_ROOM,
+      // QUOXIDENTITY AS-4: a slot with Discord off fans to no Discord room at all.
+      slotDiscordLib.slotDiscordRoom({ slot, bridgeDiscord: bridgeCfg.bridgeDiscord, envDiscord: bridgeCfg.envDiscord }),
     ].filter(Boolean);
     // Report per-bridge delivery, WITHOUT letting a slow bridge hold up the say.
     //
@@ -9656,7 +10713,7 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('
     // renderer reported it as platform 'matrix'. Every slot's say therefore
     // printed "rendered to matrix (<the shared Telegram bridge room>)", which
     // read as two slots writing into the SAME room. Name it for what it is.
-    const telegramBridgeRoom = bridgeCfg.telegram || process.env.QUOX_SLOT_BRIDGE_ROOM || null;
+    const telegramBridgeRoom = bridgeCfg.telegram || null;
     const labelBridge = (b) => (b && telegramBridgeRoom && b.target === telegramBridgeRoom
       ? { ...b, platform: 'telegram' } : b);
     // QUOXON-MESH: a chat window's say (@slot, /say) wants "delivered" the moment the line is
@@ -9664,7 +10721,9 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('
     // the bridge report; the render still runs, unreported.
     if (req.body && req.body.bridge_report === false) {
       bridgeRender.catch(() => {});
-      return res.json({ ok: true, message: stored, ...fromSlotFields, bridges: bridgeRooms.map(() => ({ ok: null, reason: 'not awaited' })), presence: sayPresence(), ...humanPresenceFields(), ...(roomPending ? { room_pending: true } : {}) });
+      // quox#1987: a queued room copy is known at once; a live relay is not awaited on this path.
+      const room_delivery = roomPending ? await roomDelivery : { status: 'pending', reason: 'not awaited' };
+      return res.json({ ok: true, message: stored, ...fromSlotFields, bridges: bridgeRooms.map(() => ({ ok: null, reason: 'not awaited' })), room_delivery, presence: sayPresence(), ...humanPresenceFields(), ...(roomPending ? { room_pending: true } : {}) });
     }
     const bridges = await Promise.race([
       bridgeRender.then((r) => (r.results || []).map(labelBridge)),
@@ -9676,9 +10735,12 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireLicence('
     // The render keeps running past the budget; make sure a late rejection
     // cannot surface as an unhandled promise.
     bridgeRender.catch(() => {});
+    // quox#1987: bounded by its own 4s budget, run alongside the bridge wait above.
+    const room_delivery = await roomDelivery;
 
-    res.json({ ok: true, message: stored, ...fromSlotFields, bridges, presence: sayPresence(), ...humanPresenceFields(), ...(roomPending ? { room_pending: true } : {}) });
+    res.json({ ok: true, message: stored, ...fromSlotFields, bridges, room_delivery, presence: sayPresence(), ...humanPresenceFields(), ...(roomPending ? { room_pending: true } : {}) });
   } catch (err) {
+    slotSayIdem.abort(sayIdemToken);
     console.error('[DevSlots] say failed:', err.message);
     res.status(500).json({ error: 'say failed' });
   }
@@ -9735,6 +10797,75 @@ app.post('/api/v1/slots/:name/inbound', requireServiceOrUserAuth(), requireLicen
   }
 });
 
+// QUOXON RUN-REQUEST (owner 2026-11-10): the record behind `slot say --run`. Who may decide, report or cancel is
+// decided in lib/slotRunRequests.js only (human-only, never the requester, single use, expiry); nothing executes here.
+const slotRunLib = require('./lib/slotRunRequests.js');
+// QUOXIDENTITY AS-13: a person's typed attach request (filed on the say route above), verified then consumed once by
+// the auth service's lease mint over these two internal, service-key routes. Nothing here mints anything.
+const slotAttachLib = require('./lib/slotAttachRequests.js');
+const slotAttachHandlers = slotAttachLib.createAttachRequestHandlers({ messages: devSlotMessages, devSlots, audit: (e) => storeAuditEnvelope(e) });
+app.post('/api/internal/slot-attach-requests/:id/verify', requireInternalServiceKey, (req, res) => { if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' }); return slotAttachHandlers.verify(req, res); });
+app.post('/api/internal/slot-attach-requests/:id/consume', requireInternalServiceKey, (req, res) => { if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' }); return slotAttachHandlers.consume(req, res); });
+const orgOwnerLookup = require('./lib/orgOwnerLookup.js'); // QUOXIDENTITY AS-10(e): live owner reads (auth)
+const slotRunStore = slotRunLib.createSlotRunStore({ getDb: () => aeeDb });
+const slotRun = slotRunLib.createSlotRunHandlers({
+  devSlots,
+  store: slotRunStore,
+  resolveOrgId: resolveSlotOrgId,
+  audit: storeAuditEnvelope,
+  postReply: ({ orgId, slot: name, text, from, identity }) => {
+    const target = devSlots.getSlot({ orgId, name });
+    if (!target) return;
+    devSlotMessages.appendMessage({ orgId, slotId: target.id, slotName: target.name, from: from || 'run-request', authorIdentity: identity || null, text, source: 'run_result' });
+    if (target.matrix_room_id) {
+      relaySlotMessage({ roomId: target.matrix_room_id, slotId: target.id, slotName: target.name, text, from: from || 'run-request' })
+        .catch((err) => console.warn(`[RunRequest] reply relay for ${target.name} failed (non-fatal): ${err.message}`));
+    }
+  },
+});
+app.post('/api/v1/slots/:name/run/:id/decide', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.decide(req, res);
+});
+app.post('/api/v1/slots/:name/run/:id/result', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.result(req, res);
+});
+app.post('/api/v1/slots/:name/run/:id/cancel', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.cancel(req, res);
+});
+// QUOXIDENTITY AS-13 slice A (docs/OCULUS_AGENT_CONTRACT.md "Lane contract" b, c): the OCULUS lane's rows-only feed and
+// held-slot read. No model. Read as the person (own login or OCULUS attach holder), token org only; service key,
+// resident and unattached agent callers refused (routes/oculus.js).
+app.use('/api/v1/oculus', requireServiceOrUserAuth(), require('./routes/oculus.js').createOculusRouter({
+  listSlots: ({ orgId }) => { if (!aeeDb) throw new Error('storage unavailable'); return devSlots.listSlots({ orgId }); },
+  runRequests: ({ orgId }) => {
+    if (!aeeDb) throw new Error('storage unavailable');
+    const byId = new Map();
+    for (const r of [...slotRunStore.list({ orgId, limit: 200 }), ...slotRunStore.listOwnerPending({ orgId, limit: 200 })]) byId.set(r.id, r);
+    return [...byId.values()];
+  },
+}));
+// QUOXIDENTITY AS-10(e): run requests decided by an org OWNER (sent to a slot no person holds). Owner-only, direct
+// human login only; a y claim needs a step-up token bound to run_request:<id>. Registered before /:id on purpose.
+app.get('/api/v1/run-requests/pending', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.pending(req, res);
+});
+app.post('/api/v1/run-requests/:id/decide', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.ownerDecide(req, res);
+});
+app.get('/api/v1/run-requests', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.list(req, res);
+});
+app.get('/api/v1/run-requests/:id', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotRun.get(req, res);
+});
+
 // QUOX-CLAUDE-3 (quox#672): remote session control (!compact). Authority is
 // decided in lib/slotControl.js, never by the caller. Keeper polls pending.
 const slotControlLib = require('./lib/slotControl.js');
@@ -9746,19 +10877,19 @@ const slotControl = slotControlLib.createSlotControlHandlers({
   isHumanAdmin,
   audit: storeAuditEnvelope,
 });
-app.post('/api/v1/slots/:name/control', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+app.post('/api/v1/slots/:name/control', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   return slotControl.request(req, res);
 });
-app.get('/api/v1/slots/:name/control/pending', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+app.get('/api/v1/slots/:name/control/pending', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   return slotControl.pending(req, res);
 });
-app.get('/api/v1/slots/:name/control/:id', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+app.get('/api/v1/slots/:name/control/:id', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   return slotControl.get(req, res);
 });
-app.post('/api/v1/slots/:name/control/:id/ack', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+app.post('/api/v1/slots/:name/control/:id/ack', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   return slotControl.ack(req, res);
 });
@@ -9785,7 +10916,27 @@ app.post('/api/internal/slots/inbound-by-room', requireServiceOrUserAuth(), (req
   }
 });
 
-app.get('/api/v1/slots/:name/messages', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+// OCULUS-FOUNDATIONS (quoxai/quox#1830): the auth service posts a human's answer to a `quox ask --slot` decision
+// into that slot (decision org only, once per decision). Service key only; logic in lib/decisionAnswerSlotPost.js.
+app.post('/api/internal/slots/decision-answer', requireInternalServiceKey, (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  try {
+    const result = require('./lib/decisionAnswerSlotPost.js').handleDecisionAnswerPost({
+      body: req.body,
+      devSlots,
+      devSlotMessages,
+      relay: ({ slot, text, from }) => relaySlotMessage({ roomId: slot.matrix_room_id, slotId: slot.id, slotName: slot.name, text, from }),
+      audit: storeAuditEnvelope,
+    });
+    if (result.status === 404) console.warn(`[DevSlots] decision-answer: no slot "${req.body?.slot}" in org ${req.body?.org_id}; nothing posted`);
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error('[DevSlots] decision-answer failed:', err.message);
+    res.status(500).json({ error: 'decision-answer failed' });
+  }
+});
+
+app.get('/api/v1/slots/:name/messages', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
@@ -9833,7 +10984,7 @@ app.post('/api/v1/slots/:name/messages/:id/claim', requireServiceOrUserAuth(), r
 // wake-on-message. No AEE envelope — same rationale as heartbeat above:
 // polling cadence has no evidentiary value; the messages themselves are
 // already witnessed at say/inbound.
-app.get('/api/v1/slots/:name/wait', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), async (req, res) => {
+app.get('/api/v1/slots/:name/wait', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), async (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
@@ -9927,7 +11078,7 @@ app.get('/api/v1/slots/:name/members', requireServiceOrUserAuth(), requireLicenc
     return res.json({ slot: slot.name, holder_session: slot.holder_session || null, members: devSlotRoomMembers.listMembers({ orgId, slotId: slot.id }) });
   } catch (err) { return res.status(500).json({ error: 'members failed' }); }
 });
-app.get('/api/v1/slots/:name/stream', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+app.get('/api/v1/slots/:name/stream', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   return slotStreamHandler(req, res);
 });
@@ -9964,14 +11115,14 @@ const slotSweepTimer = setInterval(() => {
       // fail-soft, so a channel never claims a holder the sweep removed.
       const devSlotDiscord = require('./lib/devSlotDiscordProvision.js');
       for (const s of result.wentStale || []) {
-        if (!s.discord_channel_id) continue;
+        if (!s.discord_channel_id || !slotDiscordLib.isSlotDiscordEnabled(s)) continue;
         devSlotDiscord.updateSlotDiscordStatus({
           channelId: s.discord_channel_id, slotName: s.name, state: 'stale',
           holderSession: s.holder_session, hostId: s.host_id,
         }).catch(() => {});
       }
       for (const s of result.wentFree || []) {
-        if (!s.discord_channel_id) continue;
+        if (!s.discord_channel_id || !slotDiscordLib.isSlotDiscordEnabled(s)) continue;
         devSlotDiscord.updateSlotDiscordStatus({
           channelId: s.discord_channel_id, slotName: s.name, state: 'free',
         }).catch(() => {});
@@ -9991,12 +11142,84 @@ if (slotSweepTimer.unref) slotSweepTimer.unref();
 {
   const brainSubs = require('./lib/brainSubscriptionScheduler.js');
   const brainSubScheduler = brainSubs.createBrainSubscriptionScheduler({
-    brainUrl: `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`,
+    brainUrl: require('./lib/brainAddress.js').brainUrl(),
     collectorUrl: `http://127.0.0.1:${process.env.COLLECTOR_PORT || 9848}`,
     serviceKey: process.env.INTERNAL_SERVICE_KEY || '',
     intervalMs: brainSubs.resolveIntervalMs(process.env.QUOX_BRAIN_SUBSCRIPTION_INTERVAL_MS),
   });
   brainSubScheduler.start();
+}
+
+// QUOXIDENTITY AS-21 (owner 2026-11-19): scheduled slot messages. `quox slot say <slot> --at <time>` files a durable,
+// org-scoped row (migration 081); this 30 s server-side tick (first tick at +interval, never at boot) delivers each
+// due row ONCE through slotSayHandler above, replayed as its author (the credential snapshot taken when it was filed;
+// never a token). A removed member's message is never sent. Triad + atomic claim in lib/slotScheduledMessages.js.
+const slotScheduledLib = require('./lib/slotScheduledMessages.js');
+const slotScheduledStore = slotScheduledLib.createScheduledStore({ getDb: () => aeeDb });
+const slotScheduled = slotScheduledLib.createScheduledHandlers({
+  store: slotScheduledStore,
+  getSlot: ({ orgId, name }) => devSlots.getSlot({ orgId, name }),
+  resolveOrgId: resolveSlotOrgId,
+  isAdmin: isHumanAdmin,
+  audit: (e) => storeAuditEnvelope(e),
+});
+app.post('/api/v1/slots/:name/schedule', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotScheduled.create(req, res).catch((err) => { console.error('[SlotScheduled] schedule failed:', err.message); res.status(500).json({ error: 'schedule failed' }); });
+});
+app.get('/api/v1/slots/scheduled', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotScheduled.list(req, res).catch((err) => { console.error('[SlotScheduled] list failed:', err.message); res.status(500).json({ error: 'list failed' }); });
+});
+app.post('/api/v1/slots/scheduled/:id/cancel', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotScheduled.cancel(req, res).catch((err) => { console.error('[SlotScheduled] cancel failed:', err.message); res.status(500).json({ error: 'cancel failed' }); });
+});
+if (aeeDb) {
+  const slotScheduledScheduler = slotScheduledLib.createScheduledDeliveryScheduler({
+    store: slotScheduledStore,
+    // QUOXIDENTITY AS-20: an agent or resident author is judged on its membership and user, a person on `active`.
+    isMember: async (orgId, userId) => slotScheduledLib.authorInGoodStanding(await orgOwnerLookup.memberRole(orgId, userId)),
+    audit: (e) => storeAuditEnvelope(e),
+    // QUOXIDENTITY AS-20 (VULCAN): a refusal posts ONE fixed-words line to the author's own from_slot, as the scheduler.
+    notifyRefused: slotScheduledLib.createRefusedNotifier({
+      getSlot: ({ orgId, name }) => devSlots.getSlot({ orgId, name }),
+      append: ({ orgId, slot, text, from, authorIdentity }) => {
+        devSlotMessages.appendMessage({ orgId, slotId: slot.id, slotName: slot.name, from, authorIdentity, text, source: 'say' });
+        if (slot.matrix_room_id) {
+          relaySlotMessage({ roomId: slot.matrix_room_id, slotId: slot.id, slotName: slot.name, text, from })
+            .catch((err) => console.warn(`[SlotScheduled] refusal notice relay for ${slot.name} failed (non-fatal): ${err.message}`));
+        }
+      },
+    }),
+    deliver: async (row) => {
+      if (typeof slotSayHandler !== 'function') return { ok: false, error: 'say handler not ready' };
+      const req = {
+        user: { ...row.principal, org_id: row.org_id, orgId: row.org_id },
+        params: { name: row.slot }, query: {}, headers: {},
+        body: { text: row.deliver_text, bridge_report: false, ...(row.from ? { from: row.from } : {}), ...(row.from_slot ? { from_slot: row.from_slot } : {}), ...(row.holder_session ? { holder_session: row.holder_session } : {}) },
+      };
+      const out = { status: 200, body: null };
+      const res = { status(c) { out.status = c; return res; }, json(b) { out.body = b; return res; }, set() { return res; } };
+      await slotSayHandler(req, res);
+      if (out.status >= 200 && out.status < 300 && out.body && out.body.ok) return { ok: true, messageId: out.body.message && out.body.message.id };
+      return { ok: false, error: `say returned ${out.status}${out.body && out.body.error ? `: ${out.body.error}` : ''}` };
+    },
+    // VULCAN: authorization holds at SEND time: the slot route's own allowance gate, the author still active, an agent
+    // author still enabled. A definite no is refused (never sent, never retried); an outage is a counted failure.
+    authorize: slotScheduledLib.createScheduledAuthorizer({
+      allowanceGate: requireAgentSlotAllowance('quoxslots', 'QuoxSlots'),
+      memberRole: (orgId, userId) => orgOwnerLookup.memberRole(orgId, userId),
+      agentEnabled: async (orgId, p) => {
+        const ar = require('./lib/agentIdResolver.js');
+        if (ar.isKnownAgent(p.agent_id)) return true; // a built-in agent
+        if (p.resident_host) return Boolean(await ar.fetchResidentIdentityOrgScoped({ orgId, agentId: p.agent_id })); // throws on an outage
+        if (await ar.isUserMadeOrgAgent({ orgId, agentId: p.agent_id })) return true; // throws when auth cannot answer
+        return ar.isKnownCustomOrgAgent({ orgId, agentId: p.agent_id }); // an org custom assistant (auth just answered above)
+      },
+    }),
+  });
+  slotScheduledScheduler.start();
 }
 
 // ONE-BRAIN CX6 gardener: daily, per opted-in org and user, the brain proposes
@@ -10009,13 +11232,15 @@ if (voltDb && process.env.QUOX_BRAIN_GARDENER_DISABLED !== 'true') {
   const gardener = require('./lib/brainGardenerScheduler.js');
   const brainGardener = gardener.createBrainGardenerScheduler({
     db: voltDb,
-    brainUrl: `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`,
+    brainUrl: require('./lib/brainAddress.js').brainUrl(),
     serviceKey: process.env.INTERNAL_SERVICE_KEY || '',
     listOptedInOrgs: () => voltDb
       .prepare("SELECT org_id FROM org_platform_settings WHERE key = 'BRAIN_GARDENER_ENABLED' AND value = 'true'")
       .all().map((r) => r.org_id),
     executeTool,
     intervalMs: gardener.resolveIntervalMs(process.env.QUOX_BRAIN_GARDENER_INTERVAL_MS),
+    // QORTEX-VNEXT P7: plus one bounded brain_tags_apply batch per user per run, behind the same opt-in.
+    proposeTags: true,
   });
   brainGardener.start();
 }
@@ -10041,6 +11266,8 @@ if (voltDb && process.env.QUOX_BRAIN_GARDENER_DISABLED !== 'true') {
   app.get('/api/v1/doneengine/snapshots', requireServiceOrUserAuth(), de.createSnapshotsListHandler());
   app.get('/api/v1/doneengine/snapshots/latest', requireServiceOrUserAuth(), de.createSnapshotsLatestHandler());
   app.get('/api/v1/doneengine/board', requireServiceOrUserAuth(), de.createBoardHandler());
+  app.get('/api/v1/doneengine/packs', requireServiceOrUserAuth(), de.createPacksHandler());
+  app.get('/api/v1/doneengine/packs/:id', requireServiceOrUserAuth(), de.createPackDetailHandler());
 }
 app.get('/api/v1/docs/repos', createDocsReposListHandler());
 app.get('/api/v1/docs/repos/:repo/map', createDocsRepoMapHandler());
@@ -10049,7 +11276,7 @@ app.get('/api/v1/docs/status-and-limits/:name', createStatusAndLimitsReadHandler
 app.get('/api/v1/docs/search', createDocsSearchHandler());
 
 // Get agent logs via bastion SSH (journalctl)
-app.get('/api/v1/agents/:hostId/logs', async (req, res) => {
+app.get('/api/v1/agents/:hostId/logs', instanceFleetRouteGate(null), async (req, res) => {
   const { hostId } = req.params;
   const agent = agents.get(hostId);
   if (!agent) {
@@ -10072,7 +11299,13 @@ app.get('/api/v1/agents/:hostId/logs', async (req, res) => {
   }
 
   try {
-    const result = await executeTool('ssh_exec', { host: hostId, command }, { agentId: 'quox' });
+    // VULCAN FND_01M6M9K01JDMW2C7XXNVK05YT7: ssh_exec now refuses any org outside the operator boundary, so the read runs
+    // AS the caller instanceFleetRouteGate admitted: a user's own org (an instance admin passes by user id), a service
+    // call acting for X-Org-Id, or an internal service call with no org acting as the operator org itself.
+    const logsCtx = req.user
+      ? { agentId: 'quox', orgId: req.user.org_id || req.user.orgId || null, userId: req.user.id || null }
+      : { agentId: 'quox', orgId: (req.headers && req.headers['x-org-id']) || (await require('./lib/fleetOperatorOrg.js').resolveFleetOperatorOrgId()) || null };
+    const result = await executeTool('ssh_exec', { host: hostId, command }, logsCtx);
     if (!result || !result.success) {
       return res.status(503).json({
         success: false,
@@ -10102,7 +11335,9 @@ app.get('/api/v1/agents/:hostId/logs', async (req, res) => {
 // route, so mounting the gate here matches the LE-3f contract: user orgs
 // need the 'bastion-fleet' entitlement (402 LICENSE_REQUIRED otherwise),
 // pure INTERNAL_SERVICE_KEY monitoring callers (no req.user) bypass.
-app.get('/api/v1/fleet/status', requireFleetAllowance('bastion-fleet'), (req, res) => {
+app.get('/api/v1/fleet/status', requireFleetAllowance('bastion-fleet'), instanceFleetRouteGate(() => ({
+  status: 'operational', total_agents: 0, connected: 0, stale: 0, dead: 0, timestamp: new Date().toISOString(),
+})), (req, res) => {
   const now = Date.now();
   let connected = 0, stale = 0, dead = 0;
 
@@ -10125,7 +11360,11 @@ app.get('/api/v1/fleet/status', requireFleetAllowance('bastion-fleet'), (req, re
 
 // Fleet summary
 // LL-7 D3: entitlement-gated (see /api/v1/fleet/status note above).
-app.get('/api/v1/fleet/summary', requireFleetAllowance('bastion-fleet'), async (req, res) => {
+app.get('/api/v1/fleet/summary', requireFleetAllowance('bastion-fleet'), instanceFleetRouteGate((req) => ({
+  total_agents: 0, connection: { connected: 0, stale: 0, dead: 0 }, health: { healthy: 0, warning: 0, critical: 0 },
+  resources: { avg_cpu_percent: 0, avg_memory_percent: 0 }, last_updated: new Date().toISOString(),
+  ...(req.query && req.query.registry === '1' ? { registry: { total: 0, by_state: {}, hosts: [] } } : {}),
+})), async (req, res) => {
   const now = Date.now();
   let connected = 0, stale = 0, dead = 0;
   let totalCpu = 0, totalMem = 0;
@@ -10210,7 +11449,7 @@ app.get('/api/v1/fleet/summary', requireFleetAllowance('bastion-fleet'), async (
 // ALLOWLIST — same default-deny requireServiceOrUserAuth() as its fleet/*
 // siblings above, no per-route auth middleware needed.
 // LL-7 D3: entitlement-gated (see /api/v1/fleet/status note above).
-app.get('/api/v1/fleet/hosts', requireFleetAllowance('bastion-fleet'), async (req, res) => {
+app.get('/api/v1/fleet/hosts', requireFleetAllowance('bastion-fleet'), instanceFleetRouteGate(() => ({ hosts: [], count: 0 })), async (req, res) => {
   const bastionUrl = process.env.BASTION_URL || '';
   const bastionToken = process.env.BASTION_API_TOKEN || '';
   if (!bastionUrl || !bastionToken) {
@@ -10260,6 +11499,21 @@ app.get('/api/v1/fleet/hosts', requireFleetAllowance('bastion-fleet'), async (re
     res.status(502).json({ success: false, error: err.message });
   }
 });
+
+// quoxbastion#34: governed Bastion host-state refresh. Admin only, evidence
+// envelope quox.fleet.ping. Default-deny gate applies (not allowlisted), so
+// requireServiceOrUserAuth() here is the authenticated-only layer.
+app.post(
+  '/api/v1/fleet/ping',
+  requireServiceOrUserAuth(),
+  // VULCAN FND_01M727ND10AYXAK6QQTYV42D2E: this pings the INSTANCE Bastion registry and returns its host ids.
+  instanceOperatorRouteGate('The instance Bastion fleet'),
+  requireFleetAllowance('bastion-fleet'),
+  require('./lib/fleetPingHandler.js').createFleetPingHandler({
+    isAdmin: (req) => isAdminCaller(req),
+    emitEnvelope: (envelope) => storeAuditEnvelope(envelope),
+  })
+);
 
 // DEVSUITE-GRIPE: fleet host (quoxagent dev.gripe) files a GitHub issue via
 // the collector's existing vault-backed connector bridge — same
@@ -10367,10 +11621,11 @@ app.get('/api/v1/tools/list', async (req, res) => {
   // only tool source and reads exactly this route, so without the merge no
   // agent on that path could ever see github_create_issue et al. See
   // lib/toolsListForAgent.js for why the merge is service-key gated.
-  const { resolveAgentToolList, hasInternalServiceKey } = require('./lib/toolsListForAgent.js');
+  // VULCAN FND_01M6V4Q3HDFBWV9JY3CSCG93PW: the org comes from the caller (toolsListOrgId), not the raw query.
+  const { resolveAgentToolList, hasInternalServiceKey, toolsListOrgId } = require('./lib/toolsListForAgent.js');
   const tools = await resolveAgentToolList({
     agentId: agent_id || 'quox',
-    orgId: org_id || '',
+    orgId: toolsListOrgId(req),
     serviceAuthenticated: hasInternalServiceKey(req),
   }, { getToolsForAgentAsync, getToolsWithConnectors });
   res.json({ tools, agent: agent_id || 'quox', count: tools.length });
@@ -10875,19 +12130,36 @@ app.get('/agents/:agentId/tools', requireAuth(), (req, res) => {
 });
 
 // Execute a tool (used by QuoxMCP callback)
-app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ acceptAudience: require('./lib/turnToken.js').TURN_TOKEN_AUDIENCE }), async (req, res) => {
+// BASTION-JANUS P3: the handler is also bound to toolsExec so the fleet recipe run route hands its ssh_exec
+// call to THIS function (one gate, not two). The registration literal stays first: source-scan tests slice from it.
+let toolsExec;
+app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ acceptAudience: require('./lib/turnToken.js').TURN_TOKEN_AUDIENCE }), toolsExec = async (req, res) => {
   const { tool_name, input, org_id, user_id, auth_token } = req.body;
   // #970: the view `quox tool exec --select/--summary/--limit` showed the caller, for the receipt.
   const _outputShape = require('./lib/toolOutputShape.js').sanitizeOutputShape(req.body.output_shape);
   // QUOXON-IDENTITY: a per-turn credential pins the conversation; body session_id
   // is only honoured for callers that do not carry one.
   const session_id = req.user?.conversation_id || req.body.session_id;
+  // EVIDENCE: each system.tools receipt this call files is handed to the conversation's stream bridge by tool name, so
+  // tool.finished carries the envelope id (/proof, /evidence). Only a turn-credential caller has a turn to hand it to.
+  const _storeAndLedger = (env) => {
+    const r = storeAuditEnvelope(env);
+    try { if (r && r.stored && r.id && env && env.to === 'system.tools' && req.user && req.user.turn_id && req.user.conversation_id) require('./lib/turnEnvelopeLedger.js').sharedLedger.record(req.user.conversation_id, tool_name, r.id); } catch { /* hand-off only */ }
+    return r;
+  };
 
   if (!tool_name) {
     return res.status(400).json({ success: false, error: 'tool_name is required' });
   }
   // QUOXON-ENGINE class 3 (quox#842): the per-turn credential carries the turn's intent.
   // On a read-only ask a hat switch proposal or bundle load is dropped, never filed.
+  // PRAXIS 2026-11-21 (ev_mwqa24nn_af1e95): turn_intent comes from hasWriteIntent alone, so a route that allows the write
+  // (quoxproposals-draft / -from-seo: the ask IS the request) still minted 'read' and its OFFERED filing tool was dropped,
+  // while the API path runs an offered tool. A tool THIS gated turn offered AT REGISTRATION runs (widening never unlocks one);
+  // anything else on a read turn is dropped.
+  if (req.user && req.user.turn_intent === 'read' && require('./lib/turnToolSelection.js').READ_TURN_WITHHELD.has(tool_name) && !require('./lib/turnToolGate.js').isTurnToolOfferedAtStart(req.user, tool_name)) {
+    return res.status(200).json({ success: false, dropped: true, error: `Dropped: ${tool_name} was not run because the user asked a read-only question; no hat switch is proposed on a read. Say which hat carries the tool and that the user can ask to switch.` });
+  }
   // PLAN MODE: a plan-only turn's credential refuses every state-changing call (lib/planMode.js). Nothing runs.
   if (req.user && req.user.turn_mode === 'plan') {
     const planWhy = require('./lib/planMode.js').planRefusal(tool_name, input || {});
@@ -10899,21 +12171,16 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
     // the body (and the same rule) live in lib/turnCredentialGate.js, unit-tested against any tool the model names
     return res.status(200).json(require('./lib/turnCredentialGate.js').execGateDrop(req.user, tool_name));
   }
-  if (req.user && req.user.turn_intent === 'read' && require('./lib/turnToolSelection.js').READ_TURN_WITHHELD.has(tool_name)) {
-    return res.status(200).json({ success: false, dropped: true, error: `Dropped: ${tool_name} was not run because the user asked a read-only question; no hat switch is proposed on a read. Say which hat carries the tool and that the user can ask to switch.` });
-  }
 
   // SEC-FIX-4: resolve agent_id with validation — JWT claim beats body to
   // prevent identity spoofing. Unknown agent_id → 400.
-  // quox#576 flaw #1: resolveCallerAgentIdAsync additionally recognises an
-  // attached custom/org assistant (auth `assistants` table) as known, ONLY
-  // via the trusted JWT claim and ONLY when it's a real row in the caller's
-  // OWN org (services/auth/routes/internal-assistants.js, org-scoped) —
-  // without this, memory_search/recall 400'd for every attached custom
-  // assistant even though the attach itself had already succeeded.
+  // quox#576 flaw #1: also recognises an attached custom/org assistant, ONLY via the trusted JWT claim and ONLY for a
+  // real row in the caller's OWN org (auth `assistants`, org-scoped); otherwise memory_search/recall 400'd for it.
   const { resolveCallerAgentIdAsync } = require('./lib/agentIdResolver.js');
-  const agentIdResult = await resolveCallerAgentIdAsync(req);
+  const _actRun = require('./lib/browserActPersonRoute.js').actPlaneRunOf(req);
+  const agentIdResult = _actRun ? { ok: true, agentId: _actRun.agentId } : await resolveCallerAgentIdAsync(req);
   if (!agentIdResult.ok) {
+    noteIdRefusal(req, session_id, tool_name, agentIdResult);
     return res.status(400).json({ success: false, error: `invalid agent_id: ${agentIdResult.error}` });
   }
 
@@ -10923,14 +12190,8 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
   // fall through to req.user as before.
   const isServiceKeyAuth = !req.user;
   if (isServiceKeyAuth) {
-    // org_id is mandatory (tenant isolation). user_id is OPTIONAL: org-scoped
-    // SERVICE/agent contexts (the Matrix appservice + workflow invokes) have no
-    // interactive user by design (collectorBrain.js omits user_id) — the internal
-    // service key is the auth and org_id is the tenant boundary. Requiring user_id
-    // here rejected every Rooms/Slack/Telegram agent tool CALL with "org_id and
-    // user_id are required" even after the tools listed and were offered correctly.
-    // When a user_id IS supplied, still verify membership; when absent, run as an
-    // org-scoped service principal (audit attributes the action via agent_id).
+    // org_id is mandatory (tenant isolation). user_id is OPTIONAL: Matrix appservice and workflow invokes have no
+    // interactive user (the service key is the auth, agent_id attributes the action); a supplied user_id is still verified.
     if (!org_id || org_id === '') {
       return res.status(400).json({
         success: false,
@@ -10964,6 +12225,9 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
   // sibling /volt/runs, /volt/stats routes.
   // withheld-exec (2026-10-19): on the Claude CLI path the model can name ANY tool; a gated turn runs only what it offered
   // (lib/turnToolGate.js). Before any credential is resolved or any tool runs.
+  // Turn-gate recovery (2026-10-19): more_tools on a gated turn widens the turn's set to tools its hat authorizes and
+  // the selector's rule allows for this ask (lib/turnToolGate.js turnMoreTools); never runs a tool itself.
+  if (tool_name === 'more_tools') { const m = require('./lib/turnToolGate.js').turnMoreTools(req.user, input || {}); if (m) return res.status(200).json(m); }
   { const g = require('./lib/turnToolGate.js').turnToolRefusal(req.user, tool_name); if (g) return res.status(200).json(g); }
   const { resolveCallerOrgId } = require('./lib/toolExecuteOrgScope.js');
   const { toolCallCredential } = require('./lib/turnBearerStore.js');
@@ -10974,10 +12238,14 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
   const ctx = {
     agentId: agentIdResult.agentId,
     session_id: session_id || undefined,
+    turnId: req.user?.turn_id || undefined, // authRefusalGuard: per-turn short-circuit key
     orgId: resolveCallerOrgId({ isServiceKeyAuth, bodyOrgId: org_id, user: req.user }) || undefined,
     // QUOXON-IDENTITY: an authenticated identity (user JWT / per-turn token) is
     // authoritative; body user_id is honoured only for service-key callers.
     userId: (req.user?.id || (isServiceKeyAuth ? user_id : undefined)) || undefined,
+    // VULCAN MCP-02 (owner decision 2a): the human caller's org role (user JWT, per-turn token, qmcp_ token);
+    // a service-key caller has none. executeTool caps viewer/runner to read tools (lib/roleToolCap.js).
+    orgRole: isServiceKeyAuth ? undefined : (require('./lib/roleToolCap.js').callerOrgRole(req) || undefined),
     // The caller's own bearer wins over a body-supplied auth_token.
     // QUOXON-ASK J2: for quox_cli on a Claude CLI turn token, the caller's own bearer held
     // in collector memory for that turn (never in the model's env); else unchanged.
@@ -10996,6 +12264,17 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
     turnDeadlineAt: require('./lib/turnBudget.js').turnDeadlineFromToken(req.user),
     attachLeaseId: req.user?.attach_lease_id || null,
     holderUserId: req.user?.holder_user_id || null,
+    ...(_actRun ? { actPlaneOnBehalfOf: _actRun.onBehalfOf } : {}),
+    // QUOXIDENTITY AS-12: how the caller authenticated, from the verified token only, read ONLY by lib/oculusGuard.js
+    // (a service-key, resident or unattached-agent run of OCULUS is refused; a chat-turn run needs its conversation from
+    // the turn credential, never the body). Kept off the shared ctx keys on purpose: proposals personOf() and
+    // approvalGate directHumanFloor() read the shared actor-type key (VULCAN review of 88528c310, BLOCKING 1).
+    oculusCaller: {
+      ...(isServiceKeyAuth ? { serviceKeyAuth: true } : {}),
+      ...(req.user?.resident_host ? { residentHost: String(req.user.resident_host) } : {}),
+      ...(req.user?.actor_type ? { actorType: String(req.user.actor_type) } : {}),
+      conversationFromToken: Boolean(req.user?.conversation_id),
+    },
     // QUOXIDENTITY P9: splinter label from the attach JWT claim (absent = no field).
     ...(req.user?.splinter ? { splinter: req.user.splinter } : {}),
     // HITL-CONTEXT (owner 2026-10-07): display-only caller context for approval
@@ -11006,6 +12285,10 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
     callerProfile: req.headers['x-quox-profile'] || undefined,
     reason: typeof req.body.reason === 'string' ? req.body.reason.slice(0, 500) : undefined,
   };
+  // Q-ORCH GW-P0: an OAuth Claude CLI delegation hop's MCP tool call runs under the invocation the collector bound to
+  // that hop's per-turn token turn_id (lib/delegationInvocation.js); the org, user and agent must match the record.
+  // Nothing in the body is read for it. executeTool attenuates by it.
+  ctx.delegationInvocation = require('./lib/delegationInvocation.js').invocationForToolExecute(req.user, { orgId: ctx.orgId, userId: ctx.userId, agentId: ctx.agentId }) || undefined;
   if (org_id || auth_token) console.log(`[Tools API] Execute ${tool_name}: org=${org_id ? 'yes' : 'no'}, auth=${auth_token ? 'yes' : 'no'}`);
 
   // QUOXHAT P2 (MCP/CLI execution leg): quoxmcp lists tools ITSELF via
@@ -11124,12 +12407,20 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
     }
   });
 
+  // BROWSERQ-P2 S7 (D2-4): a browser_* call's receipt carries the browser block; its id goes back as receipt_id
+  let _browserBlock = null;
+  let _routeReceipt = null;
   try {
     // QUOXTRUST D6: this gold path emits its own per-tool AEE/AOCL below; opt the
     // choke out so evidence is not double-emitted.
     ctx._callerEmitsToolEvidence = true;
-    const result = await executeTool(tool_name, input || {}, ctx);
-    trackToolExecution(session_id, tool_name, require('./lib/conversationToolEvents.js').classifyToolStatus(result));
+    // QUOXON scope-refusal fallback: a scope refusal names its governed sibling only when this gated CLI turn already
+    // offers it (lib/turnToolGate.js isTurnToolOffered); any other caller gets the refusal without the name. Nothing runs.
+    const _ranResult = require('./lib/scopeRefusalFallback.js').applyScopeFallback(await executeTool(tool_name, input || {}, ctx), (n) => require('./lib/turnToolGate.js').isTurnToolOffered(req.user, n));
+    // SEER ev_mwldz1on_16c907: a bundle loaded on a gated CLI turn makes its tools this turn may already reach (hat-authorized,
+    // eligible for this ask) runnable on THIS turn; nothing outside the agent's authority is added (lib/turnToolGate.js).
+    const result = tool_name === 'hat_load_bundle' ? require('./lib/turnToolGate.js').withSameTurnBundle(req.user, _ranResult) : _ranResult;
+    { const cte = require('./lib/conversationToolEvents.js'); const st = cte.classifyToolStatus(result); trackToolExecution(session_id, tool_name, st, st === 'failed' || st === 'denied' ? cte.failureReason(result) : '', { input, result }, agentIdResult.agentId); }
     const durationMs = Date.now() - toolStartTime;
     const corrId = resolveCorrelationId(req, req.body);
 
@@ -11139,8 +12430,8 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
     // telemetry below would record a deny as a successful run. Return the deny
     // response verbatim — witnessed as denied, never as executed.
     if (result && result._governanceDenied) {
-      voltEmitter.failRun(voltRunId, new Error(result.error || 'governance_denied'));
-      return res.status(result.status || 403).json(result);
+      if (require('./lib/toolRouteReceipts.js').isHeld(result)) voltEmitter.completeRun(voltRunId); else voltEmitter.failRun(voltRunId, new Error(result.error || 'governance_denied'));
+      return res.status(require('./lib/toolRouteReceipts.js').governanceResponseStatus(result)).json(result);
     }
 
     // quox#789: a tool refused the call's input before any side effect or
@@ -11154,28 +12445,32 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
     // .failed receipts as a thrown one, never success:true ones. A call held for a human is not a failure: it keeps the
     // path below. Only a returned failure leaves it.
     const _receipts = require('./lib/toolRouteReceipts.js');
+    _browserBlock = _receipts.browserReceiptBlock({ tool_name, toolDef, input, result, ctx });
     // quox#1235: a call held for a human is witnessed as held (nothing ran), never success:true, never failed
     if (_receipts.classifyRouteResult({ result }) === 'held') {
-      _receipts.emitToolRouteReceipts({
+      _routeReceipt = _receipts.emitToolRouteReceipts({
         outcome: 'held', result, tool_name, ctx, input, durationMs, runStartCorr, corrId,
         aeeIntent, aoclClassification, toolActionCommit, voltRunId,
-        storeAuditEnvelope, voltEmitter, recordNocOutcome,
+        storeAuditEnvelope: _storeAndLedger, voltEmitter, recordNocOutcome,
         settle: (id, envId) => require('./lib/agentTools.js').settleObligationDelivered(id, envId),
+        browser: _browserBlock,
       });
     } else if (_receipts.classifyRouteResult({ result }) === 'pending') {
       // still running, no approval (a delegation past its wait deadline): witnessed as pending, never held or failed
-      _receipts.emitToolRouteReceipts({
+      _routeReceipt = _receipts.emitToolRouteReceipts({
         outcome: 'pending', result, tool_name, ctx, input, durationMs, runStartCorr, corrId,
         aeeIntent, aoclClassification, toolActionCommit, voltRunId,
-        storeAuditEnvelope, voltEmitter, recordNocOutcome,
+        storeAuditEnvelope: _storeAndLedger, voltEmitter, recordNocOutcome,
         settle: (id, envId) => require('./lib/agentTools.js').settleObligationDelivered(id, envId),
+        browser: _browserBlock,
       });
     } else if (_receipts.classifyRouteResult({ result }) === 'failed') {
-      _receipts.emitToolRouteReceipts({
+      _routeReceipt = _receipts.emitToolRouteReceipts({
         outcome: 'failed', result, tool_name, ctx, input, durationMs, runStartCorr, corrId,
         aeeIntent, aoclClassification, toolActionCommit, voltRunId,
-        storeAuditEnvelope, voltEmitter, recordNocOutcome,
+        storeAuditEnvelope: _storeAndLedger, voltEmitter, recordNocOutcome,
         settle: (id, envId) => require('./lib/agentTools.js').settleObligationDelivered(id, envId),
+        browser: _browserBlock,
       });
     } else {
       // MCP-AUDIT-1b: VOLT tool.call.executed event + completeRun
@@ -11184,8 +12479,8 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
           actor_type: 'agent',
           actor_id: ctx.agentId || 'quox',
           // QUOXIDENTITY F2b: name the responsible human alongside the agent
-          // for attach-lease callers only.
-          ...(ctx.attachLeaseId ? { holder_user_id: ctx.holderUserId, attach_lease_id: ctx.attachLeaseId, ...(ctx.splinter ? { splinter: ctx.splinter } : {}) } : {}),
+          // for attach-lease callers (and, AS-12, an oculus chat-turn run's verified human).
+          ...require('./lib/toolEvidence.js').holderAttribution(ctx),
         },
         tool: tool_name,
         input: input || {},
@@ -11215,7 +12510,7 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
         }
       });
 
-      const _goldOkReceipt = storeAuditEnvelope({
+      const _goldOkReceipt = _storeAndLedger({
         type: 'event',
         from: `agent.${ctx.agentId || 'quox'}`,
         to: 'system.tools',
@@ -11229,14 +12524,17 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
           duration_ms: durationMs,
           success: true,
           ...(aoclClassification ? { aocl: aoclClassification } : {}),
-          // QUOXIDENTITY F2b: attach-lease callers only — names the human who
-          // holds the lease alongside the agent that acted (agent_id above).
-          ...(ctx.attachLeaseId ? { attach_lease_id: ctx.attachLeaseId, holder_user_id: ctx.holderUserId, ...(ctx.splinter ? { splinter: ctx.splinter } : {}) } : {}),
+          // QUOXIDENTITY F2b: attach-lease callers, names the human who
+          // holds the lease alongside the agent that acted (agent_id above); AS-12: an oculus chat-turn run's verified human.
+          ...require('./lib/toolEvidence.js').holderAttribution(ctx),
           // QUOXTRUST T1/D1: bind the effective action (content-free) into the receipt.
           ...(toolActionCommit ? { canonical_action: toolActionCommit } : {}),
           ...(_outputShape ? { output_shape: _outputShape } : {}),
+          // BROWSERQ-P2 S7: trace_ref, trace_head_hash, write_id, target ids (page text as digests), definition_hash
+          ...(_browserBlock ? { browser: _browserBlock } : {}),
         }
       });
+      _routeReceipt = _goldOkReceipt;
       // WP4.1b: this route emits its own receipt (choke opted out), so IT settles
       // the evidence obligation — one owner (agentTools.settleObligationDelivered,
       // idempotent, owed-only). Without this, gold-path obligations sat 'owed'
@@ -11270,23 +12568,39 @@ app.post('/api/v1/tools/execute', toolLimiter, requireServiceOrUserAuth({ accept
 
       recordNocOutcome(tool_name, true, durationMs, { orgId: ctx.orgId, agentId: ctx.agentId, userId: ctx.userId });
     }
-    res.json(require('./lib/toolErrorPlain.js').plainToolResult(tool_name, result)); // QUOXON-ENGINE class 4 (quox#830): the Claude CLI path reads the same plain error
+    res.json(require('./lib/toolRouteReceipts.js').withReceiptId(toolDef, require('./lib/toolErrorPlain.js').plainToolResult(tool_name, result), _routeReceipt)); // QUOXON-ENGINE class 4 (quox#830): the Claude CLI path reads the same plain error
   } catch (err) {
     const durationMs = Date.now() - toolStartTime;
     console.error(`[Tools API] Error executing ${tool_name}:`, err.message);
 
     // AEE-CORE-1: the failure receipt shares the success path's corr (lib/toolRouteReceipts.js writes it)
     const failCorrId = resolveCorrelationId(req, req.body);
-    require('./lib/toolRouteReceipts.js').emitToolRouteReceipts({
+    if (!_browserBlock) _browserBlock = require('./lib/toolRouteReceipts.js').browserReceiptBlock({ tool_name, toolDef, input, result: null, ctx });
+    _routeReceipt = require('./lib/toolRouteReceipts.js').emitToolRouteReceipts({
       outcome: 'failed', error: err, tool_name, ctx, input, durationMs, runStartCorr, corrId: failCorrId,
       aeeIntent, aoclClassification, toolActionCommit, voltRunId,
-      storeAuditEnvelope, voltEmitter, recordNocOutcome,
+      storeAuditEnvelope: _storeAndLedger, voltEmitter, recordNocOutcome,
       settle: (id, envId) => require('./lib/agentTools.js').settleObligationDelivered(id, envId),
+      browser: _browserBlock,
     });
-    res.status(500).json({ success: false, error: sanitizeErrorForUser(err.message) });
+    res.status(500).json(require('./lib/toolRouteReceipts.js').withReceiptId(toolDef, { success: false, error: sanitizeErrorForUser(err.message) }, _routeReceipt));
   }
 });
 
+// BASTION-JANUS P3: fleet recipe library. Run renders the recipe and calls toolsExec as ssh_exec with the
+// caller's own req, so the read allowlist, standing grants, HITL card, step-up PIN, resume and receipts all apply.
+registerFleetRecipeRoutes(app, {
+  auth: requireServiceOrUserAuth,
+  toolsExecute: toolsExec,
+  isRead: isFleetReadCommand,
+  allowance: requireFleetAllowance('bastion-fleet'),
+});
+
+require('./lib/browserActPersonRoute.js').registerBrowserActPersonRoute(app, {
+  limiter: toolLimiter,
+  auth: requireServiceOrUserAuth({ acceptAudience: require('./lib/turnToken.js').TURN_TOKEN_AUDIENCE }),
+  toolsExecute: toolsExec,
+});
 // MCPB-HARDEN 2D: personalised bundle download (JWT-only)
 app.use('/api/v1/mcp/bundle', mcpBundleRoutes);
 
@@ -11350,69 +12664,8 @@ app.get('/api/v1/mcp/status', requireServiceOrUserAuth(), (req, res) => {
 // Returns last N envelope rows where the JSON payload carries the given session_id
 // and the intent is an MCP tool-execution intent.
 // Auth: browser JWT or service key (same as /api/v1/mcp/status).
-app.get('/api/v1/mcp/sessions/:session_id/calls', requireServiceOrUserAuth(), (req, res) => {
-  const { session_id } = req.params;
-
-  // Validate session_id: non-empty string, max 256 chars
-  if (!session_id || typeof session_id !== 'string' || session_id.trim().length === 0) {
-    return res.status(400).json({ error: 'validation_failed', message: 'session_id is required' });
-  }
-  if (session_id.length > 256) {
-    return res.status(400).json({ error: 'validation_failed', message: 'session_id must be <= 256 characters' });
-  }
-
-  // Parse + clamp limit (default 50, max 200)
-  const MAX_LIMIT = 200;
-  const DEFAULT_LIMIT = 50;
-  let limit = DEFAULT_LIMIT;
-  if (req.query.limit !== undefined) {
-    const parsed = parseInt(req.query.limit, 10);
-    limit = (!Number.isFinite(parsed) || parsed < 1) ? DEFAULT_LIMIT : Math.min(parsed, MAX_LIMIT);
-  }
-
-  // If AEE DB is not initialised, return empty list rather than crashing
-  if (!aeeStatements || !aeeStatements.getSessionCalls) {
-    return res.json({ session_id, calls: [], total: 0 });
-  }
-
-  let rows;
-  try {
-    rows = aeeStatements.getSessionCalls.all(session_id, limit);
-  } catch (err) {
-    console.error('[MCPB-HARDEN-3D] DB query error for session calls:', err.message);
-    return res.status(500).json({ error: 'internal_error', message: 'Failed to query session calls' });
-  }
-
-  const calls = rows.map(row => {
-    let tool_name = null;
-    let success = true;
-    let duration_ms = null;
-    let args_summary = null;
-
-    try {
-      const p = JSON.parse(row.payload);
-      tool_name = p.tool || p.tool_name || null;
-      success = (p.success !== false);
-      duration_ms = p.duration_ms != null ? p.duration_ms : (p.duration != null ? p.duration : null);
-      const argsRaw = JSON.stringify(p.args || p.input || {});
-      args_summary = argsRaw.length > 80 ? argsRaw.slice(0, 80) + '…' : argsRaw;
-    } catch (_) {
-      // Malformed JSON — keep null fields, still include the row
-    }
-
-    return {
-      id: row.id,
-      ts: row.ts,
-      intent: row.intent,
-      tool_name,
-      success,
-      duration_ms,
-      args_summary,
-    };
-  });
-
-  return res.json({ session_id, calls, total: calls.length });
-});
+app.get('/api/v1/mcp/sessions/:session_id/calls', requireServiceOrUserAuth(),
+  require('./lib/mcpSessionCalls.js').sessionCallsHandler({ getStatement: () => (aeeStatements && aeeStatements.getSessionCalls) || null }));
 
 // Internal tool execution endpoint (used by QuoxFlow action:tool nodes)
 // Service-key only — no JWT fallback. QuoxFlow runs as 'quoxflow' agent with restricted RBAC.
@@ -11420,13 +12673,16 @@ app.get('/api/v1/mcp/sessions/:session_id/calls', requireServiceOrUserAuth(), (r
 // approves a held tool the resume executor runs it and stores the output on the
 // approval row; this is the supported way to read it (previously: query aee.db).
 // Auth: requireServiceOrUserAuth (JWT or service key). Org: a user JWT is locked
-// to its own org; a service-key caller supplies ?org_id= (same rule as
+// to its own org AND to approvals it raised (or any, for an org admin); a service-key caller supplies ?org_id= (same rule as
 // /api/v1/tools/execute). Another org's approval is a 404, never a 403.
+// human_decision / decided_by_human / step_up_verified go only to the requester or an org admin (null for others).
+// human_decision 'no' means NOT human-verified (denied, withdrawn, expired, approved by an agent or without a verified
+// PIN, or no recorded decision); only 'yes' is evidence a person approved.
 app.get('/api/v1/approvals/:id/result', requireServiceOrUserAuth(), (req, res) => {
   const { resolveCallerOrgId } = require('./lib/toolExecuteOrgScope.js');
   const orgId = resolveCallerOrgId({ isServiceKeyAuth: !req.user, bodyOrgId: req.query.org_id, user: req.user });
   if (!orgId) return res.status(400).json({ error: 'org_id is required for service-key authenticated calls' });
-  const out = require('./lib/approvalResult.js').readApprovalResult(String(req.params.id), orgId);
+  const out = require('./lib/approvalResult.js').readApprovalResult(String(req.params.id), orgId, req.user ? { viewer: { userId: req.user.id, isAdmin: isAdminUser(req) } } : undefined);
   if (!out) return res.status(404).json({ error: 'Approval not found' });
   res.json(out);
 });
@@ -11459,7 +12715,8 @@ app.post('/api/internal/tools/execute', toolLimiter, requireServiceOrUserAuth(),
   const ctx = {
     agentId,
     _source: 'quoxflow',
-    orgId: _resolveCallerOrgIdInternal({ isServiceKeyAuth: !req.user, bodyOrgId: undefined, user: req.user }) || undefined,
+    // LOOP-DURABLE: a trusted service caller (quoxflow, the tasks loop runner) names its tenant in the request body, as toolExecuteOrgScope.js documents; a user JWT stays locked to its identity org.
+    orgId: _resolveCallerOrgIdInternal({ isServiceKeyAuth: !req.user, bodyOrgId: req.body.org_id, user: req.user }) || undefined,
     ...(req.user ? { userId: req.user.id || undefined } : {}),
   };
 
@@ -11535,7 +12792,7 @@ app.post('/api/internal/tools/execute', toolLimiter, requireServiceOrUserAuth(),
     // QUOXTRUST D4: governance deny already witnessed at the choke — do not emit
     // a success receipt for it (was recording denies as ops.tool.executed).
     if (result && result._governanceDenied) {
-      return res.status(result.status || 403).json(result);
+      return res.status(require('./lib/toolRouteReceipts.js').governanceResponseStatus(result)).json(result);
     }
     // Receipts honesty (2026-10-17, as /api/v1/tools/execute): a tool that RETURNED { success:false } is witnessed
     // with the same .failed receipt as a thrown one, never success:true. A call held for a human is not a failure.
@@ -11736,12 +12993,14 @@ async function attemptAnthropicCliInvoke({ candidate, agentId, context, task, cl
       timeoutErr.code = 'ETIMEDOUT';
       reject(timeoutErr);
     }, 60000);
-    const child = execFile('claude', cliArgs, {
+    const noToolsSpill = require('./lib/cliArgvSpill.js').spillOversizedSystemPrompt(cliArgs);
+    const child = execFile('claude', noToolsSpill.args, {
       env,
       maxBuffer: 2 * 1024 * 1024,
       timeout: 60000,
     }, (err, stdout, stderr) => {
       clearTimeout(timeout);
+      noToolsSpill.cleanup();
       if (err) {
         const detail = String(stderr || '').trim().slice(0, 500);
         if (detail) err.message = `${err.message} — stderr: ${detail}`;
@@ -11811,7 +13070,7 @@ async function attemptAnthropicCliInvoke({ candidate, agentId, context, task, cl
 // to none, so every existing no-tools caller (agents/invoke fast path,
 // /chat/complete) is unaffected — see test/openaiToolParity.test.js and
 // test/openaiInvokeDispatcher.test.js's "no tools" regression guard.
-async function attemptOpenAiInvoke({ candidate, agentId, context, task, apiKey, conversation_history, agentTools, userId, orgId, userAccessToken, session_id, effectiveSessionId, memory_context, quox_context, req, hatManifest }) {
+async function attemptOpenAiInvoke({ candidate, agentId, context, task, apiKey, conversation_history, agentTools, userId, orgId, orgRole, userAccessToken, session_id, effectiveSessionId, memory_context, quox_context, req, hatManifest }) {
   const sysPrompt = context || `You are ${agentId.toUpperCase()}, an AI agent.`;
   const model = candidate.model || 'gpt-4o';
   const loopResult = await executeOpenAICompatibleToolLoop(req || { body: {} }, {
@@ -11830,6 +13089,7 @@ async function attemptOpenAiInvoke({ candidate, agentId, context, task, apiKey, 
     agentTools: Array.isArray(agentTools) ? agentTools : [],
     providerLabel: 'OpenAI',
     userId,
+    orgRole,
     orgId,
     userAccessToken,
     memory_context,
@@ -12117,6 +13377,12 @@ app.post('/api/internal/agents/invoke', toolLimiter, requireServiceOrUserAuth(),
         }
       }
 
+      // QLLAMA-P1d: a local request the resolver swapped for a cloud default is refused, never run on cloud.
+      {
+        const localRefusal = require('./lib/localProviderGuard.js').localRouteRefusal({ requestedProvider, plan: failoverPlan });
+        if (localRefusal) return res.status(503).json({ success: false, error: localRefusal.error, message: localRefusal.message });
+      }
+
       const allowOAuth = failoverPlan?.credentialConstraints?.allowOAuth !== false;
 
       // The fast path only knows how to speak anthropic/openai directly.
@@ -12250,6 +13516,7 @@ app.post('/api/internal/agents/invoke', toolLimiter, requireServiceOrUserAuth(),
       settings_path: result.settings_path || null,
       can_continue: result.can_continue ?? result.success,
       tools_used: result.tools_used || [],
+      ...(Array.isArray(result.tool_outcomes) && result.tool_outcomes.length ? { tool_outcomes: result.tool_outcomes } : {}), // status per call, so objectives can fail refused steps
       tokens_used: result.tokens_used || result.usage?.total_tokens || 0
     });
   } catch (err) {
@@ -12385,6 +13652,7 @@ app.post('/api/internal/agents/vision-invoke', toolLimiter, requireServiceOrUser
     const requestedProvider = requestedProviderRaw || (requestedModelRaw ? inferProviderFromModel(requestedModelRaw) : null);
 
     let candidates;
+    let visionPlan = null;
     if (requestedModelRaw && !requestedProviderRaw) {
       candidates = [{ provider: requestedProvider || 'anthropic', model: requestedModelRaw, source: 'explicit_model' }];
     } else {
@@ -12398,6 +13666,7 @@ app.post('/api/internal/agents/vision-invoke', toolLimiter, requireServiceOrUser
           cliOAuthToken: '', // vision path never spawns the CLI — no OAuth/CLI image support
           providerKeys,
         });
+        visionPlan = resolved.plan;
         candidates = buildCandidateChain({ plan: resolved.plan, policyContext: resolved.policyContext });
       } catch (planErr) {
         console.warn(`[Vision] Policy resolution failed for ${agent_id}, defaulting to anthropic/openai order: ${planErr.message}`);
@@ -12406,6 +13675,17 @@ app.post('/api/internal/agents/vision-invoke', toolLimiter, requireServiceOrUser
           { provider: 'openai', model: 'gpt-4o', source: 'default' },
         ];
       }
+    }
+
+    // QLLAMA-P1d: a local request, or an org default that resolved to a local provider, has no
+    // vision leg here; it fails honestly instead of taking the anthropic/openai vision_fallback below.
+    if (requestedProviderRaw || visionPlan) {
+      const { localRouteRefusal, isLocalProvider } = require('./lib/localProviderGuard.js');
+      const localRefusal = localRouteRefusal({ requestedProvider, plan: visionPlan })
+        || (visionPlan && isLocalProvider(visionPlan.provider, visionPlan.preset)
+          ? { error: 'local_provider_unavailable', message: `Vision is not available on the local provider ${visionPlan.provider} here. A local request is not sent to a cloud provider.` }
+          : null);
+      if (localRefusal) return res.status(503).json({ success: false, error: localRefusal.error, message: localRefusal.message });
     }
 
     let supportedCandidates = candidates.filter((c) => c.provider === 'anthropic' || c.provider === 'openai');
@@ -12780,12 +14060,21 @@ function categoriseTool(name) {
  * supplied in the body — the same convention createSecureContext() and the
  * connector bridge use elsewhere in this file for service-to-service calls.
  */
+// HYPERION-NEXT P12 (VULCAN note on 14eb65b25): an authenticated USER with no
+// organisation resolves to null (it used to fall through to 'default', so the
+// caller acted as a tenant org named 'default'). Every route refuses null with
+// refuseRouterosNoOrg before any config read, egress check or dial. Service-key
+// callers are unchanged: body org_id when given, else 'default'.
 function resolveRouterosOrgId(req) {
   if (req.user?.org_id) return req.user.org_id;
+  if (req.user) return null;
   if (req.service && typeof req.body?.org_id === 'string' && req.body.org_id) {
     return req.body.org_id;
   }
   return 'default';
+}
+function refuseRouterosNoOrg(res) {
+  return res.status(403).json({ success: false, reason: 'no_org', error: 'this account belongs to no organisation, so it has no router' });
 }
 
 /**
@@ -12795,19 +14084,49 @@ function resolveRouterosOrgId(req) {
  * certificate matches MIKROTIK_TLS_PIN (or validates against MIKROTIK_CA_FILE)
  * and sends no credentials otherwise. Verification is never switched off.
  */
-function performRouterosRequest(args) {
-  return routerosTransport.performRouterosRequest(args);
+// VULCAN FND_01M8F5VFZS409P06GRC71FPVQM: every route runs routerosOrgEgress.check()
+// (caller org + user; a TENANT org's host goes through the shared org egress
+// policy, the operator org is unchanged) before it dials, and hands the passing
+// result in args.orgEgress. Without one for exactly this host:port nothing is
+// sent; with a tenant one the transport pins the checked address and a pin
+// mismatch no longer echoes the seen certificate.
+const { createRouterosOrgEgress, routerosEgressUnchecked } = require('./lib/routerosOrgEgress.js');
+const routerosOrgEgress = createRouterosOrgEgress({ operatorVerdict: (ctx) => instanceOperatorVerdict(ctx) });
+// quoxai/quox#1752: the calling org's OWN pin (set by an org admin) is
+// authoritative; with none, the instance MIKROTIK_TLS_PIN applies as before.
+// A torn/unreadable pin store refuses every org (logged + audited), never falls back.
+async function performRouterosRequest(args, orgId) {
+  const unchecked = routerosEgressUnchecked(args);
+  if (unchecked) return unchecked;
+  const pin = resolveOrgRouterosPin(orgId, { loadRouterosTlsPin: () => loadRouterosTlsPin(orgId), auditOp, host: args.host });
+  if (!pin.ok) return Promise.resolve(pin.refusal);
+  return routerosTransport.performRouterosRequest(args, { orgPin: pin.orgPin });
 }
+
+/**
+ * quoxai/quox#1752: per-org RouterOS TLS pin (`quox router pin show|set|clear`).
+ * GET any org member; PUT/DELETE human org admin only, audited. Handlers and
+ * their gate live in lib/routerosTlsPinRoutes.js (tested there).
+ */
+const { resolveOrgRouterosPin } = require('./lib/routerosTlsPinRoutes.js');
+const routerosTlsPinRoutes = require('./lib/routerosTlsPinRoutes.js').createRouterosTlsPinHandlers({
+  store: require('./lib/routerosConfigStore.js'), requireHumanAdmin, auditOp, resolveOrgId: resolveRouterosOrgId,
+});
+app.get('/api/v1/mikrotik/tls-pin', requireServiceOrUserAuth(), routerosTlsPinRoutes.show);
+app.put('/api/v1/mikrotik/tls-pin', requireServiceOrUserAuth(), routerosTlsPinRoutes.set);
+app.delete('/api/v1/mikrotik/tls-pin', requireServiceOrUserAuth(), routerosTlsPinRoutes.clear);
 
 /**
  * GET /api/v1/mikrotik/tls-fingerprint
  * `quox router trust --show`: the TLS fingerprint the configured router
- * endpoint presents RIGHT NOW. Handshake only: no credentials and no request
- * bytes are sent, and nothing is stored (never trust on first use; the
- * operator compares out of band and sets MIKROTIK_TLS_PIN themselves).
+ * endpoint presents RIGHT NOW. Handshake only: no credentials and no request bytes are
+ * sent, and nothing is stored (never trust on first use; the operator compares
+ * it out of band, then pins it with `quox router pin set`, the governed
+ * PUT /api/v1/mikrotik/tls-pin above).
  */
 app.get('/api/v1/mikrotik/tls-fingerprint', requireServiceOrUserAuth(), async (req, res) => {
   const orgId = resolveRouterosOrgId(req);
+  if (!orgId) return refuseRouterosNoOrg(res);
   const config = loadRouterosConfig(orgId);
   if (!config) {
     return res.status(404).json({ success: false, error: 'router_not_configured', detail: 'No RouterOS router is configured for this organization.' });
@@ -12817,17 +14136,29 @@ app.get('/api/v1/mikrotik/tls-fingerprint', requireServiceOrUserAuth(), async (r
     return res.status(400).json({ success: false, error: 'router_target_blocked', detail: egressCheck.error });
   }
   const port = config.useSSL === false ? 443 : (config.port || 443);
-  const probe = await routerosTransport.probeFingerprint({ host: config.host, port });
-  const policy = routerosTransport.readPolicy();
-  const pinned = probe.ok ? (policy.pins.includes(probe.cert_sha256) || policy.pins.includes(probe.spki_sha256)) : null;
+  // FND_01M8F5VFZS409P06GRC71FPVQM: a tenant org gets a fingerprint only for a host that passed the org egress policy.
+  const orgEgress = await routerosOrgEgress.check({ host: config.host, port, orgId, userId: req.user?.id });
+  if (!orgEgress.ok) {
+    return res.status(orgEgress.status).json({ success: false, error: 'router_target_blocked', code: orgEgress.refusal.code, detail: orgEgress.refusal.error, credentials_sent: false });
+  }
+  const probe = await routerosTransport.probeFingerprint({ host: config.host, port, lookup: orgEgress.operator ? undefined : orgEgress.lookup });
+  let orgPinRec;
+  try { orgPinRec = loadRouterosTlsPin(orgId); } catch (err) {
+    return res.status(503).json({ success: false, error: 'pin_store_unreadable', detail: err.message, credentials_sent: false });
+  }
+  const policy = routerosTransport.readPolicy(process.env, { orgPin: orgPinRec ? orgPinRec.fingerprint : null });
+  const pinned = probe.ok
+    ? routerosTransport.digestMatches(policy.pins, policy.certOnly ? [probe.cert_sha256] : [probe.cert_sha256, probe.spki_sha256])
+    : null;
   if (!probe.ok) return res.status(502).json({ success: false, error: probe.error, code: probe.code, credentials_sent: false });
   res.json({
     success: true,
     credentials_sent: false,
     ...probe,
     pin_configured: policy.pins.length > 0,
+    pin_source: policy.pinSource,
     matches_configured_pin: pinned,
-    note: 'Compare this fingerprint with the one shown on the router itself (WinBox/WebFig: System > Certificates) over a channel you trust, then set MIKROTIK_TLS_PIN. Nothing was pinned automatically.',
+    note: 'Compare this fingerprint with the one shown on the router itself (WinBox/WebFig: System > Certificates) over a channel you trust, then pin it for this org with `quox router pin set <sha256>` (org admin), or set MIKROTIK_TLS_PIN for the whole instance. Nothing was pinned automatically.',
   });
 });
 
@@ -12838,6 +14169,7 @@ app.get('/api/v1/mikrotik/tls-fingerprint', requireServiceOrUserAuth(), async (r
  */
 app.get('/api/v1/mikrotik/config', requireServiceOrUserAuth(), (req, res) => {
   const orgId = resolveRouterosOrgId(req);
+  if (!orgId) return refuseRouterosNoOrg(res);
   const config = loadRouterosConfig(orgId);
   if (!config) return res.json({ success: true, configured: false });
   res.json({
@@ -12854,6 +14186,8 @@ app.get('/api/v1/mikrotik/config', requireServiceOrUserAuth(), (req, res) => {
 /**
  * PUT /api/v1/mikrotik/config
  * Body: { host, port, useSSL, username, password }
+ * HUMAN org admin only (VULCAN FND_01M84P0TYH9PZZH51GWA7DC92D): the gate lives in
+ * lib/routerosConfigRoutes.js (tested there).
  * Validates the target host (narrow egress guard), test-connects with the
  * supplied credentials (hardcoded GET /system/resource — the ONLY request
  * this route is allowed to make), and persists ONLY on success. This is the
@@ -12861,8 +14195,12 @@ app.get('/api/v1/mikrotik/config', requireServiceOrUserAuth(), (req, res) => {
  * same "test before save" shape the org vault's own
  * /orgs/:orgId/integrations/test-credentials route uses.
  */
+const { createRouterosConfigWriteGate } = require('./lib/routerosConfigRoutes.js');
+const routerosConfigWriteGate = createRouterosConfigWriteGate({ requireHumanAdmin });
 app.put('/api/v1/mikrotik/config', requireServiceOrUserAuth(), async (req, res) => {
+  if (!routerosConfigWriteGate(req, res)) return;
   const orgId = resolveRouterosOrgId(req);
+  if (!orgId) return refuseRouterosNoOrg(res);
   const { host, port = 443, useSSL = true, username, password } = req.body || {};
 
   if (!host || typeof host !== 'string') {
@@ -12873,18 +14211,24 @@ app.put('/api/v1/mikrotik/config', requireServiceOrUserAuth(), async (req, res) 
   if (!egressCheck.valid) {
     return res.status(400).json({ success: false, error: egressCheck.error });
   }
+  // FND_01M8F5VFZS409P06GRC71FPVQM: a tenant org cannot save a host the org egress policy refuses.
+  const orgEgress = await routerosOrgEgress.check({ host, port, orgId, userId: req.user?.id });
+  if (!orgEgress.ok) {
+    return res.status(orgEgress.status).json({ success: false, error: orgEgress.refusal.error, code: orgEgress.refusal.code });
+  }
 
   const testResult = await performRouterosRequest({
     host, port, useSSL, username, password,
     path: '/system/resource',
-    method: 'GET'
-  });
+    method: 'GET',
+    orgEgress
+  }, orgId);
   if (!testResult.success) {
     return res.status(422).json({ success: false, error: testResult.error, code: testResult.code, status: testResult.status });
   }
 
   const saved = saveRouterosConfig(orgId, { host, port, useSSL, username, password });
-  auditOp('ops.mikrotik.config.updated', { org_id: orgId, host });
+  auditOp('ops.mikrotik.config.updated', { org_id: orgId, host, actor_id: req.user?.id || null, actor_label: req.user?.email || null }, { from: `human.${req.user?.id || 'unknown'}` });
   res.json({
     success: true,
     configured: true,
@@ -12898,10 +14242,13 @@ app.put('/api/v1/mikrotik/config', requireServiceOrUserAuth(), async (req, res) 
 
 /**
  * DELETE /api/v1/mikrotik/config
- * Remove the caller's org's stored router config.
+ * Remove the caller's org's stored router config. HUMAN org admin only
+ * (VULCAN FND_01M84P0TYH9PZZH51GWA7DC92D, same gate as the PUT).
  */
 app.delete('/api/v1/mikrotik/config', requireServiceOrUserAuth(), (req, res) => {
+  if (!routerosConfigWriteGate(req, res)) return;
   const orgId = resolveRouterosOrgId(req);
+  if (!orgId) return refuseRouterosNoOrg(res);
   removeRouterosConfig(orgId);
   res.json({ success: true });
 });
@@ -12914,6 +14261,7 @@ app.delete('/api/v1/mikrotik/config', requireServiceOrUserAuth(), (req, res) => 
  */
 app.post('/api/v1/mikrotik/proxy', requireServiceOrUserAuth(), async (req, res) => {
   const orgId = resolveRouterosOrgId(req);
+  if (!orgId) return refuseRouterosNoOrg(res);
   const { path = '/system/resource', method = 'GET', body: reqBody } = req.body || {};
 
   if (!isAllowedRouterosRequest(method, path, reqBody)) {
@@ -12931,6 +14279,11 @@ app.post('/api/v1/mikrotik/proxy', requireServiceOrUserAuth(), async (req, res) 
     // disk, or config predates a hardened deployment) — do not dial it.
     console.error(`[MikroTik Proxy] Stored config for org=${orgId} failed egress check: ${egressCheck.error}`);
     return res.status(400).json({ success: false, error: 'router_target_blocked', detail: egressCheck.error });
+  }
+  // FND_01M8F5VFZS409P06GRC71FPVQM: a tenant org's stored host passes the org egress policy before any dial.
+  const orgEgress = await routerosOrgEgress.check({ host: config.host, port: config.port, orgId, userId: req.user?.id });
+  if (!orgEgress.ok) {
+    return res.status(orgEgress.status).json({ success: false, error: 'router_target_blocked', code: orgEgress.refusal.code, detail: orgEgress.refusal.error });
   }
 
   // QUOXTRUST WP3.3 (D4/C2): the allowlist carries three real ROUTER WRITES
@@ -12973,8 +14326,9 @@ app.post('/api/v1/mikrotik/proxy', requireServiceOrUserAuth(), async (req, res) 
       password: config.password,
       path,
       method,
-      body: reqBody
-    });
+      body: reqBody,
+      orgEgress
+    }, orgId);
     if (_rosIntentId) {
       try { executionLedger.resolve(aeeDb, _rosIntentId, result?.success !== false, result?.success === false ? new Error(String(result?.error || 'router write failed')) : null); } catch { /* reconcile covers it */ }
     }
@@ -12993,40 +14347,6 @@ app.post('/api/v1/mikrotik/proxy', requireServiceOrUserAuth(), async (req, res) 
 // Wazuh SIEM API Proxy & Agent Deployment
 // ============================================================================
 
-// Input validation for shell-interpolated values (prevents command injection)
-const WAZUH_VALIDATORS = {
-  hostname: /^[a-zA-Z0-9._-]{1,253}$/,
-  ip: /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/,
-  sshUser: /^[a-z_][a-z0-9_-]{0,31}$/,
-  port: /^\d{1,5}$/,
-};
-
-function validateWazuhInput(value, type, fieldName) {
-  if (!value || typeof value !== 'string') {
-    throw new Error(`${fieldName} is required`);
-  }
-  if (!WAZUH_VALIDATORS[type]) {
-    throw new Error(`Unknown validation type: ${type}`);
-  }
-  if (!WAZUH_VALIDATORS[type].test(value)) {
-    throw new Error(`Invalid ${fieldName}: contains disallowed characters`);
-  }
-  return value;
-}
-
-/**
- * Resolve the SSH bastion host for two-hop deploys.
- * Prefers BASTION_HOST env var; falls back to extracting hostname from BASTION_URL
- * (which is set in compose for the QuoxBastion API). Returns '' if neither is set —
- * caller treats that as "no bastion, do a one-hop direct SSH".
- */
-function resolveBastionHost() {
-  if (process.env.BASTION_HOST) return process.env.BASTION_HOST;
-  const url = process.env.BASTION_URL || '';
-  const m = url.match(/^https?:\/\/([^:/]+)/);
-  return m ? m[1] : '';
-}
-
 // ── Wazuh Deploy Database (persistent deploy history) ──
 const WAZUH_DB_PATH = process.env.WAZUH_DB_PATH || '/var/lib/quox/wazuh.db';
 let wazuhDb;
@@ -13041,49 +14361,59 @@ try {
   console.error('[Wazuh DB] Failed to initialize:', err.message);
 }
 
-function logWazuhDeploy(hostname, ip, sshUser, success, message) {
-  if (!wazuhDb) return;
-  try {
-    wazuhDb.prepare(
-      'INSERT INTO deploy_log (hostname, ip, ssh_user, success, message) VALUES (?, ?, ?, ?, ?)'
-    ).run(hostname, ip, sshUser || 'unknown', success ? 1 : 0, (message || '').slice(0, 500));
-  } catch (err) {
-    console.error('[Wazuh DB] Failed to log deploy:', err.message);
-  }
-}
-
-function getDeployHistory(limit = 200) {
-  if (!wazuhDb) return [];
-  try {
-    return wazuhDb.prepare(
-      'SELECT hostname, ip, ssh_user, success, message, deployed_at FROM deploy_log ORDER BY deployed_at DESC LIMIT ?'
-    ).all(limit);
-  } catch (err) {
-    console.error('[Wazuh DB] Failed to read deploy log:', err.message);
-    return [];
-  }
-}
-
-function getLatestDeployPerHost() {
-  if (!wazuhDb) return [];
-  try {
-    return wazuhDb.prepare(`
-      SELECT d.hostname, d.ip, d.ssh_user, d.success, d.message, d.deployed_at
-      FROM deploy_log d
-      INNER JOIN (SELECT hostname, MAX(id) as max_id FROM deploy_log GROUP BY hostname) latest
-      ON d.id = latest.max_id
-      ORDER BY d.deployed_at DESC
-    `).all();
-  } catch (err) {
-    console.error('[Wazuh DB] Failed to read latest deploys:', err.message);
-    return [];
-  }
+const wazuhDeployLog = require('./lib/wazuhDeployLog.js').createDeployLog(typeof wazuhDb !== 'undefined' ? wazuhDb : null);
+const { requireWazuhOrg, requireWazuhAdmin } = require('./routes/wazuhGuards.js');
+// WAZ-2: deploy_log rows carry org_id; the org is threaded from the approved action's org (never a caller field).
+function logWazuhDeploy(hostname, ip, sshUser, success, message, orgId) {
+  wazuhDeployLog.log(orgId, hostname, ip, sshUser, success, message);
 }
 
 // Stream WAZ P2.5: the per-org Wazuh API token cache and getWazuhToken live in lib/wazuhReads.js,
 // shared with the wazuh_* agent tools.
 const wazuhReads = require('./lib/wazuhReads.js');
+// WAZ-5: wazuh coverage reads the instance-wide fleet list only for the instance operator's org (the same operator verdict as
+// fleet_status and the /api/v1/fleet doors) that also passes the SAME bastion-fleet gate as /api/v1/fleet/hosts; another org has no fleet here.
+wazuhReads.setFleetAllowanceCheck(wazuhReads.fleetAccessCheck({ operatorVerdict: require('./lib/operatorOnlyTools.js').instanceOperatorVerdict, allowance: async (orgId) => (await require('./lib/toolAvailability.js').runGate(requireFleetAllowance('bastion-fleet'), orgId)) === 'ok' }));
 const getWazuhToken = wazuhReads.getWazuhToken;
+// WAZ P4: the write effects (validators, deploy over SSH, active response, agent remove) live in lib/wazuhWrites.js,
+// shared with the gated wazuh_* agent tools (lib/wazuhGated.js), the one Wazuh write approval boundary (WAZ-10).
+const wazuhWrites = require('./lib/wazuhWrites.js');
+const { validateWazuhInput, resolveBastionHost, buildWazuhInstallScript, executeDeployAgent, ACTIVE_RESPONSE_ALLOWLIST, runPinnedOperatorSsh } = wazuhWrites;
+wazuhWrites.setDeployLogger(logWazuhDeploy);
+// FND_01M7NWZ6NF3Z2J7P28YGAQS92P: the wazuh SSH paths (deploy, agent-status) verify every hop against the instance
+// operator org's pinned host keys (webterm.ssh_host_allowlist, fleet.operator_org_id); no pinned key = refused.
+wazuhWrites.setPinnedKeyLookup(createOperatorPinnedKeyLookup({
+  resolveOperatorOrg: resolveFleetOperatorOrgId,
+  readAllowlist: async (org) => readOrgSshHostAllowlist(voltDb, org),
+  ipToHostId: (ip) => require('./lib/agentTools.js').resolveHostId(ip),
+}));
+
+// WAZ-3: one-time idempotent backfill of legacy deploy_log rows (org_id NULL) when exactly one org has Wazuh.
+(function scheduleWazuhDeployLogBackfill(attempt = 1) {
+  if (typeof wazuhDb === 'undefined' || !wazuhDb) return;
+  const { backfillDeployLogOrg } = require('./lib/wazuhDeployLogBackfill.js');
+  const { checkWazuhConfigured: checkConfigured } = require('./lib/wazuhConfiguredGuard.js');
+  const authUrl = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
+  const listOrgIds = async () => {
+    try {
+      const r = await fetch(`${authUrl}/api/internal/orgs/list`, { headers: { 'X-Service-Key': process.env.INTERNAL_SERVICE_KEY || '' }, signal: AbortSignal.timeout(10000) });
+      if (!r.ok) return null;
+      const d = await r.json();
+      return Array.isArray(d.orgIds) ? d.orgIds : null;
+    } catch { return null; }
+  };
+  setTimeout(async () => {
+    try {
+      const res = await collectorJobs.run('wazuh-deploylog-org-backfill', () => backfillDeployLogOrg({
+        db: wazuhDb,
+        listOrgIds,
+        isOrgConfigured: async (orgId) => (await checkConfigured(orgId, { resolveCredentialForAgent, resolveWazuhConnection })).ok,
+        log: (m) => console.log(`[Wazuh DB] ${m}`),
+      }));
+      if (res.retry && attempt < 5) scheduleWazuhDeployLogBackfill(attempt + 1);
+    } catch (err) { console.error('[Wazuh DB] deploy_log org backfill failed:', err.message); }
+  }, Math.min(30000 * attempt, 300000)).unref?.();
+})();
 
 // ── Stream WAZ P2: AEE + HITL helpers ───────────────────────────────────────
 
@@ -13103,239 +14433,13 @@ function emitWazuhAEE(req, opts) {
   });
 }
 
-/** Push a Wazuh approval card to HITL Inbox. Returns { ok, itemId, error }. */
-async function pushWazuhApproval({ orgId, action, title, bodyMd, priority = 'high', actionParams, assigneeUserId, callbackUrl }) {
-  const authUrl = process.env.AUTH_SERVICE_URL || 'http://auth:3101';
-  const serviceKey = process.env.INTERNAL_SERVICE_KEY;
-  if (!serviceKey) {
-    console.error('[Wazuh HITL] INTERNAL_SERVICE_KEY not set — cannot push inbox approval');
-    return { ok: false, itemId: null, error: 'INTERNAL_SERVICE_KEY not configured' };
-  }
-  // quox#562: mechanics live in lib/inboxMint.js (never throws).
-  const r = await mintInboxItemShared({
-    orgId, title, bodyMd, kind: 'approval', priority, assigneeUserId,
-    payload: {
-      source: 'wazuh',
-      what: {
-        action: String(action || 'wazuh action').replace(/^wazuh\./, 'wazuh ').replace(/[.-]/g, ' '),
-        target: actionParams?.hostname ? `host ${actionParams.hostname}${actionParams.hostIp ? ` (${actionParams.hostIp})` : ''}`
-          : Array.isArray(actionParams?.hosts) ? `${actionParams.hosts.length} host(s): ${actionParams.hosts.map(x => x && (x.hostname || x.host || x)).filter(Boolean).slice(0, 5).join(', ')}`
-            : Array.isArray(actionParams?.agentList) ? `Wazuh agent(s) ${actionParams.agentList.slice(0, 8).join(', ')}`
-              : actionParams?.agentId ? `Wazuh agent ${actionParams.agentId}` : null,
-        target_none: 'no host or agent named in this Wazuh action',
-        summary: String(title || '').replace(/^Wazuh:\s*/, 'Wazuh: '),
-      },
-      action,
-      action_params: actionParams,
-      callback_url: callbackUrl,
-    },
-  }, { authBaseUrl: authUrl, serviceKey });
-  if (!r.ok) console.error('[Wazuh HITL] Inbox push failed:', r.error);
-  return { ok: r.ok, itemId: r.itemId, error: r.error };
-}
-
-/**
- * Build the bash install/enroll script for a Wazuh agent host.
- *
- * The script is idempotent across three states:
- *   - clean host           → install package + enroll + start
- *   - installed unenrolled → enroll only + restart  (this was the silent-bug state)
- *   - installed enrolled   → no-op
- *
- * Output markers (caller parses stdout):
- *   ALREADY_INSTALLED  — package present AND client.keys exists, nothing changed
- *   NEWLY_ENROLLED     — package was already present, client.keys was missing, agent-auth ran
- *   INSTALL_SUCCESS    — fresh install + enroll completed
- *   AGENT_AUTH_FAILED  — agent-auth could not reach manager:1515 (caller treats as error)
- */
-function buildWazuhInstallScript(wazuhServer) {
-  return [
-    'set -e',
-    // Capture initial state
-    'INSTALLED=$(dpkg -l wazuh-agent 2>/dev/null | grep -q ^ii && echo yes || echo no)',
-    'NEEDED_ENROLL=$(test -s /var/ossec/etc/client.keys 2>/dev/null && echo no || echo yes)',
-    // Install package if missing
-    'if [ "$INSTALLED" = "no" ]; then ' +
-      'curl -s https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import 2>/dev/null && ' +
-      'chmod 644 /usr/share/keyrings/wazuh.gpg && ' +
-      'echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list && ' +
-      'apt-get update -qq && ' +
-      `WAZUH_MANAGER=${wazuhServer} apt-get install -y wazuh-agent && ` +
-      'systemctl daemon-reload && ' +
-      'systemctl enable wazuh-agent; ' +
-    'fi',
-    // Enroll if missing client.keys (agent-auth connects to manager:1515)
-    'if [ "$NEEDED_ENROLL" = "yes" ]; then ' +
-      `/var/ossec/bin/agent-auth -m ${wazuhServer} 2>&1 || (echo AGENT_AUTH_FAILED && exit 2); ` +
-    'fi',
-    // Restart to pick up keys + config (no-op if already running, harmless if no change)
-    'systemctl restart wazuh-agent',
-    // Outcome marker — single keyword the caller can match on
-    'if [ "$INSTALLED" = "yes" ] && [ "$NEEDED_ENROLL" = "no" ]; then echo ALREADY_INSTALLED; ' +
-    'elif [ "$INSTALLED" = "yes" ] && [ "$NEEDED_ENROLL" = "yes" ]; then echo NEWLY_ENROLLED; ' +
-    'else echo INSTALL_SUCCESS; fi',
-  ].join(' && ');
-}
-
-/** Execute a single agent deploy via SSH (extracted from deploy-agent route for reuse). */
-async function executeDeployAgent({ hostname, hostIp, wazuhServer, bastionHost, sshUser, sshPort }) {
-  const { exec } = require('child_process');
-  const portStr = String(sshPort || 22);
-  // Validate shell-interpolated inputs. wazuhServer is required (the agent must
-  // know which manager to enroll with). bastionHost is optional — empty means
-  // direct SSH from the collector to the agent host (one-hop instead of two).
-  validateWazuhInput(hostname, 'hostname', 'hostname');
-  validateWazuhInput(hostIp, 'ip', 'hostIp');
-  if (!wazuhServer) {
-    throw new Error('Wazuh server IP is not configured. Open Settings → Plugins → Wazuh → Configure and fill in the Wazuh Server IP.');
-  }
-  validateWazuhInput(wazuhServer, 'ip', 'wazuhServer');
-  if (bastionHost) validateWazuhInput(bastionHost, 'ip', 'bastionHost');
-  validateWazuhInput(sshUser || 'control', 'sshUser', 'sshUser');
-  validateWazuhInput(portStr, 'port', 'sshPort');
-
-  const installScript = buildWazuhInstallScript(wazuhServer);
-
-  const resolvedUser = sshUser || 'control';
-  const isRoot = resolvedUser === 'root';
-  const runAs = isRoot
-    ? `bash -c \\\"${installScript.replace(/"/g, '\\\\\\"')}\\\"`
-    : `sudo -n bash -c \\\"${installScript.replace(/"/g, '\\\\\\"')}\\\"`;
-
-  const sshPortFlag = portStr !== '22' ? `-p ${portStr} ` : '';
-  const cmd = bastionHost
-    // Two-hop: collector → bastion (ubuntu) → host (resolvedUser)
-    ? `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ubuntu@${bastionHost} "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${sshPortFlag}${resolvedUser}@${hostIp} '${runAs}'"`
-    // One-hop: collector → host directly (used when no bastion configured)
-    : `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${sshPortFlag}${resolvedUser}@${hostIp} "${runAs.replace(/\\\\\\"/g, '\\"')}"`;
-
-  console.log(`[Wazuh Deploy] Starting agent deploy to ${hostname} (${resolvedUser}@${hostIp}:${portStr})`);
-
-  return new Promise((resolve, reject) => {
-    exec(cmd, { timeout: 120000 }, (err, stdout) => {
-      if (err) {
-        let cleanMsg = err.message;
-        if (cleanMsg.includes('a password is required') || cleanMsg.includes('sudo: a terminal')) {
-          cleanMsg = `Sudo requires a password. Add NOPASSWD for the deploy user.`;
-        } else if (cleanMsg.includes('Permission denied')) {
-          cleanMsg = `SSH key not accepted for ${resolvedUser}@${hostIp}`;
-        } else if (cleanMsg.includes('No route to host') || cleanMsg.includes('Connection timed out')) {
-          cleanMsg = `Host unreachable (${hostIp})`;
-        }
-        logWazuhDeploy(hostname, hostIp, resolvedUser, false, cleanMsg);
-        return reject(new Error(cleanMsg));
-      }
-      // agent-auth could not reach manager:1515 — agent installed locally but never enrolled
-      if (stdout.includes('AGENT_AUTH_FAILED')) {
-        const cleanMsg = `Agent installed but enrollment failed. Check that ${wazuhServer}:1515 is reachable from ${hostIp} and the manager has auth daemon enabled.`;
-        logWazuhDeploy(hostname, hostIp, resolvedUser, false, cleanMsg);
-        return resolve({ success: false, message: cleanMsg, hostname, hostIp });
-      }
-      const alreadyInstalled = stdout.includes('ALREADY_INSTALLED');
-      const newlyEnrolled = stdout.includes('NEWLY_ENROLLED');
-      const installSuccess = stdout.includes('INSTALL_SUCCESS');
-      if (alreadyInstalled) {
-        logWazuhDeploy(hostname, hostIp, resolvedUser, true, 'Already installed and enrolled');
-        return resolve({ success: true, message: 'Wazuh agent already installed and enrolled', hostname, hostIp });
-      } else if (newlyEnrolled) {
-        logWazuhDeploy(hostname, hostIp, resolvedUser, true, 'Already installed; newly enrolled with manager');
-        return resolve({ success: true, message: 'Wazuh agent was already installed; now enrolled with manager', hostname, hostIp });
-      } else if (installSuccess) {
-        logWazuhDeploy(hostname, hostIp, resolvedUser, true, 'Installed and enrolled');
-        return resolve({ success: true, message: 'Wazuh agent installed and enrolled', hostname, hostIp });
-      } else {
-        logWazuhDeploy(hostname, hostIp, resolvedUser, false, 'Unexpected output');
-        return resolve({ success: false, message: 'Unexpected output', hostname, hostIp, stdout: stdout.slice(0, 500) });
-      }
-    });
-  });
-}
-
-/** Execute a bulk deploy across multiple hosts (extracted for reuse by decide callback). */
-async function executeDeployBulk({ hosts, wazuhServer, bastionHost }) {
-  const { exec } = require('child_process');
-  if (!wazuhServer) {
-    throw new Error('Wazuh server IP is not configured. Open Settings → Plugins → Wazuh → Configure and fill in the Wazuh Server IP.');
-  }
-  validateWazuhInput(wazuhServer, 'ip', 'wazuhServer');
-  if (bastionHost) validateWazuhInput(bastionHost, 'ip', 'bastionHost');
-
-  const results = [];
-  for (const host of hosts) {
-    if (!host.hostname || !host.ip) {
-      results.push({ hostname: host.hostname || 'unknown', success: false, message: 'Missing hostname or ip' });
-      continue;
-    }
-    const hostSshUser = host.sshUser || 'control';
-    const hostSshPort = String(host.sshPort || 22);
-    try {
-      validateWazuhInput(host.hostname, 'hostname', 'hostname');
-      validateWazuhInput(host.ip, 'ip', 'ip');
-      validateWazuhInput(hostSshUser, 'sshUser', 'sshUser');
-      validateWazuhInput(hostSshPort, 'port', 'sshPort');
-    } catch (valErr) {
-      results.push({ hostname: host.hostname, success: false, message: valErr.message });
-      continue;
-    }
-
-    const installScript = buildWazuhInstallScript(wazuhServer);
-
-    const isRoot = hostSshUser === 'root';
-    const runAs = isRoot
-      ? `bash -c \\\"${installScript.replace(/"/g, '\\\\\\"')}\\\"`
-      : `sudo -n bash -c \\\"${installScript.replace(/"/g, '\\\\\\"')}\\\"`;
-
-    const sshPortFlag = hostSshPort !== '22' ? `-p ${hostSshPort} ` : '';
-    const cmd = bastionHost
-      ? `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ubuntu@${bastionHost} "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${sshPortFlag}${hostSshUser}@${host.ip} '${runAs}'"`
-      : `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${sshPortFlag}${hostSshUser}@${host.ip} "${runAs.replace(/\\\\\\"/g, '\\"')}"`;
-
-    console.log(`[Wazuh Bulk Deploy] Deploying to ${host.hostname} (${hostSshUser}@${host.ip}:${hostSshPort})`);
-
-    try {
-      const output = await new Promise((resolve, reject) => {
-        exec(cmd, { timeout: 120000 }, (err, stdout) => {
-          if (err) return reject(new Error(err.message));
-          resolve(stdout);
-        });
-      });
-      // agent-auth could not reach manager:1515 — installed but unenrolled
-      if (output.includes('AGENT_AUTH_FAILED')) {
-        const cleanMsg = `Agent installed but enrollment failed (manager ${wazuhServer}:1515 unreachable from ${host.ip}).`;
-        logWazuhDeploy(host.hostname, host.ip, hostSshUser, false, cleanMsg);
-        results.push({ hostname: host.hostname, success: false, message: cleanMsg });
-        continue;
-      }
-      const alreadyInstalled = output.includes('ALREADY_INSTALLED');
-      const newlyEnrolled = output.includes('NEWLY_ENROLLED');
-      const msg = alreadyInstalled
-        ? 'Already installed and enrolled'
-        : newlyEnrolled
-        ? 'Already installed; newly enrolled with manager'
-        : 'Installed and enrolled';
-      logWazuhDeploy(host.hostname, host.ip, hostSshUser, true, msg);
-      results.push({ hostname: host.hostname, success: true, message: msg });
-    } catch (err) {
-      console.error(`[Wazuh Bulk Deploy] Failed for ${host.hostname}:`, err.message);
-      let cleanMsg = err.message;
-      if (cleanMsg.includes('a password is required') || cleanMsg.includes('sudo: a terminal')) {
-        cleanMsg = `Sudo requires a password. Add NOPASSWD for the deploy user.`;
-      } else if (cleanMsg.includes('Permission denied')) {
-        cleanMsg = `SSH key not accepted for ${hostSshUser}@${host.ip}`;
-      } else if (cleanMsg.includes('No route to host') || cleanMsg.includes('Connection timed out')) {
-        cleanMsg = `Host unreachable (${host.ip})`;
-      }
-      logWazuhDeploy(host.hostname, host.ip, hostSshUser, false, cleanMsg);
-      results.push({ hostname: host.hostname, success: false, message: cleanMsg });
-    }
-  }
-  return results;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 
+// WAZ-2: explicit human env -> org vault import (resolves ambiguous_owner_org). User JWT only; auth re-checks superadmin + org admin.
+app.use('/api/v1/wazuh/credential', requireServiceOrUserAuth(), requireWazuhOrg, requireWazuhAdmin, require('./routes/wazuhInstanceEnvImport.js').createWazuhInstanceEnvImportRouter({ storeAuditEnvelope, onImported: () => wazuhReads._clearTokenCache() }));
+
 // POST /api/v1/wazuh/proxy — Generic proxy to Wazuh REST API
-app.post('/api/v1/wazuh/proxy', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/api/v1/wazuh/proxy', requireServiceOrUserAuth(), requireWazuhAdmin, async (req, res) => {
   const { endpoint, method = 'GET', body: reqBody } = req.body;
 
   if (!endpoint) {
@@ -13352,7 +14456,7 @@ app.post('/api/v1/wazuh/proxy', requireServiceOrUserAuth(), async (req, res) => 
   }
 
   try {
-    const orgId = (req.user && req.user.org_id) || 'system';
+    const orgId = req.user.org_id; // requireWazuhAdmin guarantees it
     const { token, host, port } = await getWazuhToken(orgId);
     const payload = reqBody ? JSON.stringify(reqBody) : null;
 
@@ -13408,183 +14512,38 @@ app.post('/api/v1/wazuh/proxy', requireServiceOrUserAuth(), async (req, res) => 
 // Wazuh read routes. The logic lives in lib/wazuhReads.js (shared with the wazuh_* agent tools); each route
 // is auth plus that module's handler, which calls the shared read and emits the AEE it returns.
 // GET /api/v1/wazuh/manager/status — Wazuh manager status
-app.get('/api/v1/wazuh/manager/status', requireServiceOrUserAuth(), wazuhReads.managerStatusRoute(emitWazuhAEE));
+app.get('/api/v1/wazuh/manager/status', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.managerStatusRoute(emitWazuhAEE));
 
 // GET /api/v1/wazuh/agents — List Wazuh agents (pass query params through)
-app.get('/api/v1/wazuh/agents', requireServiceOrUserAuth(), wazuhReads.agentsRoute(emitWazuhAEE));
+app.get('/api/v1/wazuh/agents', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.agentsRoute(emitWazuhAEE));
 
 // GET /api/v1/wazuh/alerts — Wazuh Indexer alerts over governed Bastion exec on the wazuh fleet host
 // (FND_01M50XEEKX9ZGBEB2YAT9ZGBEB, SITE-CLI ruling option A; see lib/wazuhIndexerExec.js)
-app.get('/api/v1/wazuh/alerts', requireServiceOrUserAuth(), wazuhReads.alertsRoute(emitWazuhAEE));
+app.get('/api/v1/wazuh/alerts', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.alertsRoute(emitWazuhAEE));
+// WAZ-5: alerts grouped by rule (indexer aggregation), and fleet-vs-Wazuh coverage gaps. Same guard chain as /alerts.
+// WAZ P7: each rule group also carries per-host context (Kuma maintenance, open Kuma incidents, recent deploys; each source with its own status).
+app.get('/api/v1/wazuh/alerts/triage', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.triageRoute(emitWazuhAEE, (orgId, body) => require('./lib/wazuhContext.js').decorateTriage(orgId, body)));
+app.get('/api/v1/wazuh/coverage', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.coverageRoute(emitWazuhAEE));
 
 // GET /api/v1/wazuh/vulnerabilities — Wazuh Indexer vulnerability states
-app.get('/api/v1/wazuh/vulnerabilities', requireServiceOrUserAuth(), wazuhReads.vulnerabilitiesRoute(emitWazuhAEE));
+app.get('/api/v1/wazuh/vulnerabilities', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.vulnerabilitiesRoute(emitWazuhAEE));
+// WAZ P5: the same CVEs ranked by CISA KEV, EPSS, CVSS and hosts affected. Same guard chain as /vulnerabilities.
+app.get('/api/v1/wazuh/vulnerabilities/priority', requireServiceOrUserAuth(), requireWazuhOrg, wazuhReads.vulnerabilityPriorityRoute(emitWazuhAEE));
+// GET /api/v1/wazuh/read/:tool : wazuh_fim | wazuh_sca | wazuh_rootcheck over REST (quox#1503): the same in-process tool
+// body as tools/execute (lib/wazuhToolReadRoute.js), without the auto-delegation hop a caller whose hat lacks the tool gets.
+app.get('/api/v1/wazuh/read/:tool', requireServiceOrUserAuth(), requireWazuhOrg, require('./lib/wazuhToolReadRoute.js').wazuhToolReadRoute(emitWazuhAEE));
 
-// POST /api/v1/wazuh/deploy-agent — HITL-gated: queue deploy via HITL Inbox approval
-app.post('/api/v1/wazuh/deploy-agent', requireServiceOrUserAuth(), async (req, res) => {
-  const {
-    hostname,
-    hostIp,
-    wazuhServer = process.env.WAZUH_HOST || '',
-    bastionHost = resolveBastionHost(),
-    sshUser = 'control',
-    sshPort = 22,
-  } = req.body;
-
-  if (!hostname || !hostIp) {
-    return res.status(400).json({ success: false, error: 'hostname and hostIp are required' });
-  }
-  if (!wazuhServer) {
-    return res.status(400).json({ success: false, error: 'Wazuh server IP is not configured. Open Settings → Plugins → Wazuh → Configure and fill in the Wazuh Server IP.' });
-  }
-
-  // Validate shell-interpolated inputs (defence-in-depth: also validated at execution time).
-  // bastionHost is optional — empty means direct (one-hop) SSH from collector to host.
-  const portStr = String(sshPort);
-  try {
-    validateWazuhInput(hostname, 'hostname', 'hostname');
-    validateWazuhInput(hostIp, 'ip', 'hostIp');
-    validateWazuhInput(wazuhServer, 'ip', 'wazuhServer');
-    if (bastionHost) validateWazuhInput(bastionHost, 'ip', 'bastionHost');
-    validateWazuhInput(sshUser, 'sshUser', 'sshUser');
-    validateWazuhInput(portStr, 'port', 'sshPort');
-  } catch (valErr) {
-    return res.status(400).json({ success: false, error: valErr.message });
-  }
-
-  const orgId = (req.user && req.user.org_id) ? req.user.org_id : 'system';
-  const requestedBy = req.service ? 'service' : (req.user && req.user.id ? req.user.id : 'unknown');
-  const corrId = `WAZ_DEPLOY_${Date.now()}`;
-
-  // Emit AEE: intent = task (destructive, awaiting approval)
-  emitWazuhAEE(req, {
-    type: 'task',
-    intent: 'quox.wazuh.agents.deploy.requested',
-    corr: corrId,
-    payload: { hostname, hostIp, wazuhServer, bastionHost, sshUser, sshPort: portStr, requested_by: requestedBy },
-  });
-
-  // Push HITL Inbox approval card
-  const bodyMd = [
-    `**Wazuh Agent Deploy Request**`,
-    ``,
-    `| Field | Value |`,
-    `|-------|-------|`,
-    `| Host | \`${hostname}\` |`,
-    `| IP | \`${hostIp}\` |`,
-    `| SSH User | \`${sshUser}\` |`,
-    `| SSH Port | \`${portStr}\` |`,
-    `| Wazuh Manager | \`${wazuhServer}\` |`,
-    `| Bastion | \`${bastionHost}\` |`,
-    `| Requested by | \`${requestedBy}\` |`,
-    ``,
-    `Approving will install and start the Wazuh agent on this host via SSH.`,
-  ].join('\n');
-
-  const approval = await pushWazuhApproval({
-    orgId,
-    action: 'wazuh.agents.deploy',
-    title: `Wazuh: Deploy agent to ${hostname}`,
-    bodyMd,
-    priority: 'high',
-    actionParams: { action: 'wazuh.agents.deploy', hostname, hostIp, wazuhServer, bastionHost, sshUser, sshPort: portStr, org_id: orgId, corr: corrId },
-    callbackUrl: '/api/internal/wazuh/approvals/decide',
-  });
-
-  if (!approval.ok) {
-    emitWazuhAEE(req, { type: 'error', intent: 'quox.wazuh.agents.deploy.failed', corr: corrId, payload: { error: approval.error, phase: 'inbox_push' } });
-    return res.status(503).json({ success: false, error: `Failed to queue approval: ${approval.error}`, hostname, hostIp });
-  }
-
-  console.log(`[Wazuh HITL] Deploy to ${hostname} queued — inbox item ${approval.itemId}`);
-  res.status(202).json({ success: true, status: 'awaiting_approval', inbox_item_id: approval.itemId, message: 'Deploy queued — awaiting approval', hostname, hostIp });
-});
-
-// POST /api/v1/wazuh/deploy-bulk — HITL-gated: queue bulk deploy via HITL Inbox approval
-app.post('/api/v1/wazuh/deploy-bulk', requireServiceOrUserAuth(), async (req, res) => {
-  const { hosts } = req.body;
-
-  if (!hosts || !Array.isArray(hosts) || hosts.length === 0) {
-    return res.status(400).json({ success: false, error: 'hosts array is required (each with hostname and ip)' });
-  }
-
-  const wazuhServer = req.body.wazuhServer || process.env.WAZUH_HOST || '';
-  const bastionHost = req.body.bastionHost || resolveBastionHost();
-
-  if (!wazuhServer) {
-    return res.status(400).json({ success: false, error: 'Wazuh server IP is not configured. Open Settings → Plugins → Wazuh → Configure and fill in the Wazuh Server IP.' });
-  }
-
-  // Validate shared inputs (defence-in-depth: also validated at execution time).
-  // bastionHost is optional — empty means direct (one-hop) SSH.
-  try {
-    validateWazuhInput(wazuhServer, 'ip', 'wazuhServer');
-    if (bastionHost) validateWazuhInput(bastionHost, 'ip', 'bastionHost');
-  } catch (valErr) {
-    return res.status(400).json({ success: false, error: valErr.message });
-  }
-
-  const orgId = (req.user && req.user.org_id) ? req.user.org_id : 'system';
-  const requestedBy = req.service ? 'service' : (req.user && req.user.id ? req.user.id : 'unknown');
-  const corrId = `WAZ_BULK_${Date.now()}`;
-  const hostNames = hosts.map(h => h.hostname || h.ip).slice(0, 5).join(', ') + (hosts.length > 5 ? ` +${hosts.length - 5} more` : '');
-
-  // Emit AEE: type=task, bulk deploy requested
-  emitWazuhAEE(req, {
-    type: 'task',
-    intent: 'quox.wazuh.agents.deploy.bulk.requested',
-    corr: corrId,
-    payload: { host_count: hosts.length, host_names: hostNames, wazuhServer, bastionHost, requested_by: requestedBy },
-  });
-
-  const bodyMd = [
-    `**Wazuh Bulk Agent Deploy Request**`,
-    ``,
-    `| Field | Value |`,
-    `|-------|-------|`,
-    `| Host count | ${hosts.length} |`,
-    `| Hosts | \`${hostNames}\` |`,
-    `| Wazuh Manager | \`${wazuhServer}\` |`,
-    `| Bastion | \`${bastionHost}\` |`,
-    `| Requested by | \`${requestedBy}\` |`,
-    ``,
-    `Approving will install and start the Wazuh agent on all ${hosts.length} hosts sequentially via SSH.`,
-  ].join('\n');
-
-  const approval = await pushWazuhApproval({
-    orgId,
-    action: 'wazuh.agents.deploy.bulk',
-    title: `Wazuh: Deploy agent to ${hosts.length} hosts`,
-    bodyMd,
-    priority: 'high',
-    actionParams: { action: 'wazuh.agents.deploy.bulk', hosts, wazuhServer, bastionHost, org_id: orgId, corr: corrId },
-    callbackUrl: '/api/internal/wazuh/approvals/decide',
-  });
-
-  if (!approval.ok) {
-    emitWazuhAEE(req, { type: 'error', intent: 'quox.wazuh.agents.deploy.bulk.failed', corr: corrId, payload: { error: approval.error, phase: 'inbox_push' } });
-    return res.status(503).json({ success: false, error: `Failed to queue approval: ${approval.error}` });
-  }
-
-  console.log(`[Wazuh HITL] Bulk deploy to ${hosts.length} hosts queued — inbox item ${approval.itemId}`);
-  res.status(202).json({ success: true, status: 'awaiting_approval', inbox_item_id: approval.itemId, message: 'Bulk deploy queued — awaiting approval', host_count: hosts.length });
-});
+// WAZ-10: the legacy write routes are RETIRED (410 Gone naming the governed tool and verb). Wazuh writes have one
+// approval boundary: the governed wazuh_* tools via POST /api/v1/tools/execute (lib/wazuhGated.js -> approvalGate).
+const wazuhLegacy = require('./routes/wazuhLegacyWrites.js');
+app.post('/api/v1/wazuh/deploy-agent', requireServiceOrUserAuth(), requireWazuhAdmin, wazuhLegacy.legacyWriteGone('deploy-agent', { emit: emitWazuhAEE }));
+app.post('/api/v1/wazuh/deploy-bulk', requireServiceOrUserAuth(), requireWazuhAdmin, wazuhLegacy.legacyWriteGone('deploy-bulk', { emit: emitWazuhAEE }));
 
 // GET /api/v1/wazuh/deploy-history — Persistent deploy results from SQLite
-app.get('/api/v1/wazuh/deploy-history', requireServiceOrUserAuth(), (req, res) => {
-  const mode = req.query.mode || 'latest'; // 'latest' = one per host, 'all' = full log
-  const limit = Math.min(parseInt(req.query.limit) || 200, 1000);
-  // No AEE needed for read-only history reads
-  if (mode === 'all') {
-    res.json({ success: true, deploys: getDeployHistory(limit) });
-  } else {
-    res.json({ success: true, deploys: getLatestDeployPerHost() });
-  }
-});
+app.get('/api/v1/wazuh/deploy-history', requireServiceOrUserAuth(), requireWazuhOrg, require('./lib/wazuhDeployLog.js').deployHistoryRoute(wazuhDeployLog));
 
 // POST /api/v1/wazuh/agent-status — Check if Wazuh agent is installed and running on a host
-app.post('/api/v1/wazuh/agent-status', requireServiceOrUserAuth(), async (req, res) => {
-  const { exec } = require('child_process');
+app.post('/api/v1/wazuh/agent-status', requireServiceOrUserAuth(), requireWazuhAdmin, async (req, res) => {
   const {
     hostIp,
     bastionHost = process.env.BASTION_HOST || '',
@@ -13611,9 +14570,14 @@ app.post('/api/v1/wazuh/agent-status', requireServiceOrUserAuth(), async (req, r
     'echo "INSTALLED=$INSTALLED RUNNING=$RUNNING VERSION=$VERSION"',
   ].join('; ');
 
-  const cmd = `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ubuntu@${bastionHost} "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${sshUser}@${hostIp} '${checkScript}'"`;
-
-  exec(cmd, { timeout: 30000 }, (err, stdout, stderr) => {
+  // FND_01M7NWZ6NF3Z2J7P28YGAQS92P: ONE local ssh via ProxyJump through the bastion, both hop keys verified against
+  // the operator org's pinned keys (lib/shellSshPolicy.cjs); either key missing = refused, nothing run.
+  runPinnedOperatorSsh({
+    target: { ip: hostIp, port: 22, user: sshUser },
+    jump: { ip: bastionHost, port: 22, user: 'ubuntu' },
+    remoteCommand: checkScript,
+    timeoutMs: 30000,
+  }).then(({ err, stdout }) => {
     if (err) {
       console.error(`[Wazuh Agent Status] Error for ${hostIp}:`, err.message);
       emitWazuhAEE(req, { type: 'error', intent: 'quox.wazuh.agent.status.failed', payload: { hostIp, error: err.message } });
@@ -13630,357 +14594,13 @@ app.post('/api/v1/wazuh/agent-status', requireServiceOrUserAuth(), async (req, r
   });
 });
 
-// POST /api/v1/wazuh/active-response — HITL-gated: trigger Wazuh active response
-// Allowlisted commands only. Always requires approval before execution.
-const ACTIVE_RESPONSE_ALLOWLIST = ['firewall-block', 'host-isolate', 'restart-wazuh-agent'];
+// WAZ-10: retired (410), see wazuhLegacy above.
+app.post('/api/v1/wazuh/active-response', requireServiceOrUserAuth(), requireWazuhAdmin, wazuhLegacy.legacyWriteGone('active-response', { emit: emitWazuhAEE }));
+app.delete('/api/v1/wazuh/agents/:agentId', requireServiceOrUserAuth(), requireWazuhAdmin, wazuhLegacy.legacyWriteGone('agent-remove', { emit: emitWazuhAEE }));
 
-app.post('/api/v1/wazuh/active-response', requireServiceOrUserAuth(), async (req, res) => {
-  const { command, agentList, args = [], reason } = req.body;
-
-  // Validate inputs
-  if (!command || !ACTIVE_RESPONSE_ALLOWLIST.includes(command)) {
-    return res.status(400).json({ success: false, error: `command must be one of: ${ACTIVE_RESPONSE_ALLOWLIST.join(', ')}` });
-  }
-  if (!agentList || !Array.isArray(agentList) || agentList.length === 0) {
-    return res.status(400).json({ success: false, error: 'agentList must be a non-empty array of agent IDs' });
-  }
-  if (!reason || typeof reason !== 'string' || reason.trim().length < 10) {
-    return res.status(400).json({ success: false, error: 'reason must be at least 10 characters' });
-  }
-
-  const orgId = (req.user && req.user.org_id) ? req.user.org_id : 'system';
-  const requestedBy = req.service ? 'service' : (req.user && req.user.id ? req.user.id : 'unknown');
-  const corrId = `WAZ_AR_${Date.now()}`;
-
-  // Sanitise agentList: alphanumeric only
-  const sanitisedAgentList = agentList.map(id => String(id).replace(/[^a-zA-Z0-9]/g, '')).filter(Boolean);
-  if (sanitisedAgentList.length === 0) {
-    return res.status(400).json({ success: false, error: 'No valid agent IDs after sanitisation' });
-  }
-
-  // quox#1004: an install with no Wazuh connection must refuse here, the way deploy-agent does, rather than
-  // file a high-priority approval card for an action that can only fail after approval.
-  const wazuhReady = await checkWazuhConfigured(orgId, { resolveCredentialForAgent, resolveWazuhConnection });
-  if (!wazuhReady.ok) {
-    return res.status(400).json({ success: false, error: wazuhReady.error, code: 'WAZUH_NOT_CONFIGURED' });
-  }
-
-  emitWazuhAEE(req, {
-    type: 'task',
-    intent: 'quox.wazuh.active-response.trigger',
-    corr: corrId,
-    payload: { command, agent_count: sanitisedAgentList.length, reason: reason.trim(), requested_by: requestedBy },
-  });
-
-  const bodyMd = [
-    `**Wazuh Active Response Request**`,
-    ``,
-    `| Field | Value |`,
-    `|-------|-------|`,
-    `| Command | \`${command}\` |`,
-    `| Agents | \`${sanitisedAgentList.join(', ')}\` |`,
-    `| Arguments | \`${args.join(', ') || '(none)'}\` |`,
-    `| Requested by | \`${requestedBy}\` |`,
-    ``,
-    `**Justification:** ${reason.trim()}`,
-    ``,
-    `> This action will execute the command on the listed agents immediately upon approval.`,
-  ].join('\n');
-
-  const approval = await pushWazuhApproval({
-    orgId,
-    action: 'wazuh.active-response',
-    title: `Wazuh: Active response — ${command} on ${sanitisedAgentList.length} agent(s)`,
-    bodyMd,
-    priority: 'high',
-    actionParams: { action: 'wazuh.active-response', command, agentList: sanitisedAgentList, args, reason: reason.trim(), org_id: orgId, corr: corrId },
-    callbackUrl: '/api/internal/wazuh/approvals/decide',
-  });
-
-  if (!approval.ok) {
-    emitWazuhAEE(req, { type: 'error', intent: 'quox.wazuh.active-response.trigger.failed', corr: corrId, payload: { error: approval.error, phase: 'inbox_push' } });
-    return res.status(503).json({ success: false, error: `Failed to queue approval: ${approval.error}` });
-  }
-
-  console.log(`[Wazuh HITL] Active response ${command} queued — inbox item ${approval.itemId}`);
-  res.status(202).json({ success: true, status: 'awaiting_approval', inbox_item_id: approval.itemId, message: 'Active response queued — awaiting approval' });
-});
-
-// DELETE /api/v1/wazuh/agents/:agentId — HITL-gated: remove a Wazuh agent
-app.delete('/api/v1/wazuh/agents/:agentId', requireServiceOrUserAuth(), async (req, res) => {
-  const { agentId } = req.params;
-
-  // Validate agentId: alphanumeric, 1-8 chars
-  if (!agentId || !/^[a-zA-Z0-9]{1,8}$/.test(agentId)) {
-    return res.status(400).json({ success: false, error: 'agentId must be alphanumeric and 1-8 characters' });
-  }
-
-  const orgId = (req.user && req.user.org_id) ? req.user.org_id : 'system';
-  const requestedBy = req.service ? 'service' : (req.user && req.user.id ? req.user.id : 'unknown');
-  const corrId = `WAZ_REMOVE_${Date.now()}`;
-
-  emitWazuhAEE(req, {
-    type: 'task',
-    intent: 'quox.wazuh.agents.remove.requested',
-    corr: corrId,
-    payload: { agent_id: agentId, requested_by: requestedBy },
-  });
-
-  const bodyMd = [
-    `**Wazuh Agent Removal Request**`,
-    ``,
-    `| Field | Value |`,
-    `|-------|-------|`,
-    `| Agent ID | \`${agentId}\` |`,
-    `| Requested by | \`${requestedBy}\` |`,
-    ``,
-    `> Approving will permanently remove this agent from Wazuh. This is irreversible.`,
-  ].join('\n');
-
-  const approval = await pushWazuhApproval({
-    orgId,
-    action: 'wazuh.agents.remove',
-    title: `Wazuh: Remove agent ${agentId}`,
-    bodyMd,
-    priority: 'high',
-    actionParams: { action: 'wazuh.agents.remove', agentId, org_id: orgId, corr: corrId },
-    callbackUrl: '/api/internal/wazuh/approvals/decide',
-  });
-
-  if (!approval.ok) {
-    emitWazuhAEE(req, { type: 'error', intent: 'quox.wazuh.agents.remove.failed', corr: corrId, payload: { error: approval.error, phase: 'inbox_push' } });
-    return res.status(503).json({ success: false, error: `Failed to queue approval: ${approval.error}` });
-  }
-
-  console.log(`[Wazuh HITL] Agent removal ${agentId} queued — inbox item ${approval.itemId}`);
-  res.status(202).json({ success: true, status: 'awaiting_approval', inbox_item_id: approval.itemId, message: 'Agent removal queued — awaiting approval', agentId });
-});
-
-// POST /api/internal/wazuh/approvals/decide — Service-to-service callback from HITL Inbox
-// Called when the user approves or denies a Wazuh HITL action in the inbox.
-app.post('/api/internal/wazuh/approvals/decide', requireServiceOrUserAuth(), async (req, res) => {
-  // Must be called from an internal service (inbox service key), not a user JWT
-  if (!req.service) {
-    return res.status(401).json({ error: 'This endpoint requires internal service authentication' });
-  }
-
-  const { inbox_item_id, action, approver, reason, action_params } = req.body;
-
-  if (!action || !['approve', 'deny'].includes(action)) {
-    return res.status(400).json({ error: 'action must be "approve" or "deny"' });
-  }
-  if (!action_params || !action_params.action) {
-    return res.status(400).json({ error: 'action_params.action is required' });
-  }
-
-  const corrId = action_params.corr || `WAZ_DECIDE_${Date.now()}`;
-  const orgId = action_params.org_id || 'system';
-
-  console.log(`[Wazuh HITL] Decide: inbox=${inbox_item_id} action=${action} waz_action=${action_params.action} approver=${approver}`);
-
-  // Emit AEE: decision recorded
-  storeAuditEnvelope({
-    type: 'event',
-    from: approver ? `human.${approver}` : 'system.inbox',
-    to: 'agent.argus',
-    intent: action === 'approve' ? `quox.wazuh.${action_params.action}.approved` : `quox.wazuh.${action_params.action}.denied`,
-    corr: corrId,
-    payload: { inbox_item_id, approver, reason, org_id: orgId },
-  });
-
-  if (action === 'deny') {
-    return res.json({ denied: true, inbox_item_id });
-  }
-
-  // Execute the deferred action based on action_params.action
-  // QUOXTRUST WP3.3/C2 (codex B3 discipline): this callback IS the deferred
-  // effect boundary for the wazuh proposal flow — the approval card semantics
-  // above are PRESERVED; what was missing is durable intent around the raw
-  // SSH dispatch (a crash mid-deploy was ambiguous with zero durable record).
-  // Claim before, dispatch-stamp at the boundary, settle honestly
-  // (throw => outcome_unknown, never a blind retry). Fail CLOSED on a claim
-  // failure: an unrecordable effect must not fire, even post-approval.
-  let _wazIntentId = null;
-  const _wazClaim = (toolLabel, effectInput) => {
-    if (!aeeDb) {
-      return { refused: `execution_ledger_unavailable: ${toolLabel} cannot run without durable intent (fail-closed, C2 rule 1)` };
-    }
-    try {
-      const { buildCanonicalAction } = require('./lib/canonicalAction.js');
-      _wazIntentId = executionLedger.claim(aeeDb, {
-        orgId,
-        tool: toolLabel,
-        actionDigest: buildCanonicalAction(toolLabel, effectInput, { orgId }).effect_id,
-        corr: corrId,
-      });
-      executionLedger.markDispatched(aeeDb, _wazIntentId);
-      return {};
-    } catch (e) {
-      return { refused: `execution_ledger_unavailable: durable intent claim failed: ${e.message}` };
-    }
-  };
-  const _wazSettle = (kind, detail) => {
-    if (!_wazIntentId || !aeeDb) return;
-    try {
-      if (kind === 'throw') executionLedger.resolveThrow(aeeDb, _wazIntentId, detail);
-      else if (kind === 'partial') executionLedger.resolvePartial(aeeDb, _wazIntentId, detail);
-      else executionLedger.resolve(aeeDb, _wazIntentId, kind === 'ok', kind === 'ok' ? null : new Error(String(detail || 'deploy failed')));
-    } catch { /* reconcileOnBoot surfaces unsettled intents */ }
-  };
-  try {
-    let result;
-    const wazAction = action_params.action;
-
-    if (wazAction === 'wazuh.agents.deploy') {
-      // Single-host deploy
-      {
-        const gate = _wazClaim('wazuh_agents_deploy', { hostname: action_params.hostname, hostIp: action_params.hostIp, wazuhServer: action_params.wazuhServer || process.env.WAZUH_HOST || '' });
-        if (gate.refused) return res.status(503).json({ executed: false, error: gate.refused, inbox_item_id });
-      }
-      result = await executeDeployAgent({
-        hostname: action_params.hostname,
-        hostIp: action_params.hostIp,
-        wazuhServer: action_params.wazuhServer || process.env.WAZUH_HOST || '',
-        bastionHost: action_params.bastionHost || resolveBastionHost(),
-        sshUser: action_params.sshUser || 'control',
-        sshPort: action_params.sshPort || 22,
-      });
-      _wazSettle(result.success ? 'ok' : 'fail', result.success ? null : result.message);
-      storeAuditEnvelope({
-        type: 'event',
-        from: 'system.collector',
-        to: 'agent.argus',
-        intent: result.success ? 'quox.wazuh.agents.deploy.success' : 'quox.wazuh.agents.deploy.failed',
-        corr: corrId,
-        payload: { ...result, org_id: orgId },
-      });
-      return res.json({ executed: true, result });
-
-    } else if (wazAction === 'wazuh.agents.deploy.bulk') {
-      // Bulk deploy
-      {
-        const hosts = Array.isArray(action_params.hosts) ? action_params.hosts : [];
-        const gate = _wazClaim('wazuh_agents_deploy_bulk', { hosts, wazuhServer: action_params.wazuhServer || process.env.WAZUH_HOST || '' });
-        if (gate.refused) return res.status(503).json({ executed: false, error: gate.refused, inbox_item_id });
-      }
-      const results = await executeDeployBulk({
-        hosts: action_params.hosts,
-        wazuhServer: action_params.wazuhServer || process.env.WAZUH_HOST || '',
-        bastionHost: action_params.bastionHost || resolveBastionHost(),
-      });
-      const allSuccess = results.every(r => r.success);
-      const okCount = results.filter(r => r.success).length;
-      if (allSuccess) _wazSettle('ok');
-      else if (okCount > 0) _wazSettle('partial', `${okCount}/${results.length} hosts deployed`);
-      else _wazSettle('fail', 'all hosts failed');
-      storeAuditEnvelope({
-        type: 'event',
-        from: 'system.collector',
-        to: 'agent.argus',
-        intent: allSuccess ? 'quox.wazuh.agents.deploy.bulk.success' : 'quox.wazuh.agents.deploy.bulk.failed',
-        corr: corrId,
-        payload: { host_count: results.length, success_count: results.filter(r => r.success).length, org_id: orgId },
-      });
-      return res.json({ executed: true, result: { success: allSuccess, results } });
-
-    } else if (wazAction === 'wazuh.active-response') {
-      // Active response via Wazuh API
-      const { command, agentList, args = [] } = action_params;
-      {
-        const gate = _wazClaim('wazuh_active_response', { command, agentList, args });
-        if (gate.refused) return res.status(503).json({ executed: false, error: gate.refused, inbox_item_id });
-      }
-      const { token, host, port } = await getWazuhToken(orgId);
-      const arBody = JSON.stringify({
-        command,
-        arguments: args,
-        alert: { data: { srcip: args[0] || '' } },
-      });
-      const arResult = await new Promise((resolve) => {
-        const arPath = `/active-response?agents_list=${agentList.join(',')}`;
-        const arReq = https.request({
-          hostname: host, port, path: arPath, method: 'PUT',
-          headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(arBody) },
-          rejectUnauthorized: false, timeout: 30000,
-        }, (resp) => {
-          let data = '';
-          resp.on('data', chunk => { data += chunk; });
-          resp.on('end', () => {
-            try { resolve({ success: resp.statusCode >= 200 && resp.statusCode < 300, data: JSON.parse(data) }); }
-            catch { resolve({ success: false, data }); }
-          });
-        });
-        arReq.on('error', (err) => resolve({ success: false, error: err.message }));
-        arReq.on('timeout', () => { arReq.destroy(); resolve({ success: false, error: 'Timeout' }); });
-        arReq.write(arBody);
-        arReq.end();
-      });
-      _wazSettle(arResult.success ? 'ok' : 'fail', arResult.success ? null : (arResult.error || 'active-response failed'));
-      storeAuditEnvelope({
-        type: 'event',
-        from: 'system.collector',
-        to: 'agent.argus',
-        intent: arResult.success ? 'quox.wazuh.active-response.success' : 'quox.wazuh.active-response.failed',
-        corr: corrId,
-        payload: { command, agent_count: agentList.length, success: arResult.success, org_id: orgId },
-      });
-      return res.json({ executed: true, result: arResult });
-
-    } else if (wazAction === 'wazuh.agents.remove') {
-      // Remove agent via Wazuh API DELETE
-      const { agentId } = action_params;
-      {
-        const gate = _wazClaim('wazuh_agents_remove', { agentId });
-        if (gate.refused) return res.status(503).json({ executed: false, error: gate.refused, inbox_item_id });
-      }
-      const { token, host, port } = await getWazuhToken(orgId);
-      const removeResult = await new Promise((resolve) => {
-        const rmReq = https.request({
-          hostname: host, port, path: `/agents/${agentId}`, method: 'DELETE',
-          headers: { 'Authorization': `Bearer ${token}` },
-          rejectUnauthorized: false, timeout: 15000,
-        }, (resp) => {
-          let data = '';
-          resp.on('data', chunk => { data += chunk; });
-          resp.on('end', () => {
-            try { resolve({ success: resp.statusCode >= 200 && resp.statusCode < 300, data: JSON.parse(data) }); }
-            catch { resolve({ success: false, data }); }
-          });
-        });
-        rmReq.on('error', (err) => resolve({ success: false, error: err.message }));
-        rmReq.on('timeout', () => { rmReq.destroy(); resolve({ success: false, error: 'Timeout' }); });
-        rmReq.end();
-      });
-      _wazSettle(removeResult.success ? 'ok' : 'fail', removeResult.success ? null : (removeResult.error || 'remove failed'));
-      storeAuditEnvelope({
-        type: 'event',
-        from: 'system.collector',
-        to: 'agent.argus',
-        intent: removeResult.success ? 'quox.wazuh.agents.remove.success' : 'quox.wazuh.agents.remove.failed',
-        corr: corrId,
-        payload: { agentId, success: removeResult.success, org_id: orgId },
-      });
-      return res.json({ executed: true, result: removeResult });
-
-    } else {
-      return res.status(400).json({ error: `Unknown wazuh action: ${wazAction}` });
-    }
-  } catch (err) {
-    console.error('[Wazuh HITL] Deferred execution failed:', err.message);
-    // C2: a THROW after the dispatch stamp may have fired the SSH — settle
-    // outcome_unknown (never 'failed', never a blind retry).
-    _wazSettle('throw', err.message);
-    storeAuditEnvelope({
-      type: 'error',
-      from: 'system.collector',
-      to: 'agent.argus',
-      intent: `quox.wazuh.${action_params.action}.failed`,
-      corr: corrId,
-      payload: { error: err.message, org_id: orgId },
-    });
-    return res.status(500).json({ error: err.message });
-  }
-});
+// POST /api/internal/wazuh/approvals/decide: WAZ-10 RETIRED. The legacy inbox callback runs nothing: any decision,
+// approve included, is refused (410) and recorded. Wazuh writes run only behind the governed wazuh_* tools' approval.
+app.post('/api/internal/wazuh/approvals/decide', requireServiceOrUserAuth(), (req, res, next) => (!req.service ? res.status(401).json({ error: 'This endpoint requires internal service authentication' }) : next()), wazuhLegacy.legacyDecideRefused({ storeAuditEnvelope }));
 
 // ============================================================================
 // Docker Fleet API endpoints (docker-fleet plugin)
@@ -14108,6 +14728,28 @@ app.get('/api/v1/security/engagements/:id', requireServiceOrUserAuth(), (req, re
   }
 });
 
+// GET .../engagements/:id/verify — witness verification (parity with `quox seo verify`).
+// Resolves the WARD receipt for the engagement's governed events, recomputes the
+// chain hash and verifies the Ed25519 signature on the covering tip. Honest: pass
+// is true only when the receipt recomputes AND the tip signature verifies.
+app.get('/api/v1/security/engagements/:id/verify', requireServiceOrUserAuth(), async (req, res) => {
+  try {
+    const orgId = req.user?.org_id || req.query.org_id;
+    if (!orgId) return res.status(400).json({ success: false, error: 'org_id is required (from auth context or query)' });
+    const { securityEngagement } = requireSecurityEngagement();
+    // quox#1505: one function for the route and the chat tool security_verify_engagement.
+    const { verifyEngagementForOrg } = require('./lib/securityReport.js');
+    const result = await verifyEngagementForOrg({
+      engagementId: req.params.id, orgId, db: securityDb_(), securityEngagement,
+      getWardService: typeof getWardService === 'function' ? getWardService : undefined,
+    });
+    if (!result) return res.status(404).json({ success: false, error: `Engagement "${req.params.id}" not found` });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
 // PATCH .../engagements/:id/gripe-target — set (or clear) which repo a finding
 // raised from this engagement files into, and which org's GitHub connector
 // token files it. Lets a customer-site engagement living under an internal org
@@ -14158,7 +14800,7 @@ app.post('/api/v1/security/engagements/:id/verify-target/:targetId', requireServ
       db: securityDb_(),
       lookupDnsTxt: (domain) => securityDomainVerification.lookupDnsTxt(domain),
       fetchWellKnown: (domain) => securityDomainVerification.fetchWellKnown(domain),
-      checkFleetMembership: (value) => checkFleetMembership(value),
+      checkFleetMembership: (value) => checkFleetMembership(value, { orgId }),
     });
     emitSecurityAEE(req, { intent: 'quox.security.target.verify_attempted', payload: { engagement_id: req.params.id, target_id: target.id, verification_status: target.verification_status } });
     res.json({ success: true, target });
@@ -14193,7 +14835,7 @@ app.post('/api/v1/security/engagements/:id/discover-app-ports', requireServiceOr
         runCapability: executeSecurityCapabilityTool,
         addTarget: securityEngagement.addTarget,
         verifyTarget: securityEngagement.verifyTarget,
-        checkFleetMembership: (value) => checkFleetMembership(value),
+        checkFleetMembership: (value) => checkFleetMembership(value, { orgId }),
       }
     );
     emitSecurityAEE(req, {
@@ -14384,6 +15026,58 @@ app.post('/api/v1/security/findings/:findingId/resolve', requireServiceOrUserAut
   }
 });
 
+// SITREP-FINDINGS: reconcile a finding against the evidence its caller gathered (linked issue
+// state, fix commit landed or deployed). The resolve decision is made in
+// securityFindings.reconcileFinding, never by the caller: resolve only on a closed issue AND a
+// deployed fix, never auto-resolve a critical. Every call appends an audit row and is witnessed.
+app.post('/api/v1/security/findings/:findingId/reconcile', requireServiceOrUserAuth(), async (req, res) => {
+  try {
+    const orgId = resolveCallerOrgId(req);
+    if (!orgId) return res.status(400).json({ success: false, error: 'org_id is required (from auth context or body)' });
+    const securityFindings = require('./lib/securityFindings.js');
+    const b = req.body || {};
+    const actor = req.user?.id ? `user:${req.user.id}` : 'service';
+    const r = securityFindings.reconcileFinding(
+      req.params.findingId, orgId,
+      { issue_ref: b.issue_ref, issue_state: b.issue_state, fix_commit: b.fix_commit, fix_state: b.fix_state, actor },
+      { db: securityDb_() }
+    );
+    if (r.outcome !== 'skipped') {
+      emitSecurityAEE(req, { intent: 'quox.security.finding.reconciled', payload: { finding_id: r.finding.id, outcome: r.outcome, reason: r.reason,
+        status: r.finding.status, issue_ref: r.finding.issue_ref || null, fix_commit: r.finding.fix_commit || null, fix_state: r.finding.fix_state || null } });
+    }
+    res.json({ success: true, outcome: r.outcome, reason: r.reason, finding: r.finding });
+  } catch (err) {
+    const status = /not found|not authorized/i.test(err.message) ? 404 : 400;
+    res.status(status).json({ success: false, error: err.message });
+  }
+});
+
+// GET the reconciliation audit trail of one finding (org from the auth context only).
+app.get('/api/v1/security/findings/:findingId/reconciliations', requireServiceOrUserAuth(), async (req, res) => {
+  try {
+    const orgId = resolveCallerOrgId(req);
+    if (!orgId) return res.status(400).json({ success: false, error: 'org_id is required (from auth context or body)' });
+    const securityFindings = require('./lib/securityFindings.js');
+    if (!securityFindings.getFinding(req.params.findingId, orgId, { db: securityDb_() })) return res.status(404).json({ success: false, error: 'Finding not found' });
+    res.json({ success: true, reconciliations: securityFindings.listReconciliations(req.params.findingId, orgId, { db: securityDb_() }) });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// GET every still-open finding of the caller's org, across engagements (what reconcile walks).
+app.get('/api/v1/security/findings/open', requireServiceOrUserAuth(), async (req, res) => {
+  try {
+    const orgId = resolveCallerOrgId(req);
+    if (!orgId) return res.status(400).json({ success: false, error: 'org_id is required (from auth context or body)' });
+    const securityFindings = require('./lib/securityFindings.js');
+    res.json({ success: true, findings: securityFindings.listOpenFindingsForOrg(orgId, { db: securityDb_() }) });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
 // POST .../findings/:findingId/regrade — re-grade a finding's severity after it
 // was reported (quox#601). Governed + witnessed; a reason is required. The
 // severity is one of the fields /security publishes, so the AEE envelope
@@ -14403,6 +15097,28 @@ app.post('/api/v1/security/findings/:findingId/regrade', requireServiceOrUserAut
   } catch (err) {
     const status = /not found|not authorized/i.test(err.message) ? 404 : 400;
     res.status(status).json({ success: false, error: err.message });
+  }
+});
+
+// QuoxSecurity weekly report: emails a QuoxSEO-styled PDF (service-key only; a
+// systemd timer calls this). Body: { org_id, to }. Fails honestly (502) when
+// SMTP is unconfigured or the PDF cannot render; nothing is faked.
+app.post('/api/internal/security/engagements/:id/report-email', requireServiceOrUserAuth(), async (req, res) => {
+  if (!req.service) return res.status(403).json({ success: false, error: 'service key required' });
+  try {
+    const orgId = resolveCallerOrgId(req);
+    const to = req.body?.to;
+    if (!orgId) return res.status(400).json({ success: false, error: 'org_id is required in body' });
+    if (!to) return res.status(400).json({ success: false, error: 'to is required in body' });
+    const { sendSecurityReport } = require('./lib/securityReport.js');
+    const out = await sendSecurityReport(
+      { engagementId: req.params.id, orgId, to },
+      { db: securityDb_(), getWardService: typeof getWardService === 'function' ? getWardService : undefined },
+    );
+    res.json({ success: true, ...out });
+  } catch (err) {
+    const notFound = /not found/.test(err.message);
+    res.status(notFound ? 404 : 502).json({ success: false, error: err.message });
   }
 });
 
@@ -14706,11 +15422,25 @@ app.post('/api/v1/security/findings/:findingId/quoxplan', requireServiceOrUserAu
 // logs can leak secrets). Registered before the /docker* + /metrics routes so all are
 // covered. requireServiceOrUserAuth accepts service key / bearer / dashboard cookie.
 app.use('/docker', requireServiceOrUserAuth());
-app.use('/metrics', requireServiceOrUserAuth());
+// VULCAN FND_01M71D6KXP402M7CE1NGH0GVVZ: the /docker READS call the docker_fleet_* tools directly (no ctx) and share
+// one instance-wide cache, so each runs instanceFleetRouteGate first: the operator org or an instance admin reads the
+// fleet, another org gets an honest empty list (or 404 for one container). The POST action goes through executeTool.
+// SEER FND_01M8QKKVPMDPWGRY3ZCRFHAX2R (2026-12-01): /metrics is the instance-wide exposition (every fleet host by id),
+// so it is the instance operator's read, or a Prometheus scraper holding PROMETHEUS_SCRAPE_TOKEN; everyone else 403.
+// The scraper carries only the token (no JWT, no service key), so the guard runs FIRST and sends everyone else through
+// requireServiceOrUserAuth() itself before the operator check.
+const { createMetricsGuard, scrapeTokenLines } = require('./lib/metricsGuard.js');
+const metricsGuard = createMetricsGuard({
+  operatorVerdict: instanceOperatorVerdict,
+  isAdminUser,
+  scrapeToken: process.env.PROMETHEUS_SCRAPE_TOKEN || '',
+  requireAuth: requireServiceOrUserAuth(),
+});
+app.use('/metrics', metricsGuard);
 
 // GET /docker/fleet — Discover Docker hosts across the fleet
 // Supports ?refresh=true to force live scan, otherwise returns cache
-app.get('/docker/fleet', async (req, res) => {
+app.get('/docker/fleet', instanceFleetRouteGate(() => ({ success: true, hosts: [] })), async (req, res) => {
   const wantRefresh = req.query.refresh === 'true';
   const cache = loadDockerCache();
 
@@ -14742,7 +15472,7 @@ app.get('/docker/fleet', async (req, res) => {
 
 // GET /docker/containers — List containers (optional ?host=xxx&all=true)
 // Supports ?refresh=true to force live fetch, otherwise returns cache
-app.get('/docker/containers', async (req, res) => {
+app.get('/docker/containers', instanceFleetRouteGate(() => ({ success: true, containers: [] })), async (req, res) => {
   const wantRefresh = req.query.refresh === 'true';
   const host = req.query.host || null;
   const cacheKey = host ? `containers:${host}` : 'containers:all';
@@ -14778,7 +15508,7 @@ app.get('/docker/containers', async (req, res) => {
 });
 
 // GET /docker/containers/:id — Container detail (?host=xxx)
-app.get('/docker/containers/:id', async (req, res) => {
+app.get('/docker/containers/:id', instanceFleetRouteGate(null), async (req, res) => {
   const host = req.query.host;
   if (!host) return res.status(400).json({ success: false, error: 'host query param required' });
   try {
@@ -14799,7 +15529,7 @@ app.get('/docker/containers/:id', async (req, res) => {
 });
 
 // GET /docker/containers/:id/inspect — state + allowlisted health block (?host=xxx)
-app.get('/docker/containers/:id/inspect', async (req, res) => {
+app.get('/docker/containers/:id/inspect', instanceFleetRouteGate(null), async (req, res) => {
   const host = req.query.host;
   if (!host) return res.status(400).json({ success: false, error: 'host query param required' });
   try {
@@ -14845,7 +15575,7 @@ app.post('/docker/containers/:id/:action', async (req, res) => {
 });
 
 // GET /docker/containers/:id/logs — Container logs (?host=xxx&tail=100)
-app.get('/docker/containers/:id/logs', async (req, res) => {
+app.get('/docker/containers/:id/logs', instanceFleetRouteGate(null), async (req, res) => {
   const host = req.query.host;
   if (!host) return res.status(400).json({ success: false, error: 'host query param required' });
   try {
@@ -14862,7 +15592,7 @@ app.get('/docker/containers/:id/logs', async (req, res) => {
 });
 
 // GET /docker/containers/:id/stats — Container stats (?host=xxx)
-app.get('/docker/containers/:id/stats', async (req, res) => {
+app.get('/docker/containers/:id/stats', instanceFleetRouteGate(null), async (req, res) => {
   const host = req.query.host;
   if (!host) return res.status(400).json({ success: false, error: 'host query param required' });
   try {
@@ -14879,7 +15609,7 @@ app.get('/docker/containers/:id/stats', async (req, res) => {
 });
 
 // GET /docker/stacks — List compose stacks (optional ?host=xxx)
-app.get('/docker/stacks', async (req, res) => {
+app.get('/docker/stacks', instanceFleetRouteGate(() => ({ success: true, stacks: [] })), async (req, res) => {
   try {
     const { TOOL_DEFS } = require('./lib/agentTools');
     const tools = TOOL_DEFS;
@@ -14892,7 +15622,7 @@ app.get('/docker/stacks', async (req, res) => {
 });
 
 // GET /docker/system-df — Docker disk usage (?host=xxx)
-app.get('/docker/system-df', async (req, res) => {
+app.get('/docker/system-df', instanceFleetRouteGate(null), async (req, res) => {
   const host = req.query.host;
   if (!host) return res.status(400).json({ success: false, error: 'host query param required' });
   try {
@@ -14911,8 +15641,15 @@ app.get('/docker/system-df', async (req, res) => {
 // ============================================================================
 
 // GET /api/v1/resources/list - Returns MCP resource definitions for QuoxMCP
-app.get('/api/v1/resources/list', (req, res) => {
-  const resources = buildResourceDefs({ AGENT_TOOLS, agentsMap: agents, aeeDb });
+app.get('/api/v1/resources/list', async (req, res) => {
+  // FND_01M6PFVXYQ10C0M167N409C1Q9: audit-history is the caller org's envelopes
+  // only; fleet-topology and the instance bastion address are operator-org only.
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: active-alerts reads the instance Prometheus
+  // only for the operator org; any other caller gets 'not_configured_for_org'.
+  const { orgId, isOperator } = await resolveMcpResourceScope(req);
+  const { resolvePrometheusTarget } = require('./lib/alertmanagerConfig.js');
+  const prom = await resolvePrometheusTarget(req.user && req.user.org_id, { readUrl: () => process.env.PROMETHEUS_URL || '' });
+  const resources = buildResourceDefs({ AGENT_TOOLS, agentsMap: agents, aeeDb, orgId, isOperator, prometheusUrl: prom.url });
   res.json({ resources, count: resources.length });
 });
 
@@ -14926,6 +15663,8 @@ app.get('/api/v1/prompts/list', (req, res) => {
 app.get('/metrics', (req, res) => {
   const now = Date.now();
   let lines = [];
+  // Visible to the operator (and the scraper): whether a scrape token is set, never its value.
+  lines.push(...scrapeTokenLines(process.env.PROMETHEUS_SCRAPE_TOKEN || ''));
 
   // Collector metrics
   lines.push('# HELP quox_collector_agents_total Total number of registered agents');
@@ -14962,7 +15701,8 @@ app.get('/metrics', (req, res) => {
   lines.push(`quox_collector_audit_write_failures_total{reason="insert_failed"} ${auditWrites.by_reason.insert_failed}`);
   // QUOXTRUST T3 — durable execution ledger: crash-orphaned ambiguous effects and
   // current in-flight count (read from the durable table, survives restart).
-  const execLedgerMetrics = executionLedger.getExecutionLedgerStatus(aeeDb);
+  // Same timer-refreshed snapshot as /health: scrapes never query aee.db.
+  const execLedgerMetrics = execLedgerSnapshot.get();
   lines.push('# HELP quox_collector_execution_outcome_unknown Consequential external effects left ambiguous by a crash (never auto-retried)');
   lines.push('# TYPE quox_collector_execution_outcome_unknown gauge');
   lines.push(`quox_collector_execution_outcome_unknown ${execLedgerMetrics.outcome_unknown}`);
@@ -15839,7 +16579,7 @@ function startQuoxseoScheduler() {
   try { quoxseoScheduler.initSchema(voltDb); } catch (e) { console.error('[QuoxSEO sched] schema init failed:', e.message); return; }
   quoxseoSchedulerRunner = setInterval(async () => {
     try {
-      await quoxseoScheduler.runDueSchedules({ db: voltDb, nowMs: Date.now(), deliver: quoxseoScheduledDeliver, log: (m) => console.log(m) });
+      await collectorJobs.run('quoxseo-due-schedules', () => quoxseoScheduler.runDueSchedules({ db: voltDb, nowMs: Date.now(), deliver: quoxseoScheduledDeliver, log: (m) => console.log(m) }));
     } catch (err) {
       console.error('[QuoxSEO sched] runner tick error:', err.message);
     }
@@ -15864,6 +16604,26 @@ if (voltDb) startQuoxseoScheduler();
 // browser inside the Docker network". The service enforces its own default-deny
 // egress allowlist; this boundary is what decides WHO may ask.
 const QLARITY_URL = process.env.QLARITY_URL || 'http://qlarity:3109';
+// BROWSERQ P0-2: without a shared key qlarity ignores every per-org allowlist
+// the collector sends (fail closed, install-wide list only).
+// BROWSERQ P0 (governed key): the collector MINTS the key into the
+// `qlarity-key` volume (shared only with qlarity, ro there) at boot; the env
+// var, if set, still wins. Rotation: POST /api/v1/qlarity-key/rotate below.
+if (!process.env.QLARITY_SERVICE_KEY) {
+  console.warn('[QLarity] QLARITY_SERVICE_KEY not set in env; using the collector-minted key file (env, if set, overrides it)');
+}
+try {
+  const minted = require('./lib/qlarityServiceKey.js').ensureKey();
+  console.log(`[QLarity] service key ${minted.minted ? 'minted' : 'present'} (fingerprint ${minted.fingerprint})`);
+} catch (err) {
+  console.warn(`[QLarity] service key could not be minted (${err.code || 'error'}); org allowlists stay NOT ENFORCED unless QLARITY_SERVICE_KEY is set`);
+}
+const qlarityKeySource = require('./lib/qlarityServiceKey.js').createKeySource();
+async function fetchQlarityHealth() {
+  const r = await fetch(`${QLARITY_URL}/health`, { signal: AbortSignal.timeout(3000) });
+  if (!r.ok) throw new Error(`qlarity health ${r.status}`);
+  return r.json();
+}
 
 function resolveQlarityAeeIntent(method, relPath) {
   if (method === 'POST' && /^\/sessions$/.test(relPath)) return { intent: 'qlarity.session.opened' };
@@ -15927,7 +16687,14 @@ async function resolveQlarityLoginCredential({ orgId, credentialId }) {
   if (creds.login_url) {
     try { loginPath = new URL(creds.login_url, creds.domain).pathname || '/login'; } catch { /* keep default */ }
   }
-  return { origin: creds.domain, login_path: loginPath, username: creds.username, password: creds.password };
+  const out = { origin: creds.domain, login_path: loginPath, username: creds.username, password: creds.password };
+  // quox#1786: an optional dashboard org to land in after the form login (the
+  // form itself posts none, so a multi-org user lands in their FIRST org).
+  // Shape is validated by qlarity (ULID, 400 invalid_org_id) and membership by
+  // the dashboard's switch-org; here it is only carried, never logged.
+  const credOrgId = typeof creds.org_id === 'string' ? creds.org_id.trim() : '';
+  if (credOrgId) out.org_id = credOrgId;
+  return out;
 }
 
 // NO-ENV-ONLY-CONFIG (2026-08-18): the customer-facing allowlist management
@@ -15938,7 +16705,7 @@ async function resolveQlarityLoginCredential({ orgId, credentialId }) {
 // Mounted BEFORE the catch-all /api/v1/qlarity/* proxy: these paths are ours,
 // not QLarity's, and the proxy would otherwise forward them to a service that
 // has never heard of them.
-app.get('/api/v1/qlarity-allowlist', requireServiceOrUserAuth(), requireLicence('qlarity', 'QLarity'), (req, res) => {
+app.get('/api/v1/qlarity-allowlist', requireServiceOrUserAuth(), requireLicence('qlarity', 'QLarity'), async (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   const orgId = resolveNucleusOrgId(req);
   if (!orgId) return res.status(401).json({ error: 'Organisation context required' });
@@ -15949,6 +16716,9 @@ app.get('/api/v1/qlarity-allowlist', requireServiceOrUserAuth(), requireLicence(
       // org itself declared nothing: the operator's install-wide entries.
       install_wide: (process.env.QLARITY_ALLOWLIST || '').split(',').map((x) => x.trim()).filter(Boolean),
       policy: 'default-deny',
+      // BROWSERQ P0: whether qlarity will actually honour the list above
+      // (the collector and qlarity hold the same key). Fingerprint only.
+      enforcement: await require('./lib/qlarityServiceKey.js').enforcementStatus({ keySource: qlarityKeySource, fetchQlarityHealth }),
     });
   } catch (err) {
     console.error('[QLarity] allowlist list failed:', err.message);
@@ -16004,6 +16774,29 @@ app.delete('/api/v1/qlarity-allowlist', requireServiceOrUserAuth(), requireLicen
   }
 });
 
+// BROWSERQ P0-B: ScreenCap's one read of an org's act-site policy + allowlist (service key only).
+app.get('/api/internal/browserq/site-policy', require('./lib/browserqSitePolicyRoute.js').createBrowserqSitePolicyHandler({
+  authBaseUrl: AUTH_BASE_URL,
+  buildHeaders: buildInternalServiceHeaders,
+  allowlist: qlarityAllowlist,
+  verifyServiceKey: verifyInternalServiceKey,
+}));
+
+// BROWSERQ P0: rotate the Qlarity service key. Install admin + step-up PIN;
+// the audit envelope carries fingerprints only. See lib/qlarityKeyRoutes.js.
+const qlarityKeyRoutes = require('./lib/qlarityKeyRoutes.js').createQlarityKeyHandlers({
+  checkInstanceAdmin: (req) => require('./lib/pluginBackendAdmin.js').checkInstanceAdmin(req, { isHumanAdmin }),
+  audit: (e) => storeAuditEnvelope(e),
+});
+app.post('/api/v1/qlarity-key/rotate', requireServiceOrUserAuth(), qlarityKeyRoutes.rotate);
+
+// DEVFLEET: org-scoped dev-server registry. Authenticated (default-deny gate admits any valid user); NOT allowlisted.
+require('./lib/devServerRegistryRoutes.js').registerDevServerRegistryRoutes(app, {
+  auth: requireServiceOrUserAuth,
+  store: devServerRegistryStore,
+  audit: (e) => storeAuditEnvelope(e),
+});
+
 // quox#1171: agent fetch allowlist admin routes. Authenticated (default-deny
 // gate admits any valid user); writes are human-org-admin only inside the module.
 require('./lib/agentFetchAllowlistRoutes.js').registerAgentFetchAllowlistRoutes(app, {
@@ -16056,37 +16849,26 @@ app.all('/api/v1/qlarity/*', requireServiceOrUserAuth(), async (req, res) => {
       },
       signal: AbortSignal.timeout(30000),
     };
-    if (!['GET', 'HEAD'].includes(req.method) && req.body) {
-      fetchOpts.body = JSON.stringify(req.body);
-    }
-
-    // NO-ENV-ONLY-CONFIG: inject the org's OWN declared origins when it opens a
-    // session. QLarity's install-wide QLARITY_ALLOWLIST stays in force and is
-    // unioned service-side; this is what a customer can actually manage
-    // themselves, which the env var made impossible (they buy QLarity, are
-    // told nothing can be inspected, and cannot declare an origin without
-    // shell access to the host).
+    // NO-ENV-ONLY-CONFIG: the org's OWN declared origins are injected when it
+    // opens a session; QLarity's install-wide QLARITY_ALLOWLIST stays in force
+    // and is unioned service-side.
     //
-    // The allowlist is taken from the SERVER-SIDE store keyed by the org we
-    // just resolved, never from the request body, so a caller cannot widen its
-    // own egress by asking. It also cannot reach internal targets at all: the
-    // service resolves DNS and refuses private/metadata addresses regardless
-    // of this list.
-    const isSessionCreate = req.method === 'POST' && /\/sessions\/?$/.test(targetPath.split('?')[0]);
-    if (isSessionCreate) {
-      try {
-        const origins = qlarityAllowlist.originsFor({ orgId });
-        if (origins.length) {
-          const body = (req.body && typeof req.body === 'object') ? { ...req.body } : {};
-          body.allowlist = origins;
-          fetchOpts.body = JSON.stringify(body);
-        }
-      } catch (alErr) {
-        // A failure here must not block opening a session: the customer just
-        // falls back to the install-wide list, which is the pre-fix behaviour.
-        console.warn('[QLarity] per-org allowlist lookup failed (non-fatal):', alErr.message);
-      }
-    }
+    // BROWSERQ P0-2: a caller-supplied `allowlist` is deleted from EVERY
+    // forwarded body, and on session create it is set ONLY from the
+    // server-side store keyed by the org resolved above. An org with no stored
+    // origins sends no list (QLarity uses its install default). The proof
+    // header QLarity needs before honouring a list is attached only to a
+    // store-derived list. See lib/qlarityProxyBody.js.
+    const shaped = require('./lib/qlarityProxyBody.js').shapeQlarityForwardBody({
+      method: req.method,
+      path: targetPath,
+      body: req.body,
+      orgId,
+      originsFor: (a) => qlarityAllowlist.originsFor(a),
+      serviceKey: qlarityKeySource.current() || '',
+    });
+    if (shaped.body !== undefined) fetchOpts.body = JSON.stringify(shaped.body);
+    Object.assign(fetchOpts.headers, shaped.headers);
 
     // QLARITY-LOGIN (issue #15): a login call arrives from the CLI/agent
     // carrying a `credential_id`, never a raw username/password — the vault
@@ -16099,20 +16881,35 @@ app.all('/api/v1/qlarity/*', requireServiceOrUserAuth(), async (req, res) => {
     // would make qlarity 400 with 'credentials_required' anyway, so failing
     // fast with the real reason (lease_required, credential_not_found, ...)
     // is strictly more useful and no less safe.
-    const isLoginCall = req.method === 'POST' && /\/sessions\/[^/]+\/login\/?$/.test(targetPath.split('?')[0]);
+    // Case-insensitive: qlarity's express router is, so /Login must not slip
+    // past the credential resolve and org_id strip below (VULCAN, quox#1796).
+    const isLoginCall = req.method === 'POST' && /\/sessions\/[^/]+\/login\/?$/i.test(targetPath.split('?')[0]);
     if (isLoginCall && req.body && typeof req.body === 'object' && req.body.credential_id) {
       try {
         const resolved = await resolveQlarityLoginCredential({ orgId, credentialId: req.body.credential_id });
-        const body = { ...req.body };
+        const body = { ...shaped.body };
         delete body.credential_id;
+        // quox#1786: only a SERVER-SIDE org_id (from the vault credential) is
+        // forwarded as the dashboard org to switch to. A caller's body.org_id
+        // is dropped: for a service caller that field is the TENANT org
+        // (resolveNucleusOrgId reads it), so forwarding it would silently turn
+        // "which org am I acting as" into "switch the browser to this org".
+        delete body.org_id;
         body.origin = resolved.origin;
         if (!body.login_path) body.login_path = resolved.login_path;
         body.username = resolved.username;
         body.password = resolved.password;
+        if (resolved.org_id) body.org_id = resolved.org_id;
         fetchOpts.body = JSON.stringify(body);
       } catch (credErr) {
         return res.status(credErr.status || 502).json({ error: credErr.message || 'credential_resolve_failed' });
       }
+    } else if (isLoginCall && req.body && typeof req.body === 'object' && 'org_id' in req.body) {
+      // Same rule without a credential: a caller-supplied org_id never reaches
+      // qlarity as a switch target (see above).
+      const body = { ...req.body };
+      delete body.org_id;
+      fetchOpts.body = JSON.stringify(body);
     }
 
     const resp = await fetch(targetUrl, fetchOpts);
@@ -16244,10 +17041,11 @@ function emitSignalAEE(req, orgId, mapped, corrOverride) {
 /** Fetch the item behind a proposal, for the evidence bundle's transcript
  * hash and ASR engine. Best-effort: any failure (timeout, 404, service
  * down) resolves to null rather than rejecting — buildProposalBundle
- * already degrades gracefully with no item. */
-function fetchSignalItemForEvidence(itemId) {
+ * already degrades gracefully with no item. The read carries the verified
+ * caller org (quox-signal scopes by-id reads to the request org). */
+function fetchSignalItemForEvidence(itemId, orgId) {
   if (!itemId) return Promise.resolve(null);
-  return fetch(`${QUOXSIGNAL_URL}/api/v1/items/${encodeURIComponent(itemId)}`, {
+  return fetch(`${QUOXSIGNAL_URL}${signalItemEvidencePath(itemId, orgId)}`, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(5000),
   })
@@ -16271,7 +17069,7 @@ function fetchSignalItemForEvidence(itemId) {
  * envelope off the back of another governed event elsewhere in this file.
  */
 function persistSignalEvidenceBundle(orgId, corr, proposalId, itemId, proposalData) {
-  fetchSignalItemForEvidence(itemId)
+  fetchSignalItemForEvidence(itemId, orgId)
     .then((item) => {
       const bundle = buildProposalBundle(proposalData, item);
       storeAuditEnvelope({
@@ -16467,22 +17265,22 @@ app.get('/api/v1/quoxplan-meta/scopes', requireServiceOrUserAuth(), requirePlugi
 async function resolveQuoxplanInboxCard({ inboxItemId, orgId, action, approver, reason }) {
   if (!inboxItemId || !orgId) return;
   try {
-    // P0b 6b: auth's /resolve no longer trusts a body-supplied approver; the
-    // ORIGINAL decision-maker travels as x-actor-type/x-actor-id. The decide
-    // callback only ever fires off a human decision relayed by the auth
-    // service's /respond flow (or a keyed operator call), so the actor type
-    // here is 'human'. An agent-driven resolve must not come through this
-    // relay at all — agents propose, and auth 403s an agent actor at the
-    // sink except under a leased disposable sandbox.
+    // P0b 6b: auth's /resolve no longer trusts a body-supplied approver.
+    // VULCAN #447 slice 2 (FND_01M72ZJTRVBP4JT5FRVKR8TYAV): this callback
+    // holds no person's credential (service key only; `approver` is a body
+    // string), so it cannot PROVE a human decided and must not claim one.
+    // In the normal path auth's /respond already resolved the card as the
+    // person (this is then a no-op); a direct keyed decide is recorded as
+    // what it is, this service, with the named approver kept in the reason.
     const resp = await fetch(`${AUTH_SERVICE_URL}/api/internal/orgs/${encodeURIComponent(orgId)}/inbox/${encodeURIComponent(inboxItemId)}/resolve`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-service-key': process.env.INTERNAL_SERVICE_KEY || '',
-        'x-actor-type': 'human',
-        'x-actor-id': approver || 'owner',
+        'x-service-key': scopedServiceKey('decision'), // VULCAN #447: DECISION_SERVICE_KEY when set
+        'x-actor-type': 'service',
+        'x-actor-id': 'collector:quoxplan-decide',
       },
-      body: JSON.stringify({ action, reason }),
+      body: JSON.stringify({ action, reason: `${reason || ''}${approver ? ` (decide callback named approver: ${String(approver).slice(0, 120)})` : ''}`.trim() }),
       signal: AbortSignal.timeout(10000),
     });
     if (!resp.ok) {
@@ -16539,6 +17337,30 @@ app.post('/api/internal/continuity/commit', requireServiceOrUserAuth(), (req, re
   }
 });
 
+// POST /api/internal/qlarity/approvals/decide — Service-to-service callback
+// from HITL Inbox for the Qlarity ask-to-grant-origin flow (filed by
+// lib/qlarityGrantRequest.js). Mirrors the quoxplan decide route below: needs
+// req.service (never a user JWT), audits approve AND deny, and ONLY on approve
+// adds the origin to the org allowlist. Logic lives in decideQlarityGrant.
+app.post('/api/internal/qlarity/approvals/decide', requireServiceOrUserAuth(), async (req, res) => {
+  if (!req.service) {
+    return res.status(401).json({ error: 'This endpoint requires internal service authentication' });
+  }
+  try {
+    // BROWSERQ P1-4: never trust the body org. The verified path binds an
+    // approve to the REAL stored inbox item (org, kind, decision, origin).
+    const out = await require('./lib/qlarityGrantRequest.js').decideVerifiedQlarityGrant({
+      body: req.body,
+      addOrigin: (a) => qlarityAllowlist.addOrigin(a),
+      audit: storeAuditEnvelope,
+    });
+    return res.status(out.status).json(out.body);
+  } catch (err) {
+    console.error('[QLarity HITL] grant decide failed:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // POST /api/internal/quoxplan/approvals/decide — Service-to-service callback
 // from HITL Inbox. Called when the owner approves or denies a QuoxPlan stream
 // completion request queued by the quoxplan_request_complete tool
@@ -16584,6 +17406,13 @@ app.post('/api/internal/quoxplan/approvals/decide', requireServiceOrUserAuth(), 
     return res.json({ denied: true, inbox_item_id, stream_id });
   }
 
+  // VULCAN FND_01M7GY8GWQ1XHADMRDK2TGKR68: complete a stream only for a card from QuoxPlan's owner org (fail closed).
+  const decideRefused = await quoxplanDecideRefusal({ action, orgId }, { resolveOwnerOrgId: require('./lib/quoxplanTools.js').resolveQuoxplanOwnerOrgId });
+  if (decideRefused) {
+    console.warn(`[QuoxPlan HITL] Decide refused: inbox=${inbox_item_id} stream=${stream_id} org=${orgId}: ${decideRefused.error}`);
+    return res.status(decideRefused.status).json({ error: decideRefused.error, inbox_item_id, stream_id });
+  }
+
   // Approved — issue the owner-gated completion PATCH against the QuoxPlan
   // server directly (same URL the proxy above targets), then store the
   // quoxplan.stream.completed evidence envelope.
@@ -16591,7 +17420,7 @@ app.post('/api/internal/quoxplan/approvals/decide', requireServiceOrUserAuth(), 
     const actor = `hitl:${approver || 'owner'}`;
     const resp = await fetch(`${QUOXPLAN_URL}/api/v1/streams/${encodeURIComponent(stream_id)}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: quoxplanServiceHeaders(process.env),
       body: JSON.stringify({ status: 'COMPLETE', confirm_owner: true, actor }),
       signal: AbortSignal.timeout(10000),
     });
@@ -16599,6 +17428,8 @@ app.post('/api/internal/quoxplan/approvals/decide', requireServiceOrUserAuth(), 
     try { data = await resp.json(); } catch { /* body may be empty/non-JSON */ }
 
     if (!resp.ok) {
+      // quox#1888: this failure used to leave no trace in the collector log.
+      console.warn(`[QuoxPlan HITL] Completion rejected: inbox=${inbox_item_id} stream=${stream_id} status=${resp.status} detail=${String((data && data.error) || '').slice(0, 200)}`);
       storeAuditEnvelope({
         type: 'error',
         from: 'system.collector',
@@ -16691,6 +17522,7 @@ require('./lib/contentRedactor.js').configureContentRedactor({ voltDb });
 const { createEmbedHandler, createEmbedProviderHandler } = require('./lib/internalEmbedHandler');
 app.post('/internal/embed', internalModelLimiter, requireServiceOrUserAuth(), createEmbedHandler({
   embedText: quoxchatRoutes.embedText,
+  pauseRemainingMs: quoxchatRoutes.embedPauseRemainingMs,
   getProviderKeys: (req) => getProviderKeys(resolveRequestOrgId(req)),
   // VAULT-INTEG P17: org-scopes embedText()'s QUOXCHAT_EMBED_PROVIDER
   // resolution so a stored per-org override reaches this internal call
@@ -16828,7 +17660,7 @@ app.get('/api/brain/citations/:sessionId', requireServiceOrUserAuth(), (req, res
 // The collector never invents brain data itself — on any non-2xx or network
 // failure this still returns 200 with honestly-zeroed sections (+ `error`)
 // so a polling visualiser never breaks on a transient quoxbrain hiccup.
-const BRAIN_ACTIVITY_URL = `http://${process.env.QUOXBRAIN_HOST || 'quoxbrain'}:${process.env.QUOXBRAIN_PORT || '3106'}`;
+const brainActivityBase = () => require('./lib/brainAddress.js').brainUrl(); // CX-1 single registry-aware address
 app.get('/api/brain/activity', requireServiceOrUserAuth(), async (req, res) => {
   const callerOrg = req.user?.org_id || (req.service ? req.headers['x-org-id'] : undefined);
   const zeroed = (extra = {}) => ({
@@ -16848,7 +17680,7 @@ app.get('/api/brain/activity', requireServiceOrUserAuth(), async (req, res) => {
     const timer = setTimeout(() => controller.abort(), 8000);
     let brainRes;
     try {
-      brainRes = await fetch(`${BRAIN_ACTIVITY_URL}/brain/activity${windowParam}`, {
+      brainRes = await fetch(`${brainActivityBase()}/brain/activity${windowParam}`, {
         headers: {
           'X-Service-Key': process.env.INTERNAL_SERVICE_KEY || '',
           'X-Org-Id': callerOrg,
@@ -16916,20 +17748,30 @@ wss.on('connection', (ws, req) => {
   const userInfo = authResult.user ? ` (user: ${authResult.user.id})` : ' (dev-mode)';
   console.log(`[${new Date().toISOString()}] [${clientId}] WebSocket authenticated from ${clientIp}${userInfo}`);
 
-  wsClients.add(ws);
+  // VULCAN FND_01M7GNG91R46QPTGYCDPSS0CT4: the fleet stream (every agent now, every heartbeat after) is the instance
+  // operator's, decided by the same predicate as the HTTP fleet doors (lib/fleetWsGate.cjs). Anyone else gets an
+  // honest empty fleet and is never subscribed to heartbeats.
+  mayReceiveFleetStream(authResult.user, { operatorVerdict: instanceOperatorVerdict }).then((allowed) => {
+    if (ws.readyState !== 1) return;
+    if (!allowed) {
+      try { ws.send(JSON.stringify({ type: 'init', agents: [], no_fleet_for_org: true })); } catch { /* peer gone */ }
+      return;
+    }
+    wsClients.add(ws);
 
-  // Send current state to new client
-  const agentList = [];
-  for (const [, agent] of agents) {
-    agentList.push(agent);
-  }
-  const initMsg = JSON.stringify({
-    type: 'init',
-    agents: agentList
-  });
-  console.log(`[${new Date().toISOString()}] [${clientId}] Sending init (${initMsg.length} bytes)`);
-  ws.send(initMsg);
-  console.log(`[${new Date().toISOString()}] [${clientId}] Init sent successfully`);
+    // Send current state to new client
+    const agentList = [];
+    for (const [, agent] of agents) {
+      agentList.push(agent);
+    }
+    const initMsg = JSON.stringify({
+      type: 'init',
+      agents: agentList
+    });
+    console.log(`[${new Date().toISOString()}] [${clientId}] Sending init (${initMsg.length} bytes)`);
+    try { ws.send(initMsg); } catch { /* peer gone */ }
+    console.log(`[${new Date().toISOString()}] [${clientId}] Init sent successfully`);
+  }).catch(() => { /* fail closed: never subscribed */ });
 
   ws.on('close', (code, reason) => {
     wsClients.delete(ws);
@@ -17183,22 +18025,53 @@ const terminalWss = new WebSocketServer({ noServer: true });
 // Shell WebSocket — real shell (bash/SSH) for premium Web Terminal plugin
 const crypto = require('crypto');
 const RingBuffer = require('./lib/RingBuffer');
+const { trackPtyExit, isPtyAlive } = require('./lib/ptyLiveness');
+const { ownShellSessions } = require('./lib/shellSessionGuard.cjs');
 
-const MAX_SHELL_SESSIONS = 5;
+// P14, owner decision card 01K7QUU9N73N581FCDT2QNH4P2: 3 per person (parked count), 20 server-wide, parked released
+// after 10 minutes (lib/shellSessionLimits.cjs). MAX_SHELL_SESSIONS stays the server-wide figure the list reports.
+const {
+  MAX_SHELL_SESSIONS_PER_PERSON, MAX_SHELL_SESSIONS_SERVER, DETACH_GRACE_PERIOD_MS, decideShellAdmission,
+  refusalFrame: shellRefusalFrame,
+} = require('./lib/shellSessionLimits.cjs');
+const MAX_SHELL_SESSIONS = MAX_SHELL_SESSIONS_SERVER;
 const shellSessions = new Map();      // sessionId → active session
 const detachedSessions = new Map();   // sessionId → detached session (PTY alive, no WS)
 const shellWss = new WebSocketServer({ noServer: true });
 const ALLOWED_SHELL_MODES = ['local', 'ssh'];
 const HOST_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
 
-const DETACH_GRACE_PERIOD_MS = 30 * 60 * 1000;  // 30 min before killing orphaned PTY
 const DETACH_BUFFER_CAPACITY = 102400;            // 100KB ring buffer for scrollback replay
 const SESSION_CLEANUP_INTERVAL_MS = 30 * 1000;   // Check for expired detached sessions
+
+// DEVSUITE-TERMINAL P11: every shell session records its OUTPUT (never input) as a redacted, size-capped asciicast
+// under the durable data dir, org-scoped (lib/shellRecording.cjs). Recording never blocks or breaks the shell.
+const { createShellRecorder, createRetentionScheduler: createShellRecordingRetention, registerShellRecordingRoutes, finalizeOrphanedRecordings } = require('./lib/shellRecording.cjs');
+// P14: a restart kills every live PTY without finishing its recording; at boot no session is live in this process, so
+// every recording still marked in progress is an orphan and is finalized as ended ('collector restarted').
+try {
+  const orphans = finalizeOrphanedRecordings();
+  if (orphans.finalized || orphans.failed) console.log(`[ShellRecording] boot: finalized ${orphans.finalized} orphaned recordings, failed ${orphans.failed}`);
+} catch (err) {
+  console.warn('[ShellRecording] boot: orphan finalize failed:', err && err.message);
+}
+function recordShellOutput(sessionInfo, data) {
+  if (!sessionInfo || !sessionInfo.recorder) return;
+  try { sessionInfo.recorder.output(data); } catch { /* recording never blocks the shell */ }
+}
+function finishShellRecording(sessionInfo) {
+  if (!sessionInfo || !sessionInfo.recorder) return null;
+  try { sessionInfo.recorder.finish(); return sessionInfo.recorder.summary(); } catch { return null; }
+}
+const shellRecordingRetention = createShellRecordingRetention();
+shellRecordingRetention.start();
 
 // Observer limits
 const MAX_OBSERVERS_PER_SESSION = 5;
 const MAX_OBSERVERS_PER_USER = 10;
 const observerWss = new WebSocketServer({ noServer: true });
+// Observe tokens minted by a session owner's POST .../observe (lib/shellObserverAuth.cjs): memory only, short TTL.
+const observeTokens = createObserveTokenStore();
 const quoxCliWss = new WebSocketServer({ noServer: true });
 
 // CLI-2d: Unified event stream WebSocket server
@@ -17212,7 +18085,7 @@ eventStreamWss.on('connection', (ws, req) => {
   if (layersParam) filters.layers = layersParam.split(',').map(s => s.trim());
   if (entityParam) filters.entity = entityParam.trim();
 
-  eventStreamHub.addClient(ws, filters);
+  eventStreamHub.addClient(ws, filters, req.eventStreamScope);
 
   ws.on('close', () => eventStreamHub.removeClient(ws));
   ws.on('error', () => eventStreamHub.removeClient(ws));
@@ -17230,20 +18103,8 @@ eventStreamWss.on('connection', (ws, req) => {
 // ── Output redaction patterns for observer streams ──────────────────────
 // Denylist approach: scrub known secret formats before broadcasting.
 // Owner stream is NEVER filtered — only observer broadcasts.
-const REDACTION_PATTERNS = [
-  { pattern: /sk-ant-[a-zA-Z0-9_-]{20,}/g, label: 'anthropic_key' },
-  { pattern: /sk-[a-zA-Z0-9_-]{40,}/g, label: 'openai_key' },
-  { pattern: /Bearer\s+[a-zA-Z0-9._-]{20,}/g, label: 'bearer_token' },
-  { pattern: /Authorization:\s*Bearer\s+[^\s'"]+/gi, label: 'auth_header' },
-  { pattern: /(?:password|passwd|pwd)\s*[=:]\s*[^\s;'"]+/gi, label: 'password' },
-  { pattern: /(?:secret|token|api[_-]?key)\s*[=:]\s*[^\s;'"]+/gi, label: 'secret_assignment' },
-  { pattern: /(?:postgres|mysql|mongodb|redis):\/\/[^\s'"]+/gi, label: 'connection_string' },
-  { pattern: /-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----[\s\S]*?-----END\s+(?:RSA\s+)?PRIVATE\s+KEY-----/g, label: 'private_key' },
-  { pattern: /ghp_[a-zA-Z0-9]{36,}/g, label: 'github_token' },
-  { pattern: /glpat-[a-zA-Z0-9_-]{20,}/g, label: 'gitlab_token' },
-  { pattern: /xox[bpas]-[a-zA-Z0-9-]+/g, label: 'slack_token' },
-  { pattern: /AKIA[A-Z0-9]{16}/g, label: 'aws_access_key' },
-];
+// The pattern list lives in lib/secretRedaction.js so other readers (devbox session mail) reuse it.
+const { REDACTION_PATTERNS } = require('./lib/secretRedaction.js');
 
 /**
  * Scrub known secret patterns from terminal output before sending to observers.
@@ -17325,13 +18186,15 @@ const detachedCleanupTimer = setInterval(() => {
       closeAllObservers(session, 1000, 'Session expired');
       try { session.shell.kill(); } catch (e) { /* already dead */ }
       detachedSessions.delete(sessionId);
+      const recording = finishShellRecording(session);
       storeAuditEnvelope({
         type: 'event',
         from: session.user ? `human.${session.user.id}` : 'human.anonymous',
         to: 'audit.system',
         intent: 'quox.shell.timeout',
         corr: `SHELL_${sessionId}`,
-        payload: { sessionId, mode: session.mode, hostId: session.hostId, detachedDurationMs: now - session.detachedAt }
+        org_id: session.user?.orgId || null,
+        payload: { sessionId, mode: session.mode, hostId: session.hostId, hostIp: session.hostInfo?.ip || null, org_id: session.user?.orgId || null, detachedDurationMs: now - session.detachedAt, recording }
       });
     }
   }
@@ -17341,28 +18204,74 @@ if (detachedCleanupTimer.unref) detachedCleanupTimer.unref(); // Don't prevent p
 // Route HTTP upgrade requests to the correct WebSocket server by path
 server.on('upgrade', (req, socket, head) => {
   const { pathname } = new URL(req.url, `http://${req.headers.host}`);
-  if (pathname === '/terminal/shell/ws') {
-    shellWss.handleUpgrade(req, socket, head, (ws) => {
-      shellWss.emit('connection', ws, req);
-    });
-  } else if (pathname === '/terminal/shell/observe') {
-    observerWss.handleUpgrade(req, socket, head, (ws) => {
-      observerWss.emit('connection', ws, req);
-    });
+  if (pathname === '/terminal/shell/ws' || pathname === '/terminal/shell/observe' || pathname === '/terminal/ws') {
+    // VULCAN FND_01M7GM9PR74Y6012AQYJD5202A (CRITICAL): a shell in the collector (or SSH into the instance's hosts),
+    // the stream of one, and the terminal apps (claude/codex with the instance's own credentials, and `!` runs bash)
+    // are the instance operator's: a person, owner/admin, in the operator org or an instance admin, decided from the
+    // verified JWT before the upgrade (lib/shellWsGate.cjs). Refused requests get no socket.
+    const target = pathname === '/terminal/shell/ws' ? shellWss : pathname === '/terminal/shell/observe' ? observerWss : terminalWss;
+    // Node drops its own socket error handler before 'upgrade' and ws adds one only in handleUpgrade: without this, a
+    // client that resets the connection while the operator check awaits auth crashes the collector (second review).
+    const onSocketError = () => { try { socket.destroy(); } catch { /* already gone */ } };
+    socket.on('error', onSocketError);
+    // Owner decision 2026-11-15: host bash is owner-only. Only an explicit mode=ssh on /terminal/shell/ws is not;
+    // it takes SHELL_SSH_MIN_ROLES (owner/admin; the builder widening of owner card 01K7GNM0DR0PQF4SRB7R1RR1P1 is held
+    // behind DEVSUITE-TERMINAL P13), and the host then resolves only within the caller's org (resolveHostForShell). A reconnect (?session=) is still bound to the session's own user
+    // and org by the connection handler.
+    const shellMode = new URL(req.url, 'http://x').searchParams.get('mode') || 'local';
+    const ownerOnly = !(pathname === '/terminal/shell/ws' && shellMode === 'ssh');
+    authorizeShellUpgrade(req, { extractToken: extractWsToken, verifyToken, operatorVerdict: instanceOperatorVerdict, sshSession: !ownerOnly, ownerOnly }).then((shellAuth) => {
+      if (socket.destroyed) return;
+      if (!shellAuth.ok) {
+        const reason = shellAuth.status === 403 ? 'Forbidden' : 'Unauthorized';
+        try { socket.write(`HTTP/1.1 ${shellAuth.status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch { /* peer gone */ }
+        socket.destroy();
+        return;
+      }
+      req.shellAuth = shellAuth;
+      socket.removeListener('error', onSocketError);
+      target.handleUpgrade(req, socket, head, (ws) => {
+        target.emit('connection', ws, req);
+      });
+    }).catch(() => { try { socket.destroy(); } catch { /* peer gone */ } });
   } else if (pathname === '/terminal/quox-cli/ws') {
-    quoxCliWss.handleUpgrade(req, socket, head, (ws) => {
-      quoxCliWss.emit('connection', ws, req);
-    });
-  } else if (pathname === '/terminal/ws') {
-    terminalWss.handleUpgrade(req, socket, head, (ws) => {
-      terminalWss.emit('connection', ws, req);
-    });
+    // Quox CLI web PTY (DEVSUITE-TERMINAL P8), decided from the verified JWT before the upgrade; refused requests
+    // never get a socket. When the quox-webterm sandbox answers on its unix socket the session runs there and
+    // builders may use it; otherwise it runs in the collector, owner/admin only (lib/webtermProxy.cjs). ?app= names
+    // an allowlisted app; anything else is a 400.
+    const onQuoxCliSocketError = () => { try { socket.destroy(); } catch { /* already gone */ } };
+    socket.on('error', onQuoxCliSocketError);
+    const quoxCliApp = new URL(req.url, `http://${req.headers.host}`).searchParams.get('app');
+    authorizeQuoxCliUpgradeAuto(req, { extractToken: extractWsToken, verifyToken, app: quoxCliApp === null ? undefined : quoxCliApp }).then((quoxCliAuth) => {
+      if (socket.destroyed) return;
+      if (!quoxCliAuth.ok) {
+        const reason = quoxCliAuth.status === 403 ? 'Forbidden' : quoxCliAuth.status === 400 ? 'Bad Request' : 'Unauthorized';
+        try { socket.write(`HTTP/1.1 ${quoxCliAuth.status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch { /* peer gone */ }
+        socket.destroy();
+        return;
+      }
+      req.quoxCliAuth = quoxCliAuth;
+      socket.removeListener('error', onQuoxCliSocketError);
+      quoxCliWss.handleUpgrade(req, socket, head, (ws) => {
+        quoxCliWss.emit('connection', ws, req);
+      });
+    }).catch(() => { try { socket.destroy(); } catch { /* peer gone */ } });
   } else if (pathname === '/ws') {
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req);
     });
   } else if (pathname === '/api/v1/stream/events') {
     // CLI-2d: Unified event stream — broadcasts AEE envelopes in real-time
+    // VULCAN FND_01M7GP2EEM5GM30AJ321Y3N6MA (CRITICAL): needed no login and streamed every org. A verified token with
+    // an org first (lib/eventStreamGate.cjs); the hub then sends only that org's envelopes. Refused: no socket.
+    const streamAuth = authorizeEventStreamUpgrade(req, { extractToken: extractWsToken, verifyToken });
+    if (!streamAuth.ok) {
+      const reason = streamAuth.status === 403 ? 'Forbidden' : 'Unauthorized';
+      try { socket.write(`HTTP/1.1 ${streamAuth.status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch { /* peer gone */ }
+      socket.destroy();
+      return;
+    }
+    req.eventStreamScope = streamAuth.scope;
     eventStreamWss.handleUpgrade(req, socket, head, (ws) => {
       eventStreamWss.emit('connection', ws, req);
     });
@@ -17581,6 +18490,9 @@ terminalWss.on('connection', (ws, req) => {
   });
 });
 
+// DEVSUITE-TERMINAL P11: shell recordings, readable by the session's user or an owner/admin of the same org.
+registerShellRecordingRoutes(app, { requireAuth });
+
 // REST endpoint for terminal session info
 app.get('/terminal/sessions', requireAuth(), (req, res) => {
   const sessions = [];
@@ -17601,30 +18513,19 @@ app.get('/terminal/sessions', requireAuth(), (req, res) => {
 // ============================================================================
 
 /**
- * Resolve host info from QuoxBastion registry
+ * Resolve host info from the QuoxBastion registry, ONLY for a host of the caller's org (owner card
+ * 01K7GNM0DR0PQF4SRB7R1RR1P1). orgId and userId are the gate-verified JWT's (req.shellAuth.user), never the request.
+ * Another org's host and an unknown host get the same error (lib/shellHostResolve.cjs).
  */
-async function resolveHostForShell(hostId) {
-  const bastionUrl = process.env.BASTION_URL;
-  const bastionToken = process.env.BASTION_API_TOKEN;
-  if (!bastionUrl) throw new Error('Bastion shell access is unavailable on this installation.');
-
-  const resp = await fetchWithTimeout(
-    `${bastionUrl}/api/v1/hosts/${encodeURIComponent(hostId)}`,
-    {
-      headers: {
-        'Authorization': `Bearer ${bastionToken}`,
-        'Content-Type': 'application/json'
-      }
-    },
-    10000
-  );
-
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => '');
-    throw new Error(`Host "${hostId}" not found in bastion registry (${resp.status}): ${text}`);
-  }
-
-  return await resp.json();
+async function resolveHostForShell(hostId, { orgId, userId } = {}) {
+  return resolveOrgHostForShell(hostId, { orgId, userId }, {
+    bastionUrl: process.env.BASTION_URL,
+    bastionToken: process.env.BASTION_API_TOKEN,
+    operatorVerdict: instanceOperatorVerdict,
+    // P13 (b): only hosts on the caller org's explicit allowlist (org_platform_settings) resolve.
+    readAllowlist: async (org) => readOrgSshHostAllowlist(voltDb, org),
+    fetch: (url, opts) => fetchWithTimeout(url, opts, 10000),
+  });
 }
 
 /**
@@ -17636,14 +18537,8 @@ function spawnShellPty(mode, hostInfo) {
     throw new Error('Terminal shell support is unavailable because PTY support is not installed in the collector runtime.');
   }
 
-  const env = {
-    ...process.env,
-    TERM: 'xterm-256color',
-    COLORTERM: 'truecolor',
-    HOME: RUNTIME_HOME_DIR,
-    USER: RUNTIME_USER,
-    SHELL: '/bin/bash',
-  };
+  // VULCAN FND_01M7GM9PR74Y6012AQYJD5202A: an allowlisted env, never the whole collector env (every collector secret).
+  const env = shellPtyEnv(process.env, { home: RUNTIME_HOME_DIR, user: RUNTIME_USER });
   const cwd = resolveTerminalCwd(RUNTIME_HOME_DIR);
   const ptyOpts = { name: 'xterm-256color', cols: 80, rows: 24, cwd, env };
 
@@ -17652,21 +18547,13 @@ function spawnShellPty(mode, hostInfo) {
       return nodePty.spawn('/bin/bash', ['--login'], ptyOpts);
 
     case 'ssh': {
-      const sshUser = hostInfo.ssh?.user || 'control';
-      const sshPort = String(hostInfo.ssh?.port || 22);
-      const sshHost = hostInfo.ip;
-      // Bastion uses key auth; all other hosts use password only
-      const bastionIp = process.env.BASTION_HOST || '';
-      const isBastion = bastionIp && sshHost === bastionIp;
-      const args = [
-        '-o', 'StrictHostKeyChecking=accept-new',
-        '-o', 'ServerAliveInterval=30',
-        ...(isBastion
-          ? ['-i', resolveBastionSshKeyPath(RUNTIME_HOME_DIR)]
-          : ['-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password']),
-        '-p', sshPort,
-        `${sshUser}@${sshHost}`
-      ];
+      // DEVSUITE-TERMINAL P13: the Bastion key only when the resolver marked the instance owner (a); every host is
+      // StrictHostKeyChecking=yes against its pinned key from the org allowlist (c); no pinned key, no connection.
+      const args = buildShellSshArgs({
+        hostInfo,
+        bastionIp: process.env.BASTION_HOST || '',
+        bastionKeyPath: () => resolveBastionSshKeyPath(RUNTIME_HOME_DIR),
+      });
       return nodePty.spawn('ssh', args, ptyOpts);
     }
 
@@ -17697,6 +18584,7 @@ function wireShellWsHandlers(ws, sessionInfo, authResult, clientIp) {
         case 'resize':
           if (parsed.cols > 0 && parsed.rows > 0 && parsed.cols <= 500 && parsed.rows <= 200) {
             shell.resize(parsed.cols, parsed.rows);
+            if (sessionInfo.recorder) sessionInfo.recorder.resize(parsed.cols, parsed.rows);
           }
           break;
       }
@@ -17711,10 +18599,13 @@ function wireShellWsHandlers(ws, sessionInfo, authResult, clientIp) {
     const duration = Date.now() - sessionInfo.startedAt;
     console.log(`[Shell] [${shortId}] WebSocket closed (code: ${code}, duration: ${Math.round(duration / 1000)}s)`);
     shellSessions.delete(sessionId);
+    // P14: ended by its owner (DELETE /terminal/shell/sessions/:id): the PTY is killed and the close audit already
+    // emitted there, so never park it again or emit a second close.
+    if (sessionInfo.endedByOwner) return;
 
     // If PTY still alive, detach instead of killing
     try {
-      if (shell.pid) {
+      if (isPtyAlive(shell)) { // quox#1838: pid stays set after exit
         console.log(`[Shell] [${shortId}] Detaching PTY (pid: ${shell.pid}), grace: ${DETACH_GRACE_PERIOD_MS / 1000}s`);
 
         // Notify observers that owner detached (they stay connected during grace period)
@@ -17724,13 +18615,16 @@ function wireShellWsHandlers(ws, sessionInfo, authResult, clientIp) {
         shell.removeAllListeners('data');
         shell.onData((data) => {
           sessionInfo.buffer.write(data);
+          recordShellOutput(sessionInfo, data);
           broadcastToObservers(sessionInfo, { type: 'data', data });
         });
 
         // Rewire PTY exit to clean up from detached map + close observers
         shell.removeAllListeners('exit');
+        trackPtyExit(shell);
         shell.onExit(({ exitCode, signal }) => {
           console.log(`[Shell] [${shortId}] Detached PTY exited (code: ${exitCode}, signal: ${signal})`);
+          finishShellRecording(sessionInfo);
           broadcastToObservers(sessionInfo, { type: 'exit', exitCode, signal });
           closeAllObservers(sessionInfo, 1000, 'Session ended');
           detachedSessions.delete(sessionId);
@@ -17748,6 +18642,7 @@ function wireShellWsHandlers(ws, sessionInfo, authResult, clientIp) {
           buffer: sessionInfo.buffer,
           ps1Injected: sessionInfo.ps1Injected,
           observers: sessionInfo.observers,
+          recorder: sessionInfo.recorder,
         });
 
         storeAuditEnvelope({
@@ -17756,13 +18651,14 @@ function wireShellWsHandlers(ws, sessionInfo, authResult, clientIp) {
           to: 'audit.system',
           intent: 'quox.shell.detach',
           corr: `SHELL_${sessionId}`,
-          payload: { sessionId, mode: sessionInfo.mode, hostId: sessionInfo.hostId, durationMs: duration }
+          org_id: sessionInfo.user?.orgId || null,
+          payload: { sessionId, mode: sessionInfo.mode, hostId: sessionInfo.hostId, hostIp: sessionInfo.hostInfo?.ip || null, org_id: sessionInfo.user?.orgId || null, durationMs: duration }
         });
         emitAgentEvent({
           session_id: `SHELL_${sessionId}`,
           type: 'session.status',
           agent_name: 'terminal',
-          org_id: authResult.user?.org_id,
+          org_id: wsUserOrgId(authResult.user),
           data: { status: 'detached', duration_ms: duration },
           summary: `Session detached (grace period active)`,
         });
@@ -17777,13 +18673,14 @@ function wireShellWsHandlers(ws, sessionInfo, authResult, clientIp) {
       to: 'audit.system',
       intent: 'quox.shell.close',
       corr: `SHELL_${sessionId}`,
-      payload: { sessionId, mode: sessionInfo.mode, hostId: sessionInfo.hostId, durationMs: duration }
+      org_id: sessionInfo.user?.orgId || null,
+      payload: { sessionId, mode: sessionInfo.mode, hostId: sessionInfo.hostId, hostIp: sessionInfo.hostInfo?.ip || null, org_id: sessionInfo.user?.orgId || null, durationMs: duration, recording: finishShellRecording(sessionInfo) }
     });
     emitAgentEvent({
       session_id: `SHELL_${sessionId}`,
       type: 'session.end',
       agent_name: 'terminal',
-      org_id: authResult.user?.org_id,
+      org_id: wsUserOrgId(authResult.user),
       data: { status: 'finished', duration_ms: duration },
       summary: `Terminal closed (${Math.round(duration / 1000)}s)`,
     });
@@ -17837,6 +18734,26 @@ shellWss.on('connection', async (ws, req) => {
       ws.close(4007, 'Session owner mismatch');
       return;
     }
+    // Owner decision 2026-11-15: a host bash is owner-only. The gate saw only this request's mode; a reconnect to a
+    // detached LOCAL session must still be the owner now (a user demoted since it was opened cannot reattach).
+    if (detached.mode !== 'ssh' && (req.shellAuth && req.shellAuth.user && req.shellAuth.user.role) !== 'owner') {
+      try {
+        ws.send(JSON.stringify({ type: 'error', error: 'owner_only', message: 'A shell on the Quox host is for the owner only' }));
+      } catch (e) { /* ignore */ }
+      ws.close(4008, 'Owner only');
+      return;
+    }
+    // Owner card 01K7GNM0DR0PQF4SRB7R1RR1P1: an SSH session reaches a host of the org it was opened in. A reconnect
+    // must come from that same org now (the gate's verified org), so a user who has switched orgs cannot reattach.
+    const detachedOrg = (detached.user && detached.user.orgId) || null;
+    const reconnectOrg = (req.shellAuth && req.shellAuth.user && req.shellAuth.user.orgId) || null;
+    if (!detachedOrg || detachedOrg !== reconnectOrg) {
+      try {
+        ws.send(JSON.stringify({ type: 'error', error: 'session_not_found', message: 'Session not found or expired' }));
+      } catch (e) { /* ignore */ }
+      ws.close(4009, 'Org mismatch');
+      return;
+    }
 
     // Reattach: move from detached → active
     detachedSessions.delete(sessionParam);
@@ -17854,6 +18771,7 @@ shellWss.on('connection', async (ws, req) => {
       buffer: detached.buffer,
       ps1Injected: detached.ps1Injected,
       observers: detached.observers || new Map(),
+      recorder: detached.recorder,
     };
     shellSessions.set(sessionParam, sessionInfo);
 
@@ -17876,6 +18794,7 @@ shellWss.on('connection', async (ws, req) => {
     detached.shell.removeAllListeners('data');
     detached.shell.onData((data) => {
       sessionInfo.buffer.write(data);
+      recordShellOutput(sessionInfo, data);
       if (ws.readyState === 1) {
         ws.send(JSON.stringify({ type: 'data', data }));
       }
@@ -17887,8 +18806,10 @@ shellWss.on('connection', async (ws, req) => {
 
     // Rewire PTY exit
     detached.shell.removeAllListeners('exit');
+    trackPtyExit(detached.shell);
     detached.shell.onExit(({ exitCode, signal }) => {
       console.log(`[Shell] [${shortId}] PTY exited (code: ${exitCode}, signal: ${signal})`);
+      finishShellRecording(sessionInfo);
       broadcastToObservers(sessionInfo, { type: 'exit', exitCode, signal });
       closeAllObservers(sessionInfo, 1000, 'Session ended');
       shellSessions.delete(sessionParam);
@@ -17911,7 +18832,8 @@ shellWss.on('connection', async (ws, req) => {
       to: 'audit.system',
       intent: 'quox.shell.reconnect',
       corr: `SHELL_${sessionParam}`,
-      payload: { sessionId: sessionParam, mode: detached.mode, hostId: detached.hostId, ip: clientIp, detachedDurationMs: detachedDuration }
+      org_id: detached.user?.orgId || null,
+      payload: { sessionId: sessionParam, mode: detached.mode, hostId: detached.hostId, hostIp: detached.hostInfo?.ip || null, org_id: detached.user?.orgId || null, ip: clientIp, detachedDurationMs: detachedDuration }
     });
     return;
   }
@@ -17945,42 +18867,41 @@ shellWss.on('connection', async (ws, req) => {
     }
   }
 
-  // Enforce session limit — evict user's detached sessions first before rejecting
-  const totalSessions = shellSessions.size + detachedSessions.size;
-  if (totalSessions >= MAX_SHELL_SESSIONS) {
-    // Try to reclaim by killing the requesting user's oldest detached sessions
-    const userId = authResult.user?.id || null;
-    const userDetached = [];
-    for (const [sid, sess] of detachedSessions) {
-      if ((sess.user?.id || null) === userId) {
-        userDetached.push({ sid, detachedAt: sess.detachedAt, session: sess });
-      }
+  // P14 (card 01K7QUU9N73N581FCDT2QNH4P2): at most MAX_SHELL_SESSIONS_PER_PERSON per person (parked count) and
+  // MAX_SHELL_SESSIONS_SERVER in all. At either cap the caller's OWN oldest parked session is ended to make room, never
+  // anyone else's; with none, the refusal names the limit hit (scope person or server) for the page.
+  const admission = decideShellAdmission({ userId: authResult.user?.id || null, active: shellSessions, detached: detachedSessions });
+  if (admission.ok && admission.evict) {
+    const evictId = admission.evict;
+    const evicted = detachedSessions.get(evictId);
+    console.log(`[Shell] [${evictId.slice(0, 8)}] Evicting the caller's oldest parked session to make room`);
+    if (evicted) {
+      closeAllObservers(evicted, 1000, 'Session ended to make room');
+      try { evicted.shell.kill(); } catch (e) { /* already dead */ }
+      detachedSessions.delete(evictId);
+      finishShellRecording(evicted);
     }
-    // Sort oldest first
-    userDetached.sort((a, b) => a.detachedAt - b.detachedAt);
-
-    if (userDetached.length > 0) {
-      // Evict oldest detached session to make room
-      const evict = userDetached[0];
-      console.log(`[Shell] [${evict.sid.slice(0, 8)}] Evicting oldest detached session to make room`);
-      try { evict.session.shell.kill(); } catch (e) { /* already dead */ }
-      detachedSessions.delete(evict.sid);
-    } else {
-      // No detached sessions to evict — hard limit
-      console.warn(`[Shell] [${clientId}] Session limit reached (${totalSessions}/${MAX_SHELL_SESSIONS}), no detached to evict`);
-      try {
-        ws.send(JSON.stringify({ type: 'error', error: 'session_limit', message: `Maximum ${MAX_SHELL_SESSIONS} shell sessions allowed` }));
-      } catch (e) { /* ignore */ }
-      ws.close(4003, 'Session limit reached');
-      return;
-    }
+  } else if (!admission.ok) {
+    console.warn(`[Shell] [${clientId}] Session limit reached (${admission.scope} ${admission.limit}), no parked session of the caller to evict`);
+    try { ws.send(JSON.stringify(shellRefusalFrame(admission))); } catch (e) { /* ignore */ }
+    ws.close(4003, 'Session limit reached');
+    return;
   }
 
-  // Resolve host for SSH mode
+  // Resolve host for SSH mode, within the gate-verified caller's org only
+  const shellOrgId = (req.shellAuth && req.shellAuth.user && req.shellAuth.user.orgId) || null;
+  const shellUserId = (req.shellAuth && req.shellAuth.user && req.shellAuth.user.id) || null;
+  const shellRole = (req.shellAuth && req.shellAuth.user && req.shellAuth.user.role) || null;
   let hostInfo = null;
   if (mode === 'ssh') {
     try {
-      hostInfo = await resolveHostForShell(hostParam);
+      hostInfo = await resolveHostForShell(hostParam, { orgId: shellOrgId, userId: shellUserId });
+      // P13 (a): key-based SSH to the Bastion host is the instance owner's only (the owner of the instance operator
+      // org, from the gate-verified JWT); anyone else gets the same not-available refusal as an unknown host.
+      hostInfo = await authorizeBastionHostForShell(hostParam, hostInfo, { orgId: shellOrgId, userId: shellUserId, role: shellRole }, {
+        bastionIp: process.env.BASTION_HOST || '',
+        isInstanceOwner: async ({ orgId, role }) => isInstanceOwner({ orgId, role }, await resolveFleetOperatorOrgId()),
+      });
     } catch (err) {
       console.error(`[Shell] [${clientId}] Host resolution failed for "${hostParam}":`, err.message);
       try {
@@ -18003,6 +18924,7 @@ shellWss.on('connection', async (ws, req) => {
   let shell;
   try {
     shell = spawnShellPty(mode, hostInfo);
+    trackPtyExit(shell);
   } catch (err) {
     console.error(`[Shell] [${shortId}] Failed to spawn PTY:`, err.message);
     try {
@@ -18013,10 +18935,15 @@ shellWss.on('connection', async (ws, req) => {
   }
 
   const buffer = new RingBuffer(DETACH_BUFFER_CAPACITY);
+  // DEVSUITE-TERMINAL P11: the org comes from the verified upgrade (req.shellAuth), falling back to the socket's user.
+  const recorder = createShellRecorder({
+    orgId: wsUserOrgId(req.shellAuth && req.shellAuth.user) || wsUserOrgId(authResult.user) || null,
+    userId: authResult.user?.id || null, mode, hostId: hostParam || null,
+  });
   const sessionInfo = {
     sessionId, ws, shell, user: authResult.user, mode, hostId: hostParam,
     hostInfo, startedAt: Date.now(), buffer, ps1Injected: false,
-    observers: new Map(),
+    observers: new Map(), recorder,
   };
   shellSessions.set(sessionId, sessionInfo);
 
@@ -18027,7 +18954,8 @@ shellWss.on('connection', async (ws, req) => {
     to: 'audit.system',
     intent: 'quox.shell.open',
     corr: `SHELL_${sessionId}`,
-    payload: { sessionId, mode, hostId: hostParam, ip: clientIp }
+    org_id: shellOrgId,
+    payload: { sessionId, mode, hostId: hostParam, hostIp: hostInfo?.ip || null, org_id: shellOrgId, role: (req.shellAuth && req.shellAuth.user && req.shellAuth.user.role) || null, ip: clientIp, recording: recorder.summary() }
   });
 
   // Emit to Agent Stream
@@ -18039,7 +18967,7 @@ shellWss.on('connection', async (ws, req) => {
     provider: 'quox',
     status: 'running',
     user: authResult.user?.id || 'anonymous',
-    org_id: authResult.user?.org_id,
+    org_id: wsUserOrgId(authResult.user),
     project: 'quox-terminal',
   });
 
@@ -18063,6 +18991,7 @@ shellWss.on('connection', async (ws, req) => {
       }, 300);
     }
     sessionInfo.buffer.write(data);
+    recordShellOutput(sessionInfo, data);
     if (ws.readyState === 1) {
       ws.send(JSON.stringify({ type: 'data', data }));
     }
@@ -18072,6 +19001,7 @@ shellWss.on('connection', async (ws, req) => {
   // PTY exit → notify client + observers
   shell.onExit(({ exitCode, signal }) => {
     console.log(`[Shell] [${shortId}] PTY exited (code: ${exitCode}, signal: ${signal})`);
+    finishShellRecording(sessionInfo);
     broadcastToObservers(sessionInfo, { type: 'exit', exitCode, signal });
     closeAllObservers(sessionInfo, 1000, 'Session ended');
     shellSessions.delete(sessionId);
@@ -18120,13 +19050,16 @@ observerWss.on('connection', async (ws, req) => {
     return;
   }
 
-  // Org boundary check
-  const sessionOrgId = session.user?.org_id || session.user?.orgId || null;
-  const observerOrgId = authResult.user?.org_id || authResult.user?.orgId || null;
-  if (sessionOrgId && observerOrgId && sessionOrgId !== observerOrgId) {
-    console.warn(`[Observer] [${clientId}] Org mismatch: observer=${observerOrgId}, session=${sessionOrgId}`);
-    try { ws.send(JSON.stringify({ type: 'error', error: 'org_mismatch', message: 'Observer not in same organization' })); } catch { /* ignore */ }
-    ws.close(4009, 'Organization mismatch');
+  // VULCAN FND_01M7RVSJESDV5W4CN74N238ND6: fail closed. Both sides need the same org, and the observer must present a
+  // token the session's owner minted (POST .../observe) for this session, unexpired and not claimed by someone else.
+  const observerUser = (req.shellAuth && req.shellAuth.user) || authResult.user || null;
+  const observeVerdict = authorizeObserver({
+    sessionId, session, observer: observerUser, token: url.searchParams.get('observe_token'), store: observeTokens,
+  });
+  if (!observeVerdict.ok) {
+    console.warn(`[Observer] [${clientId}] Refused (${observeVerdict.error}) for session ${sessionId.slice(0, 8)}`);
+    try { ws.send(JSON.stringify({ type: 'error', error: observeVerdict.error, message: observeVerdict.message })); } catch { /* ignore */ }
+    ws.close(observeVerdict.code, observeVerdict.code === 4009 ? 'Organization mismatch' : 'Observer not authorized');
     return;
   }
 
@@ -18236,23 +19169,39 @@ observerWss.on('connection', async (ws, req) => {
 });
 
 // ============================================================================
-// Quox CLI TUI WebSocket — /terminal/quox-cli/ws
-// Spawns `quox tui` in a PTY for the web-based CLI interface
+// Quox conversation app WebSocket — /terminal/quox-cli/ws
+// QUOXON: spawns bare `quox` (the conversation app) in a PTY, signed in as the
+// requesting user. The old menu (`quox tui`) is no longer launched here.
 // ============================================================================
+
+const { buildQuoxCliSpawn, clampTerminalSize, killPtyTree, prepareWebHome } = require('./lib/quoxCliSession.cjs');
+const { authorizeQuoxCliUpgradeAuto, bridgeToWebterm } = require('./lib/webtermProxy.cjs');
+const { extractToken: extractWsToken } = require('./utils/wsAuth');
 
 quoxCliWss.on('connection', (ws, req) => {
   const clientId = Math.random().toString(36).slice(2, 8);
   console.log(`[QuoxCLI] [${clientId}] WebSocket connected`);
 
-  // Auth: use the same JWT auth as the main terminal
-  const authResult = authenticateWebSocket(req);
-  if (!authResult.authenticated) {
-    console.log(`[QuoxCLI] [${clientId}] Auth failed: ${authResult.error || 'no token'}`);
+  // Auth + role were decided before the upgrade (authorizeQuoxCliUpgradeAuto); fail closed if that did not run.
+  const authResult = req.quoxCliAuth;
+  if (!authResult || !authResult.ok || !authResult.token || !authResult.user?.id) {
     ws.send(JSON.stringify({ type: 'error', error: 'auth_required', message: 'Authentication required' }));
     ws.close(4001, 'Auth required');
     return;
   }
-  const token = authResult.token || '';
+  const token = authResult.token;
+
+  // DEVSUITE-TERMINAL P8: the sandbox runs it. Nothing below (the in-collector spawn) is reached for this session.
+  if (authResult.via === 'sandbox') {
+    console.log(`[QuoxCLI] [${clientId}] proxied to quox-webterm (app ${authResult.app}, user ${authResult.user.id})`);
+    bridgeToWebterm({ clientWs: ws, token, app: authResult.app });
+    return;
+  }
+  if (authResult.via !== 'collector') {
+    ws.send(JSON.stringify({ type: 'error', error: 'auth_required', message: 'Authentication required' }));
+    ws.close(4001, 'Auth required');
+    return;
+  }
 
   let pty = null;
   try {
@@ -18275,39 +19224,25 @@ quoxCliWss.on('connection', (ws, req) => {
       throw new Error('QuoxCLI runtime is not fully installed on this deployment. Ask an admin to finish the CLI setup.');
     }
 
-    // Optional deep-link: ?screen=<view> opens the TUI directly on that view
-    // (CLI-4.0). Allowlisted so nothing but a known screen name is ever passed
-    // as a process argument — no arbitrary-arg injection into the spawn.
-    const QUOX_TUI_SCREENS = new Set([
-      'fleet', 'agents', 'tools', 'orgs', 'memory', 'workflows', 'chat',
-      'admin', 'files', 'backups', 'objectives', 'inbox', 'vault', 'governance', 'health',
-    ]);
-    let tuiScreen = null;
-    try {
-      const reqUrl = new URL(req.url, 'http://localhost');
-      const s = reqUrl.searchParams.get('screen');
-      if (s && QUOX_TUI_SCREENS.has(s)) tuiScreen = s;
-    } catch { /* no/invalid screen param — open on the menu */ }
-    const tuiArgs = tuiScreen ? ['tui', tuiScreen] : ['tui'];
-
-    pty = nodePty.spawn('node', [cliPath, ...tuiArgs], {
-      name: 'xterm-256color',
-      cols: 120,
-      rows: 40,
-      cwd: resolveTerminalCwd(cliRoot),
-      env: {
-        ...process.env,
-        HOME: RUNTIME_HOME_DIR,
-        USER: RUNTIME_USER,
-        TERM: 'xterm-256color',
-        FORCE_COLOR: '3',
-        QUOX_TOKEN: token,
-        QUOX_AUTH_URL: resolveServiceUrl(process.env.AUTH_SERVICE_URL, 'http://auth:3101', 'http://127.0.0.1:3101'),
-        QUOX_COLLECTOR_URL: `http://127.0.0.1:${process.env.COLLECTOR_PORT || 9848}`,
-        QUOX_FILES_URL: resolveServiceUrl(process.env.FILES_SERVICE_URL, 'http://files:3102', 'http://127.0.0.1:3102'),
-        QUOX_MEMORY_URL: resolveServiceUrl(process.env.MEMORY_SERVICE_URL, 'http://memory:3103', 'http://127.0.0.1:3103'),
+    // Each user's app state (history, transcripts, settings) lives in their own HOME.
+    // It is also the cwd, so nothing the app reads relative to cwd (QUOX.md rules) comes from the CLI tree.
+    const userHome = prepareWebHome(RUNTIME_HOME_DIR, authResult.user);
+    const spawnSpec = buildQuoxCliSpawn({
+      cliPath,
+      appArgs: authResult.appArgs || [],
+      cwd: userHome,
+      token,
+      homeDir: userHome,
+      user: RUNTIME_USER,
+      publicUrl: process.env.QUOX_PUBLIC_URL || null,
+      urls: {
+        auth: resolveServiceUrl(process.env.AUTH_SERVICE_URL, 'http://auth:3101', 'http://127.0.0.1:3101'),
+        collector: `http://127.0.0.1:${process.env.COLLECTOR_PORT || 9848}`,
+        files: resolveServiceUrl(process.env.FILES_SERVICE_URL, 'http://files:3102', 'http://127.0.0.1:3102'),
+        memory: resolveServiceUrl(process.env.MEMORY_SERVICE_URL, 'http://memory:3103', 'http://127.0.0.1:3103'),
       },
     });
+    pty = nodePty.spawn(spawnSpec.file, spawnSpec.args, spawnSpec.options);
 
     console.log(`[QuoxCLI] [${clientId}] PTY spawned (pid: ${pty.pid})`);
 
@@ -18320,6 +19255,8 @@ quoxCliWss.on('connection', (ws, req) => {
 
     pty.onExit(({ exitCode }) => {
       console.log(`[QuoxCLI] [${clientId}] PTY exited (code: ${exitCode})`);
+      // The app is gone; reap anything it left in its process group.
+      killPtyTree(pty, { graceMs: 0 });
       if (ws.readyState === 1) {
         ws.send(JSON.stringify({ type: 'exit', code: exitCode }));
         ws.close(1000, 'Process exited');
@@ -18333,7 +19270,8 @@ quoxCliWss.on('connection', (ws, req) => {
         if (msg.type === 'data' && pty) {
           pty.write(msg.data);
         } else if (msg.type === 'resize' && pty) {
-          pty.resize(msg.cols || 120, msg.rows || 40);
+          const { cols, rows } = clampTerminalSize(msg.cols, msg.rows);
+          try { pty.resize(cols, rows); } catch { /* pty already gone */ }
         }
       } catch {
         // Raw data fallback
@@ -18343,22 +19281,46 @@ quoxCliWss.on('connection', (ws, req) => {
 
     ws.on('close', () => {
       console.log(`[QuoxCLI] [${clientId}] WebSocket closed`);
-      if (pty) {
-        try { pty.kill(); } catch {}
-      }
+      killPtyTree(pty);
     });
 
     ws.on('error', (err) => {
       console.error(`[QuoxCLI] [${clientId}] WebSocket error:`, err.message);
-      if (pty) {
-        try { pty.kill(); } catch {}
-      }
+      killPtyTree(pty);
     });
   } catch (err) {
     console.error(`[QuoxCLI] [${clientId}] Failed to spawn PTY:`, err.message);
-    ws.send(JSON.stringify({ type: 'error', error: 'spawn_failed', message: `Failed to start Quox CLI: ${err.message}` }));
+    killPtyTree(pty);
+    ws.send(JSON.stringify({ type: 'error', error: 'spawn_failed', message: `Failed to start the Quox conversation app: ${err.message}` }));
     ws.close(4002, 'Spawn failed');
   }
+});
+
+// DEVSUITE-TERMINAL P8: instance-admin view of the quox-webterm sandbox sessions (`quox admin webterm sessions|kill`).
+// requireInstanceAdminMw is a hoisted function declaration further down this file.
+require('./lib/webtermAdminRoutes.cjs').registerWebtermAdminRoutes(app, { requireAuth, requireInstanceAdminMw, auditOp });
+
+// DEVSUITE-TERMINAL P14: the /cli launcher's app list, read from the one browser terminal allowlist (WEB_APPS).
+require('./lib/quoxCliAppsRoute.cjs').registerQuoxCliAppsRoute(app, { requireAuth });
+
+// DEVSUITE-TERMINAL P13: the web terminal's per-org SSH host allowlist + pinned host keys
+// (`quox admin webterm ssh-hosts|ssh-host-add|ssh-host-remove`). Writes: the instance owner only.
+require('./lib/sshHostAllowlistRoutes.cjs').registerSshHostAllowlistRoutes(app, {
+  requireAuth,
+  getDb: () => voltDb,
+  resolveOperatorOrg: () => resolveFleetOperatorOrgId(),
+  // true / false from the Bastion registry; a non-2xx other than 404, or no answer, throws (502 to the caller).
+  hostExists: async (hostId) => {
+    if (!process.env.BASTION_URL) throw new Error('no bastion');
+    const r = await fetchWithTimeout(`${process.env.BASTION_URL}/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+      headers: { 'Authorization': `Bearer ${process.env.BASTION_API_TOKEN}`, 'Content-Type': 'application/json' },
+    }, 10000);
+    if (r.ok) return true;
+    if (r.status === 404) return false;
+    throw new Error(`bastion ${r.status}`);
+  },
+  auditOp,
+  deriveActorType,
 });
 
 // REST: Create observer URL for a session (owner only)
@@ -18371,17 +19333,23 @@ app.post('/terminal/shell/sessions/:sessionId/observe', requireAuth(), (req, res
     return res.status(404).json({ error: 'session_not_found', message: 'No active or detached session with that ID' });
   }
 
-  // Only session owner can create observer links
-  const sessionUserId = session.user?.id || null;
-  if (sessionUserId !== userId) {
-    return res.status(403).json({ error: 'forbidden', message: 'Only session owner can create observer links' });
+  // Only session owner can create observer links. VULCAN FND_01M7RVSJESDV5W4CN74N238ND6: the link now carries a
+  // short-lived token bound to this session, its owner and org (and to a named observer when observerUserId is given;
+  // otherwise the first person to use it claims it). The observer socket refuses anything else.
+  const mintVerdict = canMintObserveToken(session, req.user);
+  if (!mintVerdict.ok) {
+    return res.status(mintVerdict.status).json({ error: 'forbidden', message: mintVerdict.error });
   }
+  const observerUserId = typeof req.body?.observerUserId === 'string' && req.body.observerUserId ? req.body.observerUserId : null;
+  const minted = observeTokens.mint({ sessionId, ownerId: userId, orgId: mintVerdict.orgId, observerUserId });
 
   // Build observer URL (frontend will open this in a new tab or share)
-  const observeUrl = `/terminal?observe=${sessionId}`;
+  const observeUrl = `/terminal?observe=${encodeURIComponent(sessionId)}&observe_token=${minted.token}`;
 
   res.json({
     observeUrl,
+    observeToken: minted.token,
+    expiresAt: new Date(minted.expiresAt).toISOString(),
     sessionId,
     mode: session.mode,
     hostId: session.hostId,
@@ -18392,32 +19360,13 @@ app.post('/terminal/shell/sessions/:sessionId/observe', requireAuth(), (req, res
 
 // REST endpoint for shell session info (active + detached)
 app.get('/terminal/shell/sessions', requireAuth(), (req, res) => {
-  const sessions = [];
-  for (const [sessionId, session] of shellSessions) {
-    sessions.push({
-      sessionId,
-      mode: session.mode,
-      hostId: session.hostId,
-      user: session.user?.id || 'anonymous',
-      startedAt: session.startedAt,
-      durationMs: Date.now() - session.startedAt,
-      status: 'active',
-    });
+  // FND_01M7RVSJESDV5W4CN74N238ND6: the caller's own sessions in their org (was every org's); an org owner/admin sees
+  // every session of THEIR org; agents and callers with no org see none (lib/shellSessionGuard.cjs).
+  const sessions = ownShellSessions(shellSessions, detachedSessions, req.user);
+  for (const s of sessions) {
+    if (s.status === 'detached') s.gracePeriodRemainingMs = Math.max(0, DETACH_GRACE_PERIOD_MS - (Date.now() - s.detachedAt));
   }
-  for (const [sessionId, session] of detachedSessions) {
-    sessions.push({
-      sessionId,
-      mode: session.mode,
-      hostId: session.hostId,
-      user: session.user?.id || 'anonymous',
-      startedAt: session.startedAt,
-      durationMs: Date.now() - session.startedAt,
-      status: 'detached',
-      detachedAt: session.detachedAt,
-      gracePeriodRemainingMs: Math.max(0, DETACH_GRACE_PERIOD_MS - (Date.now() - session.detachedAt)),
-    });
-  }
-  res.json({ sessions, count: sessions.length, limit: MAX_SHELL_SESSIONS, active: shellSessions.size, detached: detachedSessions.size });
+  res.json({ sessions, count: sessions.length, limit: MAX_SHELL_SESSIONS, perPersonLimit: MAX_SHELL_SESSIONS_PER_PERSON });
 });
 
 // REST endpoint for terminal output buffer (for AI context)
@@ -18749,6 +19698,18 @@ app.get('/terminal/shell/read-file', requireAuth(), (req, res) => {
   }
 });
 
+// P14: end ONE of the caller's own shell sessions (active or parked). Not theirs = 404 like unknown; agents and
+// service callers 403 (lib/shellSessionEnd.cjs on the shared ownership helper).
+const { endOwnShellSession } = require('./lib/shellSessionEnd.cjs');
+app.delete('/terminal/shell/sessions/:id', requireAuth(), (req, res) => {
+  const r = endOwnShellSession(req, req.params && req.params.id, {
+    active: shellSessions, detached: detachedSessions, audit: storeAuditEnvelope,
+    finishRecording: finishShellRecording, closeObservers: closeAllObservers,
+  });
+  if (r.status !== 200) return res.status(r.status).json({ error: r.error });
+  return res.json({ ok: true, sessionId: r.sessionId, was: r.was });
+});
+
 // REST endpoint for user's own reconnectable sessions
 app.get('/terminal/shell/my-sessions', requireAuth(), (req, res) => {
   const userId = req.user?.id || null;
@@ -19030,6 +19991,19 @@ app.get('/api/v1/check/:hostId', (req, res) => {
 // Enforcement is OFF by default (AEE_ENDPOINT_AUTH_ENFORCE=true to enforce);
 // until flipped, unauthenticated requests are logged, not rejected, and
 // `from` is never rewritten, so no legitimate caller silently breaks.
+// FND_01M87HH77YCXJNXW4AF6Z198FT follow-up (VULCAN 2026-11-27): service writes that land with no org are counted and
+// logged (one line per minute at most) so the service path can be decided on with numbers; user writes are refused.
+const noOrgServiceWrites = { store: 0, sync: 0, envelopes: 0, last_at: null, _lastLog: 0 };
+function noteNoOrgServiceWrite(route, n) {
+  noOrgServiceWrites[route] += 1;
+  noOrgServiceWrites.envelopes += n;
+  noOrgServiceWrites.last_at = new Date().toISOString();
+  const t = Date.now();
+  if (t - noOrgServiceWrites._lastLog > 60000) {
+    noOrgServiceWrites._lastLog = t;
+    console.warn(`[AEE] service write with no org via /aee/${route}: ${noOrgServiceWrites.store + noOrgServiceWrites.sync} request(s), ${noOrgServiceWrites.envelopes} envelope(s) since boot`);
+  }
+}
 app.post('/aee/store', requireAeeAuth(), (req, res) => {
   // Phase 25: org derived up front (same precedence as the AEE-ORG-1 write
   // below) so DISABLE_TRANSCRIPT_STORAGE's org setting override applies
@@ -19039,6 +20013,15 @@ app.post('/aee/store', requireAeeAuth(), (req, res) => {
   // otherwise set body.org_id to any victim org. Mirrors resolveCallerOrgId's
   // rule (lib/callerOrgScope.js).
   const preOrgId = resolveAeeOrgId(req, req.body || {});
+  // FND_01M87HH77YCXJNXW4AF6Z198FT (VULCAN 2026-11-27): a user token with no org used to store org_id NULL rows,
+  // which every org's conversation preview then showed (legacy NULL rows are visible by design). A user with no
+  // resolvable org is refused; service callers are unchanged.
+  if (req.user && !preOrgId) {
+    return res.status(403).json({ stored: false, id: req.body?.id, reason: 'no_org', error: 'an authenticated user with no organisation cannot store envelopes' });
+  }
+  // VULCAN 2026-11-27: service callers may still land org-less rows for now; count and log every one so the
+  // decision on them is made with numbers (noOrgServiceWrites is exposed on /api/v1/collector/runtime).
+  if (req.service && !preOrgId) noteNoOrgServiceWrite('store', 1);
   if (platformSettingsStore.getEffectiveFlag(voltDb, preOrgId, 'DISABLE_TRANSCRIPT_STORAGE').on) {
     return res.json({ stored: false, id: req.body?.id, reason: 'storage_disabled' });
   }
@@ -19063,13 +20046,16 @@ app.post('/aee/store', requireAeeAuth(), (req, res) => {
   // leave an attach-token AEE envelope carrying an unrewritten/forgeable
   // `from`. Every other caller's behavior is unchanged (still gated behind
   // AEE_ENDPOINT_AUTH_ENFORCE).
-  if (req.pluginAuth || req.user?.attach_lease_id || (isAeeAuthEnforced() && req.aeeAuthenticated)) {
-    envelope.from = deriveAeeFrom(req, envelope.from);
-  }
+  // AS-6: quox.session.* is always stamped from the caller (resolveStoreFrom jsdoc).
+  const storeFrom = resolveStoreFrom(req, envelope, isAeeAuthEnforced());
+  if (storeFrom.refuse) return res.status(401).json({ error: storeFrom.refuse });
+  envelope.from = storeFrom.from;
 
   try {
-    // Encrypt sensitive fields (payload and raw envelope) before storage
-    const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeFields(envelope);
+    // AEE corr fix: lib/aeeStoreEnvelope.cjs defaults an empty corr to the id (older CLIs sent corr:null,
+    // which the NOT NULL column + INSERT OR IGNORE silently dropped), encrypts, inserts, and checks
+    // `.changes`. Only a row actually written is WARD-witnessed (exactly as storeAuditEnvelope does for
+    // internal writes); a dropped row is never witnessed and never answered as stored.
 
     // AEE-ORG-1: authenticated caller's org wins over a body-supplied org_id
     // (JWT/service auth is the trust boundary); fall back to the envelope's
@@ -19079,28 +20065,19 @@ app.post('/aee/store', requireAeeAuth(), (req, res) => {
     // QUOXTRUST cross-tenant fix: body org_id honored only for req.service.
     const orgId = resolveAeeOrgId(req, envelope);
 
-    aeeStatements.insert.run(
-      envelope.id,
-      envelope.v,
-      envelope.ts,
-      envelope.type,
-      envelope.from,
-      envelope.to,
-      envelope.intent,
-      envelope.corr,
-      envelope.reply_to || null,
-      encryptedPayload,
-      encryptedRaw,
-      envelope.priority || 'normal',  // EVD-1c
-      orgId
-    );
-
-    // WARD: witness this externally-stored envelope, exactly as
-    // storeAuditEnvelope does for internal writes (server.js:2787-2792).
-    // Previously /aee/store stored-but-never-witnessed, so external AEE POSTs
-    // (Matrix room DAG, plugins, other services) never reached the WARD chain.
-    // Fail-soft — a witness error must not fail the store (envelope is persisted).
-    witnessStoredEnvelope(envelope, orgId, { wardHookAEE, wardHookAOCL });
+    const result = storeAndWitnessEnvelope({
+      insertStmt: aeeStatements.insert,
+      envelope,
+      orgId,
+      encrypt: encryptEnvelopeFields,
+      // Fail-soft: a witness error must not fail the store (envelope is persisted).
+      witness: (e, o) => witnessStoredEnvelope(e, o, { wardHookAEE, wardHookAOCL }),
+    });
+    if (!result.stored) {
+      // ONE generic answer (422) for a duplicate id and any other dropped row: distinguishing a duplicate
+      // was a cross-org existence oracle (FND_01M7B1BZY51QQX8VCYY12QEF5M; see lib/aeeStoreEnvelope.cjs).
+      return res.status(result.status).json({ stored: false, id: envelope.id, reason: result.reason });
+    }
 
     // quox#510: materialize VOLT server-side for workflow-run corrs. Self-
     // protecting (see lib/aeeVoltBridge.js) — never throws, never blocks
@@ -19122,6 +20099,11 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
   // Phase 25: same org-aware check as /aee/store above.
   // QUOXTRUST cross-tenant fix: body org_id honored only for req.service.
   const preOrgId = resolveAeeOrgId(req, null);
+  // FND_01M87HH77YCXJNXW4AF6Z198FT: same fail-closed rule as /aee/store (see there).
+  if (req.user && !preOrgId) {
+    return res.status(403).json({ synced: 0, reason: 'no_org', error: 'an authenticated user with no organisation cannot store envelopes' });
+  }
+  if (req.service && !preOrgId) noteNoOrgServiceWrite('sync', Array.isArray(req.body?.envelopes) ? req.body.envelopes.length : 1);
   if (platformSettingsStore.getEffectiveFlag(voltDb, preOrgId, 'DISABLE_TRANSCRIPT_STORAGE').on) {
     return res.json({ synced: 0, reason: 'storage_disabled' });
   }
@@ -19130,10 +20112,12 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
     return res.status(503).json({ error: 'AEE storage not available' });
   }
 
-  const { envelopes } = req.body;
-  if (!Array.isArray(envelopes)) {
+  if (!Array.isArray(req.body?.envelopes)) {
     return res.status(400).json({ error: 'Expected envelopes array' });
   }
+  // AS-6: a quox.session.* witness is stamped from the caller; one without a user caller is dropped from the
+  // batch HERE, so it is neither stored nor witnessed (the WARD loop below walks this same array).
+  const envelopes = filterSessionWitnesses(req, req.body.envelopes, isAeeAuthEnforced());
 
   // QUOXIDENTITY P4 §1: unconditional for attach-lease callers, mirroring
   // /aee/store above; every other caller's behavior is unchanged.
@@ -19145,6 +20129,11 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
   // an orphan the evidence reconciler flags as an unreadable source. Never
   // witness what you did not store.
   const { isStorableAeeEnvelope } = require('./lib/aeeEnvelopeShape.cjs');
+  // AEE corr fix: the envelopes this request actually wrote (insert `.changes` > 0). Only these are witnessed.
+  const syncStored = new WeakSet();
+  // FND_01M7B1BZY51QQX8VCYY12QEF5M: the envelopes this request stored, in batch order. The reply count, the
+  // WARD witness pass and the VOLT ingest all walk ONLY these (a dropped duplicate is none of the three).
+  let storedEnvelopes = [];
 
   try {
     const insertOne = (envelope) => {
@@ -19158,7 +20147,9 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
         // deriveAeeFrom jsdoc) — only rewrites once enforcement is on, and
         // only after the shape check above (a batch with a missing `from`
         // is still skipped for the unrelated shape-safety reason).
-        if (enforceAeeAuth) {
+        if (typeof envelope.intent === 'string' && envelope.intent.startsWith('quox.session.')) {
+          // AS-6: already stamped from the caller (or dropped) when the batch was filtered above.
+        } else if (enforceAeeAuth) {
           envelope.from = deriveAeeFrom(req, envelope.from);
         }
         // Encrypt sensitive fields before storage
@@ -19178,27 +20169,18 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
         // added `priority`; AEE-ORG-1 added `org_id`). Sync path was only
         // passing 11 originally, which only showed up after Phase 5 pushed
         // 10x more envelopes through this code path.
-        aeeStatements.insert.run(
-          envelope.id,
-          envelope.v,
-          envelope.ts,
-          envelope.type,
-          envelope.from,
-          envelope.to,
-          envelope.intent,
-          envelope.corr,
-          envelope.reply_to || null,
-          encryptedPayload || null,
-          encryptedRaw || null,
-          envelope.priority || 'normal',
-          orgId
-        );
+        // AEE corr fix: INSERT OR IGNORE drops a duplicate id silently; record only rows actually written
+        // so the witness loop below never witnesses a dropped envelope.
+        if (insertEnvelopeRow(aeeStatements.insert, envelope, { payload: encryptedPayload || null, raw: encryptedRaw || null, orgId })) {
+          syncStored.add(envelope);
+        }
       }
     };
 
     // quox#777: chunked + yielding so a big batch cannot block the event loop.
     await require('./lib/aeeSyncChunks.js').runChunked(aeeDb, envelopes, insertOne);
-    res.json({ synced: envelopes.length });
+    storedEnvelopes = envelopes.filter((e) => syncStored.has(e));
+    res.json({ synced: storedEnvelopes.length });
   } catch (err) {
     console.error('[AEE] Sync error:', err);
     if (!res.headersSent) res.status(500).json({ error: 'Failed to sync envelopes' });
@@ -19207,31 +20189,37 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
 
   // WARD: witness synced envelopes (fire-and-forget, SPEC §10.3)
   // Runs AFTER the response is sent and OUTSIDE the sync try/catch.
-  try {
-    wardBatch(() => {
-      for (const envelope of envelopes.filter(isStorableAeeEnvelope)) {
-        const intent = envelope.intent || '';
-        if (intent.startsWith('aocl.')) {
-          wardHookAOCL(envelope);
-        } else {
-          wardHookAEE(envelope);
+  // PERF 2026-10-24: sliced + yielding + serialized (lib/aeeSyncChunks.js). A single
+  // synchronous witness+VOLT pass over a big batch blocked the loop 4-10s. `envelopes`
+  // below is the current slice; order and per-slice wardBatch semantics are unchanged.
+  require('./lib/aeeSyncChunks.js').runSerializedChunks(storedEnvelopes, (envelopes) => {
+    try {
+      wardBatch(() => {
+        for (const envelope of envelopes.filter(isStorableAeeEnvelope)) {
+          if (!syncStored.has(envelope)) continue; // dropped by INSERT OR IGNORE (duplicate id): never witness it
+          const intent = envelope.intent || '';
+          if (intent.startsWith('aocl.')) {
+            wardHookAOCL(envelope);
+          } else {
+            wardHookAEE(envelope);
+          }
         }
-      }
-    });
-  } catch (err) {
-    console.warn('[AEE/WARD] Witness error (non-fatal):', err.message);
-  }
+      });
+    } catch (err) {
+      console.warn('[AEE/WARD] Witness error (non-fatal):', err.message);
+    }
 
-  // quox#510: materialize VOLT server-side for workflow-run corrs. Same
-  // fire-and-forget posture as the WARD witness loop above — a bridge
-  // failure must never fail the (already-sent) sync response or drop the
-  // (already-persisted) AEE envelopes. envelope.org_id was stashed per-
-  // envelope inside the insertMany transaction above.
-  try {
-    aeeVoltBridge.ingestEnvelopes(envelopes.filter(isStorableAeeEnvelope));
-  } catch (err) {
-    console.warn('[VOLT/AeeBridge] /aee/sync ingest failed (non-fatal):', err.message);
-  }
+    // quox#510: materialize VOLT server-side for workflow-run corrs. Same
+    // fire-and-forget posture as the WARD witness loop above. A bridge
+    // failure must never fail the (already-sent) sync response or drop the
+    // (already-persisted) AEE envelopes. envelope.org_id was stashed per-
+    // envelope inside the insert transaction above.
+    try {
+      aeeVoltBridge.ingestEnvelopes(envelopes.filter(isStorableAeeEnvelope));
+    } catch (err) {
+      console.warn('[VOLT/AeeBridge] /aee/sync ingest failed (non-fatal):', err.message);
+    }
+  });
 });
 
 // Query envelopes with filters
@@ -19243,7 +20231,9 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
 // not need sub-minute freshness; longer TTLs cut the block rate ~4-5x.
 const aeeStatusProbeCache = require('./lib/statusProbeCache.js').createTtlCache({ ttlMs: 60000 });
 const AEE_QUERY_TIMEOUT_MS = parseInt(process.env.AEE_QUERY_TIMEOUT_MS, 10) || 10000;
-const aeeQueryAsyncCache = require('./lib/sqliteProbeWorker.js').createAsyncProbeCache({ ttlMs: 60000 });
+// quox#1546: staleness bounded (was: an entry of any age served while revalidating).
+const aeeQueryAsyncCache = require('./lib/sqliteProbeWorker.js').createAsyncProbeCache({ ttlMs: 60000, maxStaleMs: 60000 });
+const { aeeQueryReadMode } = require('./lib/aeeQueryFreshness.js');
 app.get('/aee/query', requireAeeAuth(), async (req, res) => {
   if (!aeeDb) {
     return res.status(503).json({ error: 'AEE storage not available' });
@@ -19299,10 +20289,11 @@ app.get('/aee/query', requireAeeAuth(), async (req, res) => {
       // queryOrgScopedPrefix shape timed out to 503 on ?intent=aocl.&after=...).
       const q = statusProbeSql.buildQueryOrgPrefix(prefixParams); return [q.sql, q.params];
     };
-    const runBounded = () => { const [sqlText, params] = probeSpec(); return runProbe(AEE_DB_PATH, sqlText, params, { mode: 'all', timeoutMs: AEE_QUERY_TIMEOUT_MS }); };
-    const rows = !orgId
+    const runBounded = () => { const [sqlText, params] = probeSpec(); return runProbe(AEE_DB_PATH, sqlText, params, { mode: 'all', timeoutMs: AEE_QUERY_TIMEOUT_MS, lane: 'aee-query' }); };
+    const readMode = aeeQueryReadMode({ orgId, limit: queryParams.limit, isService: !!req.service, fresh: req.query.fresh });
+    const rows = readMode === 'none'
       ? []
-      : (queryParams.limit <= 5
+      : (readMode === 'cached'
         ? await aeeQueryAsyncCache.get(JSON.stringify(queryParams), runBounded)
         : await runBounded());
 
@@ -19390,7 +20381,7 @@ app.get('/aee/query', requireAeeAuth(), async (req, res) => {
           const q = statusProbeSql.buildCountOrgScoped(countParams);
           countSql = q.sql; countArgs = q.params;
         }
-        total = (await runProbe(AEE_DB_PATH, countSql, countArgs, { mode: 'get', timeoutMs: AEE_QUERY_TIMEOUT_MS })).total;
+        total = (await runProbe(AEE_DB_PATH, countSql, countArgs, { mode: 'get', timeoutMs: AEE_QUERY_TIMEOUT_MS, lane: 'aee-count' })).total;
       }
       if (aeeCountCache.size >= 500) aeeCountCache.clear();
       aeeCountCache.set(countKey, { total, at: Date.now() });
@@ -19412,23 +20403,22 @@ app.get('/aee/query', requireAeeAuth(), async (req, res) => {
 // every org's conversations. Gated behind requireAeeAuth() (same as
 // /aee/query) and org-scoped to req.user.org_id; no resolvable org -> honest
 // empty list, never global.
-app.get('/aee/conversations', requireAeeAuth(), (req, res) => {
+// COLLECTOR-RES: off the main thread (lib/aeeHeavyReads.js conversationsList); the synchronous GROUP BY froze the
+// loop 73.5 s live on 2026-11-24 15:18Z. Page capped at 500 (the compliance export asks for 500).
+app.get('/aee/conversations', requireAeeAuth(), async (req, res) => {
   if (!aeeDb) {
     return res.status(503).json({ error: 'AEE storage not available' });
   }
 
-  const { limit = 50, offset = 0 } = req.query;
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 500);
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
   const orgId = req.user?.org_id || null;
 
   try {
-    // NB: getConversations also fixes a pre-existing `LIMIT ? OFFSET ?`
-    // param-count bug (this route previously passed only 1 of 2 required
-    // bind values and would throw if ever invoked) — necessary to make the
-    // org-scoped statement callable at all.
-    const rows = orgId
-      ? aeeStatements.getConversations.all(orgId, parseInt(limit, 10) || 50, parseInt(offset, 10) || 0)
-      : [];
-    res.json({ count: rows.length, conversations: rows });
+    const { status, body, source } = await aeeHeavyReads.conversationsList({ orgId, limit, offset });
+    if (source) res.set('X-Quox-Read-Source', source); // COLLECTOR-RES P3b: rm (summary) or scan
+    if (body.retry_after_s) res.set('Retry-After', String(body.retry_after_s));
+    res.status(status).json(body);
   } catch (err) {
     console.error('[AEE] Conversations error:', err);
     res.status(500).json({ error: 'Failed to get conversations' });
@@ -19437,15 +20427,9 @@ app.get('/aee/conversations', requireAeeAuth(), (req, res) => {
 
 // Get recent conversations with first-message preview (for cross-device ActivityView)
 // Supports pagination via ?limit=30&offset=0 and ?includeNoise=true for unfiltered view
-// TRUST-GATE-1.27 (2026-07-05): the conversation GROUP BY scans all 906K+
-// envelopes (~4s) and this endpoint is POLLED by the dashboard — an open tab
-// alone pinned a full core (found via inspector hot-stack after the 1.26 fix
-// exposed it as the remaining burner). Single-flight + short TTL: polls hit
-// the cache; at most one scan per TTL window runs, and concurrent requests
-// during a scan reuse the in-flight result instead of piling on.
-const _convListCache = new Map(); // key → { at, rows, total }
-const CONV_LIST_CACHE_TTL_MS = 30000;
-
+// TRUST-GATE-1.27 (2026-07-05) single-flight caching, now COLLECTOR-RES P0a: every statement runs off the main
+// thread (lib/aeeHeavyReads.js) with stale-while-revalidate, a deadline and a per-org cap. The old synchronous
+// path froze the loop for 625 s on 2026-11-24 (VULCAN FND_01M86PAQFYA5H9MREQW6A1FR89).
 // ACTIVITY-TABS-2: valid log-type families for the Activity Centre tabs.
 // 'chats' (real user<->agent CONV_ conversations) is the default and
 // replaces the old combined 'conversations' family, which used to lump
@@ -19455,230 +20439,205 @@ const CONV_LIST_CACHE_TTL_MS = 30000;
 // ?family=conversations fall through to the 'chats' default below.
 const CONV_FAMILIES = ['chats', 'objectives', 'workflows', 'governance', 'tools', 'rooms', 'system'];
 
-// AEE-ORG-1 (READ-SCOPE): orgId is now part of both the cache key AND the
-// bound query params — a shared in-process cache keyed without orgId would
-// leak orgA's row set to orgB on a cache hit (a cross-tenant leak worse than
-// the unscoped query itself). No resolvable org -> honest empty/zero, cached
-// like any other result (never falls back to global data).
-function getConversationRowsCached(family, includeNoise, limit, offset, orgId) {
-  const key = `${orgId || 'none'}:${family}:${includeNoise}:${limit}:${offset}`;
-  const hit = _convListCache.get(key);
-  if (hit && Date.now() - hit.at < CONV_LIST_CACHE_TTL_MS) return hit;
+// AEE-ORG-1 (READ-SCOPE): orgId is part of both the cache key AND the bound query params (a cache keyed without
+// orgId would leak orgA's rows to orgB). No resolvable org -> honest empty/zero, never global data.
+const CONV_FAMILY_STATEMENTS = {
+  objectives: ['getConversationsObjectives', 'countConversationsObjectives'],
+  workflows: ['getConversationsWorkflows', 'countConversationsWorkflows'],
+  governance: ['getConversationsGovernance', 'countConversationsGovernance'],
+  tools: ['getConversationsTools', 'countConversationsTools'],
+  rooms: ['getConversationsRooms', 'countConversationsRooms'],
+  system: ['getConversationsSystem', 'countConversationsSystem'],
+};
+const aeeHeavyReads = aeeDb ? require('./lib/aeeHeavyReads.js').createAeeHeavyReads({
+  dbPath: AEE_DB_PATH,
+  conversationSql(family, includeNoise) {
+    const [list, count] = CONV_FAMILY_STATEMENTS[family]
+      || (includeNoise ? ['getConversationsChatsAll', 'countConversationsChatsAll'] : ['getConversationsChats', 'countConversationsChats']);
+    return { list: aeeStatements[list].source, count: aeeStatements[count].source };
+  },
+  listSql: aeeStatements.getConversations.source,
+  firstByCorrSql: aeeStatements.getFirstByCorrForOrg.source, // bounded: LIMIT 20; org-visible rows only
+  groupedByCorrSql: aeeStatements.groupedByCorrForOrg.source, // strict org
+  summarySql: {
+    conv: aeeStatements.dashboardConvOrgScoped.source,
+    envCount: aeeStatements.dashboardEnvCountOrgScoped.source,
+    recent: aeeStatements.dashboardRecentOrgScoped.source,
+  },
+  decryptRow: decryptEnvelopeRow,
+  computeBreakdown: require('./lib/envelopeBreakdown.js').computeBreakdownFromGrouped,
+  computeSeverity: require('./lib/envelopeSeverity.js').computeSeverityFromGrouped,
+  // COLLECTOR-RES P3b: READY orgs read the conversation summary when the governed mode is 'on'; 'shadow' (the
+  // default) serves the scan and compares 1 load in 20 against the summary SQL, logging any difference.
+  readModel: {
+    isReady: (orgId) => !!convSummaryReady && convSummaryReady.isReady(orgId),
+    mode: () => convReadModelMode,
+    sql: require('./lib/conversationSummary/readSql.js'),
+    shadowEvery: 20,
+  },
+}) : null;
 
-  if (!orgId) {
-    const entry = { at: Date.now(), rows: [], total: 0 };
-    _convListCache.set(key, entry);
-    return entry;
-  }
-
-  let listStmt;
-  let countStmt = null;
-  switch (family) {
-    case 'objectives':
-      listStmt = aeeStatements.getConversationsObjectives;
-      countStmt = aeeStatements.countConversationsObjectives;
-      break;
-    case 'workflows':
-      listStmt = aeeStatements.getConversationsWorkflows;
-      countStmt = aeeStatements.countConversationsWorkflows;
-      break;
-    case 'governance':
-      listStmt = aeeStatements.getConversationsGovernance;
-      countStmt = aeeStatements.countConversationsGovernance;
-      break;
-    case 'tools':
-      listStmt = aeeStatements.getConversationsTools;
-      countStmt = aeeStatements.countConversationsTools;
-      break;
-    case 'rooms':
-      listStmt = aeeStatements.getConversationsRooms;
-      countStmt = aeeStatements.countConversationsRooms;
-      break;
-    case 'system':
-      listStmt = aeeStatements.getConversationsSystem;
-      countStmt = aeeStatements.countConversationsSystem;
-      break;
-    case 'chats':
-    default:
-      listStmt = includeNoise ? aeeStatements.getConversationsChatsAll : aeeStatements.getConversationsChats;
-      countStmt = includeNoise ? aeeStatements.countConversationsChatsAll : aeeStatements.countConversationsChats;
-  }
-
-  const rows = listStmt.all(orgId, limit, offset);
-  let total = 0;
+// COLLECTOR-RES P3b: the read model MODE is a governed collector runtime setting (collector-runtime.db, key
+// conv_read_model_mode), never an env var: off | shadow | on, default shadow. Changed only by the operator through
+// POST /api/v1/collector/read-model (quox collector read-model <mode>); shown in GET /api/v1/collector/runtime.
+const CONV_READ_MODEL_KEY = 'conv_read_model_mode';
+const { READ_MODEL_MODES } = require('./lib/jobs/runtimeRoute.js');
+let convReadModelMode = (() => {
   try {
-    total = countStmt ? countStmt.get(orgId).total : aeeStatements.statsOrgScoped.get(orgId).conversations;
-  } catch { /* non-critical */ }
-  const entry = { at: Date.now(), rows, total };
-  _convListCache.set(key, entry);
-  // Bound the cache — distinct offsets from pagination could grow it.
-  if (_convListCache.size > 50) {
-    const oldest = [..._convListCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-    _convListCache.delete(oldest[0]);
-  }
-  return entry;
+    const v = collectorRuntimeStore ? collectorRuntimeStore.getSetting(CONV_READ_MODEL_KEY, null) : null;
+    return READ_MODEL_MODES.includes(v) ? v : 'shadow';
+  } catch { return 'shadow'; }
+})();
+function setConvReadModelMode(mode, by) {
+  if (!collectorRuntimeStore) throw new Error('collector runtime store unavailable, the mode cannot be persisted');
+  collectorRuntimeStore.setSetting(CONV_READ_MODEL_KEY, mode, by);
+  convReadModelMode = mode;
 }
 
-// AEE-ORG-1 (READ-SCOPE): was unauthenticated + unscoped — any caller saw
-// every org's conversations (with first-message preview text, decrypted).
-// Gated behind requireAeeAuth() and org-scoped to req.user.org_id.
-app.get('/aee/conversations/enriched', requireAeeAuth(), (req, res) => {
+// COLLECTOR-RES P3b: the conversation summary read model's drain (lib/conversationSummary/drain.js). Folds the delta
+// outbox written by the migration 084 triggers into conversation_summary + conversation_intent_counts, in seq order,
+// one write transaction per ~50 ms batch, paced. Through the job runner (triad: failures apart from empty, capped
+// backoff, retirement). Never boot-armed: every tick inside the 15 min settle is a no-op. The collector reports
+// degraded when the oldest pending delta has waited over 30 min or the drain retired (bootState.addDegradedCheck).
+const convSummaryDrain = aeeDb ? require('./lib/conversationSummary/drain.js').createConvSummaryDrain({
+  db: aeeDb,
+  onStateChange: () => { try { convSummaryReady?.refresh(); } catch (err) { console.warn('[ConvSummary] ready refresh failed:', err.message); } },
+  // COLLECTOR-RES 2026-12-01: the backfill's two gates, so mode off pauses the fold too and a degraded loop is not
+  // asked to commit folds every 5 s (both closures read state that exists by the first tick).
+  isPaused: () => convReadModelMode === 'off',
+  loopDegraded: () => collectorBootState.loopDegraded(),
+}) : null;
+const convSummaryDrainJob = convSummaryDrain
+  ? collectorJobs.wrap('conv-summary-drain', () => convSummaryDrain.tick(), { cls: 'background', maxEmptyBackoffMs: 60000 })
+  : null;
+if (convSummaryDrain) collectorBootState.addDegradedCheck('conv-summary-drain', () => convSummaryDrain.degradedReason());
+const decideConvSummaryRun = require('./lib/conversationSummary/drain.js').decideConvSummaryRun;
+const convSummaryDrainTimer = setInterval(() => {
+  if (!convSummaryDrain || !decideConvSummaryRun({ bootMs: COLLECTOR_BOOT_STARTED_AT, nowMs: Date.now() })) return;
+  try { convSummaryDrain.observe(); } catch (err) { console.warn('[ConvSummary] backlog read failed:', err.message); }
+  convSummaryDrainJob();
+}, 5000);
+convSummaryDrainTimer.unref();
+// COLLECTOR-RES P3d: dirty-row repair is its own job (lib/conversationSummary/repair.js): the drain only queues a
+// conversation_summary_dirty row when a deleted error leaves others behind; this recomputes last_error_ts for at most
+// 200 of them per tick in one write transaction and deletes them. Same 15 min settle; through the job runner (triad).
+// COLLECTOR-RES 2026-12-01: the repair has the drain's gates (read model off = paused; loop-lag p99 over the degraded
+// threshold = skip) and works in small chunks under a time budget (the 21:06:48Z 34 s block was this job alone).
+const convSummaryRepair = aeeDb ? require('./lib/conversationSummary/repair.js').createConvSummaryRepair({
+  db: aeeDb,
+  isPaused: () => convReadModelMode === 'off',
+  loopDegraded: () => collectorBootState.loopDegraded(),
+}) : null;
+const convSummaryRepairJob = convSummaryRepair
+  ? collectorJobs.wrap('conv-summary-repair', () => convSummaryRepair.tick(), { cls: 'background', maxEmptyBackoffMs: 60000 })
+  : null;
+const convSummaryRepairTimer = setInterval(() => {
+  if (!convSummaryRepair || !decideConvSummaryRun({ bootMs: COLLECTOR_BOOT_STARTED_AT, nowMs: Date.now() })) return;
+  convSummaryRepairJob();
+}, 10000);
+convSummaryRepairTimer.unref();
+// COLLECTOR-RES P3b: the conversation summary backfill (lib/conversationSummary/backfill.js): counts every pre-epoch
+// envelope, org by org, on a resumable cursor over idx_envelopes_org_corr_ts. ~50 ms write chunks (reads off-thread),
+// paced yield, 250 ms tick budget; skipped while the read model is off, while the event loop is degraded, and while
+// host load1 per core is above 1.0. Same 15 min settle as the drain; { processed: 0 } when done (runner backs off).
+// COLLECTOR-RES P3d: the delta triggers' one source and the governed break-glass (lib/conversationSummary/triggers.js).
+const convSummaryTriggers = require('./lib/conversationSummary/triggers.js');
+const convSummaryBackfill = aeeDb ? require('./lib/conversationSummary/backfill.js').createConvSummaryBackfill({
+  db: aeeDb,
+  drain: convSummaryDrain,
+  // COLLECTOR-RES P3 fix (2026-11-28): the chunk SELECT runs on a READ-ONLY probe-lane worker (lane aee-backfill), off
+  // the event loop; the main-thread write transaction only folds, re-checks (row + one indexed range COUNT) and merges.
+  readRows: ({ sql, params }) => require('./lib/sqliteProbeWorker.js').runProbe(AEE_DB_PATH, sql, params, { mode: 'all', lane: 'aee-backfill', timeoutMs: 120000 }),
+  // Paced by the event loop (bootState's 1 min lag p99), and paused while the read model mode is off (the same governed
+  // setting the read switch uses: `quox collector read-model set off` pauses the backfill). The host-load skip stays.
+  loopDegraded: () => collectorBootState.loopDegraded(),
+  isPaused: () => convReadModelMode === 'off',
+  // COLLECTOR-RES P3d: no backfill work while the delta triggers are off (break-glass); `on` resets every org.
+  triggersOn: () => convSummaryTriggers.triggerState(aeeDb) === 'on',
+  // COLLECTOR-RES P3d: rows_estimate, one COUNT(*) per org on the probe worker (lane aee-backfill), never this thread.
+  estimate: { runProbe: require('./lib/sqliteProbeWorker.js').runProbe, dbPath: AEE_DB_PATH, lane: 'aee-backfill', timeoutMs: 600000 },
+  onStateChange: () => { try { convSummaryReady?.refresh(); } catch (err) { console.warn('[ConvSummary] ready refresh failed:', err.message); } },
+}) : null;
+const convSummaryReady = aeeDb ? require('./lib/conversationSummary/backfill.js').createReadyRegistry(aeeDb) : null;
+const convSummaryBackfillJob = convSummaryBackfill
+  ? collectorJobs.wrap('conv-summary-backfill', () => convSummaryBackfill.tick(), { cls: 'background' })
+  : null;
+const convSummaryBackfillTimer = setInterval(() => {
+  if (!convSummaryBackfill || !decideConvSummaryRun({ bootMs: COLLECTOR_BOOT_STARTED_AT, nowMs: Date.now() })) return;
+  convSummaryBackfillJob();
+}, 2000);
+convSummaryBackfillTimer.unref();
+// COLLECTOR-RES P3b: parity (lib/conversationSummary/parity.js): old vs summary SQL for sampled ready orgs, one
+// snapshot probe batch per family (lane aee-parity, 300 s each); a mismatch marks the org stale (reads fall back) and
+// the backfill rebuilds it. On demand from the operator route (async: 202 after 8 s, one pass at a time); results in
+// collector-runtime.db. The whole pass is attributed to the conv-summary-parity job, not just the request.
+const convSummaryParity = aeeDb && convSummaryBackfill ? require('./lib/conversationSummary/parity.js').createConvSummaryParity({
+  dbPath: AEE_DB_PATH,
+  runJob: (fn) => collectorJobs.run('conv-summary-parity', fn),
+  backfill: convSummaryBackfill,
+  store: collectorRuntimeStore,
+  // COLLECTOR-RES P3: corr-sample first for every org (200 corrs recomputed from envelopes); an org past 500000 rows
+  // backfilled skips the whole-page scans (they cannot finish under the 300 s cap) and corr-sample is its evidence.
+  corrSample: {},
+  oldSql: {
+    family: (k) => {
+      const pair = k === 'chats' ? ['getConversationsChats', 'countConversationsChats']
+        : k === 'chatsAll' ? ['getConversationsChatsAll', 'countConversationsChatsAll'] : CONV_FAMILY_STATEMENTS[k];
+      return { list: aeeStatements[pair[0]].source, count: aeeStatements[pair[1]].source };
+    },
+    legacyList: aeeStatements.getConversations.source,
+    dashboardConv: aeeStatements.dashboardConvOrgScoped.source,
+  },
+}) : null;
+// COLLECTOR-RES P3d: `quox collector read-model triggers [off|on]`. off drops the three delta triggers (envelope writes
+// keep working; every org goes stale, reads fall back); on recreates them from the migration 084 SQL and resets every
+// org to building (new epoch, generation + 1). The ready view is refreshed at once either way.
+const convSummaryTriggerControl = aeeDb ? {
+  state: () => convSummaryTriggers.triggerState(aeeDb),
+  set: (state) => {
+    convSummaryTriggers.setTriggers(aeeDb, state);
+    try { convSummaryReady?.refresh(); } catch (err) { console.warn('[ConvSummary] ready refresh failed:', err.message); }
+  },
+} : null;
+const convReadModelHandlers = require('./lib/jobs/runtimeRoute.js').createReadModelHandlers({
+  operatorVerdict: instanceOperatorVerdict,
+  isAdminUser,
+  getMode: () => convReadModelMode,
+  setMode: setConvReadModelMode,
+  parity: convSummaryParity,
+  // COLLECTOR-RES P3c: every mode change is an AEE envelope through the same choke point (and its WARD hook) as every
+  // other governed change; storeAuditEnvelope is a hoisted declaration, so it is callable here.
+  audit: (env) => storeAuditEnvelope(env),
+  triggers: convSummaryTriggerControl,
+  // COLLECTOR-RES 2026-12-01: one corr's read-model state vs its envelopes, read-only, probe lane (GET .../read-model/corr/:corr).
+  corrCheck: aeeDb ? require('./lib/conversationSummary/corrCheck.js').createCorrCheck({ dbPath: AEE_DB_PATH }) : null,
+});
+app.post('/api/v1/collector/read-model', requireServiceOrUserAuth(), convReadModelHandlers.setMode);
+app.get('/api/v1/collector/read-model/triggers', requireServiceOrUserAuth(), convReadModelHandlers.triggersGet);
+app.get('/api/v1/collector/read-model/corr/:corr', requireServiceOrUserAuth(), convReadModelHandlers.corrGet);
+app.post('/api/v1/collector/read-model/triggers', requireServiceOrUserAuth(), convReadModelHandlers.setTriggers);
+app.get('/api/v1/collector/read-model/parity', requireServiceOrUserAuth(), convReadModelHandlers.parityGet);
+app.post('/api/v1/collector/read-model/parity', requireServiceOrUserAuth(), convReadModelHandlers.parityRun);
+
+// AEE-ORG-1 (READ-SCOPE): gated behind requireAeeAuth() and org-scoped to req.user.org_id.
+// COLLECTOR-RES P0a: off the main thread; 200 (maybe stale: true), 429/503 over the caps, 504 past the deadline.
+app.get('/aee/conversations/enriched', requireAeeAuth(), async (req, res) => {
   if (!aeeDb) {
     return res.status(503).json({ error: 'AEE storage not available' });
   }
 
-  const limit = parseInt(req.query.limit, 10) || 30;
-  const offset = parseInt(req.query.offset, 10) || 0;
+  // VULCAN 2026-11-15: page size capped (any org member could ask for an unbounded page on the shared collector).
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
   const includeNoise = req.query.includeNoise === 'true';
   const family = CONV_FAMILIES.includes(req.query.family) ? req.query.family : 'chats';
   const orgId = req.user?.org_id || null;
 
   try {
-    const { rows, total } = getConversationRowsCached(family, includeNoise, limit, offset, orgId);
-
-    const enriched = rows
-      .filter(row => row.corr)
-      .map(row => {
-        // Get first few envelopes to find a chat message (not AOCL event)
-        const allEnvs = aeeStatements.getByCorr.all(row.corr);
-        let firstChatEnvelope = null;
-        let aoclStartEnvelope = null; // fallback for AOCL-only conversations (CHAT_*)
-
-        // For OBJ_ conversations, find the 'created' envelope to extract title
-        const isObjective = row.corr && row.corr.startsWith('OBJ_');
-        const isBrowserQ = row.corr && row.corr.startsWith('BQ_');
-
-        // Search first 20 envelopes for a displayable message, while keeping
-        // a reference to aocl.run.start for the AOCL-only fallback path.
-        // AEE-CORE fix: prefer envelopes whose payload has real text. A
-        // `quox.session.started` with empty payload is a marker, not content.
-        for (let i = 0; i < Math.min(allEnvs.length, 20); i++) {
-          const decrypted = decryptEnvelopeRow(allEnvs[i]);
-          if (!decrypted || !decrypted.intent) continue;
-
-          if (decrypted.intent === 'aocl.run.start' && !aoclStartEnvelope) {
-            aoclStartEnvelope = decrypted;
-          }
-
-          if (!decrypted.intent.startsWith('aocl.')) {
-            // For objectives, prefer the 'created' envelope (has title)
-            if (isObjective && decrypted.intent === 'quox.objective.created') {
-              firstChatEnvelope = decrypted;
-              break;
-            }
-            // For BQ conversations, prefer the created or completed envelope (has text)
-            if (isBrowserQ && (decrypted.intent === 'quox.browser.objective.created' || decrypted.intent === 'quox.browser.objective.completed')) {
-              firstChatEnvelope = decrypted;
-              break;
-            }
-            // Has real text → this is the best candidate; take it immediately
-            // over any earlier empty-payload marker.
-            const txt = decrypted.payload?.text || decrypted.payload?.query_preview || decrypted.payload?.queryPreview;
-            if (txt && String(txt).trim().length > 0) {
-              firstChatEnvelope = decrypted;
-              break;
-            }
-            // No text yet, but keep the first non-AOCL envelope as a fallback
-            if (!firstChatEnvelope) {
-              firstChatEnvelope = decrypted;
-            }
-          }
-        }
-
-        // AEE-CORE: if firstChatEnvelope ended up being an empty-payload
-        // session marker AND we have a richer aocl.run.start (with the real
-        // prompt), promote the aocl.run.start to firstMessage instead.
-        if (firstChatEnvelope && aoclStartEnvelope) {
-          const currentText = firstChatEnvelope.payload?.text || firstChatEnvelope.payload?.query_preview;
-          const startText = aoclStartEnvelope.payload?.text || aoclStartEnvelope.payload?.queryPreview;
-          if ((!currentText || !String(currentText).trim()) && startText && String(startText).trim()) {
-            firstChatEnvelope = aoclStartEnvelope;
-          }
-        }
-
-        // For OBJ_ conversations, inject the title into payload.text for summary display
-        if (isObjective && firstChatEnvelope) {
-          const title = firstChatEnvelope.payload?.title;
-          if (title && !firstChatEnvelope.payload?.text) {
-            firstChatEnvelope = {
-              ...firstChatEnvelope,
-              payload: { ...firstChatEnvelope.payload, text: title }
-            };
-          }
-        }
-
-        // For BQ_ conversations, ensure text is present from intent field
-        if (isBrowserQ && firstChatEnvelope && !firstChatEnvelope.payload?.text) {
-          const intent = firstChatEnvelope.payload?.intent;
-          if (intent) {
-            firstChatEnvelope = {
-              ...firstChatEnvelope,
-              payload: { ...firstChatEnvelope.payload, text: `Browser-Q: ${intent}` }
-            };
-          }
-        }
-
-        // Fallback: synthesise a firstMessage from aocl.run.start for AOCL-only
-        // conversations so the UI shows something descriptive rather than "undefined".
-        //
-        // Prefer the envelope's real payload.text / queryPreview (set by
-        // aoclContext.js after the AEE-CORE-1 fix) over the synthesised
-        // "N char query" label — the real prompt is always more useful.
-        if (!firstChatEnvelope && aoclStartEnvelope) {
-          const p = aoclStartEnvelope.payload || {};
-          const realText = (p.text || p.queryPreview || '').trim();
-          let labelText = realText;
-          if (!labelText) {
-            const agent = p.agentId || 'agent';
-            const model = [p.provider, p.model].filter(Boolean).join('/');
-            const qlen = p.queryLength ? `${p.queryLength} char query` : 'query';
-            labelText = model ? `${agent} · ${qlen} · ${model}` : `${agent} · ${qlen}`;
-          }
-          firstChatEnvelope = {
-            ...aoclStartEnvelope,
-            payload: { ...p, text: labelText }
-          };
-        }
-
-        // AEE-CORE-2.3: rollup breakdown so the list row can show
-        // "chat · 2 tools · 3 AOCL layers · 1 policy" without the frontend
-        // having to fetch every conversation's envelopes.
-        //
-        // QOBS-1d: severity rollup — counts by critical/warn/info/debug —
-        // computed from the SAME already-fetched groupedByCorr rows (no
-        // extra query). Cheaper-honest-path note: grouped rows carry only
-        // {intent, type, n}, so the payload-dependent nuances in the
-        // frontend's per-envelope deriveSeverity (policy-denial payload
-        // inspection, ERR_ corr-prefix override, explicit priority
-        // override) aren't available here — see
-        // services/collector/lib/envelopeSeverity.js for the documented
-        // trade-off. This rollup is a best-effort aggregate for the
-        // conversation list row; the frontend's per-envelope
-        // deriveSeverity remains authoritative for the detail chain.
-        let breakdown = null;
-        let severity = null;
-        try {
-          const { computeBreakdownFromGrouped } = require('./lib/envelopeBreakdown.js');
-          const { computeSeverityFromGrouped } = require('./lib/envelopeSeverity.js');
-          const groupedRows = aeeStatements.groupedByCorr.all(row.corr);
-          breakdown = computeBreakdownFromGrouped(groupedRows);
-          severity = computeSeverityFromGrouped(groupedRows);
-        } catch (brkErr) {
-          console.warn('[AEE] breakdown/severity skipped for', row.corr, '—', brkErr.message);
-        }
-
-        return {
-          corr: row.corr,
-          first_ts: row.first_ts,
-          last_ts: row.last_ts,
-          count: row.count,
-          firstMessage: firstChatEnvelope || null,
-          breakdown,
-          severity,
-        };
-      });
-
-    res.json({ count: enriched.length, total, offset, limit, family, conversations: enriched });
+    const { status, body, source } = await aeeHeavyReads.conversationsPage({ orgId, family, includeNoise, limit, offset });
+    if (source) res.set('X-Quox-Read-Source', source); // COLLECTOR-RES P3b: rm (summary) or scan
+    if (body.retry_after_s) res.set('Retry-After', String(body.retry_after_s));
+    res.status(status).json(body);
   } catch (err) {
     console.error('[AEE] Enriched conversations error:', err);
     res.status(500).json({ error: 'Failed to get enriched conversations' });
@@ -19735,30 +20694,18 @@ app.get('/aee/stats', requireAeeAuth(), async (req, res) => {
 
 // Dashboard summary — server-source 24h analytics for /dashboard (KPIs +
 // activity feed). Org-scoped; honest zeros when the org has no envelopes.
-app.get('/aee/dashboard-summary', requireAeeAuth(), (req, res) => {
+app.get('/aee/dashboard-summary', requireAeeAuth(), async (req, res) => {
   if (!aeeDb) {
     return res.status(503).json({ error: 'AEE storage not available' });
   }
   try {
     const orgId = req.user?.org_id || null;
     const windowHours = Math.min(Math.max(parseInt(req.query.window_hours, 10) || 24, 1), 168);
-    if (!orgId) {
-      return res.json({ window_hours: windowHours, total_conversations: 0, success_rate: 0, total_envelopes: 0, recent_events: [] });
-    }
-    const since = new Date(Date.now() - windowHours * 3600 * 1000).toISOString();
-    const conv = aeeStatements.dashboardConvOrgScoped.get(orgId, since) || {};
-    const conversations = conv.conversations || 0;
-    const success = conv.success_conversations || 0;
-    const successRate = conversations > 0 ? Math.round((success / conversations) * 100) : 0;
-    const envCount = aeeStatements.dashboardEnvCountOrgScoped.get(orgId, since)?.total || 0;
-    const recent = aeeStatements.dashboardRecentOrgScoped.all(orgId, since) || [];
-    res.json({
-      window_hours: windowHours,
-      total_conversations: conversations,
-      success_rate: successRate,
-      total_envelopes: envCount,
-      recent_events: recent.map(r => ({ corr: r.corr, intent: r.intent, type: r.type, ts: r.ts })),
-    });
+    // COLLECTOR-RES P0a: the three windowed aggregates run off the main thread (30.5 s block on 2026-11-24).
+    const { status, body, source } = await aeeHeavyReads.dashboardSummary({ orgId, windowHours });
+    if (source) res.set('X-Quox-Read-Source', source); // COLLECTOR-RES P3b: rm (summary) or scan
+    if (body.retry_after_s) res.set('Retry-After', String(body.retry_after_s));
+    res.status(status).json(body);
   } catch (err) {
     console.error('[AEE] dashboard-summary error:', err);
     res.status(500).json({ error: 'Failed to get dashboard summary' });
@@ -19771,53 +20718,12 @@ app.get('/aee/dashboard-summary', requireAeeAuth(), (req, res) => {
 // noc_tool_outcomes by lib/nocOutcomeRecorder.js. These endpoints are the
 // consumer — turns the previously write-only table into queryable ops
 // signal (which tools are failing / slow / flaky). Follows the /aee/stats
-// convention (no auth — internal ops read, same trust boundary as the AEE
-// query endpoints above).
+// convention (behind the default-deny gate; scoped to the caller org since VULCAN
+// FND_01M7930AQNEZRDS5SV3DQ13MVM).
 // ============================================================================
 
-// List recent NOC tool outcomes, optionally filtered by tool/agent/org/success/since.
-app.get('/noc/tool-outcomes', (req, res) => {
-  try {
-    const { tool, agent, orgId, since } = req.query;
-    let success;
-    if (req.query.success === 'true') success = true;
-    else if (req.query.success === 'false') success = false;
-
-    const result = listNocOutcomes({
-      tool: tool || null,
-      agent: agent || null,
-      orgId: orgId || null,
-      success,
-      since: since || null,
-      limit: req.query.limit,
-      offset: req.query.offset,
-    });
-    res.json(result);
-  } catch (err) {
-    console.error('[NOC Outcomes] List error:', err);
-    res.status(500).json({ error: 'Failed to list tool outcomes' });
-  }
-});
-
-// Per-tool success rate / avg duration / error counts over a rolling window.
-app.get('/noc/tool-outcomes/stats', (req, res) => {
-  const window = req.query.window || '24h';
-  if (!['1h', '24h', '7d', '30d'].includes(window)) {
-    return res.status(400).json({ error: 'window must be 1h, 24h, 7d, or 30d' });
-  }
-  try {
-    const result = getNocOutcomeStats({
-      window,
-      tool: req.query.tool || null,
-      agent: req.query.agent || null,
-      orgId: req.query.orgId || null,
-    });
-    res.json(result);
-  } catch (err) {
-    console.error('[NOC Outcomes] Stats error:', err);
-    res.status(500).json({ error: 'Failed to get tool outcome stats' });
-  }
-});
+// VULCAN FND_01M7930AQNEZRDS5SV3DQ13MVM: both reads are scoped to the caller's org (lib/nocOutcomeRoutes.js).
+require('./lib/nocOutcomeRoutes.js').registerNocOutcomeRoutes(app, { listOutcomes: listNocOutcomes, getStats: getNocOutcomeStats });
 
 // ============================================================================
 // AEE-CORE-4.2: retention GC
@@ -19844,15 +20750,37 @@ async function runRetentionGc() {
     console.warn('[AEE GC] SKIPPED — witnessed-source exemption unavailable (ward.db not attached); refusing to prune blind (evidence protection)');
     return { skipped: 'ward_unavailable' };
   }
+  {
+    // WARD group commit: witnesses still queued are not in ward_entries yet; never prune past them.
+    const gate = await require('./lib/wardQueueGate.cjs').settleWardQueueForPrune(getWardService);
+    if (!gate.ok) {
+      console.warn(`[AEE GC] SKIPPED — WARD witnesses still queued (${gate.reason}${gate.pending ? `, ${gate.pending}` : ''}); refusing to prune past them (evidence protection)`);
+      return { skipped: gate.reason };
+    }
+  }
   const { resolveRetention } = require('./lib/retentionPolicy.js');
-  const { runWitnessedExemptGc, setLastCompletedMs } = require('./lib/aeeRetentionGc.cjs');
+  const { runWitnessedExemptGc, setLastCompletedMs, recordGcOutcome } = require('./lib/aeeRetentionGc.cjs');
   retentionGcRunning = true;
   try {
     const res = await runWitnessedExemptGc({ aeeDb, resolveRetention, wardAttached: true });
+    // Failure accounting for the scheduler's capped backoff (a capped run is progress).
+    try { recordGcOutcome(aeeDb, res, Date.now()); } catch (e) { console.warn('[AEE GC] could not record outcome:', e.message); }
+    for (const it of (res.by_intent || [])) {
+      if (it.error) console.warn(`[AEE GC] intent error: ${it.intent} (${it.rule}): ${it.error}`);
+    }
+    if ((res.retired_intents || []).length) {
+      console.warn(`[AEE GC] retired after repeated failures (retried after the reset window): ${res.retired_intents.join(', ')}`);
+    }
     if (res.completed) {
       try { setLastCompletedMs(aeeDb, Date.now()); } catch (e) { console.warn('[AEE GC] could not persist last-run:', e.message); }
     }
-    console.log(`[AEE GC] run: deleted=${res.total_deleted || 0} batches=${res.batches || 0} wall_ms=${res.wall_ms || 0} max_slice_ms=${res.max_slice_ms || 0} capped=${!!res.capped} intents=${(res.by_intent || []).length} (witnessed-exempt)`);
+    // Collector wedge 2026-11-12: no expired row past any intent's cursor means
+    // nothing can be deleted, so no batch scan ran at all.
+    if (res.skipped === 'nothing_deletable') {
+      console.log(`[AEE GC] skip: nothing deletable (wall_ms=${res.wall_ms || 0} max_slice_ms=${res.max_slice_ms || 0})`);
+      return res;
+    }
+    console.log(`[AEE GC] run: deleted=${res.total_deleted || 0} kept_witnessed=${res.kept_witnessed || 0} errors=${res.errors || 0} batches=${res.batches || 0} wall_ms=${res.wall_ms || 0} max_slice_ms=${res.max_slice_ms || 0} capped=${!!res.capped} intents=${(res.by_intent || []).length} (witnessed-exempt)`);
     return res;
   } finally {
     retentionGcRunning = false;
@@ -19916,9 +20844,14 @@ function resolveVoltRunForOrg(id, orgId) {
 //     admitting untagged rows there could pull a DIFFERENT tenant's legacy
 //     activity into the view — that is the exact cross-tenant vector we close.
 // orgId null (no resolvable org) -> [] (see nothing, never every tenant).
-function getScopedCorrEnvelopes(orgId, primaryCorr, { includeSiblings = true } = {}) {
+//
+// VULCAN 2026-11-15: primary rows come from the org-scoped SQL predicate (same
+// rule as envelopeRowVisibleToOrg). `primaryRows` lets the paginated detail
+// route pass one keyset page; without it this is a full read, which callers must
+// gate with countByCorrForOrg + fullConversationTooLarge first (the bundle does).
+function getScopedCorrEnvelopes(orgId, primaryCorr, { includeSiblings = true, primaryRows: pageRows = null } = {}) {
   if (!orgId || !aeeDb) return [];
-  const primaryRows = aeeStatements.getByCorr.all(primaryCorr)
+  const primaryRows = (pageRows || aeeStatements.getByCorrPageForOrg.all(primaryCorr, orgId, '', '', '', -1))
     .filter(r => envelopeRowVisibleToOrg(r, orgId));
   let envelopes = primaryRows.map(r => decryptEnvelopeRow(r)).filter(Boolean);
   if (includeSiblings) {
@@ -19965,6 +20898,14 @@ app.get('/aee/conversation/:corr/bundle', requireServiceOrUserAuth(), async (req
     // -> 404, which also prevents the VOLT/WARD lookups below from disclosing
     // another org's run metadata for that corr.
     const orgId = req.user?.org_id || (req.service ? req.query.org_id : null) || null;
+    // VULCAN 2026-11-15: the bundle hashes the FULL set, so it is not paginated;
+    // an oversized conversation is refused before any row is loaded. The count
+    // uses the caller's org predicate, so a corr they cannot see counts 0 and
+    // falls through to today's 404 (no 413, no number).
+    if (orgId) {
+      const tooLarge = fullConversationTooLarge(aeeStatements.countByCorrForOrg.get(primaryCorr, orgId).n);
+      if (tooLarge) return res.status(413).json(tooLarge);
+    }
     const envelopes = getScopedCorrEnvelopes(orgId, primaryCorr);
     if (!envelopes.length) return res.status(404).json({ error: 'Conversation not found' });
 
@@ -19988,6 +20929,45 @@ app.get('/aee/conversation/:corr/bundle', requireServiceOrUserAuth(), async (req
           catch { voltBundle = bundleRow; }
         }
       }
+    }
+    // EVIDENCE (2026-10-23): ?format=zip -> the signed, offline-verifiable zip (lib/conversationEvidenceBundle.js)
+    // for any conversation, chat included: every envelope, the WARD receipt of each, the VOLT run. Same org scope as
+    // above (envelopes were fetched for the caller's org only), so another org's corr is the same 404.
+    if (String(req.query.format || '').toLowerCase() === 'zip') {
+      const kp = typeof getHookKeypair === 'function' ? getHookKeypair() : null;
+      if (!kp || !kp.privateKey || !kp.publicKey || !kp.keyId) return res.status(503).json({ error: 'Evidence signing key unavailable; refusing to export an unsigned bundle' });
+      const wardReceipts = [];
+      let wardNote = null;
+      if (typeof getWardService === 'function') {
+        try {
+          const ward = await getWardService();
+          const chainId = ward.getHookChainId ? ward.getHookChainId() : null;
+          if (chainId && typeof ward.getEntryBySource === 'function') {
+            for (const e of envelopes) {
+              const ent = ward.getEntryBySource(chainId, 'AEE', e.id);
+              if (!ent) continue;
+              let tip = null;
+              try { tip = typeof ward.getCoveringTip === 'function' ? ward.getCoveringTip(chainId, ent.seq) || null : null; } catch { tip = null; }
+              wardReceipts.push({
+                envelope_id: e.id, ward_entry_id: ent.ward_entry_id, chain_id: ent.chain_id, seq: ent.seq, witnessed_at: ent.witnessed_at,
+                source_kind: ent.source_kind, source_id: ent.source_id, payload_hash: ent.payload_hash,
+                prev_chain_hash: ent.prev_chain_hash, chain_hash: ent.chain_hash, issuer_id: ent.issuer_id, tip,
+              });
+            }
+          } else wardNote = 'ward_chain_unavailable';
+        } catch (werr) { wardNote = 'ward_lookup_failed'; console.warn('[AEE] zip bundle WARD lookup failed (receipts omitted, said so):', werr.message); }
+      }
+      const { buildConversationEvidenceZip } = require('./lib/conversationEvidenceBundle.js');
+      const { zip, manifest } = await buildConversationEvidenceZip({
+        corr: primaryCorr, orgId, exportedBy: req.user?.id || 'internal-service', envelopes, wardReceipts,
+        volt: voltRun ? { run: voltRun, events: voltEvents, bundle: voltBundle } : null, signer: kp,
+      });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('X-Quox-Evidence-Envelopes', String(manifest.counts.envelopes));
+      res.setHeader('X-Quox-Evidence-Receipts', String(manifest.counts.ward_receipts));
+      if (wardNote) res.setHeader('X-Quox-Evidence-Ward-Note', wardNote);
+      res.setHeader('Content-Disposition', `attachment; filename="evidence-${primaryCorr.slice(0, 40).replace(/[^a-zA-Z0-9_-]/g, '_')}.zip"`);
+      return res.send(zip);
     }
     // WARD-RECEIPT-GAP: look the receipt up on the WARD chain by the
     // bundle's own bundle_id instead of trusting an embedded `ward_receipt`
@@ -20248,11 +21228,34 @@ app.get('/aee/conversation/:corr', requireAeeAuth(), (req, res) => {
     // AEE-CORE-2.2: the helper also merges legacy sibling corrs (pre-Phase-1
     // data fragmented one user action across CHAT_/SHELL_/orphan TOOL_ corrs).
     // Opt out with ?siblings=false for raw-data callers (export/debug).
+    //
+    // VULCAN 2026-11-15: keyset-paginated (a slot_ corr can hold ~40k envelopes;
+    // the unbounded read froze the event loop for ~32 s). ?limit (default 1000,
+    // 1..2000) and ?after (opaque cursor from next_cursor). Siblings are merged
+    // on the first page only. A conversation with total <= limit returns the
+    // same envelopes as before, plus total / next_cursor / truncated.
     const orgId = req.user?.org_id || (req.service ? req.query.org_id : null) || null;
     const includeSiblings = req.query.siblings !== 'false';
-    const envelopes = getScopedCorrEnvelopes(orgId, primaryCorr, { includeSiblings });
+    const limit = parseConversationPageLimit(req.query.limit);
+    let after = null;
+    if (req.query.after !== undefined && req.query.after !== '') {
+      after = decodeConversationCursor(req.query.after);
+      if (!after) return res.status(400).json({ error: 'invalid_cursor' });
+    }
+    const page = readConversationPage(aeeStatements, { corr: primaryCorr, orgId, after, limit });
+    const envelopes = getScopedCorrEnvelopes(orgId, primaryCorr, {
+      includeSiblings: includeSiblings && !after,
+      primaryRows: page.rows,
+    });
 
-    res.json({ corr: primaryCorr, count: envelopes.length, envelopes });
+    res.json({
+      corr: primaryCorr,
+      count: envelopes.length,
+      envelopes,
+      total: page.total,
+      next_cursor: page.next_cursor,
+      truncated: page.next_cursor !== null,
+    });
   } catch (err) {
     console.error('[AEE] Conversation error:', err);
     res.status(500).json({ error: 'Failed to get conversation' });
@@ -20304,59 +21307,138 @@ function resolveLocalInferenceCallerOrgId(req) {
   return null;
 }
 
-// Register a local inference source
-app.post('/api/v1/local-inference/sources', requireServiceOrUserAuth(), (req, res) => {
+// QLLAMA-P1c: hosts are vault credentials, written with the CALLER's session so auth
+// enforces org membership + secrets.write, runs the private-origin gate and audits the
+// write. A service-key caller has no user session to act with and is refused.
+function localInferenceCallerToken(req) {
+  if (!req.user || req.service) return '';
+  const h = req.headers && req.headers.authorization;
+  if (h && h.startsWith('Bearer ')) return h.slice(7);
+  const m = /(?:^|;\s*)access_token=([^;]+)/.exec((req.headers && req.headers.cookie) || '');
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function sendLocalInferenceError(res, err, fallback) {
+  if (err instanceof inferenceHostsLib.InferenceHostError) {
+    return res.status(err.status).json({
+      error: err.code, message: err.message,
+      ...(err.confirmable ? { confirmable: true, origin: err.origin } : {}),
+    });
+  }
+  console.error(`[LocalInference] ${fallback}:`, err && err.message);
+  return res.status(500).json({ error: fallback });
+}
+
+// Register a local inference source (a vault host credential in the caller's org)
+app.post('/api/v1/local-inference/sources', requireServiceOrUserAuth(), async (req, res) => {
   try {
     const orgId = resolveLocalInferenceCallerOrgId(req);
     if (!orgId) {
       return res.status(400).json({ error: 'org_id_required', message: 'Could not resolve caller org; service callers must pass org_id in the body' });
     }
-    const { id, name, baseUrl, backendType, authToken, dataResidencyTag, maxConcurrency, defaultChatModel } = req.body;
-    if (!id || !name || !baseUrl) {
-      return res.status(400).json({ error: 'id, name, and baseUrl are required' });
+    const { name, baseUrl, engine, backendType, authToken, defaultChatModel, confirmPrivateOrigin } = req.body || {};
+    if (!name || !baseUrl) {
+      return res.status(400).json({ error: 'name and baseUrl are required' });
     }
-    const ssrf = validateOutboundUrl(baseUrl);
-    if (!ssrf.valid) {
-      return res.status(400).json({ error: 'blocked_url', message: ssrf.error });
-    }
-    const source = { id, name, baseUrl: baseUrl.replace(/\/$/, ''), backendType: backendType || 'auto', authToken: authToken || null, dataResidencyTag: dataResidencyTag || 'local', maxConcurrency: maxConcurrency || 1, defaultChatModel: defaultChatModel || null };
-    registerLocalSource(source, orgId);
-    console.log(`[LocalInference] Registered source: ${id} (${name}) at ${baseUrl} org=${orgId}`);
-    auditOp('ops.inference.source.registered', { source_id: id, name, url: baseUrl, org_id: orgId });
-    res.json({ success: true, source: { ...source, authToken: source.authToken ? '***' : null } });
+    const host = await localInferenceSourcesStore.register(
+      { name, baseUrl, engine: engine || backendType, authToken, defaultChatModel, confirmPrivateOrigin },
+      orgId,
+      localInferenceCallerToken(req),
+    );
+    console.log(`[LocalInference] Registered host: ${host.id} (${host.engine}) at ${host.base_url} org=${orgId}`);
+    auditOp('ops.inference.source.registered', { source_id: host.id, name: host.name, engine: host.engine, url: host.base_url, org_id: orgId });
+    res.json({ success: true, source: host });
   } catch (err) {
-    console.error('[LocalInference] Register error:', err);
-    res.status(500).json({ error: 'Failed to register source' });
+    sendLocalInferenceError(res, err, 'Failed to register source');
   }
 });
 
-// List registered sources — org-scoped (SEC-LOCAL-INF-ORG)
-app.get('/api/v1/local-inference/sources', requireServiceOrUserAuth(), (req, res) => {
+// List registered sources — org-scoped (SEC-LOCAL-INF-ORG), from the vault (QLLAMA-P1c)
+app.get('/api/v1/local-inference/sources', requireServiceOrUserAuth(), async (req, res) => {
   const orgId = resolveLocalInferenceCallerOrgId(req);
   if (!orgId) {
     return res.status(400).json({ error: 'org_id_required', message: 'Could not resolve caller org; service callers must pass ?org_id=' });
   }
-  const sources = localInferenceSourcesStore.listForOrg(orgId).map(s => ({
-    ...s, authToken: s.authToken ? '***' : null
-  }));
-  res.json({ sources });
+  try {
+    const sources = await localInferenceSourcesStore.listForOrg(orgId, localInferenceCallerToken(req));
+    res.json({ sources });
+  } catch (err) {
+    sendLocalInferenceError(res, err, 'Failed to list sources');
+  }
 });
 
 // Delete a source — org-scoped (SEC-LOCAL-INF-ORG): an id belonging to
-// another org reads as not-found, same as it does for a truly unknown id.
-app.delete('/api/v1/local-inference/sources/:id', requireServiceOrUserAuth(), (req, res) => {
+// another org, or a vault credential that is not a host, reads as not-found.
+app.delete('/api/v1/local-inference/sources/:id', requireServiceOrUserAuth(), async (req, res) => {
   const orgId = resolveLocalInferenceCallerOrgId(req);
   if (!orgId) {
     return res.status(400).json({ error: 'org_id_required', message: 'Could not resolve caller org; service callers must pass ?org_id=' });
   }
-  const deleted = localInferenceSourcesStore.deleteForOrg(req.params.id, orgId);
-  if (!deleted) {
-    return res.status(404).json({ error: 'Source not found' });
+  try {
+    const deleted = await localInferenceSourcesStore.deleteForOrg(req.params.id, orgId, localInferenceCallerToken(req));
+    if (!deleted) {
+      return res.status(404).json({ error: 'Source not found' });
+    }
+    console.log(`[LocalInference] Removed host: ${req.params.id} org=${orgId}`);
+    auditOp('ops.inference.source.deleted', { source_id: req.params.id, org_id: orgId });
+    res.json({ success: true });
+  } catch (err) {
+    sendLocalInferenceError(res, err, 'Failed to delete source');
   }
-  console.log(`[LocalInference] Removed source: ${req.params.id} org=${orgId}`);
-  auditOp('ops.inference.source.deleted', { source_id: req.params.id, org_id: orgId });
-  res.json({ success: true });
 });
+
+// QLLAMA P2: read-only monitoring of the org's local inference hosts (lib/qllama/status.js).
+// Org from req.user only; hosts listed through the vault with the caller's session; each
+// Ollama host probed (/api/version, /api/ps, /api/tags) after assertOllamaEgress. Reads
+// only: every change to a machine is a later, approval-gated phase.
+const qllamaStatus = require('./lib/qllama/status.js').createQllamaStatus({ hosts: localInferenceSourcesStore });
+// QLLAMA P6: governed model lifecycle on an org Ollama host (warm/unload/pin/unpin/pull/rm) + the fit check. The host is
+// resolved org-verified and egress-checked; the org policy (QLLAMA_MODEL_ALLOWLIST, QLLAMA_ALLOW_CLOUD_MODELS) is read
+// per call through configResolver.getSetting. The writes are approval-gated tools (lib/qllamaLifecycleTools.js); each
+// executed one is witnessed through storeAuditEnvelope (quox.qllama.<action>).
+const qllamaLifecycle = require('./lib/qllama/lifecycle.js').createQllamaLifecycle({ hosts: localInferenceSourcesStore, telemetry: qllamaTelemetry });
+// QLLAMA P8: the bench lab. llama_bench is the same gated lifecycle write (action 'bench'); each finished bench is kept
+// org-scoped in llama_benches (migrations/aee/083, lib/qllama/benchStore.js) and witnessed as quox.qllama.bench.
+let qllamaBenches = null;
+try { qllamaBenches = aeeDb ? require('./lib/qllama/benchStore.js').createBenchStore({ db: aeeDb }) : null; } catch (qbErr) { console.warn('[QLLAMA] bench store init failed:', qbErr.message); }
+require('./lib/qllamaLifecycleTools.js').setQllamaLifecycleDeps({ lifecycle: qllamaLifecycle, audit: storeAuditEnvelope });
+require('./lib/qllamaLifecycleTools.js').setQllamaBenchStore(qllamaBenches);
+const qllamaRouteHandlers = require('./lib/qllama/routes.js').createQllamaRouteHandlers({ status: qllamaStatus, tokenOf: localInferenceCallerToken, lifecycle: qllamaLifecycle, telemetry: qllamaTelemetry,
+  calls: require('./lib/qllama/inferenceCalls.js'), benches: qllamaBenches, admission: require('./lib/qllama/admission.js').admission,
+  // QLLAMA P8: POST /api/v1/llama/bench files its card through the governed tool path as agent qllama (the CLI's
+  // tools/execute route takes the same path), so the fit and policy check, the gate and the resume are the tool's own.
+  proposeBench: (req, input) => executeTool('llama_bench', input, {
+    agentId: 'qllama', orgId: req.user.org_id, userId: req.user.id, token: localInferenceCallerToken(req),
+    orgRole: require('./lib/roleToolCap.js').callerOrgRole(req) || undefined,
+  }) });
+app.get('/api/v1/llama/hosts', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.hosts);
+app.get('/api/v1/llama/status', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.status);
+app.get('/api/v1/llama/models', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.models);
+app.get('/api/v1/llama/ps', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.ps);
+// QLLAMA P6: would a model fit and is it allowed (read; lib/qllama/lifecycle.js). The writes are approval-gated agent tools.
+app.get('/api/v1/llama/fit', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.fit);
+// QLLAMA P5: why is this host slow (read; lib/qllama/why.js over one probe + the pushed telemetry, caller org only).
+app.get('/api/v1/llama/why', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.why);
+// QLLAMA P3: the flight recorder reads (lib/qllama/inferenceCalls.js listCalls / summary, caller org only, read-only).
+app.get('/api/v1/llama/history', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.history);
+app.get('/api/v1/llama/top', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.top);
+// QLLAMA P7: the admission queues of the caller org's local Ollama hosts (read; lib/qllama/admission.js, caller org only).
+app.get('/api/v1/llama/queue', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.queue);
+// QLLAMA P8: the kept bench results (caller org only). Running one is the approval-gated llama_bench tool.
+app.get('/api/v1/llama/benches', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.benches);
+app.get('/api/v1/llama/benches/:id', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaRouteHandlers.benchShow);
+// QLLAMA P4: pushed hardware telemetry + host push tokens (lib/qllama/pushRoutes.js, lib/qllamaTokenTools.js).
+// Ingest: the push token is the credential (pre-chain registered before the blanket parser above). Create and
+// revoke are approval-gated agent tools (POST /api/v1/tools/execute); claim hands the requester the plaintext once.
+app.post(QLLAMA_INGEST_PATH, qllamaPush.ingest);
+app.get('/api/v1/llama/hw', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaPush.hw);
+// QLLAMA P4b: that pushed history over the last N minutes, summarised per metric (read, caller org only).
+app.get('/api/v1/llama/watch', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaPush.watch);
+app.get('/api/v1/llama/tokens', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaPush.tokensList);
+app.post('/api/v1/llama/tokens/claim', requireServiceOrUserAuth(), requirePluginEntitlement('local-inference'), qllamaPush.tokenClaim);
+require('./lib/qllamaTokenTools.js').setQllamaTokenDeps({ tokens: qllamaPushTokens, hosts: localInferenceSourcesStore,
+  requesterOf: (approvalId) => { const r = require('./lib/toolApprovalStore.js').getByApprovalId(approvalId); return (r && r.user_id) || null; } });
+const qllamaRetention = qllamaTelemetry ? require('./lib/qllama/telemetry.js').createRetentionScheduler({ store: qllamaTelemetry }) : null;
+if (qllamaRetention) qllamaRetention.start();
 
 // Test connection to a source — SEC-LOCAL-INF-ORG: this route doesn't touch
 // the org-scoped store (it probes a caller-supplied baseUrl directly, gated
@@ -20870,16 +21952,14 @@ app.post('/volt/certify', requireServiceOrUserAuth(), async (req, res) => {
       // and the legacy plural `signatures` array — AUDIT-REAL #2).
       // VOLT-CERT-BIND: verify against the collector's own PINNED signing key
       // so a bundle-embedded attacker key can never pass as "already signed".
-      if (!evaluateBundleSignatures(bundle, { pinnedPublicKey: getHookKeypair()?.publicKey || null }).has_signatures) {
-        try {
-          const sigRecord = await signBundleManifest(bundle.manifest);
-          if (sigRecord) {
-            bundle.signatures = [sigRecord];
-            console.log(`[VOLT/Cert] Auto-signed run ${run_id} (${sigRecord.sig_type})`);
-          }
-        } catch (sigErr) {
-          console.warn(`[VOLT/Cert] Auto-sign failed (non-fatal): ${sigErr.message}`);
-        }
+      // FND_01M7XVFJN255GFHCKWQ2KX98H4: "should we sign" is not "is it trusted".
+      // autoSignBundle never overwrites a signature that verifies with integrity
+      // on a no-key instance (that would destroy evidence).
+      try {
+        const autoSign = await autoSignBundle(bundle, { pinnedPublicKey: getHookKeypair()?.publicKey || null, sign: signBundleManifest });
+        if (autoSign.signed) console.log(`[VOLT/Cert] Auto-signed run ${run_id} (${autoSign.sigRecord.sig_type})`);
+      } catch (sigErr) {
+        console.warn(`[VOLT/Cert] Auto-sign failed (non-fatal): ${sigErr.message}`);
       }
 
       // Persist enhanced bundle back to DB
@@ -21069,11 +22149,17 @@ app.post('/compliance/jobs', requireServiceOrUserAuth(), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const { format, schedule, options } = req.body;
-    if (!format || !schedule?.interval) return res.status(400).json({ error: 'format and schedule.interval required' });
+    const jobName = normalizeJobName(req.body.name);
+    if (!format || !schedule) return res.status(400).json({ error: 'format and schedule.interval required' });
+    // Only daily/weekly/monthly; anything else would loop the runner. Refused before storing.
+    const intervalRefusal = scheduleIntervalRefusal(schedule.interval);
+    if (intervalRefusal) return res.status(400).json(intervalRefusal);
     const orgId = req.user?.org_id || (req.service ? req.query.org_id : null) || null;
+    // FND_01M6Q6D5KXEGYFWXV0EVVV7E0N: a no-org job writes no-org reports; refuse it.
+    if (!orgId) return res.status(400).json({ error: 'org_id required' });
     const id = `JOB_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const nextRun = calculateComplianceNextRun(schedule.interval, schedule.dayOfWeek, schedule.dayOfMonth);
-    complianceStatements.insertJob.run(id, format, schedule.interval, schedule.dayOfWeek || null, schedule.dayOfMonth || null, JSON.stringify(options || {}), nextRun, orgId);
+    complianceStatements.insertJob.run(id, format, schedule.interval, schedule.dayOfWeek || null, schedule.dayOfMonth || null, JSON.stringify(options || {}), nextRun, orgId, jobName);
     const job = complianceStatements.getJob.get(id);
     res.json({ ok: true, job });
   } catch (err) {
@@ -21087,7 +22173,8 @@ app.get('/compliance/jobs', requireServiceOrUserAuth(), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const orgId = resolveComplianceOrgId(req);
-    const jobs = orgId ? complianceStatements.getJobsByOrg.all(orgId) : [];
+    // A job retired by the runner (unknown interval) carries retired: true + its last_error.
+    const jobs = (orgId ? complianceStatements.getJobsByOrg.all(orgId) : []).map(annotateRetiredJob);
     res.json({ jobs });
   } catch (err) {
     console.error('[Compliance] List jobs error:', err);
@@ -21120,6 +22207,11 @@ app.patch('/compliance/jobs/:id', requireServiceOrUserAuth(), (req, res) => {
     if (!orgOwns(job, orgId)) return res.status(404).json({ error: 'Job not found' });
 
     const { status, schedule, next_run } = req.body;
+    // Validate before ANY write so a refused PATCH changes nothing (status included).
+    if (schedule) {
+      const intervalRefusal = scheduleIntervalRefusal(schedule.interval);
+      if (intervalRefusal) return res.status(400).json(intervalRefusal);
+    }
     if (status) complianceStatements.updateJobStatus.run(status, req.params.id);
     if (next_run) {
       complianceStatements.updateJob.run(job.last_run, next_run, job.last_error, req.params.id);
@@ -21138,6 +22230,17 @@ app.patch('/compliance/jobs/:id', requireServiceOrUserAuth(), (req, res) => {
   }
 });
 
+// FND_01M6Q6D5KXEGYFWXV0EVVV7E0N: no-org compliance reports are instance history, read by the
+// operator org only. A failed operator lookup fails closed (not the operator).
+async function isComplianceOperatorOrg(orgId) {
+  try {
+    const op = await resolveFleetOperatorOrgId();
+    return typeof op === 'string' && op !== '' && op === orgId;
+  } catch (_e) {
+    return false;
+  }
+}
+
 // POST /compliance/reports — Store a generated report
 // AEE-ORG-1-style write tagging: org comes from the requesting user's JWT
 // (req.user?.org_id) or an internal service caller passing org_id in the
@@ -21150,6 +22253,8 @@ app.post('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
     const { format, period, summary, report_data, job_id } = req.body;
     if (!format) return res.status(400).json({ error: 'format required' });
     const orgId = resolveCallerOrgId(req);
+    // FND_01M6Q6D5KXEGYFWXV0EVVV7E0N: a report with no org would be shared history; refuse it.
+    if (!orgId) return res.status(400).json({ error: 'org_id required' });
     const id = `RPT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     complianceStatements.insertReport.run(
       id, job_id || null, format,
@@ -21172,7 +22277,7 @@ app.post('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
 // blended/global score while the already org-scoped Monitor tab
 // (/api/v1/compliance/monitor/posture) showed the caller's real score.
 // No resolvable org -> honest empty list, never global.
-app.get('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
+app.get('/compliance/reports', requireServiceOrUserAuth(), async (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const limit = parseInt(req.query.limit) || 50;
@@ -21181,7 +22286,8 @@ app.get('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
     // (req.service), never as a user-supplied override, else orgA could read
     // orgB by passing ?org_id=orgB.
     const orgId = req.user?.org_id || (req.service ? req.query.org_id : null) || null;
-    const reports = orgId ? complianceStatements.getReports.all(orgId, limit) : [];
+    const op = orgId ? await isComplianceOperatorOrg(orgId) : false;
+    const reports = orgId ? complianceStatements.getReports.all(orgId, op ? 1 : 0, limit) : [];
     // Parse summary JSON
     const parsed = reports.map(r => {
       try { r.summary = JSON.parse(r.summary); } catch { /* keep string */ }
@@ -21195,7 +22301,7 @@ app.get('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
 });
 
 // GET /compliance/reports/:id — Get full report (including report_data)
-app.get('/compliance/reports/:id', requireServiceOrUserAuth(), (req, res) => {
+app.get('/compliance/reports/:id', requireServiceOrUserAuth(), async (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     // AEE-ORG-1 (tenant isolation): JWT/cookie users are LOCKED to their own
@@ -21203,7 +22309,8 @@ app.get('/compliance/reports/:id', requireServiceOrUserAuth(), (req, res) => {
     // (req.service), never as a user-supplied override, else orgA could read
     // orgB by passing ?org_id=orgB.
     const orgId = req.user?.org_id || (req.service ? req.query.org_id : null) || null;
-    const report = orgId ? complianceStatements.getReport.get(req.params.id, orgId) : null;
+    const op = orgId ? await isComplianceOperatorOrg(orgId) : false;
+    const report = orgId ? complianceStatements.getReport.get(req.params.id, orgId, op ? 1 : 0) : null;
     if (!report) return res.status(404).json({ error: 'Report not found' });
     try { report.summary = JSON.parse(report.summary); } catch {}
     try { report.report_data = JSON.parse(report.report_data); } catch {}
@@ -22019,70 +23126,23 @@ app.use('/api/v1/policies', requireServiceOrUserAuth());
 // ============================================================
 
 const { assembleTrace, assembleTraceSummary } = require('./lib/traceAssembler');
+const { loadOrgScopedTrace } = require('./lib/traceOrgScope.js');
+function traceOrgScopeDeps() {
+  return {
+    // VULCAN 2026-11-15: org filter pushed into SQL (same strict rule as the
+    // JS filter in loadOrgScopedTrace) and a cheap count gate first, so a 40k
+    // envelope corr is refused (413) instead of read synchronously.
+    getByCorr: (corr, orgId) => aeeStatements.getByCorrForOrg.all(corr, orgId),
+    countForOrg: (corr, orgId) => aeeStatements.countByCorrStrictOrg.get(corr, orgId).n,
+    getRunByCorr: voltStatements ? (corr) => voltStatements.getRunByCorr?.get(corr) || null : null,
+    decrypt: (row) => decryptEnvelopeRow(row),
+  };
+}
 
 // GET /traces — List assembled trace summaries with filtering
-// AEE-ORG-1 (READ-SCOPE): /traces is already gated by requireServiceOrUserAuth()
-// (app.use('/traces', ...) above), but the query itself was NOT org-scoped —
-// any authenticated caller could list/read every org's traces. Scoped to
-// req.user.org_id below; no resolvable org -> honest empty list, never global.
-app.get('/traces', (req, res) => {
-  if (!aeeDb) return res.status(503).json({ error: 'AEE storage not available' });
-  try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 30, 200);
-    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
-    const { after, before, actor, outcome, has_denial, has_hitl, sort } = req.query;
-    const orgId = req.user?.org_id || null;
-
-    if (!orgId) {
-      return res.json({ traces: [], total: 0, offset, limit });
-    }
-
-    // quox#806: index-searchable range + no unbounded COUNT (see lib/traceListQuery.js).
-    const wantCount = req.query.count === '1' || req.query.count === 'true';
-    const q = buildTraceListQuery({ orgId, after, before, sort, limit, offset, withCount: wantCount });
-    const totalTraces = q.countSql ? aeeDb.prepare(q.countSql).get(...q.countParams).total : null;
-
-    const probeRows = aeeDb.prepare(q.listSql).all(...q.listParams);
-    const has_more = probeRows.length > limit;
-    const corrRows = has_more ? probeRows.slice(0, limit) : probeRows;
-
-    // Batch-load all envelopes for these conversations in one query
-    // (fixes N+1 query problem — 1 query instead of N)
-    const traces = [];
-    for (const row of corrRows) {
-      const envelopes = aeeStatements.getByCorr.all(row.corr)
-        .map(r => decryptEnvelopeRow(r))
-        .filter(Boolean);
-      if (envelopes.length === 0) continue;
-
-      // VOLT join (lightweight — single row lookup, skip events for list view)
-      let voltRun = null;
-      if (voltStatements) {
-        voltRun = voltStatements.getRunByCorr?.get(row.corr) || null;
-      }
-
-      const trace = assembleTrace(envelopes, voltRun, null);
-      if (!trace) continue;
-
-      // Post-assembly filters
-      if (actor && trace.actor.id !== actor) continue;
-      if (outcome && trace.outcome !== outcome) continue;
-      if (has_denial === 'true' && !trace.has_denial) continue;
-      if (has_hitl === 'true' && !trace.has_hitl) continue;
-
-      traces.push(assembleTraceSummary(trace));
-    }
-
-    // Sort by duration if requested (post-assembly since it's computed)
-    if (sort === 'slowest') traces.sort((a, b) => b.duration_ms - a.duration_ms);
-    else if (sort === 'fastest') traces.sort((a, b) => a.duration_ms - b.duration_ms);
-
-    res.json({ traces, total: totalTraces, has_more, offset, limit });
-  } catch (err) {
-    console.error('[TRV] List traces error:', err);
-    res.status(500).json({ error: 'Failed to list traces' });
-  }
-});
+// AEE-ORG-1 + VULCAN: corr list AND each summary are org-scoped; see lib/traceListRoute.js.
+const { createTraceListHandler } = require('./lib/traceListRoute.js');
+app.get('/traces', createTraceListHandler({ getAeeDb: () => aeeDb, getScopeDeps: traceOrgScopeDeps }));
 
 // GET /traces/:identifier — Assemble a single QuoxTrace
 // AEE-ORG-1 (READ-SCOPE): already gated by requireServiceOrUserAuth(), but a
@@ -22141,32 +23201,23 @@ app.get('/traces/:identifier', (req, res, next) => {
       }
     }
 
-    // Get all envelopes for this conversation
-    const rows = aeeStatements.getByCorr.all(corr);
-
-    // AEE-ORG-1 (READ-SCOPE): tenant-isolation gate — see route comment above.
-    // AEE-ORG-BACKFILL P2: an untagged row no longer grants access; the corr
-    // must contain at least one row tagged with the caller's own org. (Once
-    // granted, the full chain including untagged siblings is returned — a
-    // trace is an evidence chain and partial chains would break verification.)
-    if (!orgId || !rows.some(r => r.org_id === orgId)) {
+    // AEE-ORG-1 (READ-SCOPE) + VULCAN: build ONLY from the caller's own
+    // envelopes on this corr (corr ids can collide across orgs); another org's
+    // rows, NULL-org rows and another org's VOLT run are never included.
+    const scoped = loadOrgScopedTrace(corr, orgId, traceOrgScopeDeps());
+    if (scoped && scoped.tooLarge) {
+      return res.status(413).json({ error: 'conversation_too_large', count: scoped.count, max: scoped.max });
+    }
+    if (!scoped) {
       return res.status(404).json({ error: 'No trace found for this identifier' });
     }
+    const envelopes = scoped.envelopes;
 
-    const envelopes = rows.map(r => decryptEnvelopeRow(r)).filter(Boolean);
-
-    if (envelopes.length === 0) {
-      return res.status(404).json({ error: 'No trace found for this identifier' });
-    }
-
-    // Join VOLT data
-    let voltRun = null;
+    // Join VOLT data (only the caller org's run)
+    const voltRun = scoped.voltRun;
     let voltEvents = null;
-    if (voltStatements) {
-      voltRun = voltStatements.getRunByCorr?.get(corr) || null;
-      if (voltRun) {
-        voltEvents = voltStatements.getRunEvents?.all(voltRun.run_id) || null;
-      }
+    if (voltRun && voltStatements) {
+      voltEvents = voltStatements.getRunEvents?.all(voltRun.run_id) || null;
     }
 
     const trace = assembleTrace(envelopes, voltRun, voltEvents);
@@ -22203,24 +23254,17 @@ app.post('/traces/:identifier/simulate', (req, res) => {
     }
 
     const orgId = req.user?.org_id || null;
-    const rows = aeeStatements.getByCorr.all(corr);
-    // AEE-ORG-1 (tenant isolation): match GET /traces/:identifier — the corr
-    // must contain at least one row tagged with the caller's own org, else a
-    // caller could simulate over (and read) another org's trace by id.
-    if (!orgId || !rows.some(r => r.org_id === orgId)) {
-      return res.status(404).json({ error: 'No trace found' });
+    // AEE-ORG-1 + VULCAN: match GET /traces/:identifier, only the caller's own
+    // envelopes (and VOLT run) on this corr.
+    const scoped = loadOrgScopedTrace(corr, orgId, traceOrgScopeDeps());
+    if (scoped && scoped.tooLarge) {
+      return res.status(413).json({ error: 'conversation_too_large', count: scoped.count, max: scoped.max });
     }
-    const envelopes = rows.map(r => decryptEnvelopeRow(r)).filter(Boolean);
-    if (envelopes.length === 0) {
+    if (!scoped) {
       return res.status(404).json({ error: 'No trace found' });
     }
 
-    let voltRun = null;
-    if (voltStatements) {
-      voltRun = voltStatements.getRunByCorr?.get(corr) || null;
-    }
-
-    const original = assembleTrace(envelopes, voltRun, null);
+    const original = assembleTrace(scoped.envelopes, scoped.voltRun, null);
     if (!original) {
       return res.status(404).json({ error: 'Could not assemble trace' });
     }
@@ -22325,17 +23369,19 @@ app.post('/traces/compare', (req, res) => {
         const vr = voltStatements.getRun?.get(identifier);
         if (vr?.corr) corr = vr.corr;
       }
-      const rows = aeeStatements.getByCorr.all(corr);
-      if (!orgId || !rows.some(r => r.org_id === orgId)) return null;
-      const envelopes = rows.map(r => decryptEnvelopeRow(r)).filter(Boolean);
-      if (envelopes.length === 0) return null;
-      let voltRun = null;
-      if (voltStatements) voltRun = voltStatements.getRunByCorr?.get(corr) || null;
-      return assembleTrace(envelopes, voltRun, null);
+      // VULCAN: only the caller's own envelopes (and VOLT run) on this corr.
+      const scoped = loadOrgScopedTrace(corr, orgId, traceOrgScopeDeps());
+      if (!scoped) return null;
+      if (scoped.tooLarge) return scoped;
+      return assembleTrace(scoped.envelopes, scoped.voltRun, null);
     }
 
     const trA = loadTrace(trace_a);
     const trB = loadTrace(trace_b);
+    const oversized = (trA && trA.tooLarge) ? trA : ((trB && trB.tooLarge) ? trB : null);
+    if (oversized) {
+      return res.status(413).json({ error: 'conversation_too_large', count: oversized.count, max: oversized.max });
+    }
     if (!trA) return res.status(404).json({ error: `Trace A not found: ${trace_a}` });
     if (!trB) return res.status(404).json({ error: `Trace B not found: ${trace_b}` });
 
@@ -22406,625 +23452,28 @@ app.post('/traces/compare', (req, res) => {
 // TRV-1: Trace Persistence API (replay sessions, comparisons, correlations)
 // ============================================================
 
-// ── Replay Sessions ──
+// ── Replay Sessions (org-scoped, VULCAN; see lib/traceComparisonRoutes.js) ──
+const { createTraceReplaySessionStore, registerTraceReplaySessionRoutes } = require('./lib/traceComparisonRoutes.js');
+registerTraceReplaySessionRoutes(app, { statements: createTraceReplaySessionStore(voltDb) });
 
-app.post('/traces/replay-sessions', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const { id, run_id, status, query, layer_config, mock_config, original_trace, org_id, user_id } = req.body;
-    if (!id || !run_id) return res.status(400).json({ error: 'id and run_id required' });
-    trvStatements.insertReplaySession.run(
-      id, run_id, status || 'pending',
-      query || null,
-      typeof layer_config === 'object' ? JSON.stringify(layer_config) : (layer_config || null),
-      typeof mock_config === 'object' ? JSON.stringify(mock_config) : (mock_config || null),
-      typeof original_trace === 'object' ? JSON.stringify(original_trace) : (original_trace || null),
-      org_id || null, user_id || null
-    );
-    const session = trvStatements.getReplaySession.get(id);
-    try { session.layer_config = JSON.parse(session.layer_config); } catch {}
-    try { session.mock_config = JSON.parse(session.mock_config); } catch {}
-    try { session.original_trace = JSON.parse(session.original_trace); } catch {}
-    res.json({ session });
-  } catch (err) {
-    console.error('[TRV] Create replay session error:', err);
-    res.status(500).json({ error: 'Failed to create replay session' });
-  }
-});
-
-app.get('/traces/replay-sessions', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 30, 200);
-    const offset = parseInt(req.query.offset, 10) || 0;
-    const rows = trvStatements.listReplaySessions.all(limit, offset);
-    const total = trvStatements.countReplaySessions.get().total;
-    const sessions = rows.map(row => {
-      try { row.layer_config = JSON.parse(row.layer_config); } catch {}
-      try { row.mock_config = JSON.parse(row.mock_config); } catch {}
-      try { row.original_trace = JSON.parse(row.original_trace); } catch {}
-      try { row.replay_result = JSON.parse(row.replay_result); } catch {}
-      return row;
-    });
-    res.json({ sessions, total, offset, limit });
-  } catch (err) {
-    console.error('[TRV] List replay sessions error:', err);
-    res.status(500).json({ error: 'Failed to list replay sessions' });
-  }
-});
-
-app.get('/traces/replay-sessions/:id', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const session = trvStatements.getReplaySession.get(req.params.id);
-    if (!session) return res.status(404).json({ error: 'Session not found' });
-    try { session.layer_config = JSON.parse(session.layer_config); } catch {}
-    try { session.mock_config = JSON.parse(session.mock_config); } catch {}
-    try { session.original_trace = JSON.parse(session.original_trace); } catch {}
-    try { session.replay_result = JSON.parse(session.replay_result); } catch {}
-    res.json({ session });
-  } catch (err) {
-    console.error('[TRV] Get replay session error:', err);
-    res.status(500).json({ error: 'Failed to get replay session' });
-  }
-});
-
-app.put('/traces/replay-sessions/:id', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const existing = trvStatements.getReplaySession.get(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'Session not found' });
-    const { status, replay_result } = req.body;
-    trvStatements.updateReplaySession.run(
-      status || existing.status,
-      typeof replay_result === 'object' ? JSON.stringify(replay_result) : (replay_result || existing.replay_result),
-      req.params.id
-    );
-    const updated = trvStatements.getReplaySession.get(req.params.id);
-    try { updated.replay_result = JSON.parse(updated.replay_result); } catch {}
-    res.json({ session: updated });
-  } catch (err) {
-    console.error('[TRV] Update replay session error:', err);
-    res.status(500).json({ error: 'Failed to update replay session' });
-  }
-});
-
-app.delete('/traces/replay-sessions/:id', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const existing = trvStatements.getReplaySession.get(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'Session not found' });
-    trvStatements.deleteReplaySession.run(req.params.id);
-    res.json({ deleted: true, id: req.params.id });
-  } catch (err) {
-    console.error('[TRV] Delete replay session error:', err);
-    res.status(500).json({ error: 'Failed to delete replay session' });
-  }
-});
-
-app.delete('/traces/replay-sessions', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    trvStatements.deleteAllReplaySessions.run();
-    res.json({ deleted: true });
-  } catch (err) {
-    console.error('[TRV] Clear replay sessions error:', err);
-    res.status(500).json({ error: 'Failed to clear replay sessions' });
-  }
-});
-
-// ── Trace Comparisons ──
-
-app.post('/traces/comparisons', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const { id, name, corr_ids, options, result, similarity_score, org_id, user_id } = req.body;
-    if (!id || !corr_ids) return res.status(400).json({ error: 'id and corr_ids required' });
-    trvStatements.insertComparison.run(
-      id, name || null,
-      typeof corr_ids === 'object' ? JSON.stringify(corr_ids) : corr_ids,
-      typeof options === 'object' ? JSON.stringify(options) : (options || null),
-      typeof result === 'object' ? JSON.stringify(result) : (result || null),
-      similarity_score || null,
-      org_id || null, user_id || null
-    );
-    const comparison = trvStatements.getComparison.get(id);
-    try { comparison.corr_ids = JSON.parse(comparison.corr_ids); } catch {}
-    try { comparison.options = JSON.parse(comparison.options); } catch {}
-    try { comparison.result = JSON.parse(comparison.result); } catch {}
-    res.json({ comparison });
-  } catch (err) {
-    console.error('[TRV] Create comparison error:', err);
-    res.status(500).json({ error: 'Failed to create comparison' });
-  }
-});
-
-app.get('/traces/comparisons', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 30, 200);
-    const offset = parseInt(req.query.offset, 10) || 0;
-    const rows = trvStatements.listComparisons.all(limit, offset);
-    const total = trvStatements.countComparisons.get().total;
-    const comparisons = rows.map(row => {
-      try { row.corr_ids = JSON.parse(row.corr_ids); } catch {}
-      try { row.options = JSON.parse(row.options); } catch {}
-      try { row.result = JSON.parse(row.result); } catch {}
-      return row;
-    });
-    res.json({ comparisons, total, offset, limit });
-  } catch (err) {
-    console.error('[TRV] List comparisons error:', err);
-    res.status(500).json({ error: 'Failed to list comparisons' });
-  }
-});
-
-app.get('/traces/comparisons/:id', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const comparison = trvStatements.getComparison.get(req.params.id);
-    if (!comparison) return res.status(404).json({ error: 'Comparison not found' });
-    try { comparison.corr_ids = JSON.parse(comparison.corr_ids); } catch {}
-    try { comparison.options = JSON.parse(comparison.options); } catch {}
-    try { comparison.result = JSON.parse(comparison.result); } catch {}
-    res.json({ comparison });
-  } catch (err) {
-    console.error('[TRV] Get comparison error:', err);
-    res.status(500).json({ error: 'Failed to get comparison' });
-  }
-});
-
-app.put('/traces/comparisons/:id', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const existing = trvStatements.getComparison.get(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'Comparison not found' });
-    const { name } = req.body;
-    trvStatements.updateComparison.run(name || existing.name, req.params.id);
-    res.json({ updated: true, id: req.params.id });
-  } catch (err) {
-    console.error('[TRV] Update comparison error:', err);
-    res.status(500).json({ error: 'Failed to update comparison' });
-  }
-});
-
-app.delete('/traces/comparisons/:id', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const existing = trvStatements.getComparison.get(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'Comparison not found' });
-    trvStatements.deleteComparison.run(req.params.id);
-    res.json({ deleted: true, id: req.params.id });
-  } catch (err) {
-    console.error('[TRV] Delete comparison error:', err);
-    res.status(500).json({ error: 'Failed to delete comparison' });
-  }
-});
-
-app.delete('/traces/comparisons', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    trvStatements.deleteAllComparisons.run();
-    res.json({ deleted: true });
-  } catch (err) {
-    console.error('[TRV] Clear comparisons error:', err);
-    res.status(500).json({ error: 'Failed to clear comparisons' });
-  }
-});
-
-// ── Correlation Cache ──
-
-app.get('/traces/correlations/:runId', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    // Clean expired correlations first
-    trvStatements.deleteExpiredCorrelations.run();
-    const row = trvStatements.getCorrelationByRun.get(req.params.runId);
-    if (!row) return res.status(404).json({ error: 'No cached correlation for this run' });
-    try { row.tree = JSON.parse(row.tree); } catch {}
-    try { row.stats = JSON.parse(row.stats); } catch {}
-    res.json({ correlation: row });
-  } catch (err) {
-    console.error('[TRV] Get correlation error:', err);
-    res.status(500).json({ error: 'Failed to get correlation' });
-  }
-});
-
-app.post('/traces/correlations', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const { id, root_run_id, correlation_id, tree, stats, agent_count, handoff_count, org_id } = req.body;
-    if (!id || !root_run_id || !correlation_id) return res.status(400).json({ error: 'id, root_run_id, and correlation_id required' });
-    // Default 24h cache TTL
-    const expires_at = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    trvStatements.insertCorrelation.run(
-      id, root_run_id, correlation_id,
-      typeof tree === 'object' ? JSON.stringify(tree) : (tree || '{}'),
-      typeof stats === 'object' ? JSON.stringify(stats) : (stats || null),
-      agent_count || 0, handoff_count || 0,
-      expires_at, org_id || null
-    );
-    res.json({ stored: true, id, expires_at });
-  } catch (err) {
-    console.error('[TRV] Store correlation error:', err);
-    res.status(500).json({ error: 'Failed to store correlation' });
-  }
-});
-
-app.get('/traces/correlations', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 30, 200);
-    const offset = parseInt(req.query.offset, 10) || 0;
-    const rows = trvStatements.listCorrelations.all(limit, offset);
-    const total = trvStatements.countCorrelations.get().total;
-    const correlations = rows.map(row => {
-      try { row.tree = JSON.parse(row.tree); } catch {}
-      try { row.stats = JSON.parse(row.stats); } catch {}
-      return row;
-    });
-    res.json({ correlations, total, offset, limit });
-  } catch (err) {
-    console.error('[TRV] List correlations error:', err);
-    res.status(500).json({ error: 'Failed to list correlations' });
-  }
-});
-
-app.delete('/traces/correlations/:runId', (req, res) => {
-  if (!trvStatements) return res.status(503).json({ error: 'Trace storage not available' });
-  try {
-    trvStatements.deleteCorrelation.run(req.params.runId);
-    res.json({ deleted: true, runId: req.params.runId });
-  } catch (err) {
-    console.error('[TRV] Delete correlation error:', err);
-    res.status(500).json({ error: 'Failed to delete correlation' });
-  }
-});
+// ── Trace Comparisons + Correlation Cache (org-scoped, VULCAN) ──
+// Org comes from the authenticated caller (service keys: x-org-id header only);
+// every statement filters by org_id. See lib/traceComparisonRoutes.js.
+const { createTraceComparisonStore, registerTraceComparisonRoutes } = require('./lib/traceComparisonRoutes.js');
+registerTraceComparisonRoutes(app, { statements: createTraceComparisonStore(voltDb) });
 
 // ============================================================
 // GOV-1: Governance Policy CRUD API
 // ============================================================
 
-// GET /api/v1/policies — List policies for an org
-app.get('/api/v1/policies', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  try {
-    const { org_id, category, enabled, effect, limit, offset } = req.query;
-    if (!org_id) return res.status(400).json({ error: 'org_id query parameter required' });
-    const result = listPolicyRecords(voltDb, {
-      org_id,
-      category: category || undefined,
-      enabled: enabled !== undefined ? enabled === 'true' : undefined,
-      effect: effect || undefined,
-      limit: limit ? parseInt(limit, 10) : 100,
-      offset: offset ? parseInt(offset, 10) : 0,
-    });
-    res.json(result);
-  } catch (err) {
-    console.error('[GOV] List policies error:', err);
-    res.status(500).json({ error: 'Failed to list policies' });
-  }
-});
-
-// GOV-7: Template Pack API (MUST be before /:id route — Express matches top-down)
-
-// GET /api/v1/policies/templates — List all template packs
-app.get('/api/v1/policies/templates', requireServiceOrUserAuth(), (req, res) => {
-  const packs = getTemplatePacks().map(p => ({
-    id: p.id, name: p.name, description: p.description,
-    color: p.color, policyCount: p.policies.length,
-  }));
-  res.json({ data: packs });
-});
-
-// GET /api/v1/policies/templates/:packId — Get a template pack with full policies
-app.get('/api/v1/policies/templates/:packId', requireServiceOrUserAuth(), (req, res) => {
-  const pack = getTemplatePack(req.params.packId);
-  if (!pack) return res.status(404).json({ error: 'Template pack not found' });
-  res.json({ pack });
-});
-
-// POST /api/v1/policies/templates/:packId/conflicts — Check conflicts before enabling
-app.post('/api/v1/policies/templates/:packId/conflicts', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  const pack = getTemplatePack(req.params.packId);
-  if (!pack) return res.status(404).json({ error: 'Template pack not found' });
-  const { org_id } = req.body;
-  if (!org_id) return res.status(400).json({ error: 'org_id required' });
-  const conflicts = detectConflicts(voltDb, org_id, pack);
-  res.json({ conflicts, hasConflicts: conflicts.length > 0 });
-});
-
-// POST /api/v1/policies/templates/:packId/enable — Enable a template pack
-app.post('/api/v1/policies/templates/:packId/enable', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  try {
-    const { org_id, created_by } = req.body;
-    if (!org_id) return res.status(400).json({ error: 'org_id required' });
-    const result = enablePack(voltDb, org_id, req.params.packId, created_by || 'system');
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    console.error('[GOV] Enable pack error:', err);
-    res.status(400).json({ error: err.message });
-  }
-});
-
-// POL-HIST: GET /api/v1/policies/history MUST be registered BEFORE the
-// generic /:id handler below, or Express matches it as id='history'
-// and returns 404. (Audit fix 2026-04-20.)
-app.get('/api/v1/policies/history', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy history not available' });
-  const org_id = resolveCallerOrgId(req);
-  if (!org_id) return res.status(400).json({ error: 'org_id required' });
-  try {
-    const data = listPolicyHistoryForOrg(voltDb, {
-      org_id,
-      operation: req.query.operation || undefined,
-      actor_id: req.query.actor_id || undefined,
-      since: req.query.since || undefined,
-      until: req.query.until || undefined,
-      limit: req.query.limit ? Math.min(parseInt(req.query.limit, 10) || 100, 500) : 100,
-      offset: req.query.offset ? parseInt(req.query.offset, 10) || 0 : 0,
-    });
-    res.json({ data });
-  } catch (err) {
-    console.error('[POL-HIST] org history error:', err);
-    res.status(500).json({ error: 'Failed to list org history' });
-  }
-});
-
-// GET /api/v1/policies/:id — Get a single policy
-app.get('/api/v1/policies/:id', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  try {
-    const policy = getPolicyRecord(voltDb, req.params.id);
-    if (!policy) return res.status(404).json({ error: 'Policy not found' });
-    res.json({ policy });
-  } catch (err) {
-    console.error('[GOV] Get policy error:', err);
-    res.status(500).json({ error: 'Failed to get policy' });
-  }
-});
-
-// POST /api/v1/policies — Create a new policy
-// POL-HIST: build actor context from the request. All /api/v1/policies
-// routes now carry requireServiceOrUserAuth() (cross-org auth gap closed),
-// but a service-key caller sets req.service rather than req.user, so we
-// still fall back to body fields when req.user is absent. enforce_4eyes is
-// opt-in:
-// caller passes { enforce_4eyes: true } in the body OR the mutation
-// targets a policy the org has opted in via future policy-level settings.
-function policyMutationCtx(req) {
-  const user = req.user || {};
-  const body = req.body || {};
-  return {
-    actor_id: user.id || body.actor_id || body.created_by || 'unknown',
-    actor_email: user.email || body.actor_email || null,
-    actor_label: user.email || body.actor_label || user.id || body.created_by || 'unknown',
-    actor_source: req.service ? 'service_key' : 'api',
-    reason: body.reason_for_change || null,
-    request_id: req.headers?.['x-request-id'] || null,
-    enforce_4eyes: body.enforce_4eyes === true,
-  };
-}
-
-// POL-HIST: fire-and-forget AEE envelope so WARD witnesses + UI subscribes.
-function emitPolicyChangedEnvelope(policy, operation, ctx) {
-  try {
-    storeAuditEnvelope({
-      type: 'event',
-      from: 'system.governance',
-      to: 'system.aee',
-      intent: 'governance.policy.changed',
-      corr: `POLCHG_${policy?.id || 'unknown'}_${Date.now()}`,
-      payload: {
-        policy_id: policy?.id || null,
-        org_id: policy?.org_id || null,
-        operation,
-        category: policy?.category || null,
-        actor_id: ctx?.actor_id || 'unknown',
-        actor_label: ctx?.actor_label || null,
-        actor_source: ctx?.actor_source || 'api',
-      },
-    });
-  } catch (err) {
-    console.warn('[POL-HIST] governance.policy.changed emit failed:', err.message);
-  }
-}
-
-app.post('/api/v1/policies', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  try {
-    const { name, category, enabled, priority, scope, conditions, effect, reason, framework_mapping, audit_required, org_id, created_by } = req.body;
-    if (!name || !category || !org_id) {
-      return res.status(400).json({ error: 'name, category, and org_id are required' });
-    }
-    const validation = validatePolicyRecord({ name, category, enabled: enabled !== false, priority: priority ?? 100, scope: scope || { agents: ['*'] }, conditions, effect: effect || 'deny' });
-    if (!validation.valid) {
-      return res.status(400).json({ error: 'Validation failed', details: validation.errors });
-    }
-    const ctx = policyMutationCtx(req);
-    const policy = createPolicyRecord(voltDb, {
-      name, category, enabled: enabled !== false, priority: priority ?? 100,
-      scope: scope || { agents: ['*'] }, conditions, effect: effect || 'deny',
-      reason: reason || '', framework_mapping: framework_mapping || [],
-      audit_required: audit_required || false, org_id, created_by: created_by || '',
-    }, ctx);
-    emitPolicyChangedEnvelope(policy, 'created', ctx);
-    res.status(201).json({ ok: true, policy });
-  } catch (err) {
-    console.error('[GOV] Create policy error:', err);
-    if (err.message.includes('already exists')) {
-      return res.status(409).json({ error: err.message });
-    }
-    res.status(400).json({ error: err.message });
-  }
-});
-
-// PATCH /api/v1/policies/:id — Update a policy
-app.patch('/api/v1/policies/:id', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  try {
-    const updates = req.body;
-    const ctx = policyMutationCtx(req);
-    const policy = updatePolicyRecord(voltDb, req.params.id, updates, ctx);
-    if (policy && policy._pending_approval) {
-      return res.status(202).json({
-        ok: true,
-        pending_approval: policy._pending_approval,
-        message: 'Change staged; awaiting second-approver review.',
-      });
-    }
-    emitPolicyChangedEnvelope(policy, 'updated', ctx);
-    res.json({ ok: true, policy });
-  } catch (err) {
-    console.error('[GOV] Update policy error:', err);
-    if (err.message.includes('not found')) {
-      return res.status(404).json({ error: err.message });
-    }
-    if (err.message.includes('system')) {
-      return res.status(403).json({ error: err.message });
-    }
-    res.status(400).json({ error: err.message });
-  }
-});
-
-// DELETE /api/v1/policies/:id — Delete a policy
-app.delete('/api/v1/policies/:id', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy storage not available' });
-  try {
-    const ctx = policyMutationCtx(req);
-    const existing = getPolicyRecord(voltDb, req.params.id);
-    const result = deletePolicyRecord(voltDb, req.params.id, ctx);
-    if (result.pending_approval) {
-      return res.status(202).json({
-        ok: true,
-        pending_approval: result.pending_approval,
-        message: 'Delete staged; awaiting second-approver review.',
-      });
-    }
-    if (!result.deleted) return res.status(404).json({ error: 'Policy not found' });
-    emitPolicyChangedEnvelope(existing, 'deleted', ctx);
-    res.json({ ok: true, deleted: req.params.id });
-  } catch (err) {
-    console.error('[GOV] Delete policy error:', err);
-    if (err.message.includes('system')) {
-      return res.status(403).json({ error: err.message });
-    }
-    res.status(500).json({ error: 'Failed to delete policy' });
-  }
-});
-
-// ─── POL-HIST read + approval API ────────────────────────────────────────
-
-app.get('/api/v1/policies/approvals/pending', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy history not available' });
-  const org_id = resolveCallerOrgId(req);
-  if (!org_id) return res.status(400).json({ error: 'org_id required' });
-  try {
-    const data = getPendingPolicyApprovals(voltDb, { org_id });
-    res.json({ data });
-  } catch (err) {
-    console.error('[POL-HIST] pending approvals error:', err);
-    res.status(500).json({ error: 'Failed to list pending approvals' });
-  }
-});
-
-app.get('/api/v1/policies/:id/history', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Policy history not available' });
-  try {
-    const limit = req.query.limit ? Math.min(parseInt(req.query.limit, 10) || 50, 500) : 50;
-    const offset = req.query.offset ? parseInt(req.query.offset, 10) || 0 : 0;
-    const data = listPolicyHistory(voltDb, req.params.id, { limit, offset });
-    // Cross-org guard: if req.user set, strip rows that don't match their org.
-    const filtered = req.user?.org_id
-      ? data.filter((r) => r.org_id === req.user.org_id)
-      : data;
-    res.json({ data: filtered });
-  } catch (err) {
-    console.error('[POL-HIST] per-policy history error:', err);
-    res.status(500).json({ error: 'Failed to list policy history' });
-  }
-});
-
-app.post('/api/v1/policies/approvals/:entryId/resolve', requireServiceOrUserAuth(), (req, res) => {
-  // F13: agents (agent_id / actor_type / agent_ops / attach lease / qmcp) never decide approvals.
-  if (deriveActorType(req) === 'agent') {
-    return res.status(403).json({ error: 'Agents cannot resolve HITL approvals (HARD INVARIANT #1); file a proposal for a human instead' });
-  }
-  if (!voltDb) return res.status(503).json({ error: 'Policy history not available' });
-  const { outcome, reason } = req.body || {};
-  if (!['approved', 'rejected'].includes(outcome)) {
-    return res.status(400).json({ error: "outcome must be 'approved' or 'rejected'" });
-  }
-  // QUOXON-STEPUP: a human JWT proves a login, not a person. Approving a policy change needs a live step-up
-  // token (minted by auth after a PIN verify). Rejecting is de-escalation and stays open. The service-key
-  // path (req.service) is left as is: it is not a human and cannot supply a user identity.
-  if (outcome === 'approved' && req.user && req.service !== true) {
-    if (!require('./utils/stepUp.js').requireStepUp(req, res)) return;
-  }
-  const approver = req.user?.id || req.user?.email || req.body?.approved_by;
-  if (!approver) return res.status(400).json({ error: 'approved_by required (no auth context)' });
-  try {
-    const entry = getPolicyHistoryEntry(voltDb, req.params.entryId);
-    if (!entry) return res.status(404).json({ error: 'history entry not found' });
-
-    // Second-approver rule: the approver must NOT be the requester.
-    if (entry.actor_id && entry.actor_id !== 'unknown' && entry.actor_id === approver) {
-      return res.status(403).json({ error: 'Second-approver rule: you cannot approve your own change.' });
-    }
-    // Cross-org guard
-    if (req.user?.org_id && entry.org_id !== req.user.org_id) {
-      return res.status(404).json({ error: 'history entry not found' });
-    }
-
-    const result = resolvePolicyApproval(voltDb, req.params.entryId, { outcome, approved_by: approver, reason });
-
-    // On approval, re-apply the change with enforce_4eyes=false so it lands.
-    if (outcome === 'approved') {
-      const diff = entry.diff_json || {};
-      const applyCtx = {
-        actor_id: approver,
-        actor_label: approver,
-        actor_source: 'approval_workflow',
-        reason: `Approved via ${req.params.entryId}`,
-        enforce_4eyes: false,
-      };
-      try {
-        if (diff._deleted?.after === true) {
-          deletePolicyRecord(voltDb, entry.policy_id, applyCtx);
-          emitPolicyChangedEnvelope({ id: entry.policy_id, org_id: entry.org_id }, 'deleted', applyCtx);
-        } else {
-          const updates = {};
-          for (const [field, { after }] of Object.entries(diff)) {
-            updates[field] = after;
-          }
-          const applied = updatePolicyRecord(voltDb, entry.policy_id, updates, applyCtx);
-          emitPolicyChangedEnvelope(applied, 'updated', applyCtx);
-        }
-      } catch (applyErr) {
-        console.error('[POL-HIST] apply-after-approval failed:', applyErr);
-        return res.status(500).json({ error: 'Approval recorded but apply failed: ' + applyErr.message });
-      }
-    }
-
-    res.json({ ok: true, outcome, entry: result.sibling });
-  } catch (err) {
-    if (err.message?.includes('already resolved')) return res.status(409).json({ error: err.message });
-    if (err.message?.includes('not found')) return res.status(404).json({ error: err.message });
-    console.error('[POL-HIST] resolve approval error:', err);
-    res.status(500).json({ error: 'Failed to resolve approval' });
-  }
-});
-
-// POST /api/v1/policies/validate — Validate a policy without saving
-app.post('/api/v1/policies/validate', requireServiceOrUserAuth(), (req, res) => {
-  try {
-    const result = validatePolicyRecord(req.body);
-    res.json(result);
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+// Every /api/v1/policies* handler lives in lib/policyRoutes.js (mounted on a
+// bare app by test/policyRoutesOrgScope.test.js). Template routes there MUST
+// stay before /:id, and /history before /:id (Express matches top-down).
+require('./lib/policyRoutes.js').registerPolicyRoutes(app, {
+  getVoltDb: () => voltDb,
+  requireServiceOrUserAuth,
+  storeAuditEnvelope,
+  deriveActorType,
 });
 
 // ============================================================
@@ -23038,12 +23487,9 @@ app.post('/api/v1/policies/validate', requireServiceOrUserAuth(), (req, res) => 
 // internal services can escalate freely (they carry their own audit
 // trail via INTERNAL_SERVICE_KEY usage).
 
+// Moved verbatim to lib/governanceIncidentLifecycle.js (WAZ P11) so both incident write doors share it.
 function resolveIncidentOrgId(req) {
-  if (req.user && req.user.org_id) return req.user.org_id;
-  if (req.service) {
-    return req.body?.org_id || req.query?.org_id || '__default__';
-  }
-  return null;
+  return require('./lib/governanceIncidentLifecycle.js').resolveIncidentOrgId(req);
 }
 
 function isAdminCaller(req) {
@@ -23099,6 +23545,9 @@ app.get('/governance/incidents', requireServiceOrUserAuth(), (req, res) => {
       limit: limit ? Math.min(parseInt(limit, 10) || 100, 500) : 100,
       offset: offset ? parseInt(offset, 10) || 0 : 0,
     });
+    // QUOXON incidents-tui: a suggested agent per row from the registry-derived delegation roster (additive fields).
+    const govSuggest = require('./lib/governanceIncidentSuggest.js');
+    if (result && Array.isArray(result.data)) result.data = govSuggest.withSuggestions(result.data, govSuggest.liveRoster());
     res.json(result);
   } catch (err) {
     console.error('[MON-GOV] List incidents error:', err);
@@ -23106,7 +23555,8 @@ app.get('/governance/incidents', requireServiceOrUserAuth(), (req, res) => {
   }
 });
 
-// GET /governance/incidents/:id — Detail + linked AEE envelopes (resolved by corr)
+// GET /governance/incidents/:id — Detail + linked AEE envelopes (resolved by corr, bound to the incident org)
+const { listIncidentEnvelopes } = require('./lib/governanceIncidentEnvelopes.js');
 app.get('/governance/incidents/:id', requireServiceOrUserAuth(), (req, res) => {
   if (!voltDb) return res.status(503).json({ error: 'Incident storage not available' });
   const orgId = resolveIncidentOrgId(req);
@@ -23116,99 +23566,91 @@ app.get('/governance/incidents/:id', requireServiceOrUserAuth(), (req, res) => {
     if (!incident) return res.status(404).json({ error: 'Incident not found' });
     if (incident.org_id !== orgId) return res.status(404).json({ error: 'Incident not found' });
 
-    // Lazily resolve linked envelopes by corr from aeeDb. Failures are
-    // non-fatal — the incident detail still renders.
+    // Lazily resolve linked envelopes by corr AND the incident's org from aeeDb
+    // (FND_01M7129C9S2RVW1PC9Z4MW2AGR: corrs repeat across orgs). Failures are
+    // non-fatal, the incident detail still renders.
     let envelopes = [];
     if (aeeDb && incident.corr) {
       try {
-        const rows = aeeDb
-          .prepare('SELECT id, ts, type, "from", "to", intent FROM envelopes WHERE corr = ? ORDER BY ts ASC LIMIT 200')
-          .all(incident.corr);
-        envelopes = rows;
+        envelopes = listIncidentEnvelopes(aeeDb, incident);
       } catch (envErr) {
         console.warn('[MON-GOV] envelope lookup failed:', envErr.message);
       }
     }
-    res.json({ incident, envelopes });
+    // QUOXON incidents-tui: suggested_agent / suggested_domain plus the ranked candidates (additive fields).
+    const govSuggest = require('./lib/governanceIncidentSuggest.js');
+    const sug = govSuggest.suggestAgentForIncident(incident, govSuggest.liveRoster());
+    res.json({ incident: { ...incident, suggested_agent: sug ? sug.agent : null, suggested_domain: sug ? sug.domain : null, suggested_candidates: sug ? sug.candidates : [] }, envelopes });
   } catch (err) {
     console.error('[MON-GOV] Get incident error:', err);
     res.status(500).json({ error: 'Failed to get incident' });
   }
 });
 
-// PATCH /governance/incidents/:id — Update status / resolution / assignment / severity
-app.patch('/governance/incidents/:id', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Incident storage not available' });
-  const orgId = resolveIncidentOrgId(req);
-  if (!orgId) return res.status(401).json({ error: 'org_id could not be resolved from auth context' });
-  try {
-    const existing = getGovernanceIncident(voltDb, req.params.id);
-    if (!existing) return res.status(404).json({ error: 'Incident not found' });
-    if (existing.org_id !== orgId) return res.status(404).json({ error: 'Incident not found' });
+// PATCH /governance/incidents/:id — Update status / resolution / assignment / severity (the dashboard editor).
+// WAZ P11: same behaviour as before, now in lib/governanceIncidentLifecycle.js; status/assigned_to writes are
+// witnessed with the same quox.governance.incident.updated as /transition (path 'patch'). One lifecycle, two doors.
+const { createIncidentPatchHandler } = require('./lib/governanceIncidentLifecycle.js');
+app.patch('/governance/incidents/:id', requireServiceOrUserAuth(), createIncidentPatchHandler({
+  getDb: () => voltDb,
+  audit: storeAuditEnvelope,
+  dispatch: dispatchGovernanceIncident,
+  isAdmin: (req) => isAdminCaller(req),
+}));
 
-    const patch = req.body || {};
-    if (patch.severity === 'critical' && existing.severity !== 'critical' && !isAdminCaller(req)) {
-      return res.status(403).json({ error: 'admin role required to escalate to critical severity' });
-    }
-    const updated = updateGovernanceIncident(voltDb, req.params.id, patch);
-    // MON-GOV-3: refire SIEM dispatch so status/resolution changes propagate.
-    Promise.resolve(dispatchGovernanceIncident(voltDb, updated))
-      .catch((err) => console.warn('[MON-GOV] webhook dispatch (patch) failed:', err?.message || err));
-    res.json({ incident: updated });
-  } catch (err) {
-    if (err.message && err.message.toLowerCase().includes('not found')) {
-      return res.status(404).json({ error: err.message });
-    }
-    res.status(400).json({ error: err.message });
-  }
-});
+// WAZ P11 slice 1b: POST /governance/incidents/:id/transition, the witnessed lifecycle move behind
+// `quox monitoring incidents claim|status`. Narrower than PATCH above: a signed-in person only, org from
+// req.user (never the body), claim = self only, terminal states need a resolution, and every move emits
+// quox.governance.incident.updated. Logic + rules: lib/governanceIncidentLifecycle.js.
+const { createIncidentTransitionHandler } = require('./lib/governanceIncidentLifecycle.js');
+app.post('/governance/incidents/:id/transition', requireServiceOrUserAuth(), createIncidentTransitionHandler({
+  getDb: () => voltDb,
+  audit: storeAuditEnvelope,
+  dispatch: dispatchGovernanceIncident,
+}));
 
-// POST /governance/incidents/:id/witness — Emit witness envelope, WARD stamps receipt
-app.post('/governance/incidents/:id/witness', requireServiceOrUserAuth(), (req, res) => {
-  if (!voltDb) return res.status(503).json({ error: 'Incident storage not available' });
-  const orgId = resolveIncidentOrgId(req);
-  if (!orgId) return res.status(401).json({ error: 'org_id could not be resolved from auth context' });
-  try {
-    const incident = getGovernanceIncident(voltDb, req.params.id);
-    if (!incident) return res.status(404).json({ error: 'Incident not found' });
-    if (incident.org_id !== orgId) return res.status(404).json({ error: 'Incident not found' });
+// QUOXON incidents-tui: POST /governance/incidents/:id/assign { agent }, hand the incident to a slot (notified there
+// through slotTools.postToSlot) or a registered agent. Same door rules as /transition (signed-in person, org from
+// req.user, witnessed quox.governance.incident.updated, path 'assign'). Logic: lib/governanceIncidentLifecycle.js.
+const { createIncidentAssignHandler } = require('./lib/governanceIncidentLifecycle.js');
+app.post('/governance/incidents/:id/assign', requireServiceOrUserAuth(), createIncidentAssignHandler({
+  getDb: () => voltDb,
+  audit: storeAuditEnvelope,
+  dispatch: dispatchGovernanceIncident,
+  listAgents: () => require('./lib/entityAssistantLoader.js').listAssistants(),
+  listSlots: (orgId) => require('./lib/slotTools.js').slotNamesForOrg(orgId),
+  notifySlot: (orgId, name, text) => require('./lib/slotTools.js').postToSlot(orgId, name, text),
+}));
 
-    // Emit the witness envelope through the standard AEE pipeline so WARD
-    // hooks it automatically (wardHookAOCL) and EventStreamHub broadcasts.
-    let receipt = null;
-    try {
-      storeAuditEnvelope({
-        type: 'event',
-        from: 'system.governance',
-        to: 'system.ward',
-        intent: 'governance.incident.witnessed',
-        corr: incident.corr,
-        payload: {
-          incident_id: incident.id,
-          org_id: incident.org_id,
-          severity: incident.severity,
-          policy_id: incident.policy_id,
-          framework_mapping: incident.framework_mapping,
-        },
-      });
-      receipt = `aee:witnessed:${incident.corr}`;
-    } catch (envErr) {
-      console.warn('[MON-GOV] witness envelope emit failed:', envErr.message);
-    }
+// VULCAN (owner 2026-11-17, option a): POST /governance/incidents/resolve-bulk, the governed bulk close for the
+// qtrust:integrity evidence_mismatch incidents (`quox monitoring incidents resolve-bulk`). Human owner/admin of the
+// instance operator org only; dry run by default; witnessed_before checked against the WARD entry; ONE witnessed
+// quox.governance.incidents.bulk_resolved envelope per run. incidentOrgId is the org the evidence reconciler raises
+// into (createEvidenceReconciler's default, it is not passed one). Logic: lib/governanceIncidentBulkResolve.js.
+const { createIncidentBulkResolveHandler } = require('./lib/governanceIncidentBulkResolve.js');
+app.post('/governance/incidents/resolve-bulk', requireServiceOrUserAuth(), createIncidentBulkResolveHandler({
+  getDb: () => voltDb,
+  audit: storeAuditEnvelope,
+  getWardLookup: async () => {
+    const w = typeof getWardService === 'function' ? await getWardService() : null;
+    return w && typeof w.getEntryBySeq === 'function' ? (chainId, seq) => w.getEntryBySeq(chainId, seq) : null;
+  },
+  isOperator: async (req) => {
+    const v = await require('./lib/operatorOnlyTools.js').instanceOperatorVerdict({ orgId: req.user && req.user.org_id, userId: req.user && req.user.id });
+    return v && v.verdict === 'operator';
+  },
+  incidentOrgId: 'default',
+}));
 
-    const updated = updateGovernanceIncident(voltDb, req.params.id, {
-      witnessed_by_ward: true,
-      witness_receipt: receipt,
-    });
-    // MON-GOV-3: fan witnessed event out to SIEMs too.
-    Promise.resolve(dispatchGovernanceIncident(voltDb, updated))
-      .catch((err) => console.warn('[MON-GOV] webhook dispatch (witness) failed:', err?.message || err));
-    res.json({ incident: updated });
-  } catch (err) {
-    console.error('[MON-GOV] Witness error:', err);
-    res.status(500).json({ error: 'Failed to witness incident' });
-  }
-});
+// POST /governance/incidents/:id/witness: emit the witness envelope; the incident is marked witnessed ONLY when the
+// envelope stored, and witness_receipt is the stored envelope id (FND_01M7129DPF5D84R0S0N9GXZGP4). A failed store is
+// a 503 and leaves the incident un-witnessed. Logic: lib/governanceIncidentLifecycle.js.
+const { createIncidentWitnessHandler } = require('./lib/governanceIncidentLifecycle.js');
+app.post('/governance/incidents/:id/witness', requireServiceOrUserAuth(), createIncidentWitnessHandler({
+  getDb: () => voltDb,
+  audit: storeAuditEnvelope,
+  dispatch: dispatchGovernanceIncident,
+}));
 
 // ============================================================
 // MON-GOV-3: Governance webhook configuration API
@@ -23732,6 +24174,11 @@ app.use('/instagram', requireServiceOrUserAuth(), requirePluginEntitlement('inst
 const tiktokRoutes = require('./routes/tiktokRoutes.js');
 app.use('/tiktok', requireServiceOrUserAuth(), requirePluginEntitlement('tiktok'), tiktokRoutes.router);
 
+// YouTube governed-activity ledger (YT-O-5a), same factory as the others.
+// 'youtube_' does not collide with any other connector's tool namespace.
+const youtubeRoutes = require('./routes/youtubeRoutes.js');
+app.use('/youtube', requireServiceOrUserAuth(), requirePluginEntitlement('youtube'), youtubeRoutes.router);
+
 // ============================================================
 // quox#503: kill switch / DEFCON API (routes/safetyGate.js)
 // ============================================================
@@ -23746,6 +24193,12 @@ const policyOverrideRoutes = require('./routes/overrides');
 policyOverrideRoutes.init({ voltDb, resolveRequestOrgId, auditOp });
 app.use('/api/v1/overrides', requireServiceOrUserAuth(), policyOverrideRoutes.router);
 
+// QUOXON chatgen-doctor / chatgen-config-profile-list: the person's own `quox doctor` and `quox config profile list`
+// snapshots (allowlisted fields only). Written only by a person's own login; read only by that same person.
+const cliSnapshotRoutes = require('./routes/cliSnapshots');
+cliSnapshotRoutes.init({ db: voltDb, auditOp, resolveOrgId: resolveRequestOrgId });
+app.use('/api/v1/cli-snapshots', requireServiceOrUserAuth(), cliSnapshotRoutes.router);
+
 // ============================================================
 // SEO-MOAT: acceptance verdicts (routes/runAcceptance.js)
 // ============================================================
@@ -23754,7 +24207,8 @@ app.use('/api/v1/overrides', requireServiceOrUserAuth(), policyOverrideRoutes.ro
 // authenticates. Deliberately NOT human-admin gated (a calling system may
 // attest); honesty lives in the credential-derived actor_type on the
 // record, its AEE envelope, and its own witnessed VOLT run.
-runAcceptanceRoutes.init({ voltDb, voltStatements, voltEmitter, resolveRequestOrgId, auditOp });
+// ROADY 2026-11-23: accept / acceptance resolve the id a user holds (execution id or corr) like every other VOLT route.
+runAcceptanceRoutes.init({ voltDb, voltStatements, voltEmitter, resolveRequestOrgId, auditOp, resolveRun: voltRunResolver ? (id, orgId) => resolveVoltRunForOrg(id, orgId) : null });
 app.use('/volt/runs/:runId/acceptance', requireServiceOrUserAuth(), runAcceptanceRoutes.router);
 
 // ============================================================
@@ -23774,6 +24228,45 @@ quoxlensRoutes.setVoltEmitter(voltEmitter);
 // 402 LICENSE_REQUIRED contract as every other collector plugin surface.
 app.use('/api/v1/lens', requireServiceOrUserAuth(), requirePluginEntitlement('quoxlens'), quoxlensRoutes.router);
 
+// CO-P1 (Brand Canon ingest): same mount shape as quoxlens above, gated on the 'brandq' entitlement. Evidence goes to
+// the SAME AEE/WARD choke point (storeAuditEnvelope); the extraction model runs on the org's own Anthropic key
+// (getClaudeKeys, which already falls back to getProviderKeys) through attemptAnthropicApiInvoke, else the instance
+// subscription (resolveContentSubscriptionRoute below).
+brandIngestRoutes.setAuditFn(storeAuditEnvelope);
+// Owner card 01M8RXFAGPA9ACN5DCA2ZHPTC2 (2026-12-01): with no org Anthropic key, brand ingest and drafting fall back to
+// this instance's own Claude subscription through the SAME governed route chat uses: the token comes from
+// resolveCliOAuthToken (vault/instance_config, then the CLI login), and the org's model policy allow_oauth gate
+// (resolveCollectorPolicyPlan, as /chat, /chat/stream and /compact apply it) must allow it. A policy that refuses OAuth,
+// a missing login or a failed policy read (thrown, refused closed in lib/contentModelSource.js) keeps the 422.
+// The call is attemptAnthropicCliInvoke, the no-tools CLI one-shot /compact uses. Never an API key, never metered.
+async function resolveContentSubscriptionRoute(orgId) {
+  const cliOAuthToken = resolveCliOAuthToken(await getClaudeKeys(orgId));
+  if (!cliOAuthToken) return { allowed: false, reason: 'no_subscription_login' };
+  const { plan } = await resolveCollectorPolicyPlan({ orgId, cliOAuthToken, providerKeys: await getProviderKeys(orgId) });
+  if (plan?.credentialConstraints?.allowOAuth === false) return { allowed: false, reason: 'org_policy_disallows_subscription' };
+  return { allowed: true, cliOAuthToken };
+}
+const contentSubscriptionDeps = { resolveSubscriptionRoute: resolveContentSubscriptionRoute, invokeSubscription: attemptAnthropicCliInvoke };
+// VULCAN note: fetch hops also pass the org's agent fetch allowlist (non-default ports only when listed) and the
+// org GOV-4 policy store (tool brand_ingest_fetch; deny/require_approval refuse, store outage fails closed).
+brandIngestRoutes.setIngestDeps({
+  getClaudeKeys, getProviderKeys, invokeAnthropic: attemptAnthropicApiInvoke, ...contentSubscriptionDeps,
+  allowlistStore: agentFetchAllowlist,
+  checkStorePolicies: require('./lib/approvalGate.js').checkStorePolicies,
+});
+app.use('/api/v1/brand', requireServiceOrUserAuth(), requirePluginEntitlement('brandq'), brandIngestRoutes.router);
+
+// CO-P3 (ContentQ drafting): same mount shape as brand ingest above, gated on the 'contentq' entitlement; the handler
+// also requires brandq (409 no_brand). The drafting model runs on the org's own Anthropic key (getClaudeKeys, then
+// getProviderKeys) through attemptAnthropicApiInvoke, else the instance subscription (contentSubscriptionDeps); the P0 brand check runs on auth with the caller's own bearer.
+// Evidence: one quox.content.draft envelope per draft through storeAuditEnvelope. Store: /var/lib/quox/contentq.db.
+contentqRoutes.setAuditFn(storeAuditEnvelope);
+contentqRoutes.setContentDeps({ getClaudeKeys, getProviderKeys, invokeAnthropic: attemptAnthropicApiInvoke, ...contentSubscriptionDeps, isPluginLicensed: isPluginLicensedForOrg });
+// CO-P4 (docs/CONTENTQ_P4_CONTRACT.md): the governed queue (/api/v1/content/slots, /grants) on the same router and
+// mount. setQueueDeps also wires the module default the gate (content_queue grants) and the agent tool use.
+contentqRoutes.setQueueDeps({});
+app.use('/api/v1/content', requireServiceOrUserAuth(), requirePluginEntitlement('contentq'), contentqRoutes.router);
+
 // ============================================================
 // DISCORD-PRO: dashboard status proxy for the Quox Discord Pro daemon.
 // Same trust boundary as every other collector-mounted plugin router in
@@ -23792,76 +24285,141 @@ discordProRoutes.setAuditFn(storeAuditEnvelope);
 // only (any authenticated org reached the daemon proxy); now an unlicensed org
 // gets the same 402 LICENSE_REQUIRED as every other collector plugin surface.
 app.use('/api/discord-pro', requireServiceOrUserAuth(), requirePluginEntitlement('discord-pro'), discordProRoutes.router);
+// NQ-KUMA P2: executed monitor changes emit quox.kuma.monitor.* envelopes at the same choke point.
+kumaMonitors.setAuditFn(storeAuditEnvelope);
+// NQ-KUMA P4: the alert hook receiver self-authenticates (X-Quox-Kuma-Secret vs a stored hash), so it
+// is mounted BEFORE the authenticated router; every other /api/v1/kuma path keeps requireServiceOrUserAuth.
+{
+  const kumaAlerts = require('./lib/uptimeKuma/kumaAlerts.js');
+  kumaAlerts.setAuditFn(storeAuditEnvelope);
+  // NQ-KUMA P5: a Kuma outage that opens is diagnosed in the background (gated by the kuma.auto_diagnose org setting).
+  kumaAlerts.setDiagnoser(require('./lib/uptimeKuma/kumaDiagnose.js').autoDiagnose);
+  app.post('/api/v1/kuma/hooks/:hookId', kumaAlerts.createHookReceiver());
+  // NQ-KUMA P6: coverage audits emit quox.kuma.coverage.audit (counts only).
+  require('./lib/uptimeKuma/kumaCoverage.js').setAuditFn(storeAuditEnvelope);
+  // NQ-KUMA P7: SLA reports are signed with the persistent WARD keypair (same anchor as VOLT bundles) and
+  // witnessed as quox.kuma.sla.report at the same choke point.
+  const kumaSlaReports = require('./lib/uptimeKuma/kumaSlaReports.js');
+  kumaSlaReports.setAuditFn(storeAuditEnvelope);
+  kumaSlaReports.setSigner(getHookKeypair);
+  // NQ-KUMA P8: maintenance windows + status-page incidents emit quox.kuma.maintenance.* / quox.kuma.status_incident.*.
+  require('./lib/uptimeKuma/kumaGated.js').setAuditFn(storeAuditEnvelope);
+}
+app.use('/api/v1/kuma', requireServiceOrUserAuth(), kumaRoutes.createKumaRouter({ storeAuditEnvelope }));
+// DEVSUITE-TERMINAL P12: owner of the instance operator org only; fixed files under QUOX_CLAUDE_ROOT, allowlisted fields.
+app.use('/api/v1/devbox', requireServiceOrUserAuth(), devboxRoutes.createDevboxRouter());
+// WAZ-1: approval-gated install of the Wazuh indexer credential file on the Wazuh host (admin/owner only).
+app.use('/api/v1/wazuh/indexer/credential', requireServiceOrUserAuth(), require('./routes/wazuhIndexerCredential.js').createWazuhIndexerCredentialRouter({ storeAuditEnvelope }));
+// WAZ-6: approval-gated install of Quox alert intake on the Wazuh manager (hook + custom-quox + ossec.conf + restart; org admin, a person).
+// Not under /api/v1/wazuh/hooks: the unauthenticated hook receiver there owns POST /:hookId.
+app.use('/api/v1/wazuh/integration', requireServiceOrUserAuth(), require('./routes/wazuhHookInstall.js').createWazuhHookInstallRouter({ storeAuditEnvelope }));
+// WAZ P5: signed, offline-verifiable Wazuh posture reports. Same signer and AEE choke point as the Kuma SLA reports
+// (persistent WARD keypair, quox.wazuh.report.generated). Same guard chain as the wazuh reads: the org is the
+// principal's, any org member may generate (it reads Wazuh and changes no host) and read; another org's id is a 404.
+{
+  const wazuhPostureReports = require('./lib/wazuhPostureReports.js');
+  wazuhPostureReports.setAuditFn(storeAuditEnvelope);
+  wazuhPostureReports.setSigner(getHookKeypair);
+  app.use('/api/v1/wazuh/reports', requireServiceOrUserAuth(), requireWazuhOrg, wazuhPostureReports.createWazuhReportsRouter());
+}
+// WAZ P6: Wazuh integratord alerts become witnessed incidents (the sibling of the Kuma hook above). The receiver
+// self-authenticates (X-Quox-Wazuh-Secret vs a stored hash) and handles ONLY POST /:hookId, so it is mounted BEFORE the
+// authenticated routers; hook management (admin human) and incidents (org member) keep requireServiceOrUserAuth.
+// The daily triage digest is a server-side scheduler (interval only, no boot-time tick).
+{
+  const wazuhAlerts = require('./lib/wazuhAlerts.js');
+  wazuhAlerts.setAuditFn(storeAuditEnvelope);
+  app.use('/api/v1/wazuh/hooks', wazuhAlerts.createHookReceiverRouter());
+  app.use('/api/v1/wazuh/hooks', requireServiceOrUserAuth(), requireWazuhOrg, wazuhAlerts.createWazuhHooksRouter({ storeAuditEnvelope }));
+  // WAZ P7: cross-plugin context. Incidents (list/show) carry Kuma maintenance, open Kuma incidents and recent deploys for the
+  // agent's host, each source with its own status (a failed source is `unavailable`, never "none"); a level 12+ alert on a host
+  // in a Kuma maintenance window is recorded but its inbox alert is suppressed (and the incident says so); a level 12+
+  // incident gets a background read-only diagnosis through the ssh_exec boundary (allowlisted reads only); a person can
+  // escalate an incident into a QuoxSecurity engagement as a finding; a Kuma outage gets the Wazuh picture for its host.
+  const wazuhContext = require('./lib/wazuhContext.js');
+  wazuhContext.setDeployReader((orgId, sinceIso) => wazuhDeployLog.since(orgId, sinceIso));
+  wazuhAlerts.setContextProvider((orgId, inc) => wazuhContext.contextForIntake(orgId, inc));
+  wazuhAlerts.setDiagnoser(require('./lib/wazuhDiagnose.js').autoDiagnose);
+  // WAZ P12: a fix_needed verdict files an approval card for wazuh_incident_diagnose (as argus); approving it runs the
+  // read-only diagnosis through toolResume, denying runs nothing.
+  wazuhAlerts.setApprovalFiler((...args) => require('./lib/approvalGate.js').createApprovalRequest(...args));
+  // WAZ P12 R3: an alert on the operator's own fleet pointing at a Quox service posts ONE fenced, scrubbed code-bug lead
+  // to the vulcan slot (slotTools.postToSlot), at most one per rule+host per hour; tenant orgs never post.
+  wazuhAlerts.setQuoxServiceLead((orgId, al, meta) => require('./lib/wazuhQuoxServiceLead.js').maybePostQuoxServiceLead(orgId, al, meta));
+  // WAZ P12 (owner card 01K84TMTENS3B8FA7MFQ3VXSJX a): the optional model triage's ONE call, through the org's own
+  // governed provider plan (wazuhModelTriageComplete below). Off by default; lib/wazuhModelTriage.js gates it.
+  require('./lib/wazuhModelTriage.js').setModelCaller((args) => wazuhModelTriageComplete(args));
+  // WAZ P12: an unowned escalation also posts once to the org's WAZUH_UNOWNED_ESCALATE_SLOT, through the same server-side
+  // slot hand-off as POST /governance/incidents/:id/assign (roster check + slotTools.postToSlot).
+  wazuhAlerts.setSlotHandoff({
+    listSlots: (orgId) => require('./lib/slotTools.js').slotNamesForOrg(orgId),
+    postToSlot: (orgId, name, text) => require('./lib/slotTools.js').postToSlot(orgId, name, text),
+  });
+  // WAZ P11: a level >= notify-level Wazuh incident opens (or links) ONE governance incident in voltDb, so it gets the
+  // shared lifecycle. A fresh row gets the same side effects as any governance incident: the created envelope, SIEM
+  // webhooks and ticket dispatch, all fire-and-forget. Never breaks intake (wazuhGovernanceLink logs and returns).
+  const wazuhGovernanceLink = require('./lib/wazuhGovernanceLink.js');
+  wazuhAlerts.setGovernanceLinker((orgId, inc) => wazuhGovernanceLink.linkIncident(orgId, inc, {
+    db: voltDb,
+    onCreated: (g) => {
+      try {
+        storeAuditEnvelope({
+          type: 'event', from: 'system.governance', to: 'system.aee', intent: 'governance.incident.created', corr: g.corr,
+          payload: { incident_id: g.id, org_id: g.org_id, incident_type: g.incident_type, severity: g.severity, wazuh_incident_id: inc.id },
+        });
+      } catch (selfErr) { console.warn('[wazuh-gov-link] self-envelope emit failed (non-fatal):', selfErr.message); }
+      Promise.resolve(dispatchGovernanceIncident(voltDb, g))
+        .catch((err) => console.warn('[wazuh-gov-link] webhook dispatch failed:', err?.message || err));
+      Promise.resolve(dispatchGovernanceIncidentTickets({ voltDb, aeeDb }, g))
+        .catch((err) => console.warn('[wazuh-gov-link] ticket dispatch failed:', err?.message || err));
+    },
+  }));
+  const wazuhEscalate = require('./lib/wazuhEscalate.js');
+  wazuhEscalate.setSecurityDb(securityDb);
+  wazuhEscalate.setAuditFn(storeAuditEnvelope);
+  require('./lib/uptimeKuma/kumaAlerts.js').setWazuhContexter((orgId, row) => wazuhContext.wazuhPictureForKuma(orgId, row));
+  app.use('/api/v1/wazuh/incidents', requireServiceOrUserAuth(), requireWazuhOrg, wazuhAlerts.createWazuhIncidentsRouter({ storeAuditEnvelope, contextForIncidents: (orgId, list) => wazuhContext.contextForIncidents(orgId, list) }));
+  app.use('/api/v1/wazuh/incidents', requireServiceOrUserAuth(), requireWazuhOrg, require('./lib/wazuhIncidentActions.js').createWazuhIncidentActionsRouter());
+  // VULCAN (owner card 01K7BMHDG0BKFJWY57K73VH48X): exact-version Wazuh vulnerability exceptions. Create and revoke are a
+  // human org admin/owner with a live step-up PIN (scope override, always enforced); list is any org member. Each
+  // create/revoke and the once-a-day-per-host skip are witnessed envelopes.
+  const wazuhVulnExceptions = require('./lib/wazuhVulnExceptions.js');
+  wazuhVulnExceptions.setEmitter(storeAuditEnvelope);
+  app.use('/api/v1/wazuh/vuln-exceptions', requireServiceOrUserAuth(), requireWazuhOrg, wazuhVulnExceptions.createWazuhVulnExceptionsRouter({ requireHumanAdmin, countMatching: (orgId, q) => wazuhReads.countVulnerabilityMatches(orgId, q) }));
+  try {
+    require('./lib/wazuhDigestScheduler.js').createWazuhDigestScheduler({ alerts: wazuhAlerts }).start();
+  } catch (e) {
+    console.error('[WazuhDigest] scheduler NOT started:', e && e.message);
+  }
+}
 
 // CRP-BE-5: Periodic job runner — checks for due jobs every 60 seconds
 // Runs server-side, no browser required
 let complianceJobRunner = null;
+const { runScheduledComplianceJob, isComplianceJobDue } = require('./lib/complianceJobRunner.js');
+const complianceJobRunnerCounters = { completed: 0, failed: 0, invalidInterval: 0 };
 function startComplianceJobRunner() {
   if (complianceJobRunner || !complianceStatements || !aeeStatements) return;
 
   complianceJobRunner = setInterval(async () => {
     try {
-      const jobs = complianceStatements.getActiveJobs.all();
+      const jobs = collectorJobs.run('compliance-active-jobs-read', () => complianceStatements.getActiveJobs.all());
       const now = new Date().toISOString();
 
       for (const job of jobs) {
-        if (!job.next_run || job.next_run > now) continue;
+        if (!isComplianceJobDue(job, now)) continue;
 
         console.log(`[Compliance] Running scheduled job ${job.id} (${job.format}, ${job.schedule_interval})`);
-        try {
-          // Calculate period
-          const end = new Date();
-          const start = new Date();
-          switch (job.schedule_interval) {
-            case 'daily': start.setDate(start.getDate() - 1); break;
-            case 'weekly': start.setDate(start.getDate() - 7); break;
-            case 'monthly': start.setMonth(start.getMonth() - 1); break;
-          }
-
-          // Gather AEE data from server-side SQLite (not IndexedDB!)
-          const envelopes = aeeStatements.query.all(
-            null, null, null, null, null, null, null, null,
-            start.toISOString(), start.toISOString(),
-            end.toISOString(), end.toISOString(),
-            10000
-          ).map(row => decryptEnvelopeRow(row)).filter(e => e !== null);
-
-          const stats = aeeStatements.stats.get();
-          const periodDays = Math.ceil((end - start) / (1000 * 60 * 60 * 24));
-
-          // Build minimal report summary for server-side storage
-          const summary = {
-            totalTraces: envelopes.length,
-            totalConversations: stats.conversations || 0,
-            totalLayerEvents: envelopes.filter(e => e.intent?.startsWith('aocl.')).length,
-            uniqueAgents: [...new Set(envelopes.map(e => e.to).filter(Boolean))].length
-          };
-
-          // Store report
-          const reportId = `RPT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          // GOV-TRUTH tail: compliance_jobs now carries the creating caller's
-          // org_id (migrations/volt/005-compliance-jobs-org-id-column.sql,
-          // captured at POST /compliance/jobs) — propagate it onto the report
-          // this run generates. Jobs created before this migration, or with
-          // no resolvable org at creation time, still have org_id=null here,
-          // which remains the honest value (never fabricated).
-          complianceStatements.insertReport.run(
-            reportId, job.id, job.format,
-            start.toISOString(), end.toISOString(), periodDays,
-            JSON.stringify(summary),
-            JSON.stringify({ format: job.format, period: { start: start.toISOString(), end: end.toISOString(), days: periodDays }, summary }),
-            job.org_id || null
-          );
-
-          // Update job
-          const nextRun = calculateComplianceNextRun(job.schedule_interval, job.schedule_day_of_week, job.schedule_day_of_month);
-          complianceStatements.updateJob.run(now, nextRun, null, job.id);
-          console.log(`[Compliance] Job ${job.id} completed — report ${reportId}, next run ${nextRun}`);
-        } catch (err) {
-          console.error(`[Compliance] Job ${job.id} failed:`, err.message);
-          const nextRun = calculateComplianceNextRun(job.schedule_interval, job.schedule_day_of_week, job.schedule_day_of_month);
-          complianceStatements.updateJob.run(now, nextRun, err.message, job.id);
-        }
+        await collectorJobs.run('compliance-report-job', () => runScheduledComplianceJob(job, {
+          dbAll: (sql, params) => aeeDb.prepare(sql).all(params),
+          decryptEnvelopeRow,
+          insertReport: (...args) => complianceStatements.insertReport.run(...args),
+          updateJob: (lastRun, nextRun, lastError, id) => complianceStatements.updateJob.run(lastRun, nextRun, lastError, id),
+          calculateNextRun: (j) => calculateComplianceNextRun(j.schedule_interval, j.schedule_day_of_week, j.schedule_day_of_month),
+          counters: complianceJobRunnerCounters,
+          log: (...a) => console.log(...a),
+          errorLog: (...a) => console.error(...a),
+        }), { org: job.org_id || null });
       }
     } catch (err) {
       console.error('[Compliance] Job runner error:', err.message);
@@ -23882,10 +24440,9 @@ if (complianceStatements) {
 // ============================================================
 //
 // Its own cron — the complianceJobRunner is single-purpose (reports).
-// Recomputes baselines every 24 h and runs anomaly detection every
-// minute against the current hour. On boot we do an immediate baseline
-// pass so a restart after an overnight outage catches up without
-// waiting a full day.
+// Recomputes baselines once a day in a quiet window (persisted schedule,
+// never on boot) and runs anomaly detection every minute against the
+// current hour.
 
 let governanceBaselineRunner = null;
 let governanceAnomalyRunner = null;
@@ -23893,37 +24450,53 @@ function startGovernanceBaselineRunner() {
   if (!voltDb) return;
   if (governanceBaselineRunner && governanceAnomalyRunner) return;
 
-  // Catch-up pass: delayed (not at boot) and chunked/yielding so a restart never
-  // freezes the event loop (was ~26 s synchronous at boot, 2026-10-11).
-  // The daily run takes the same yielding path: the sync version froze the loop once
-  // a day too (WORKER7 2026-10-15). baselineRunning keeps a slow run from overlapping.
+  // Baseline recompute, never because of a boot. 2026-11-09: the catch-up armed 180 s after every boot froze
+  // the loop for up to 13 s per slice (131 s in total, "baseline catch-up: 96 summaries computed (131584ms)"),
+  // and a plain 24 h setInterval restarts on every boot so it barely ever fires. A 15-min tick asks
+  // decideBaselineRun(): quiet window (04:00-06:00 UTC, after the AEE prune), a jittered 30-60 min settle after
+  // boot, failure backoff, and at most once per window, all from state persisted in agent_behavior_meta
+  // (lib/governanceBaselineSchedule.js). Chunked/yielding (1-hour slices); baselineRunning keeps a slow run
+  // from overlapping.
+  const { decideBaselineRun, recordBaselineOutcome } = require('./lib/governanceBaselineSchedule.js');
+  const baselineBootMs = Date.now();
+  const baselineSettleMs = 30 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000);
   let baselineRunning = false;
   const runBaseline = async (label) => {
-    if (baselineRunning) return;
+    if (baselineRunning) return { ok: false, skipped: true, reason: 'already_running' };
     baselineRunning = true;
     try {
-      // Deferred (bounded) while the host is saturated; every deploy re-fires the catch-up.
+      // Deferred (bounded) while the host is saturated.
       const wait = await require('./lib/bootYield.js').waitForQuietHost();
       const t0 = Date.now();
       const rows = await computeAgentBaselinesAsync(voltDb);
-      if (rows.length) console.log(`[MON-GOV] ${label}: ${rows.length} summaries computed (${Date.now() - t0}ms${wait.waitedMs ? `, after waiting ${Math.round(wait.waitedMs / 60000)}m for load${wait.quiet ? '' : ' (still loaded)'}` : ''})`);
+      console.log(`[MON-GOV] ${label}: ${rows.length} summaries computed${rows.length ? '' : ' (no agent activity in the window)'} (${Date.now() - t0}ms${wait.waitedMs ? `, after waiting ${Math.round(wait.waitedMs / 60000)}m for load${wait.quiet ? '' : ' (still loaded)'}` : ''})`);
+      return { ok: true, rows: rows.length };
     } catch (err) {
       console.warn(`[MON-GOV] ${label} failed:`, err.message);
+      return { ok: false, reason: `error: ${String(err.message || err).slice(0, 200)}` };
     } finally {
       baselineRunning = false;
     }
   };
-  const baselineCatchupTimer = setTimeout(() => runBaseline('baseline catch-up'), 180000);
-  baselineCatchupTimer.unref?.();
 
   governanceBaselineRunner = setInterval(async () => {
-    await runBaseline('daily baseline');
-  }, 24 * 60 * 60 * 1000);
+    try {
+      const d = decideBaselineRun({ db: voltDb, now: Date.now(), bootMs: baselineBootMs, settleMs: baselineSettleMs });
+      if (!d.run) return;
+      const out = await runBaseline(d.reason === 'never_run' ? 'baseline first run' : 'baseline recompute');
+      const state = recordBaselineOutcome(voltDb, { ...out, now: Date.now() });
+      if (!out.ok && !out.skipped) {
+        console.warn(`[MON-GOV] baseline recompute FAILED (${out.reason}); consecutive failures ${state.failCount}, next attempt after ${new Date(state.nextAttemptMs).toISOString()}`);
+      }
+    } catch (err) {
+      console.warn('[MON-GOV] baseline schedule tick failed:', err.message);
+    }
+  }, 15 * 60 * 1000);
   governanceBaselineRunner.unref?.();
 
   governanceAnomalyRunner = setInterval(() => {
     try {
-      const fired = detectAgentAnomalies(voltDb);
+      const fired = collectorJobs.run('governance-anomaly-detect', () => detectAgentAnomalies(voltDb));
       if (fired.length) {
         // Anomaly incidents are created via createIncident() inside the
         // detector — but the detector does NOT emit governance.incident.created,
@@ -23971,7 +24544,7 @@ function startGovernanceBaselineRunner() {
   }, 60 * 1000);
   governanceAnomalyRunner.unref?.();
 
-  console.log('[MON-GOV] baseline runner started (daily recompute, 60s anomaly check)');
+  console.log('[MON-GOV] baseline runner started (daily recompute in the 04:00-06:00 UTC window, 60s anomaly check)');
 }
 
 if (voltDb) {
@@ -24058,7 +24631,7 @@ async function signBundleManifest(manifest) {
  * legacy/spec plural `bundle.signatures` array, and cryptographically
  * verifies each signature before counting it as signed.
  */
-const { evaluateBundleSignatures, verifyTimestamps } = require('./lib/volt-certifier.js');
+const { evaluateBundleSignatures, verifyTimestamps, autoSignBundle } = require('./lib/volt-certifier.js');
 
 /**
  * Inline certification engine for CJS collector context.
@@ -24162,7 +24735,7 @@ async function runCertification(input, events, bundle) {
   // VOLT-CERT-BIND: bind the signature to this bundle's manifest AND verify
   // against the collector's PINNED signing key (getHookKeypair). A transplanted
   // or attacker-keyed signature no longer certifies as valid.
-  const sigEval = evaluateBundleSignatures(bundle, { pinnedPublicKey: getHookKeypair()?.publicKey || null });
+  const sigEval = evaluateBundleSignatures(bundle, { pinnedPublicKey: getHookKeypair()?.publicKey || null, trust: require('./lib/trust/keysetSource.js').loadTrustContext() });
   // QUOXTRUST T8/D6 (FND_..SC..) — GOLD requires an IDENTITY-verified signature: one
   // that verified against the collector's PINNED key (signature_trust === 'pinned'), not
   // merely a self-consistent bundle-EMBEDDED key (self-signed → signer identity NOT
@@ -24239,7 +24812,7 @@ function buildCertResult(events, bundle, checks, TIER_ORDER, TIER_NAMES) {
       failed: checks.filter(c => !c.passed).length,
       event_count: events.length,
       has_bundle: !!bundle,
-      has_signatures: evaluateBundleSignatures(bundle, { pinnedPublicKey: getHookKeypair()?.publicKey || null }).has_signatures,
+      has_signatures: evaluateBundleSignatures(bundle, { pinnedPublicKey: getHookKeypair()?.publicKey || null, trust: require('./lib/trust/keysetSource.js').loadTrustContext() }).has_signatures,
       has_timestamps: !!(bundle?.manifest?.timestamps?.length)
     }
   };
@@ -24320,6 +24893,12 @@ app.delete('/api/v1/users/:userId/data', async (req, res) => {
     console.log(`[GDPR] Deleted ${turnsDeleted} chat session turn(s) for user ${userId}`);
   } catch (turnErr) {
     console.warn(`[GDPR] chat session turn purge failed: ${turnErr.message}`);
+  }
+  // QUOXON chatgen snapshots: the person's CLI doctor/profile snapshots, in every org.
+  try {
+    if (voltDb) console.log(`[GDPR] Deleted ${require('./lib/cliSnapshots.js').purgeUser(voltDb, userId)} CLI snapshot(s) for user ${userId}`);
+  } catch (snapErr) {
+    console.warn(`[GDPR] CLI snapshot purge failed: ${snapErr.message}`);
   }
 
   const userIdPattern = `%${escapeLike(userId)}%`;
@@ -24472,8 +25051,8 @@ const { handleSpeak, handleSpeakStream, handleTranscribe } = require('./lib/voic
  */
 app.get('/voice/status', async (req, res) => {
   try {
-    const { getVoiceKeyStatus } = require('./lib/voiceHandlers');
-    const status = await getVoiceKeyStatus();
+    const { getVoiceKeyStatus, voiceOrgOf } = require('./lib/voiceHandlers');
+    const status = await getVoiceKeyStatus(voiceOrgOf(req)); // VULCAN FND_01M6PRJJMN38RHK74PFJ1PWZ5Z: the caller's org
     res.json(status);
   } catch (err) {
     res.json({ stt: false, tts: false, error: err.message });
@@ -24660,6 +25239,10 @@ function chatStreamPostBody(req, res, next) {
 app.get('/chat/stream', chatStreamLegacyGet, chatStreamHandler);
 // CLI-QUOXON Q2: running-turn registry + interrupt/steer routes (docs/QUOXON_EVENTS_v1.md).
 const conversationTurnRegistry = require('./lib/turnRegistry.js').createTurnRegistry();
+require('./lib/oculusGuard.js').configureTurnRegistry(conversationTurnRegistry); // AS-12: an oculus chat-turn run needs the person's turn running
+require('./lib/connectChatTools.js').configureTurnRegistry(conversationTurnRegistry); // VAULT-OAUTH P4 (VULCAN V1): a connect link is minted only inside the person's running turn
+// QUOXON build drain: service-key count of running turns, read by quox-build-daemon before a collector recreate.
+require('./lib/turnDrainRoute.js').registerTurnDrainRoute(app, { registry: conversationTurnRegistry });
 require('./lib/turnControlRoutes.js').registerTurnControlRoutes(app, { registry: conversationTurnRegistry, auth: requireAuth,
   // Steer text is model input: same AOCL L3 pre-LLM policy gate as the original prompt.
   policyCheck: async (entry, text) => {
@@ -24750,6 +25333,34 @@ async function summariseForCompaction({ orgId, userId, conversationId, userAcces
   const { result, candidate } = outcome;
   return { text: result.result, provider: candidate.provider, model: result.usage?.model || candidate.model, usage: result.usage || null };
 }
+// WAZ P12: the optional Wazuh model triage's single call (VULCAN change 1): ONLY credentials the org itself stores
+// (lib/wazuhModelTriageProvider.js asks auth with instance and env fallback off and keeps source 'vault' keys only).
+// The org's governed plan picks the provider, narrowed to the providers the org holds a key for; the Anthropic hop is
+// the API with the org key, never the CLI OAuth lane. No org key => code no_org_provider, nothing sent. No tools on
+// any hop. No user here, so no per-person consent check: a human org admin enabling WAZUH_MODEL_TRIAGE_ENABLED is the
+// org's decision to send. Each hop is witnessed as quox.llm.failover like the other governed paths.
+let _wazuhModelTriageCaller = null;
+function wazuhModelTriageComplete(args) {
+  if (!_wazuhModelTriageCaller) {
+    _wazuhModelTriageCaller = require('./lib/wazuhModelTriageProvider.js').createOrgOwnedModelCaller({
+      fetchImpl: fetch,
+      authBaseUrl: AUTH_BASE_URL,
+      headers: () => buildScopedServiceHeaders('credential'),
+      resolvePlan: (planArgs) => resolveCollectorPolicyPlan(planArgs),
+      buildCandidateChain,
+      executeWithFailover,
+      attemptAnthropicApi: (a) => attemptAnthropicApiInvoke(a),
+      attemptOpenAi: (a) => attemptOpenAiInvoke(a),
+      onHop: (hop, next, orgId) => {
+        try {
+          storeAuditEnvelope({ type: 'event', from: 'system.llm-router', to: 'audit.system', intent: 'quox.llm.failover', corr: `WAZTRIAGE_${String(orgId).slice(0, 60)}`, org_id: orgId,
+            payload: { path: 'wazuh_model_triage', from_provider: hop.provider, from_model: hop.model, to_provider: next?.provider || null, to_model: next?.model || null, error: hop.error, status: hop.status } });
+        } catch { /* audit never breaks failover */ }
+      },
+    });
+  }
+  return _wazuhModelTriageCaller(args);
+}
 require('./lib/conversationCompactRoutes.js').registerConversationCompactRoutes(app, {
   store: require('./lib/chatSessionHistory.js'), auth: requireAuth, summarise: summariseForCompaction,
   isBusy: ({ orgId, userId, conversationId }) => conversationTurnRegistry.hasRunning({ orgId, userId, conversationId }),
@@ -24769,6 +25380,9 @@ require('./lib/conversationCompactRoutes.js').registerConversationCompactRoutes(
 });
 async function chatStreamHandler(req, res) {
   const sp = req._streamParams || {};
+  // VAULT-OAUTH P4 (VULCAN V5): a key-shaped secret in the message is [hidden] in place, before the model request,
+  // the AOCL/AEE envelopes, memory recall and the transcript read it. The reply leads with the rotate notice (send below).
+  const secretScrub = require('./lib/chatSecretScrub.js').scrubChatTurnInput(sp);
   if (!sp.query_id || !sp.prompt) {
     return res.status(400).json({ error: 'Missing query_id or prompt' });
   }
@@ -24853,6 +25467,19 @@ async function chatStreamHandler(req, res) {
     if (turnIdentity.explicit && conversationTurnRegistry.wasUsed({ orgId: setup.aoclCtx?.orgId, turnId: turnIdentity.turnId })) {
       return res.status(409).json({ error: 'turn_id_reused', message: 'This turn_id already ran; use a new turn_id.' });
     }
+    // SDK-TEAM quox#1770: the caller's token is held for the whole turn and cannot be refreshed here, so a turn
+    // starts only if that token outlives it. 401 invalid_token before any SSE frame: clients refresh and resend.
+    {
+      const ttCookies = parseCookieHeader(req.headers.cookie);
+      const ttAuth = String(req.headers.authorization || '');
+      const ttToken = ttCookies.access_token || (ttAuth.startsWith('Bearer ') ? ttAuth.slice(7).trim() : '');
+      const { turnTokenShortfall, TURN_TOKEN_REFUSAL } = require('./lib/turnTokenLifetime.js');
+      const ttShort = turnTokenShortfall(ttToken, { turnBudgetMs: require('./lib/turnBudget.js').clampTurnBudgetMs(sp.turn_budget_ms) });
+      if (ttShort) {
+        console.log(`[TurnToken] refused: token has ${Math.round(ttShort.remaining_ms / 1000)}s left, turn needs ${Math.round(ttShort.needed_ms / 1000)}s`);
+        return res.status(TURN_TOKEN_REFUSAL.status).json(TURN_TOKEN_REFUSAL.body);
+      }
+    }
   } catch (gateErr) {
     console.error('[SSE] pre-stream AOCL check failed:', gateErr.message);
     // Fail CLOSED: if the AOCL preflight or the kill-switch/DEFCON gate
@@ -24923,6 +25550,22 @@ async function chatStreamHandler(req, res) {
     write: writeRaw,
     timing: turnTiming,
   });
+  // V5: when the scrub hid something, the first chunk, the first streamed delta and done lead with the rotate notice.
+  const secretNotice = secretScrub.hidden ? require('./lib/chatSecretScrub.js').createStreamNotice() : null;
+  if (secretNotice) {
+    const rawEmit = turnStream.emit;
+    turnStream.emit = (type, fields = {}) => {
+      if (type !== 'text.delta') return rawEmit(type, fields);
+      const { type: _t, ...decorated } = secretNotice({ type, ...fields });
+      return rawEmit(type, decorated);
+    };
+  }
+  if (secretNotice) {
+    const rawSend = turnStream.send;
+    turnStream.send = (data) => rawSend(secretNotice(data));
+  }
+  // V5: a legacy chunk written raw (not mirrored as a delta) still leads with the notice; `quox chat` prints chunks.
+  const writeRawChunk = (data) => writeRaw(secretNotice ? secretNotice(data) : data);
   const send = (data) => turnStream.send(data); // QUOXON-AOCL: late-bound so the done/chunk observer below sees every event
   // The turn's own success envelope, plus a `trace` event naming it (only if it was really stored).
   const storeAuditEnvelopeTraced = (envelope) => {
@@ -24950,6 +25593,8 @@ async function chatStreamHandler(req, res) {
   const LATE_WAIT_MS = 60000;
   // The late specialist's own tool calls reach the turn's evidence (proof engine, TUI, graders).
   passGate.onLate((ev) => { try { turnStream.emit('delegation.late', ev); } catch { /* client write only */ } });
+  // ev_mw82xgh3_4d26e1: a handoff narration dropped before delegate_to_agent stays visible in the turn trace.
+  passGate.onNarrationDropped((t) => { try { turnStream.trace({ protocol: 'aocl', label: 'handoff narration kept out of the answer', ref: null, detail: String(t).trim() }); } catch { /* trace only */ } });
   const passDeadline = {}; // the Claude CLI dispatcher sets passDeadline.extend(ms) (lib/cliKillTimer.js)
   let passRelease = () => {};
   const bindPassthrough = ({ orgId, agentId, conversationIds }) => {
@@ -25003,7 +25648,10 @@ async function chatStreamHandler(req, res) {
           const hOrg = [req._aoclCtx?.orgId, req.user?.org_id].find((o) => o && o !== '__default__') || 'guard';
           // a role-scope refusal recorded during this turn (lib/agentTools.js not_granted) makes the card certain
           const refused = handoffConvKey ? hs.takeScopeRefusal(handoffConvKey, hOrg, assistant || '') : [];
-          turnStream.suggestHandoff(hs.suggestHandoff({ agent: assistant || '', message: prompt || '', orgId: hOrg, refused }));
+          // QUOXON objective offer (2026-10-25): a multi-step ask the agent lacks tools for offers an objective INSTEAD of the handoff.
+          const objSug = require('./lib/objectiveSuggest.js').suggestObjective({ agent: assistant || '', message: prompt || '', orgId: hOrg, refused });
+          if (objSug) turnStream.suggestObjective(objSug);
+          else turnStream.suggestHandoff(hs.handBack(hs.suggestHandoff({ agent: assistant || '', message: prompt || '', orgId: hOrg, refused }), assistant || '')); // a pinned specialist hands the chat back (release_pin)
         }
       } catch { /* a suggestion only; never block close */ }
       try { turnStream.finish(); } catch { /* never block close */ }
@@ -25072,8 +25720,8 @@ async function chatStreamHandler(req, res) {
 
     // Determine routing based on assistant
     if (agentLower === 'scholar') {
-      routingDecision.reasoning.push('Scholar selected - enabling native web search for research capability');
-      routingDecision.features.web_search = true;
+      // QINTEL-3: no native web search; SCHOLAR holds web_search + web_read (provenance gate, quox.research.* envelopes).
+      routingDecision.reasoning.push('Scholar selected - research through the governed web_search and web_read tools');
     } else if (agentLower === 'sentinel') {
       routingDecision.reasoning.push('Warden selected - security-focused analysis mode');
     } else if (agentLower === 'cipher') {
@@ -25153,6 +25801,7 @@ async function chatStreamHandler(req, res) {
           text: decodedPrompt,
           surface: req.headers['x-quox-client'] === 'cli' ? 'cli' : 'stream',
           agentId: assistant || 'quox',
+          proofTurn: req.headers['x-quox-proof-turn'] === '1',
         });
       } catch { /* context is best-effort */ }
     }
@@ -25189,11 +25838,44 @@ async function chatStreamHandler(req, res) {
         console.warn(`[Chat] out-of-band approvals failed (note skipped): ${oobErr && oobErr.message}`);
       }
     }
+    // OBJECTIVES-CHAT: objectives this conversation started that finished since the last reply (a failed read is
+    // logged, never reported to the model as "nothing finished").
+    if (streamHistory.length > 0 && streamJwtOrgId && historySessionId) {
+      try {
+        const fin = await require('./lib/objectiveFinishedNote.js').buildFinishedObjectivesNote({
+          orgId: streamJwtOrgId, userId: streamJwtUserId, conversationId: historySessionId,
+          sinceMs: chatSessionHistory.lastTurnAt({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId }),
+        });
+        if (fin.error) console.warn(`[Chat] finished-objectives note unavailable (skipped): ${fin.error}`);
+        if (fin.note) parsedContext = require('./lib/outOfBandApprovals.js').withOutOfBandNote(parsedContext, fin.note);
+      } catch (finErr) {
+        console.warn(`[Chat] finished-objectives note failed (skipped): ${finErr && finErr.message}`);
+      }
+    }
+    // BLOG-DRAFT: drafts this conversation submitted that the publisher has since published (URL included).
+    // A failed read is logged, never reported to the model as "nothing published".
+    if (streamHistory.length > 0 && streamJwtOrgId && historySessionId) {
+      try {
+        const bd = require('./lib/blogDraftTools.js').getBlogDrafts();
+        if (bd) {
+          const pub = await bd.publishedNoteFor(
+            { orgId: streamJwtOrgId, userId: streamJwtUserId, isAdmin: false, actor: 'agent', agentId: 'quox' },
+            { conversationId: historySessionId, sinceMs: chatSessionHistory.lastTurnAt({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId }) },
+          );
+          if (pub.error) console.warn(`[Chat] published-blog-drafts note unavailable (skipped): ${pub.error}`);
+          if (pub.note) parsedContext = require('./lib/outOfBandApprovals.js').withOutOfBandNote(parsedContext, pub.note);
+        }
+      } catch (pubErr) {
+        console.warn(`[Chat] published-blog-drafts note failed (skipped): ${pubErr && pubErr.message}`);
+      }
+    }
     _turnPhases.mark('oob_approvals');
     // SCREEN-CONTEXT: what the user's terminal shows right now, bounded and re-sanitised, for this turn only.
     // A TUI turn (it sends terminal context or scope) is always offered terminal_suggest_command (owner 2026-10-15).
     const fromTerminal = Boolean(streamJwtOrgId && parsedContext && (typeof parsedContext.terminal === 'string' || typeof parsedContext.scope === 'string'));
     parsedContext = require('./lib/terminalContext.js').withTerminalContext(parsedContext, { orgId: streamJwtOrgId });
+    // OBJECTIVES-CHAT: name the caller from the verified login, so nothing else in the environment is taken for them.
+    parsedContext = require('./lib/terminalContext.js').withCallerIdentity(parsedContext, { orgId: streamJwtOrgId, name: req.user && req.user.name, email: req.user && req.user.email });
     _turnPhases.mark('terminal');
     // QUOXMIND #1111: the server memory implant on the STREAM route too (the CLI
     // and the dashboard both chat here; before this only POST /chat got it, so
@@ -25252,10 +25934,12 @@ async function chatStreamHandler(req, res) {
         if (!streamJwtOrgId || !historySessionId || !reply) return;
         if (platformSettingsStore.getEffectiveFlag(voltDb, streamJwtOrgId, 'DISABLE_TRANSCRIPT_STORAGE').on) return;
         const steers = (turnEntry && turnEntry.appliedSteers) || [];
+        // V5: a reload shows what the live stream showed, so the stored reply leads with the rotate notice too.
+        const storedReply = secretNotice ? require('./lib/chatSecretScrub.js').withSecretNotice(reply) : reply;
         // QUOXON 2026-10-19: a handed-off turn is stored as a labelled context entry for the attached agent (lib/handoffHistory.js)
-        const hoLabel = require('./lib/handoffHistory.js').labelHandoffExchange({ fromAgent: sp.handoff_from, targetAgent: assistant, turnId: turnIdentity.turnId, prompt: decodedPrompt, reply, activity });
+        const hoLabel = require('./lib/handoffHistory.js').labelHandoffExchange({ fromAgent: sp.handoff_from, targetAgent: assistant, turnId: turnIdentity.turnId, prompt: decodedPrompt, reply: storedReply, activity });
         if (hoLabel) { chatSessionHistory.recordExchange({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId, prompt: hoLabel.prompt, reply: hoLabel.reply, turnId: turnIdentity.turnId, agentId: assistant || 'quox', provider: effectiveProvider, model: effectiveModel }); return; }
-        chatSessionHistory.recordExchange({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId, prompt: steers.length ? decodedPrompt + steers.map((t) => `\n\n[steer] ${t}`).join('') : decodedPrompt, reply, turnId: turnIdentity.turnId, agentId: assistant || 'cipher', provider: effectiveProvider, model: effectiveModel, ...(activity ? { activity } : {}) });
+        chatSessionHistory.recordExchange({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId, prompt: steers.length ? decodedPrompt + steers.map((t) => `\n\n[steer] ${t}`).join('') : decodedPrompt, reply: storedReply, turnId: turnIdentity.turnId, agentId: assistant || 'cipher', provider: effectiveProvider, model: effectiveModel, ...(activity ? { activity } : {}) });
       } catch (histErr) {
         console.warn(`[Chat] history record skipped (non-fatal): ${histErr && histErr.message}`);
       }
@@ -25296,8 +25980,24 @@ async function chatStreamHandler(req, res) {
       // QUOXON-MODEL: models are discovered live, so an explicit claude-* / gpt-* request is kept, not reset to the catalogue default.
       collectorPlan = require('./lib/modelDiscovery.js').applyDiscoveredSelection(collectorPlan, { requestedProvider: streamRequestedProvider, requestedModel: streamRequestedModel });
     } catch (planErr) {
-      console.warn(`[SSE] Policy resolution failed for ${assistant || 'quox'}, defaulting to anthropic: ${planErr.message}`);
-      collectorPlan = { provider: 'anthropic', model: streamRequestedModel || 'claude-sonnet-5-5', credentialConstraints: { allowOAuth: true } };
+      // QLLAMA-P1d: a failed plan for a LOCAL request is not defaulted to anthropic; the guard below refuses it.
+      const localAsked = require('./lib/localProviderGuard.js').isLocalProvider(streamRequestedProvider);
+      console.warn(`[SSE] Policy resolution failed for ${assistant || 'quox'}, ${localAsked ? 'local request refused' : 'defaulting to anthropic'}: ${planErr.message}`);
+      collectorPlan = localAsked
+        ? { provider: null, model: null, credentialConstraints: { allowOAuth: true } }
+        : { provider: 'anthropic', model: streamRequestedModel || 'claude-sonnet-5-5', credentialConstraints: { allowOAuth: true } };
+    }
+
+    // QLLAMA-P1d: a local request (local source, lmstudio, vllm, ollama) that did not survive the
+    // selection hooks above (resolver swap, policy block) is an honest error, never a cloud turn.
+    {
+      const localRefusal = require('./lib/localProviderGuard.js').localRouteRefusal({ requestedProvider: streamRequestedProvider, plan: collectorPlan });
+      if (localRefusal) {
+        send({ type: 'error', error: localRefusal.message, reason: localRefusal.error, provider: streamRequestedProvider });
+        clearInterval(pingInterval);
+        if (!res.writableEnded) res.end();
+        return;
+      }
     }
 
     // LLM-CHOICE Phase 1 parity: a lane with allow_oauth=false must never
@@ -25321,6 +26021,24 @@ async function chatStreamHandler(req, res) {
         clearInterval(pingInterval);
         if (!res.writableEnded) res.end();
         return;
+      }
+      // QLLAMA P7 router (lib/qllama/router.js): a request marked local runs on the org's healthiest Ollama host
+      // with the model (warm before installed, then shorter queue), or fails here. Never a cloud fallback.
+      const qllamaRouter = require('./lib/qllama/router.js');
+      if (qllamaRouter.isLocalMarked({ requestedProvider: streamRequestedProvider })) {
+        const routed = await qllamaRouter.routeLocalOllamaTurn({ orgId: streamOrgId, token: streamUserAccessToken, prepared: ollamaTurn }, {
+          status: (o, t) => qllamaStatus.status(o, t),
+          admissionSnapshot: (o) => require('./lib/qllama/admission.js').admission.snapshot(o),
+          reprepare: (hostId, model) => require('./lib/ollamaProvider.js').prepareOllamaTurn({ orgId: streamOrgId, requestedModel: model, hostId }, { resolveCredentials, resolveCredentialById }),
+        });
+        if (!routed.ok) {
+          send({ type: 'error', error: routed.message, provider: 'ollama', reason: routed.error });
+          clearInterval(pingInterval);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        console.log(`[SSE] QLLAMA router: host ${routed.route.host_id} (${routed.route.reason}) for ${routed.turn.model}`);
+        ollamaTurn = routed.turn;
       }
       collectorPlan = { ...collectorPlan, model: ollamaTurn.model };
     }
@@ -25425,13 +26143,21 @@ async function chatStreamHandler(req, res) {
     // toolVoltRunId, loopSignal, loopControl }.
     // D3: per-turn tool offer + prompt profile for the API loops (lib/turnToolSelection.js).
     const streamPromptProfile = (provider) => require('./lib/streamAgentContext.js').resolvePromptProfile(sp.prompt_profile, provider);
-    const buildStreamToolOffer = ({ provider, pool, history, hatManifest: offerHm }) => require('./lib/turnToolSelection.js').buildStreamToolOffer({ agentScope: (require('./lib/delegationRoster.js').hatAgentScope(offerHm) || {}).agents || null, provider, pool, history, message: decodedPrompt, agent: assistant || 'cipher', trace: turnStream.trace, turnId: turnIdentity.turnId, profile: streamPromptProfile(provider), slotNames: require('./lib/slotTools.js').slotNamesForOrg(streamJwtOrgId), terminal: fromTerminal, plan: planTurn }); // QUOXON-ENGINE: a message to a slot routes to slot_say
+    // QUOXON run ev_mwdfl1kl_2979fb: whether the authenticated human is an instance admin, from the verified token +
+    // auth's answer only (never the body), so the offer can tell a non-admin that ward_verify_chain is not theirs.
+    // Presentation only; the tool's own gate still decides. Asked only when the ask's offer depends on it.
+    const streamInstanceAdmin = await require('./lib/turnInstanceAdmin.js').turnInstanceAdminFor({ message: decodedPrompt, token: streamUserAccessToken, userId: streamJwtUserId, verify: verifyToken });
+    // VAULT-OAUTH-ROUTING (proof vault/vault-test-brave): the agents this org is not licensed for, once per turn, so no
+    // offer or delegation hint names one (presentation only; the executeTool agent licence gate still enforces).
+    let streamUnlicensedAgents = null;
+    try { streamUnlicensedAgents = await require('./lib/agentTools.js').unlicensedAgentsFor(streamJwtOrgId); } catch (e) { console.warn(`[ToolOffer] unlicensed agents unresolved, offers unfiltered (gate still enforces): ${e && e.message}`); }
+    const buildStreamToolOffer = ({ provider, pool, history, hatManifest: offerHm }) => require('./lib/turnToolSelection.js').buildStreamToolOffer({ instanceAdmin: streamInstanceAdmin, unlicensedAgents: streamUnlicensedAgents, agentScope: (require('./lib/delegationRoster.js').hatAgentScope(offerHm) || {}).agents || null, provider, pool, history, message: decodedPrompt, agent: assistant || 'cipher', trace: turnStream.trace, turnId: turnIdentity.turnId, profile: streamPromptProfile(provider), slotNames: require('./lib/slotTools.js').slotNamesForOrg(streamJwtOrgId), terminal: fromTerminal, plan: planTurn, fetchAllowlisted: require('./lib/allowlistedFetchTool.js').fetchAllowlistProbe(streamJwtOrgId) }); // QUOXON-ENGINE: a message to a slot routes to slot_say
     const runGovernedStreamTurn = async ({ provider, pathLabel, streamConvId, runLoop, normalizeUsage, mapError, toolPool, hatManifest: turnHatManifest, fallbackReason }) => {
       const { createToolEventBridge } = require('./lib/conversationToolEvents.js');
       const dashboardOrigin = process.env.QUOX_PUBLIC_URL
         || (req.headers.host ? `${String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim()}://${String(req.headers['x-forwarded-host'] || req.headers.host).split(',')[0].trim()}` : '');
       if (streamHumanLogin && streamJwtUserId && streamJwtOrgId) {
-        require('./lib/directRequestRegistry.js').markDirectRequest(streamConvId, { userId: streamJwtUserId, orgId: streamJwtOrgId, role: streamJwtRole, ask: directAskWithContext(decodedPrompt, streamJwtOrgId, streamJwtUserId, historySessionId), agentId: assistant || null, heldSlot: sp.held_slot }); // J2: + agent; QUOXON-MESH: slot_say signs as the window's held slot
+        require('./lib/directRequestRegistry.js').markDirectRequest(streamConvId, { userId: streamJwtUserId, orgId: streamJwtOrgId, role: streamJwtRole, ask: directAskWithContext(decodedPrompt, streamJwtOrgId, streamJwtUserId, historySessionId), agentId: assistant || null, heldSlot: sp.held_slot, tainted: sp.auto === true }); // J2: + agent; QUOXON-MESH: slot_say signs as the window's held slot
       }
       if (turnEntry) turnEntry.supportsSteer = true;
       const toolVoltRunId = voltEmitter.startRun(streamConvId, { org_id: streamJwtOrgId, user_id: streamJwtUserId, agent_id: assistant || 'cipher', path: pathLabel });
@@ -25439,7 +26165,7 @@ async function chatStreamHandler(req, res) {
       // resolved during the turn stream approval.resolved + the result (R1 #30).
       const govHooks = require('./lib/openaiStreamTurn.js').createGovernedStreamHooks({
         turnStream,
-        bridge: createToolEventBridge({ emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.explicit ? turnIdentity.turnId : streamConvId, dashboardOrigin }),
+        bridge: createToolEventBridge({ emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.explicit ? turnIdentity.turnId : streamConvId, dashboardOrigin, onQuoxEvent: (qe) => turnStream.emit('quox_event', qe) }),
         orgId: streamJwtOrgId || null,
         passthrough: bindPassthrough({ orgId: streamJwtOrgId, agentId: assistant || 'cipher', conversationIds: [streamConvId, turnIdentity.conversationId, session_id, validSessionId] }), // quox#1044
       });
@@ -25448,7 +26174,7 @@ async function chatStreamHandler(req, res) {
       let govMirrored = 0;
       const govSendChunk = (t) => {
         if (!t) return;
-        if (govHooks.deltaCount() > 0) writeRaw({ type: 'chunk', content: t });
+        if (govHooks.deltaCount() > 0) writeRawChunk({ type: 'chunk', content: t });
         else { send({ type: 'chunk', content: t }); govMirrored = 1; }
       };
       const govDeltaCount = () => govHooks.deltaCount() + govMirrored;
@@ -25472,9 +26198,9 @@ async function chatStreamHandler(req, res) {
         const livePrefetch = (!noTool && Array.isArray(toolPool)) ? await require('./lib/liveDataPrefetch.js').prefetchLiveData({
           message: decodedPrompt, pool: toolPool, plan: planTurn,
           liveDataNeeds: require('./lib/turnToolSelection.js').liveDataNeeds, isPlanBlocked: require('./lib/planMode.js').isPlanBlocked,
-          getFleetRegistry: require('./lib/agentTools.js').getFleetRegistryLocal,
+          getFleetRegistry: require('./lib/agentTools.js').getFleetRegistryForCaller,
           toolCtx: require('./lib/governedToolDispatch.js').buildGovernedToolCtx(req, {
-            selected_agent: assistant || 'cipher', userId: streamJwtUserId || undefined, orgId: streamJwtOrgId || undefined, userAccessToken: streamUserAccessToken,
+            selected_agent: assistant || 'cipher', userId: streamJwtUserId || undefined, orgId: streamJwtOrgId || undefined, orgRole: streamJwtRole || undefined, userAccessToken: streamUserAccessToken,
             memory_context: parsedContext.memory_context || '', quox_context: parsedContext.quox_context || '', conversation_history: govHistory,
             session_id: streamConvId, effectiveSessionId: streamConvId, hatManifest: turnHatManifest,
           }),
@@ -25528,6 +26254,8 @@ async function chatStreamHandler(req, res) {
         // quox#1044: after a passthrough, the answer is exactly what the user was shown.
         govHooks.flush();
         let toolText = passGate.composeFinal(govResult.fullText || govResult.content || '');
+        // QUOXON stream-contract: the final / stored answer gets the same held-claim correction the stream showed.
+        try { if (typeof govHooks.correctFinal === 'function') toolText = govHooks.correctFinal(toolText); } catch (cfErr) { console.warn(`[StreamContract] final correction skipped: ${cfErr && cfErr.message}`); }
         // Real provider tokens summed over the rounds (QUOX-MODEL for OpenAI, B2 for Anthropic);
         // the caller's normalizeUsage shapes them (OpenAI: cost only from an exact pricing row).
         const govUsage = typeof normalizeUsage === 'function' ? normalizeUsage(govResult.usage) : (govResult.usage || null);
@@ -25563,6 +26291,7 @@ async function chatStreamHandler(req, res) {
           // approval claims, stale notes as live, and the real command for a "can't".
           const gr = (noTool || serverAnswered) ? { note: '' } : require('./lib/groundingContract.js').checkGroundingContract({
             answer: toolText, evidence: groundingEvidence, toolResults: typeof govHooks.evidenceItems === 'function' ? govHooks.evidenceItems() : undefined, userMessage: decodedPrompt,
+            conversation: { orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId },
           });
           if (gr.note) {
             groundingFlags = require('./lib/groundingContract.js').compactFlags(gr.flags);
@@ -25723,6 +26452,7 @@ async function chatStreamHandler(req, res) {
               agentTools: streamToolSet.tools,
               providerLabel: 'OpenAI',
               userId: streamJwtUserId || undefined,
+              orgRole: streamJwtRole || undefined, // VULCAN MCP-02
               orgId: streamJwtOrgId || undefined,
               userAccessToken: streamUserAccessToken,
               memory_context: parsedContext.memory_context || '',
@@ -25888,7 +26618,9 @@ async function chatStreamHandler(req, res) {
               agentTools: tools,
               providerLabel: 'Ollama',
               timeoutMs: ollamaLib.ollamaTurnTimeoutMs(),
+              inferenceRecord: { provider: 'ollama', hostId: ollamaTurn.credentialId || null }, // QLLAMA P3
               userId: streamJwtUserId || undefined,
+              orgRole: streamJwtRole || undefined, // VULCAN MCP-02
               orgId: streamJwtOrgId || undefined,
               userAccessToken: streamUserAccessToken,
               memory_context: parsedContext.memory_context || '',
@@ -25962,7 +26694,9 @@ async function chatStreamHandler(req, res) {
               effectiveSessionId: streamConvId,
               agentTools: tools,
               providerLabel: compatTurn.label,
+              inferenceRecord: compatTurn.hosted ? undefined : { provider: compatTurn.preset, hostId: compatTurn.credentialId || null }, // QLLAMA P3: self-hosted only
               userId: streamJwtUserId || undefined,
+              orgRole: streamJwtRole || undefined, // VULCAN MCP-02
               orgId: streamJwtOrgId || undefined,
               userAccessToken: streamUserAccessToken,
               memory_context: parsedContext.memory_context || '',
@@ -26045,7 +26779,7 @@ async function chatStreamHandler(req, res) {
       // APPROVAL-SPAM 4/6 on the stream route too (`quox chat` default): a verified
       // human typing here IS the authorization for safe actions this turn asks for.
       if (streamHumanLogin && streamJwtUserId && streamJwtOrgId) {
-        require('./lib/directRequestRegistry.js').markDirectRequest(effectiveStreamSessionId, { userId: streamJwtUserId, orgId: streamJwtOrgId, role: streamJwtRole, ask: directAskWithContext(decodedPrompt, streamJwtOrgId, streamJwtUserId, historySessionId), agentId: assistant || 'quox', heldSlot: sp.held_slot }); // J2: + agent; QUOXON-MESH: slot_say signs as the window's held slot
+        require('./lib/directRequestRegistry.js').markDirectRequest(effectiveStreamSessionId, { userId: streamJwtUserId, orgId: streamJwtOrgId, role: streamJwtRole, ask: directAskWithContext(decodedPrompt, streamJwtOrgId, streamJwtUserId, historySessionId), agentId: assistant || 'quox', heldSlot: sp.held_slot, tainted: sp.auto === true }); // J2: + agent; QUOXON-MESH: slot_say signs as the window's held slot
       }
 
       // CLI-QUOX (docs/QUOXON_EVENTS_v1.md): progressive text.delta, tool.started/finished and
@@ -26055,11 +26789,14 @@ async function chatStreamHandler(req, res) {
       // so turnEntry.supportsSteer stays false and the steer route answers 409
       // steer_unsupported while the turn runs. Interrupt still kills the process.
       const cliStreamOptIn = turnIdentity.explicit === true;
+      // authRefusalGuard: the CALLER's profile (what they passed with -p), so an auth hint never names the collector shim's own profile.
+      try { require('./lib/authRefusalGuard.js').setTurnProfile(turnIdentity.turnId, req.headers['x-quox-profile']); } catch { /* hint only */ }
       // quox#1044: bound for every turn; the one-shot (non-streamed) CLI turn records without emitting.
       const cliPass = bindPassthrough({ orgId: streamJwtOrgId, agentId: assistant || 'quox', conversationIds: [validSessionId, session_id, turnIdentity.conversationId] });
       if (cliPass && !cliStreamOptIn) cliPass.attach(() => {});
       const cliBridge = cliStreamOptIn ? require('./lib/cliStreamJson.js').createCliTurnBridge({
         emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.turnId,
+        envelopeFor: (tool) => require('./lib/turnEnvelopeLedger.js').sharedLedger.claim(effectiveStreamSessionId, tool), // EVIDENCE: tool.finished carries the receipt envelope id
         // quox#1090: a call the #970 bash guard denied is logged and witnessed (hash + redacted preview).
         onBashDenied: (rec) => {
           console.warn(`[CLI-TOOLS] bash guard denied turn=${rec.turn_id} tool_use=${rec.tool_use_id} sha256=${rec.command_sha256.slice(0, 12)} cmd=${rec.preview}`);
@@ -26123,6 +26860,7 @@ async function chatStreamHandler(req, res) {
       // ride as a name + argument index: exactly what an API offer reaches through more_tools.
       let cliCatalogueTools = streamAgentCtx.tools;
       let cliToolIndex = null;
+      let cliRouteSteer = '';
       let cliHatSwitchNote = null; // CUSTOM-HATS: one-turn "hat changed" note (null = none)
       let cliHatAgentScope = null; // CUSTOM-HATS: the enforced hat's agent roster for this turn (null = unscoped)
       if (Array.isArray(streamAgentCtx.tools) && streamAgentCtx.tools.length > 0) {
@@ -26141,12 +26879,16 @@ async function chatStreamHandler(req, res) {
           cliHatAgentScope = require('./lib/delegationRoster.js').hatAgentScope(cliPool.hatManifest);
           cliHatSwitchNote = cliPool.hatSwitchNote || null;
           const cliOffer = require('./lib/cliToolOffer.js').buildCliToolOffer({
+            instanceAdmin: streamInstanceAdmin,
             agentScope: cliHatAgentScope ? cliHatAgentScope.agents : null,
+            unlicensedAgents: streamUnlicensedAgents,
             provider: 'anthropic', pool: cliPool.tools, message: decodedPrompt, history: streamHistory, agent: cliAgentId,
             trace: turnStream.trace, turnId: turnIdentity.turnId, slotNames: require('./lib/slotTools.js').slotNamesForOrg(streamJwtOrgId), terminal: fromTerminal, plan: planTurn,
+            fetchAllowlisted: require('./lib/allowlistedFetchTool.js').fetchAllowlistProbe(streamJwtOrgId),
           });
           cliCatalogueTools = cliOffer.offered;
           cliToolIndex = cliOffer.index;
+          cliRouteSteer = cliOffer.routeSteer || '';
           // Per-agent pre-warm (QUOXON 2026-10-17): the agents this offer names as delegate holders get a warm spare
           // for this user now, so the hop the model makes a few seconds later does not boot cold. Identity stays in
           // the spare key (a spare for agent A never serves B); within the pool cap and LRU.
@@ -26174,12 +26916,23 @@ async function chatStreamHandler(req, res) {
       try {
         const hs = require('./lib/handoffSuggest.js');
         const gOrg = [req._aoclCtx?.orgId, req.user?.org_id].find((o) => o && o !== '__default__') || 'guard';
-        const gap = hs.suggestHandoff({ agent: cliAgentId || '', message: decodedPrompt || '', orgId: gOrg, hosts: knownFleetHostNames() });
+        // VULCAN: fleet host names only for a caller the instance-fleet boundary admits (the authenticated org, never 'guard').
+        const gapFleetHosts = await knownFleetHostNamesFor({ orgId: streamJwtOrgId || req.user?.org_id || undefined, userId: streamJwtUserId || req.user?.id || undefined });
+        const gap = hs.suggestHandoff({ agent: cliAgentId || '', message: decodedPrompt || '', orgId: gOrg, hosts: gapFleetHosts });
         if (gap && handoffConvKey && hs.notePredictedGap(handoffConvKey, gOrg, cliAgentId || '', gap.tools)) {
-          cliHandoffGapNote = hs.gapPromptNote(gap);
+          const objGap = require('./lib/objectiveSuggest.js');
+          cliHandoffGapNote = objGap.suggestObjective({ agent: cliAgentId || '', message: decodedPrompt || '', orgId: gOrg, hosts: gapFleetHosts })
+            ? objGap.objectivePromptNote(gap) : hs.gapPromptNote(gap);
           console.log(`[HandoffGap] turn=${turnIdentity.turnId} agent=${cliAgentId} predicted=${gap.tools.join(',')}`);
         }
       } catch { /* a latency hint only; the refusal path still covers the turn */ }
+      // QLOOP (2026-10-25): "run it as a loop / keep going until X" vs "every N minutes" is told to the agent up front, so a
+      // loop is made as a loop (never quietly downgraded to a plan) and fixed-cadence work is offered as a schedule.
+      try {
+        const loopPlanN = require('./lib/loopPlan.js');
+        const intentNote = loopPlanN.intentPromptNote(loopPlanN.detectLoopIntent(decodedPrompt || ''));
+        if (intentNote) cliHandoffGapNote = `${cliHandoffGapNote || ''}${intentNote}`;
+      } catch { /* a hint only */ }
 
       let cliResult = null;
       let cliThrown = null;
@@ -26210,6 +26963,7 @@ async function chatStreamHandler(req, res) {
         selected_agent: cliAgentId,
         agentTools: cliCatalogueTools,
         agentToolIndex: cliToolIndex,
+        routeSteer: cliRouteSteer, // the route's standalone prompt line
         hatAgentScope: cliHatAgentScope, // CUSTOM-HATS: the prompt names only the hat's agents
         hatSwitchNote: cliHatSwitchNote, // CUSTOM-HATS: the hat changed since the last turn (resumed session)
         handoffGapNote: cliHandoffGapNote, // QUOXON first-text: role gap told up front
@@ -26218,6 +26972,7 @@ async function chatStreamHandler(req, res) {
         userAccessToken: streamUserAccessToken,
         jwtOrgId: streamJwtOrgId,
         jwtUserId: streamJwtUserId,
+        jwtOrgRole: streamJwtRole || undefined, // VULCAN MCP-02: signed into the turn token
         conversation_history: streamHistory,
         memory_context: parsedContext.memory_context || '',
         quox_context: parsedContext.quox_context || '',
@@ -26251,6 +27006,7 @@ async function chatStreamHandler(req, res) {
         executeTool,
         getTrackedTools,
         getTrackedToolOutcomes,
+        getTrackedQuoxEvents,
         clearTrackedTools,
         getToolCache,
         setToolCache,
@@ -26394,6 +27150,7 @@ async function chatStreamHandler(req, res) {
           evidence: [cliBridge ? cliBridge.evidenceText() : '', decodedPrompt, parsedContext.quox_context || '', parsedContext.memory_context || ''].join('\n'),
           toolResults: cliBridge ? cliBridge.evidenceItems() : undefined,
           userMessage: decodedPrompt, evidenceAvailable: !!cliBridge,
+          conversation: { orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId },
           tag: `turn=${turnIdentity.turnId || '-'} agent=${cliAgentId || '-'} provider=claude-cli`,
         });
         if (gc.note) {
@@ -26410,7 +27167,7 @@ async function chatStreamHandler(req, res) {
       // already streamed as text.delta, the chunk is written raw: mirroring it would
       // repeat the whole answer as a second text.delta. Nothing streamed (e.g. a
       // CLI that sent no text events): the mirrored chunk delivers it to v1 clients.
-      if (cliBridge && cliBridge.streamedChars() > 0) writeRaw({ type: 'chunk', content: cliFinalText });
+      if (cliBridge && cliBridge.streamedChars() > 0) writeRawChunk({ type: 'chunk', content: cliFinalText });
       else send({ type: 'chunk', content: cliFinalText });
 
       send({
@@ -26498,6 +27255,7 @@ async function chatStreamHandler(req, res) {
             agentTools: anthStreamToolSet.tools,
             providerLabel: 'Anthropic',
             userId: streamJwtUserId || undefined,
+            orgRole: streamJwtRole || undefined, // VULCAN MCP-02
             orgId: streamJwtOrgId || undefined,
             userAccessToken: streamUserAccessToken,
             memory_context: parsedContext.memory_context || '',
@@ -26847,6 +27605,27 @@ The streaming infrastructure is working correctly! Real responses are served via
  * Chat status endpoint — pre-flight check for frontend
  * Returns whether at least one chat-capable backend is configured and which method is active
  */
+// Provider parity: DEFAULT_CHAT_PROVIDER may only name a provider the org has connected right now.
+// Same key sources as buildChatStatus below; the OpenAI-compatible presets come from the vault.
+async function checkDefaultChatProviderConnected(orgId, value) {
+  const { validateDefaultChatProvider } = require('./lib/orgPrimaryProvider.js');
+  const claudeKeys = await getClaudeKeys(orgId);
+  const providerKeys = await getProviderKeys(orgId);
+  let extraConnected = [];
+  try {
+    const compat = await require('./lib/openaiCompatProvider.js').compatProviderAvailability(orgId, { resolveCredentials });
+    extraConnected = Object.keys(compat).filter((id) => compat[id]);
+  } catch { /* vault unreadable: compat presets cannot be confirmed, so they are not accepted */ }
+  const cli = validateCliCredentials();
+  return validateDefaultChatProvider(value, {
+    providerKeys: { ...providerKeys, openai_api_key: providerKeys.openai_api_key || process.env.OPENAI_API_KEY || '' },
+    anthropicApiKey: claudeKeys.anthropic_api_key || process.env.ANTHROPIC_API_KEY || '',
+    vaultOAuthToken: claudeKeys.claude_oauth_token || '',
+    cliOAuthToken: cli.valid ? 'cli' : '',
+    extraConnected,
+  });
+}
+
 // QUOXON-PROOF (quox#822): the status body as a function, shared by GET /chat/status and
 // the llm_status agent tool (in-process, so a busy event loop cannot time the tool out
 // on a loopback hop). Throws on failure; the route keeps its own error body.
@@ -26868,15 +27647,19 @@ async function buildChatStatus(requestOrgId) {
     }
 
     const ready = hasOpenAIKey || hasAnthropicApiKey || hasVaultOAuth || hasCli || hasCliRefreshable;
-    const auth_method = hasOpenAIKey
-      ? 'openai_api_key'
-      : hasAnthropicApiKey
-        ? 'anthropic_api_key'
-        : hasVaultOAuth
-          ? 'vault_oauth'
-          : (hasCli || hasCliRefreshable)
-            ? 'cli_credentials'
-            : 'none';
+    // Provider parity: one helper owns the connected-provider ladder (and the governed
+    // DEFAULT_CHAT_PROVIDER setting) for both this status and the routing path.
+    let chatSetting = null;
+    try { chatSetting = configResolver.getSetting(requestOrgId, 'DEFAULT_CHAT_PROVIDER')?.value || null; } catch { chatSetting = null; }
+    const primary = await require('./lib/orgPrimaryProvider.js').resolveOrgPrimaryProvider({
+      orgId: requestOrgId,
+      providerKeys: { ...providerKeys, openai_api_key: providerKeys.openai_api_key || process.env.OPENAI_API_KEY || '' },
+      anthropicApiKey: claudeKeys.anthropic_api_key || process.env.ANTHROPIC_API_KEY || '',
+      vaultOAuthToken: claudeKeys.claude_oauth_token || '',
+      cliOAuthToken: (hasCli || hasCliRefreshable) ? 'cli' : '',
+      setting: chatSetting,
+    });
+    const auth_method = primary.authMethod;
 
     // Diagnostic info: why auth failed
     let recommendation = null;
@@ -26934,6 +27717,12 @@ async function buildChatStatus(requestOrgId) {
       degraded_reason: degraded ? (anthropicCooldown.errorClass || 'provider_cooldown') : null,
       degraded_until: degraded && anthropicCooldown.until ? new Date(anthropicCooldown.until).toISOString() : null,
       fallback_hint: degraded ? { provider: 'openai', model: null } : null,
+      // Provider parity (additive): the provider chat defaults to for this org, and why.
+      primary_provider: primary.provider,
+      primary_model: primary.model,
+      primary_source: primary.source,
+      default_chat_provider_setting: chatSetting,
+      default_chat_provider_ignored: primary.settingIgnored || null,
       providers: {
         openai_api_key: hasOpenAIKey,
         anthropic_api_key: hasAnthropicApiKey,
@@ -26962,6 +27751,7 @@ async function buildChatStatus(requestOrgId) {
 // Only non-secret fields leave: connected, host and default model.
 require('./lib/quoxonProofReadTools.js').configureProofReads({
   chatStatus: (orgId) => buildChatStatus(orgId),
+  providerHealth: async (orgId) => require('./lib/providerHealth.js').getProviderHealth(orgId),
   ollamaStatus: async (orgId) => {
     const cfg = await require('./lib/ollamaProvider.js').resolveOllamaConfig(orgId, { resolveCredentials, resolveCredentialById });
     return cfg.ok ? { connected: true, host: cfg.host, default_model: cfg.defaultModel } : { connected: cfg.error === 'not_connected' ? false : null, error: cfg.error };
@@ -26977,7 +27767,14 @@ app.get('/chat/status', async (req, res) => {
     const health = require('./lib/providerHealth.js');
     const limits = health.getProviderHealth(orgId);
     status.provider_health = limits.map((e) => ({ ...e, line: health.healthLine(e) }));
-    if (limits.length) status.degraded = true;
+    if (limits.length) {
+      // Degraded always says why and since when; it never overwrites a cooldown reason already set.
+      const d = health.summarizeDegraded(limits);
+      status.degraded = true;
+      if (!status.degraded_reason) status.degraded_reason = d.reason;
+      if (!status.degraded_since) status.degraded_since = d.since;
+      if (!status.degraded_until) status.degraded_until = d.until;
+    }
     res.json(status);
   } catch (err) {
     console.error('[Chat Status] Error checking auth:', err.message);
@@ -27067,6 +27864,15 @@ function logToolRetrievalBaseline(entry) {
  */
 const { applyPluginAgentTurn, applyPluginPrincipalTurn } = require('./lib/pluginAgentTurn');
 async function handleCollectorChat(req, res) {
+  // VAULT-OAUTH P4 (VULCAN V5): a key-shaped secret in the prompt (or a user turn of client history) is [hidden] in
+  // place, before the model request, the aocl.run.start envelope, memory pre-flight and the transcript read it. The
+  // reply leads with the rotate notice; wrapped here, first, so the handler's own res.json wrapper (L8, transcript)
+  // sits on top of it and the async-turn capture (lib/chatTurns.js) gets it too.
+  const secretScrub = require('./lib/chatSecretScrub.js').scrubChatTurnInput(req.body);
+  if (secretScrub.hidden) {
+    const jsonBeforeSecretNotice = res.json.bind(res);
+    res.json = (body) => jsonBeforeSecretNotice(require('./lib/chatSecretScrub.js').noticeJsonBody(body));
+  }
   // QUOXHAT D1.5: CommanderQ is the orchestrator's voice display-name. Canonicalise
   // it to 'quox' before anything reads selected_agent, so the whole turn (manifest
   // build, dispatch, and every tool's backend call) runs as the registered id.
@@ -27109,9 +27915,12 @@ async function handleCollectorChat(req, res) {
   // human/agent session as its voice. Do not also send CommanderQ's own LLM
   // reply into that room for the same turn — defer silently, the held
   // session answers. See lib/commanderQHeldSlotDefer.js for the full note.
-  const heldSlotDefer = checkHeldMatrixSlotDefer({
+  // quox#1985: in any dev slot room (held or not), CommanderQ stays silent
+  // unless the message explicitly @mentions quox / CommanderQ.
+  const heldSlotDefer = checkSlotRoomDefer({
     effectiveSessionId,
     findSlotByMatrixRoomId: devSlots.findSlotByMatrixRoomId,
+    prompt,
   });
   if (heldSlotDefer.defer) {
     try {
@@ -27122,12 +27931,13 @@ async function handleCollectorChat(req, res) {
           room_id: heldSlotDefer.roomId,
           slot_name: heldSlotDefer.slot.name,
           holder_session: heldSlotDefer.slot.holder_session,
+          reason: heldSlotDefer.reason,
         },
       });
     } catch (err) {
       console.warn('[Chat] commanderq_deferred envelope failed (non-fatal):', err.message);
     }
-    return res.status(200).json({ deferred: true, reason: 'slot_held' });
+    return res.status(200).json({ deferred: true, reason: heldSlotDefer.reason });
   }
 
   // AC-0: Track client disconnection so we can kill child processes
@@ -27174,6 +27984,8 @@ async function handleCollectorChat(req, res) {
   // Derive org_id and user_id from JWT (server-side — doesn't depend on frontend)
   let jwtOrgId = '';
   let jwtUserId = '';
+  // VULCAN MCP-02 (owner decision 2a): the verified login JWT's org role; viewer/runner run read tools only.
+  let jwtOrgRole = '';
   // RunActor slice 2: set only on the service-key, org-only path below; a human or JWT turn never has one.
   let systemActor;
   // APPROVAL-SPAM 4/6: true only for a verified HUMAN login token (no
@@ -27191,6 +28003,10 @@ async function handleCollectorChat(req, res) {
   if (serviceAuth && req.body.org_id && !req.body.user_id) {
     jwtOrgId = req.body.org_id;
     systemActor = require('./lib/systemActor.js').isValidSystemActor(req.body._system_actor) ? req.body._system_actor : 'service:invoke';
+    // Q-ORCH GW-P0 item 6: a loopback delegation whose parent carried no user is still a delegated hop. Marked here
+    // so it runs under its minted invocation (attenuated, and refused user-scoped tools at executeTool for identity)
+    // instead of as an unattenuated org-scoped service caller.
+    req._delegatedHop = req.body._internal_delegation === true;
     console.log(`[Chat] Service-key auth (org-scoped, no user): org=${jwtOrgId}`);
   }
   if (serviceAuth && req.body.org_id && req.body.user_id) {
@@ -27253,6 +28069,7 @@ async function handleCollectorChat(req, res) {
     if (decoded.valid) {
       jwtOrgId = decoded.payload.org_id || '';
       jwtUserId = decoded.payload.sub || '';
+      jwtOrgRole = String(decoded.payload.role || '').toLowerCase();
       humanLoginToken = !serviceAuth && !decoded.payload.actor_type && !!decoded.payload.session_id;
       // JWT may not contain org_id (login without org context). Look up user's org.
       if (!jwtOrgId && jwtUserId) {
@@ -27320,6 +28137,11 @@ async function handleCollectorChat(req, res) {
     });
   }
 
+  // Q-ORCH GW-P0: a verified loopback delegation hop (service key + _internal_delegation) runs under the server-minted
+  // invocation its body names, for the same org, user and agent; a body-supplied id from any other caller is ignored.
+  // Every dispatcher below threads req.delegationInvocation onto its tool ctx (executeTool attenuates by it).
+  require('./lib/delegationInvocation.js').attachDelegatedInvocation(req, { selectedAgent: selected_agent });
+
   // APPROVAL-SPAM 4/6 (owner 2026-10-05): a verified human typing in an
   // interactive chat IS the authorization for safe actions this turn asks for.
   // Recorded server-side for the approval gate (lib/directRequestRegistry.js),
@@ -27343,6 +28165,7 @@ async function handleCollectorChat(req, res) {
         text: prompt,
         surface: req.headers['x-quox-client'] === 'cli' ? 'cli' : (origin || null),
         agentId: selected_agent,
+        proofTurn: req.headers['x-quox-proof-turn'] === '1',
       });
     } catch { /* context is best-effort */ }
   }
@@ -27391,7 +28214,7 @@ async function handleCollectorChat(req, res) {
     let chainTrace = {};
     try {
       const { enforceChainGuards } = require('./lib/chainGuards/enforceChainGuards');
-      const { promiseStore } = require('./lib/promiseStore');
+      // promiseStore is the module-scope instance created at boot (createPromiseStore); a re-require here pointed at a missing ./lib/promiseStore
       const voltSkillReader = voltDb ? {
         findToolExecutionsSince: (since) => {
           try {
@@ -27518,6 +28341,8 @@ async function handleCollectorChat(req, res) {
       if (!jwtOrgId || typeof prompt !== 'string') return;
       if (platformSettingsStore.getEffectiveFlag(voltDb, jwtOrgId, 'DISABLE_TRANSCRIPT_STORAGE').on) return;
       const exec = (body.execution && typeof body.execution === 'object') ? body.execution : {};
+      // V5: a reload shows what the reply showed, so the stored result leads with the rotate notice too.
+      if (secretScrub.hidden) body = { ...body, result: require('./lib/chatSecretScrub.js').withSecretNotice(body.result) };
       chatSessionHistory.recordExchange({ orgId: jwtOrgId, userId: jwtUserId, sessionId: session_id || effectiveSessionId, prompt, reply: body.result, agentId: selected_agent || null,
         provider: exec.provider || (typeof body.provider === 'string' ? body.provider : null), model: exec.model || (typeof body.model === 'string' ? body.model : null) });
     } catch (histErr) {
@@ -27713,7 +28538,9 @@ async function handleCollectorChat(req, res) {
       });
       sanitizationResult.sanitized = applyMemoryImplant(sanitizationResult.sanitized, memoryContext);
       sanitizationResult.sanitized = applySelfKnowledgeImplant(sanitizationResult.sanitized,
-        require('./lib/focusImplant.js').joinBlocks(selfKnowledgeContext, focusContext, presenceContextBlock(jwtOrgId))); // PRESENCE
+        require('./lib/focusImplant.js').joinBlocks(selfKnowledgeContext, focusContext, presenceContextBlock(jwtOrgId),
+          // OBJECTIVES-CHAT: a person's own turn names the caller from the verified login (one-shot path; the stream path does the same).
+          (!serviceAuth && !req.pluginAuth && jwtOrgId && req.user) ? require('./lib/terminalContext.js').renderCallerSection({ name: req.user.name, email: req.user.email }) : '')); // PRESENCE
     } catch (err) {
       console.error(`[Chat] Server context injection failed, proceeding without it: ${err.message}`);
     }
@@ -27780,6 +28607,9 @@ Always identify yourself as QuoxCORE or QUOX.`;
     //     and hatManifestCtx arms the executeTool membership gate.
     // Resolve failures fail OPEN to legacy with a loud log (see hatManifest.js).
     // no_tools stays authoritative: an empty tool turn never grows a manifest.
+    // Turn-gate recovery (2026-10-19): the grant before an enforced hat swaps in its presentation; the CLI hop's
+    // more_tools may widen within what the hat AUTHORIZES of it (cliToolOffer.js authorizedHopPool).
+    const _toolsBeforeHat = agentTools;
     let hatManifestCtx = null;
     let hatTurnInfo = null;
     if (!req.body.no_tools) {
@@ -27808,6 +28638,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
               delegationScoped: manifest.delegationScoped,
               scopedAgents: manifest.scopedAgents, // CUSTOM-HATS: roster scope for agent_directory + prompts
               orchestrator: manifest.orchestrator,
+              offerMembersOnly: manifest.offerMembersOnly, // turn-gate recovery: a members hat widens to nothing
               hatKey: manifest.hatKey,
               hatId: manifest.hatId,
               revision: manifest.revision,
@@ -27948,6 +28779,9 @@ Always identify yourself as QuoxCORE or QUOX.`;
       if (evidenceDirective) {
         finalSystemPrompt = `${finalSystemPrompt}\n\n${evidenceDirective}`;
       }
+      // SDK-TEAM: counts are numerals from the tool result, zero included (test/countAnswerDirective.test.js).
+      const { COUNT_ANSWER_DIRECTIVE } = require('./lib/countAnswerDirective.js');
+      finalSystemPrompt = `${finalSystemPrompt}\n\n${COUNT_ANSWER_DIRECTIVE}`;
     }
 
     // CLI-3d: Memory pre-flight — auto-recall when client didn't provide memory_context
@@ -27997,9 +28831,15 @@ Always identify yourself as QuoxCORE or QUOX.`;
     // VAULT-P6.D: org_id threaded so the auth side can reject a credential_id
     // belonging to a different org (P6-F1) — mirrors providerKeys/claudeKeys
     // org sourcing a few lines below (jwtOrgId preferred, body org_id fallback).
+    // VULCAN FND_01M8Q155GBASN23YQBTXZC47KH: the ONLY organisation of this turn from here on is the one the auth block
+    // verified (jwtOrgId). A body org_id is never read again; the credential, the local source and the history write
+    // are refused with no verified org before anything is resolved (lib/chatTurnOrg.js).
+    const turnOrg = require('./lib/chatTurnOrg.js').verifiedTurnOrg(jwtOrgId);
+    const verifiedOrgId = turnOrg.orgId;
     let vaultCredential = null;
     if (requestedCredentialId) {
-      vaultCredential = await resolveCredentialById(requestedCredentialId, jwtOrgId || req.body?.org_id);
+      if (!turnOrg.ok) return res.json({ success: false, error: turnOrg.error, result: turnOrg.message });
+      vaultCredential = await resolveCredentialById(requestedCredentialId, verifiedOrgId);
       if (vaultCredential?.key) {
         console.log(`[Chat] Using vault credential '${vaultCredential.label}' (${vaultCredential.provider}) for this request`);
       }
@@ -28011,13 +28851,13 @@ Always identify yourself as QuoxCORE or QUOX.`;
     // Read OAuth token — try vault/instance_config first, then CLI credentials file.
     // GAP-1: shared with /chat/stream via resolveCliOAuthToken() so both entry
     // points authenticate OAuth/CLI users the exact same way.
+    if ((req.body?.local_source_id || req.body?.source_id) && !turnOrg.ok) return res.json({ success: false, error: turnOrg.error, result: turnOrg.message });
     const localSource = (req.body?.local_source_id || req.body?.source_id)
-      // SEC-LOCAL-INF-ORG-CHAT (quox#599): org-scoped, same jwtOrgId source
-      // as providerKeys/claudeKeys/vaultCredential just above.
-      ? resolveLocalSource(req.body?.local_source_id || req.body?.source_id, req.body, jwtOrgId || req.body?.org_id)
+      // SEC-LOCAL-INF-ORG-CHAT (quox#599): org-scoped, the verified org only (FND_01M8Q155GBASN23YQBTXZC47KH).
+      ? await resolveLocalSource(req.body?.local_source_id || req.body?.source_id, req.body, verifiedOrgId)
       : null;
     const chatLlmAuthCore = await require('./lib/cliHopShape.js').resolveChatLlmAuth(hopWarmDeps(), {
-      orgId: jwtOrgId || req.body?.org_id,
+      orgId: verifiedOrgId,
       userAccessToken,
       selectedAgent: selected_agent,
       requestedProvider,
@@ -28040,6 +28880,14 @@ Always identify yourself as QuoxCORE or QUOX.`;
     let cliOAuthToken = chatLlmAuth.cliOAuthToken;
     console.log(`[Chat] capability=${collectorPlan?.capability || 'none'} nativeWebSearch=${nativeWebSearch} agent=${selected_agent}`);
 
+    // QLLAMA-P1d: a local request (local source, lmstudio, vllm, ollama) the resolver swapped for a
+    // cloud default, or a policy that blocked the override, fails honestly here: never a cloud turn.
+    {
+      const localRefusal = require('./lib/localProviderGuard.js').localRouteRefusal({ requestedProvider, plan: collectorPlan });
+      if (localRefusal) {
+        return res.json({ success: false, result: localRefusal.message, error: localRefusal.error, agent_used: selected_agent, can_continue: false });
+      }
+    }
     const effectiveProvider = collectorPlan.provider;
     const effectiveModel = collectorPlan.model;
     const effectiveLlm = {
@@ -28176,7 +29024,8 @@ Always identify yourself as QuoxCORE or QUOX.`;
           session_id,
           selected_agent,
           userId,
-          orgId: jwtOrgId || req.body?.org_id || null,
+          orgRole: jwtOrgRole || undefined, // VULCAN MCP-02
+          orgId: verifiedOrgId,
           userAccessToken,
           agentTools,
           memory_context: sanitizationResult.sanitized.memory_context,
@@ -28200,7 +29049,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
           session_id,
           selected_agent,
           userId,
-          orgId: jwtOrgId || req.body?.org_id || null,
+          orgId: verifiedOrgId,
           userAccessToken,
           conversation_history: sanitizationResult.sanitized.conversation_history,
         });
@@ -28238,23 +29087,45 @@ Always identify yourself as QuoxCORE or QUOX.`;
       // exactly like /chat/stream does, fail honestly, else run the governed OpenAI-compatible loop on it.
       if (effectiveProvider === 'ollama') {
         const ollamaLib = require('./lib/ollamaProvider.js');
+        const qllamaRouter = require('./lib/qllama/router.js');
+        // VULCAN review of 5427d1adc: the verified org only, never a body org_id; refused before any host is resolved.
+        const ollamaOrg = qllamaRouter.localTurnOrg({ verifiedOrgId: jwtOrgId, body: req.body });
+        if (!ollamaOrg.ok) {
+          return res.json({ success: false, result: ollamaOrg.message, error: ollamaOrg.error, agent_used: selected_agent, can_continue: false });
+        }
+        const ollamaOrgId = ollamaOrg.orgId;
         const ot = await ollamaLib.prepareOllamaTurn(
-          { orgId: jwtOrgId || req.body?.org_id || null, requestedModel: effectiveModel && effectiveModel !== 'default' ? effectiveModel : null },
+          { orgId: ollamaOrgId, requestedModel: effectiveModel && effectiveModel !== 'default' ? effectiveModel : null },
           { resolveCredentials, resolveCredentialById },
         );
         if (!ot.ok) {
           return res.json({ success: false, result: ot.message, error: ot.error, agent_used: selected_agent, can_continue: false });
         }
+        // QLLAMA P7 router: a local-marked request runs on the healthiest org Ollama host with the model, or fails.
+        let routedTurn = ot;
+        if (qllamaRouter.isLocalMarked({ requestedProvider })) {
+          const routed = await qllamaRouter.routeLocalOllamaTurn({ orgId: ollamaOrgId, token: userAccessToken, prepared: ot }, {
+            status: (o, t) => qllamaStatus.status(o, t),
+            admissionSnapshot: (o) => require('./lib/qllama/admission.js').admission.snapshot(o),
+            reprepare: (hostId, model) => ollamaLib.prepareOllamaTurn({ orgId: ollamaOrgId, requestedModel: model, hostId }, { resolveCredentials, resolveCredentialById }),
+          });
+          if (!routed.ok) {
+            return res.json({ success: false, result: routed.message, error: routed.error, agent_used: selected_agent, can_continue: false });
+          }
+          console.log(`[Chat] QLLAMA router: host ${routed.route.host_id} (${routed.route.reason}) for ${routed.turn.model}`);
+          routedTurn = routed.turn;
+        }
         return await handleLocalInferenceChat(req, res, {
-          source: ollamaLib.localSourceFromOllamaTurn(ot),
-          model: ot.model,
+          source: ollamaLib.localSourceFromOllamaTurn(routedTurn),
+          model: routedTurn.model,
           systemPrompt: directProviderSystemPrompt,
           userMessage,
           session_id,
           selected_agent,
           agentTools,
           userId,
-          orgId: jwtOrgId || req.body?.org_id || null,
+          orgRole: jwtOrgRole || undefined, // VULCAN MCP-02
+          orgId: ollamaOrgId,
           userAccessToken,
           memory_context: sanitizationResult.sanitized.memory_context,
           quox_context: sanitizationResult.sanitized.quox_context,
@@ -28267,6 +29138,10 @@ Always identify yourself as QuoxCORE or QUOX.`;
         if (!source) {
           return res.json({ success: false, result: 'Local inference source not configured. Add a source in Settings → Local Inference.', error: 'source_not_found', agent_used: selected_agent, can_continue: false });
         }
+        // QLLAMA-P1c: a vault host that fails the egress rules is refused here, never swapped for a cloud provider.
+        if (source.blocked) {
+          return res.json({ success: false, result: source.blocked.message, error: source.blocked.error, agent_used: selected_agent, can_continue: false });
+        }
         return await handleLocalInferenceChat(req, res, {
           source,
           model: effectiveModel || source.defaultChatModel || 'default',
@@ -28276,12 +29151,20 @@ Always identify yourself as QuoxCORE or QUOX.`;
           selected_agent,
           agentTools,
           userId,
-          orgId: jwtOrgId || req.body?.org_id || null,
+          orgRole: jwtOrgRole || undefined, // VULCAN MCP-02
+          orgId: verifiedOrgId,
           userAccessToken,
           memory_context: sanitizationResult.sanitized.memory_context,
           quox_context: sanitizationResult.sanitized.quox_context,
           conversation_history: sanitizationResult.sanitized.conversation_history,
         });
+      }
+
+      // QLLAMA-P1d: a local plan provider this route has no branch for (lmstudio, vllm) is an honest
+      // error; only cloud providers may take the Anthropic fallthrough below.
+      const { isLocalProvider } = require('./lib/localProviderGuard.js');
+      if (isLocalProvider(effectiveProvider, collectorPlan.preset)) {
+        return res.json({ success: false, result: `${effectiveProvider} is a local provider this chat path cannot run yet. A local request is not sent to a cloud provider; use the streaming chat for ${effectiveProvider}.`, error: 'local_provider_unavailable', agent_used: selected_agent, can_continue: false });
       }
 
       // Unknown provider — fall through to Anthropic
@@ -28360,6 +29243,31 @@ Always identify yourself as QuoxCORE or QUOX.`;
       return originalJson(normalizedBody)
     }
 
+    // Turn-gate recovery (2026-10-19, dev a4b1ab89ee579794): this hop listed only the hat's presentation, so
+    // "Add an action item ..." never listed action_add (authorized) and the turn gate refused it. The per-turn
+    // selection's picks the presentation lacks are listed as index lines, and the rest of the authorized pool
+    // stays reachable through more_tools under the selector's eligibility rule.
+    // QUOXON run ev_mwdfl1kl_2979fb: instance admin from the verified human token for this user (a delegation hop
+    // carries the caller's bearer only when it is that same org+user, delegatedBearer above) + auth's answer; never
+    // the body. Presentation only; the tool's own gate still decides.
+    const hopInstanceAdmin = await require('./lib/turnInstanceAdmin.js').turnInstanceAdminFor({ message: prompt || userMessage || '', token: req.pluginAuth ? '' : userAccessToken, userId: jwtUserId, verify: verifyToken });
+    // VAULT-OAUTH-ROUTING: this hop's selection never names an agent the org is not licensed for either.
+    let hopUnlicensedAgents = null;
+    try { hopUnlicensedAgents = await require('./lib/agentTools.js').unlicensedAgentsFor(jwtOrgId); } catch (e) { console.warn(`[ToolOffer] hop unlicensed agents unresolved, offer unfiltered (gate still enforces): ${e && e.message}`); }
+    const cliHopReach = (() => {
+      try {
+        const cto = require('./lib/cliToolOffer.js');
+        const pool = req.body.no_tools ? [] : cto.authorizedHopPool({ grant: _toolsBeforeHat, presented: agentTools, hat: hatManifestCtx });
+        const aft = require('./lib/allowlistedFetchTool.js');
+        // VULCAN follow-up: a delegate or service-key hop's prompt is agent-written; the human's own message decides the fetch route.
+        const fetchProbeMessage = aft.hopFetchProbeMessage({ serviceHop: serviceAuth || req._delegatedHop === true, sessionId: effectiveSessionId, orgId: jwtOrgId, fallback: prompt || userMessage || '' });
+        // VAULT-OAUTH-ROUTING: the org's unlicensed agents ride an ambient scope around the hop reach (never named by the widener).
+        return cto.withUnlicensedAgents(hopUnlicensedAgents, () => cto.buildPresentedCliReach({ presented: agentTools, authorizedPool: pool, message: prompt || userMessage || '', fetchProbeMessage, agent: selected_agent, fetchAllowlisted: aft.fetchAllowlistProbe(jwtOrgId), instanceAdmin: hopInstanceAdmin }));
+      } catch (reachErr) {
+        console.warn(`[ToolOffer] hop reach failed, the listed tools stand (exec stays gated): ${reachErr && reachErr.message}`);
+        return { presented: agentTools, index: [], widen: null, routeSteer: '' };
+      }
+    })();
     // AOCL-DISPATCH-3: authoritative stack branch. Dormant by default —
     // activates only when AOCL_STACK_MODE=stack AND shadow parity has
     // accumulated (readyToFlip). On any exception, logs and falls through
@@ -28410,28 +29318,30 @@ Always identify yourself as QuoxCORE or QUOX.`;
           userAccessToken,
           jwtOrgId,
           jwtUserId,
+          jwtOrgRole,
           conversation_history,
           memory_context: sanitizationResult.sanitized.memory_context,
           quox_context: sanitizationResult.sanitized.quox_context,
           decisionEvidenceLevel: requestedEvidenceLevel || 'none',
           userId: req.body?.user_id,
-          orgId: req.body?.org_id,
+          orgId: verifiedOrgId,
           nativeWebSearch,
           delegationDepth: req.body?._delegation_depth, // GW-P0 D3: stack-mode dropped this; legacy handleMessagesApi forwards it
           voiceMode: req.body?.voice_mode,               // GW-P0 D3: mirror legacy path
           aoclCtx: _ctx,
           hatManifest: hatManifestCtx, // QUOXHAT P2
+          delegationInvocation: req.delegationInvocation || undefined, // Q-ORCH GW-P0 attenuation
         }, messagesDeps);
         // AUDIT-REAL-4b triage: decisionEvidence was dropped here, so
         // stackModeDispatch's c5.decisionEvidence check never saw it.
         // QUOXON-ENGINE classes 2 + 5: the grounding contract on the non-stream Anthropic path.
         const rEv = require('./lib/groundingContract.js').evidenceFromExecutions(r.toolExecutions);
         const rG = require('./lib/groundingContract.js').applyGroundingContract({ stripFakeActivity: true,
-          answer: r.text, userMessage: prompt || userMessage, toolResults: rEv.items, evidenceAvailable: rEv.available,
+          answer: r.text, userMessage: prompt || userMessage, toolResults: rEv.items, evidenceAvailable: rEv.available, toolOutcomes: r.toolOutcomes, conversation: { orgId: jwtOrgId, userId: jwtUserId, sessionId: session_id },
           evidence: [rEv.text, prompt || '', userMessage || '', sanitizationResult.sanitized.quox_context || '', sanitizationResult.sanitized.memory_context || ''].join('\n'),
           tag: `path=anthropic-nonstream agent=${selected_agent}`,
         });
-        return { text: rG.text, tokensUsed: r.tokensUsed, toolsUsed: r.toolsUsed, toolOutcomes: r.toolOutcomes, model: r.model, path: r.path, decisionEvidence: r.decisionEvidence, ...(rG.flagged ? { groundingFlags: rG.flags } : {}) }; // #889
+        return { text: rG.text, tokensUsed: r.tokensUsed, toolsUsed: r.toolsUsed, toolOutcomes: r.toolOutcomes, toolExecutions: r.toolExecutions, quoxEvents: r.quoxEvents, model: r.model, path: r.path, decisionEvidence: r.decisionEvidence, ...(rG.flagged ? { groundingFlags: rG.flags } : {}) }; // #889
       };
 
       // QUOXON-LATENCY: this is the real /chat/claude (delegate_to_agent hop) CLI path. Run stream-json
@@ -28449,6 +29359,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
         executeTool,
         getTrackedTools,
         getTrackedToolOutcomes,
+        getTrackedQuoxEvents,
         clearTrackedTools,
         getToolCache,
         setToolCache,
@@ -28487,12 +29398,16 @@ Always identify yourself as QuoxCORE or QUOX.`;
           session_id,
           effectiveSessionId,
           selected_agent,
-          agentTools,
+          agentTools: cliHopReach.presented || agentTools, // the presentation minus this ask's governed withholds
+          agentToolIndex: cliHopReach.index, // turn-gate recovery: the selection's picks the presentation lacks
+          agentToolWiden: cliHopReach.widen, // turn-gate recovery: more_tools reach (hat-authorized, selector rule)
+          routeSteer: cliHopReach.routeSteer || '', // QINTEL 1b: the route's steer line (was dropped on this hop)
           hatAgentScope: require('./lib/delegationRoster.js').hatAgentScope(hatManifestCtx), // CUSTOM-HATS
           cliOAuthToken,
           userAccessToken,
           jwtOrgId,
           jwtUserId,
+          jwtOrgRole,
           systemActor,
           conversation_history,
           memory_context: sanitizationResult.sanitized.memory_context,
@@ -28501,7 +29416,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
           // dispatcher's evidence support is dormant (level never requested).
           decisionEvidenceLevel: requestedEvidenceLevel || 'none',
           userId: req.body?.user_id,
-          orgId: req.body?.org_id,
+          orgId: verifiedOrgId,
           noToolsRequested: req.body?.no_tools === true || req.body?.no_tools === 'true',
           // Voice-scoped conduct: the two-agent voice front sends voice:true so the
           // dispatcher steers CommanderQ to call its OWN tools directly instead of
@@ -28509,6 +29424,8 @@ Always identify yourself as QuoxCORE or QUOX.`;
           isVoice: req.body?.voice === true || req.body?.voice === 'true',
           ...(warmDelegate ? { onStreamEvent: () => {}, warmKind: 'delegate' } : {}),
           maxDurationMs: typeof req.body?._max_duration_ms === 'number' ? req.body._max_duration_ms : null,
+          delegatedHop: req._delegatedHop === true, // QUOXON 2026-11-04: per-delegation read memo (lib/delegationReadMemo.js)
+          delegationInvocation: req.delegationInvocation || undefined, // Q-ORCH GW-P0: bound to the hop's turn token
           clientDisconnected: () => !!(req._clientDisconnected && req._clientDisconnected()),
           aoclCtx: _cliCtx,
           nativeWebSearch,
@@ -28516,7 +29433,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
         // per-agent pre-warm measurement: a delegate hop names its agent and whether it took a warm spare
         if (warmDelegate) { try { console.log(`[CLI-WARM] hop agent=${selected_agent} cli_warm=${(r && r.cliWarm) || 'n/a'} pool=${cliWarmPool.stats()}`); } catch { /* telemetry only */ } }
         // D2: tag the CLI session file with its org + user (GDPR purge, TTL prune).
-        require('./lib/chatSessionHistory.js').recordCliSessionFile({ orgId: jwtOrgId || req.body?.org_id, userId: jwtUserId || req.body?.user_id, cliSessionId: r && r.cliSessionId });
+        if (turnOrg.ok) require('./lib/chatSessionHistory.js').recordCliSessionFile({ orgId: verifiedOrgId, userId: jwtUserId || req.body?.user_id, cliSessionId: r && r.cliSessionId });
         // LLM-FAILOVER P1: pass outcome through so the failover walk can
         // recognise structured CLI failures (outcome: 'cli_error') that the
         // dispatcher reports as a result instead of a throw.
@@ -28525,13 +29442,14 @@ Always identify yourself as QuoxCORE or QUOX.`;
         if (r && r.outcome !== 'cli_error' && typeof r.text === 'string') {
           const cEv = require('./lib/groundingContract.js').evidenceFromExecutions(r.toolExecutions);
           const cG = require('./lib/groundingContract.js').applyGroundingContract({ stripFakeActivity: true,
-            answer: r.text, userMessage: prompt || userMessage, toolResults: cEv.items, evidenceAvailable: cEv.available,
+            answer: r.text, userMessage: prompt || userMessage, toolResults: cEv.items, evidenceAvailable: cEv.available, toolOutcomes: r.toolOutcomes, conversation: { orgId: jwtOrgId, userId: jwtUserId, sessionId: session_id },
+            ranTools: (Array.isArray(r.toolExecutions) ? r.toolExecutions : []).map((x) => x && (x.name || x.tool || x.toolName)).filter(Boolean), // ROADY: names-only hop (ev_mx0kcfu8_759b09)
             evidence: [cEv.text, prompt || '', userMessage || '', sanitizationResult.sanitized.quox_context || '', sanitizationResult.sanitized.memory_context || ''].join('\n'),
             tag: `path=claude-cli-nonstream agent=${selected_agent}`,
           });
-          return { text: cG.text, tokensUsed: r.tokensUsed, toolsUsed: r.toolsUsed, toolOutcomes: r.toolOutcomes, model: r.model, path: r.path, outcome: r.outcome, decisionEvidence: r.decisionEvidence, ...(cG.flagged ? { groundingFlags: cG.flags } : {}) }; // #889
+          return { text: cG.text, tokensUsed: r.tokensUsed, toolsUsed: r.toolsUsed, toolOutcomes: r.toolOutcomes, toolExecutions: r.toolExecutions, quoxEvents: r.quoxEvents, model: r.model, path: r.path, outcome: r.outcome, decisionEvidence: r.decisionEvidence, ...(cG.flagged ? { groundingFlags: cG.flags } : {}) }; // #889
         }
-        return { text: r.text, tokensUsed: r.tokensUsed, toolsUsed: r.toolsUsed, toolOutcomes: r.toolOutcomes, model: r.model, path: r.path, outcome: r.outcome, decisionEvidence: r.decisionEvidence }; // #889
+        return { text: r.text, tokensUsed: r.tokensUsed, toolsUsed: r.toolsUsed, toolOutcomes: r.toolOutcomes, toolExecutions: r.toolExecutions, quoxEvents: r.quoxEvents, model: r.model, path: r.path, outcome: r.outcome, decisionEvidence: r.decisionEvidence }; // #889
       };
 
       // LLM-FAILOVER P1: candidate chain for this governed chat turn
@@ -28642,7 +29560,8 @@ Always identify yourself as QuoxCORE or QUOX.`;
           // fell back to the default org). Mirror the messages dispatcher's
           // orgId || jwtOrgId posture.
           userId: req.body?.user_id || jwtUserId,
-          orgId: req.body?.org_id || jwtOrgId,
+          orgRole: jwtOrgRole || undefined, // VULCAN MCP-02
+          orgId: verifiedOrgId,
           userAccessToken,
           session_id,
           memory_context: sanitizationResult.sanitized.memory_context,
@@ -28691,7 +29610,8 @@ Always identify yourself as QuoxCORE or QUOX.`;
           // QUOXHAT E2E finding: same jwt fallback as the OpenAI leg above —
           // a Gemini fallback turn must never execute tools org-less.
           userId: req.body?.user_id || jwtUserId,
-          orgId: req.body?.org_id || jwtOrgId,
+          orgRole: jwtOrgRole || undefined, // VULCAN MCP-02
+          orgId: verifiedOrgId,
           userAccessToken,
           memory_context: sanitizationResult.sanitized.memory_context,
           quox_context: sanitizationResult.sanitized.quox_context,
@@ -28812,6 +29732,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
         userAccessToken,
         jwtOrgId,
         jwtUserId,
+        jwtOrgRole,
         conversation_history,
         memory_context: sanitizationResult.sanitized.memory_context,
         quox_context: sanitizationResult.sanitized.quox_context,
@@ -28821,6 +29742,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
     } else {
       // PATH 2: Claude CLI with OAuth token passed via env var
       return await handleClaudeCliWithTools(req, res, {
+        verifiedOrgId, // FND_01M8Q155GBASN23YQBTXZC47KH: the only org the CLI hop and its history may use
         finalSystemPrompt,
         persona,
         userMessage,
@@ -28828,11 +29750,15 @@ Always identify yourself as QuoxCORE or QUOX.`;
         session_id,
         effectiveSessionId,
         selected_agent,
-        agentTools,
+        agentTools: cliHopReach.presented || agentTools, // the presentation minus this ask's governed withholds
+        agentToolIndex: cliHopReach.index, // turn-gate recovery (same reach as the stack-mode hop)
+        agentToolWiden: cliHopReach.widen,
+        routeSteer: cliHopReach.routeSteer || '',
         cliOAuthToken,
         userAccessToken,
         jwtOrgId,
         jwtUserId,
+        jwtOrgRole,
         conversation_history,
         memory_context: sanitizationResult.sanitized.memory_context,
         quox_context: sanitizationResult.sanitized.quox_context,
@@ -28906,8 +29832,33 @@ Always identify yourself as QuoxCORE or QUOX.`;
 //   - X-Service-Key header (Telegram webhook, QuoxMCP, fleet agents)
 //   - Authorization: Bearer <jwt>
 //   - access_token cookie (browser)
+// SDK-TEAM quox#1770: the one-shot chat routes (quox chat, gripe, research) get the /chat/stream token-lifetime gate.
+// Its own handler, registered first for both paths, so the routes below stay as they are; it only reads the token's exp.
+app.post(['/chat', '/chat/claude'], require('./lib/turnTokenLifetime.js').turnTokenGate);
 app.post('/chat', adaptiveChatLimiter, requireServiceOrUserAuth({ acceptPluginCredential: true }), handleCollectorChat);
-app.post('/chat/claude', adaptiveChatLimiter, requireServiceOrUserAuth({ acceptPluginCredential: true }), handleCollectorChat);
+// CHAT-TIMEOUTS: {async_turn:true} answers 202 {turn_id} and finishes the turn in the background;
+// GET /chat/turns/:id returns the same status + body the synchronous call would have sent.
+const { createTurnStore: createChatTurnStore, asyncChatTurn, getTurnHandler: getChatTurnHandler } = require('./lib/chatTurns.js');
+let _chatTurnStore = null; // lazy: aeeDb is opened after route registration
+const chatTurnStore = () => (_chatTurnStore ||= createChatTurnStore({ db: aeeDb }));
+app.post('/chat/claude', adaptiveChatLimiter, requireServiceOrUserAuth({ acceptPluginCredential: true }), asyncChatTurn(chatTurnStore, () => handleCollectorChat), handleCollectorChat);
+app.get('/chat/turns/:id', requireServiceOrUserAuth(), getChatTurnHandler(chatTurnStore));
+
+// QINTEL-3: durable, org-scoped research provenance (lib/researchProvenanceStore.js). The web_read gate keeps its
+// in-memory registry and falls back to these rows (same org, same conversation) so a source a search returned
+// survives a new turn, a delegated hop and a resumed conversation. Lazy: aeeDb is opened after route registration;
+// no aeeDb means memory only (the pre-QINTEL-3 behaviour).
+const { createResearchProvenanceStore, startProvenanceSweeper, createResearchReadsHandler } = require('./lib/researchProvenanceStore.js');
+let _researchProvenanceStore = null;
+const researchProvenanceStore = () => {
+  if (_researchProvenanceStore || !aeeDb) return _researchProvenanceStore;
+  try { _researchProvenanceStore = createResearchProvenanceStore({ db: aeeDb }); } catch (err) { console.warn(`[researchProvenance] store unavailable: ${err.message}`); }
+  return _researchProvenanceStore;
+};
+require('./lib/researchProvenance.js').configureStore(researchProvenanceStore);
+startProvenanceSweeper({ store: { sweep: () => { const st = researchProvenanceStore(); return st ? st.sweep() : { ok: false, error: 'store_unavailable' }; } } });
+// Q2: the web_read rows recorded for one conversation of the caller's org (quox research ask prints READ vs CITED).
+app.get('/api/v1/research/reads', requireServiceOrUserAuth(), createResearchReadsHandler({ getStore: researchProvenanceStore }));
 
 // Qluster Phase 5b — POST /api/v1/qluster/delegate. An external Qluster
 // controller tasks THIS box's agent, but the prompt runs through the box's OWN
@@ -29031,6 +29982,37 @@ app.get('/api/internal/telephony/numbers/:number', (req, res) => {
   } catch (err) { telephonyNumberErr(res, err); }
 });
 
+// ── QuoxVoice call fixtures (scratch orgs only) ─────────────────────────────
+// VOICEQ 2026-11-14: load or remove a seeded week of FICTIONAL calls so the voice call reads can be proven. The single
+// fixture gate (lib/fixtureProviderGate.js: instance "Fixture data for test orgs" on AND an instance-admin scratch mark)
+// decides inside lib/telephony/callFixtures.js; a real org gets 403 with the gate's coded reason. Org from the token.
+app.post('/api/v1/telephony/calls/fixtures', requireServiceOrUserAuth(), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  const orgId = resolveSlotOrgId(req);
+  if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
+  const seed = req.body && typeof req.body.seed === 'string' ? req.body.seed : '';
+  try {
+    const r = require('./lib/telephony/callFixtures.js').loadCallSeed(orgId, seed);
+    try { auditOp('quox.telephony.call_fixtures_loaded', { org_id: orgId, seed, loaded: r.loaded }); } catch (_e) { /* audit best-effort */ }
+    res.json({ ok: true, seed: r.seed, loaded: r.loaded });
+  } catch (err) {
+    res.status(err.status || (err.code === 'seed_not_found' ? 404 : 500)).json({ error: err.code || 'fixture_failed', message: err.message, failed: err.failed });
+  }
+});
+
+app.delete('/api/v1/telephony/calls/fixtures/:seed', requireServiceOrUserAuth(), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  const orgId = resolveSlotOrgId(req);
+  if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
+  try {
+    const r = require('./lib/telephony/callFixtures.js').removeCallSeed(orgId, req.params.seed);
+    try { auditOp('quox.telephony.call_fixtures_removed', { org_id: orgId, seed: r.seed, removed: r.removed }); } catch (_e) { /* audit best-effort */ }
+    res.json({ ok: true, seed: r.seed, removed: r.removed });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.code || 'fixture_failed', message: err.message, failed: err.failed });
+  }
+});
+
 // ── QV-IDENTITY: caller number -> user mapping (voice on-behalf-of) ───────
 // Admin CRUD is org-scoped from the verified token. The internal resolve is
 // service-key only; the chat handler does not call it yet.
@@ -29039,7 +30021,9 @@ app.get('/api/v1/telephony/identities', requireServiceOrUserAuth(), (req, res) =
   const orgId = resolveSlotOrgId(req);
   if (!orgId) return res.status(400).json({ error: 'org could not be resolved' });
   try {
-    res.json({ identities: require('./lib/telephony/telephonyIdentityStore.js').listForOrg(orgId) });
+    // FND_01M78AV9S60XAPNBJG24197K0R: full numbers only for an org admin (the PUT/DELETE gate); others see them masked.
+    const rows = require('./lib/telephony/telephonyIdentityStore.js').listForOrg(orgId);
+    res.json({ identities: require('./lib/telephony/identitiesView.js').identitiesForCaller(rows, { isAdmin: isAdminUser(req) }) });
   } catch (err) { telephonyNumberErr(res, err); }
 });
 
@@ -29276,6 +30260,31 @@ require('./lib/lucid/routes.js').mount(app, {
   // Run measures file a REAL human approval (ssh_exec through the agent-propose gate). Never auto-approves.
   fileApproval: (orgId, spec) => require('./lib/lucid/approvals.js').fileApproval(orgId, spec),
 });
+// LUCID-INTELLIGENCE World Model (LI-1): goals, initiatives, decisions, links. People confirm; agents propose.
+require('./lib/lucid/intelligence/worldRoutes.js').mount(app, { requireServiceOrUserAuth, resolveSlotOrgId });
+require('./lib/lucid/intelligence/worldRoutes.js').mountInsights(app, { requireServiceOrUserAuth, resolveSlotOrgId });
+require('./lib/lucid/intelligence/worldRoutes.js').mountLinkDecisions(app, { requireServiceOrUserAuth, resolveSlotOrgId });
+require('./lib/lucid/intelligence/worldRoutes.js').mountBrief(app, { requireServiceOrUserAuth, resolveSlotOrgId, hasInternalServiceKey: (req) => require('./lib/toolsListForAgent.js').hasInternalServiceKey(req) });
+// QUOXPROPOSALS P1: the dispatch outbox, read only. Mounted BEFORE the P0 routes so /:id never captures it.
+require('./lib/proposals/dispatchRoutes.js').mount(app, { requireServiceOrUserAuth });
+// QINTEL piece 2: a person drafts a QuoxPlan handoff proposal (`quox proposals draft`, the twin of proposals_draft).
+require('./lib/proposals/draftRoute.js').mount(app, { requireServiceOrUserAuth, onProposalChanged: () => require('./lib/proposals/inboxCards.js').defaultRunner().nudge() });
+// QUOXPROPOSALS P0: producers supply content; only a human owner/admin decides (org from the token, never the body).
+require('./lib/proposals/routes.js').mount(app, { requireServiceOrUserAuth, onProposalChanged: () => require('./lib/proposals/inboxCards.js').defaultRunner().nudge() });
+// QINTEL-R3: the intelligence model (`quox intel`): watch targets, append-only states and hypothesis evidence.
+require('./lib/intel/routes.js').mount(app, { requireServiceOrUserAuth });
+// QINTEL phase 1: the org's own lens library (`quox lens add|library|edit`): name + one question, every edit a version.
+require('./lib/lensLibrary/routes.js').mount(app, { requireServiceOrUserAuth });
+// QINTEL-R4: quox outcomes (define, readings, verdict). Subjects are verified read-only against the proposals store.
+require('./lib/outcomes/routes.js').mount(app, { requireServiceOrUserAuth });
+// QUOXPROPOSALS P3: QuoxSEO as the second producer. One open Action Queue recommendation becomes one pending
+// remediation proposal (QuoxPlan stream on approval). Entitlement-gated like the QuoxSEO proxy; reads quox-seo only.
+require('./lib/proposals/seoProducer.js').mount(app, { requireServiceOrUserAuth, requirePluginEntitlement, quoxseoUrl: QUOXSEO_URL, onProposalChanged: () => require('./lib/proposals/inboxCards.js').defaultRunner().nudge() });
+// QINTEL-R2 slice 2: the candidate-only Opportunity miner trigger (owner/admin or the service key). Reads QuoxSignal,
+// QuoxSEO and investigations as the caller's org; writes `discovered` opportunities only, never a proposal.
+require('./lib/proposals/opportunityMiner.js').mount(app, { requireServiceOrUserAuth, sourceDeps: { seoUrl: QUOXSEO_URL, signalUrl: QUOXSIGNAL_URL } });
+// QINTEL-R4 QuoxReports: quox reports generate|list|show. Reads its sources only (proposals store, tasks, NotesQ).
+require('./lib/reports/routes.js').mount(app, { requireServiceOrUserAuth });
 
 // ── RepoBrain private repos — git credential broker (owner 2026-10-05) ────
 // The RepoBrain engine calls this, service-key authenticated, right before it
@@ -29451,7 +30460,7 @@ app.post('/chat/resolve-plan', adaptiveChatLimiter, requireServiceOrUserAuth(), 
     const localSource = (req.body?.local_source_id || req.body?.source_id)
       // SEC-LOCAL-INF-ORG-CHAT (quox#599): org-scoped, same resolvedOrgId
       // source this handler already uses above.
-      ? resolveLocalSource(req.body?.local_source_id || req.body?.source_id, req.body, resolvedOrgId)
+      ? await resolveLocalSource(req.body?.local_source_id || req.body?.source_id, req.body, resolvedOrgId)
       : null;
     const { plan, policyPayload, policyContext } = await resolveCollectorPolicyPlan({
       orgId: resolvedOrgId,
@@ -29567,6 +30576,7 @@ async function handleMessagesApi(req, res, opts) {
       orgId: req.body?.org_id,
       delegationDepth: req.body?._delegation_depth,
       voiceMode: req.body?.voice_mode,
+      delegationInvocation: req.delegationInvocation || undefined, // Q-ORCH GW-P0 attenuation
     },
     {
       fetchFn: fetch,
@@ -29724,11 +30734,13 @@ async function handleClaudeCliWithTools(req, res, opts) {
       ...opts,
       ...(warmDelegate ? { onStreamEvent: () => {}, warmKind: 'delegate' } : {}),
       userId: req.body?.user_id,
-      orgId: req.body?.org_id,
+      orgId: opts.verifiedOrgId || null, // FND_01M8Q155GBASN23YQBTXZC47KH: never the body org
       noToolsRequested: req.body?.no_tools === true || req.body?.no_tools === 'true',
       maxDurationMs: typeof req.body?._max_duration_ms === 'number' ? req.body._max_duration_ms : null,
       // quox#1090 ruling (b): a delegated sub-turn never holds the bearer past its parent's hold.
       bearerHoldUntil: req._delegatedHop === true ? (Number(req.body._bearer_hold_until) || null) : null,
+      delegatedHop: req._delegatedHop === true, // QUOXON 2026-11-04: per-delegation read memo (lib/delegationReadMemo.js)
+      delegationInvocation: req.delegationInvocation || undefined, // Q-ORCH GW-P0: bound to the hop's turn token
       clientDisconnected: () => !!(req._clientDisconnected && req._clientDisconnected()),
     },
     {
@@ -29743,6 +30755,7 @@ async function handleClaudeCliWithTools(req, res, opts) {
       executeTool,
       getTrackedTools,
       getTrackedToolOutcomes, // #889: the delegation path (a specialist turn) is this one
+      getTrackedQuoxEvents,
       clearTrackedTools,
       getToolCache,
       setToolCache,
@@ -29768,7 +30781,8 @@ async function handleClaudeCliWithTools(req, res, opts) {
     },
   );
   // D2: tag the CLI session file with its org + user (GDPR purge, TTL prune).
-  require('./lib/chatSessionHistory.js').recordCliSessionFile({ orgId: opts.jwtOrgId || req.body?.org_id, userId: opts.jwtUserId || req.body?.user_id, cliSessionId: result && result.cliSessionId });
+  // FND_01M8Q155GBASN23YQBTXZC47KH: recorded only under the verified org, never one the body names.
+  if (opts.verifiedOrgId) require('./lib/chatSessionHistory.js').recordCliSessionFile({ orgId: opts.verifiedOrgId, userId: opts.jwtUserId || req.body?.user_id, cliSessionId: result && result.cliSessionId });
 
   const selectedAgent = opts.selected_agent;
 
@@ -29859,6 +30873,9 @@ async function handleClaudeCliWithTools(req, res, opts) {
       // never a valid UUID, so returning it here silently broke every
       // multi-turn `--resume` on the next request.
       session_id: result.cliSessionId || opts.effectiveSessionId,
+      // QINTEL-3: the conversation key the turn's tools ran under (research reads are recorded against it); session_id
+      // above is the CLI's own resume UUID, a different id.
+      conversation_id: opts.effectiveSessionId || null,
       cost_usd: result.cost_usd,
       model: catalogDefaultModel(),
       provider: 'anthropic',
@@ -29867,6 +30884,7 @@ async function handleClaudeCliWithTools(req, res, opts) {
       ...(Array.isArray(result.toolOutcomes)&&result.toolOutcomes.length?{tool_outcomes:result.toolOutcomes}:{}), // #889
       tools_used_count: result.toolsUsed.length,
       tool_outcomes: result.toolOutcomes || undefined, // #889
+      ...(Array.isArray(result.quoxEvents) && result.quoxEvents.length ? { quox_events: result.quoxEvents } : {}),
       can_continue: true,
       needs_approval: needsApproval,
     };
@@ -29882,10 +30900,12 @@ async function handleClaudeCliWithTools(req, res, opts) {
     proposed_patch: cliProposedPatch,
     voice_summary: result.voiceSummary,
     session_id: result.cliSessionId || opts.session_id || 'cli-' + Date.now(),
+    conversation_id: opts.effectiveSessionId || null, // QINTEL-3: see the mcp response above
     cost_usd: result.cost_usd,
     agent_used: selectedAgent,
     tools_used: result.toolsUsed,
     tool_outcomes: result.toolOutcomes || undefined, // #889
+    ...(Array.isArray(result.quoxEvents) && result.quoxEvents.length ? { quox_events: result.quoxEvents } : {}),
     can_continue: true,
     needs_approval: needsApproval,
   };
@@ -29986,14 +31006,45 @@ function _upsertMcpSession({ session_id, agent_id, org_id, user_id, host, tool_n
   }
 }
 
-function trackToolExecution(sessionId, toolName, status) {
+// TOOLS-ROUTING: a router (proxmox_read, quoxchat_read) names the narrow tool it ran, so a delegated specialist's outcomes credit it
+function routedToolField(toolName, input) {
+  try { const rt = require('./lib/conversationToolEvents.js').routedToolOf(toolName, input); return rt ? { routed_tool: rt } : {}; } catch { return {}; }
+}
+
+// #889: keep each call's outcome too, so a delegated specialist's tool calls can be reported
+// (with ok / failed / denied) instead of collapsing to a bare count in the parent turn.
+function recordToolOutcome(entry, toolName, status, error, detail) {
+  if (!entry.outcomes) entry.outcomes = [];
+  // QUOXON held-not-sent: a held (or refused) call carries its approval id, so the grounding contract on the Claude CLI
+  // path (results null) can correct an answer that says the held action happened.
+  let held = {};
+  try {
+    const r = detail && detail.result;
+    const a = r && typeof r === 'object' ? r._approval : null;
+    const appr = require('./lib/conversationToolEvents.js').approvalFromResult(r);
+    if (appr && appr.approval_id) held = { approval_id: appr.approval_id, ...(typeof r.held_tool === 'string' ? { held_tool: r.held_tool } : {}) };
+    else if (a && a.id && (a.status === 'denied' || a.status === 'expired')) held = { approval_id: a.id, approval_status: a.status };
+  } catch { held = {}; }
+  entry.outcomes.push({ tool: toolName, status: status || 'unknown', ...(error ? { error } : {}), ...routedToolField(toolName, detail && detail.input), ...held, ...require('./lib/delegationToolCheck.js').delegatedToolsField(toolName, detail && detail.result), ...require('./lib/delegateAnswerRules.js').outcomeAnswerRuleField(detail && detail.result, toolName) });
+  if (detail) { try { require('./lib/turnQuoxEvents.js').recordQuoxEvent(entry, { tool: toolName, status, input: detail.input, result: detail.result }); } catch { /* reporting only */ } } // quox chat --no-stream: quox_events
+}
+
+// quox#1547: a tools/execute identity refusal is recorded (denied, under the agent the credential claims), so a
+// delegated specialist's turn reports its refused call instead of silently dropping it.
+function noteIdRefusal(req, sessionId, toolName, agentIdResult) {
+  if (!req.user || !sessionId) return;
+  try { trackToolExecution(sessionId, toolName, 'denied', require('./lib/conversationToolEvents.js').failureReason({ success: false, error: `invalid agent_id: ${agentIdResult.error}` }), { input: req.body && req.body.input }, req.user.agent_id || null); } catch { /* tracking only */ }
+}
+
+// quox#1547: agentId tags the call (lib/toolTrackerScope.js); a delegated hop shares its parent's session id.
+function trackToolExecution(sessionId, toolName, status, error = '', detail = null, agentId = null) {
   if (!sessionId || !toolName) return;
   const entry = _sessionToolTracker.get(sessionId) || { tools: [], outcomes: [], timestamp: Date.now() };
+  const _scope = require('./lib/toolTrackerScope.js');
+  const _before = _scope.sizes(entry);
   entry.tools.push(toolName);
-  // #889: keep each call's outcome too, so a delegated specialist's tool calls can be reported
-  // (with ok / failed / denied) instead of collapsing to a bare count in the parent turn.
-  if (!entry.outcomes) entry.outcomes = [];
-  entry.outcomes.push({ tool: toolName, status: status || 'unknown' });
+  recordToolOutcome(entry, toolName, status, error, detail);
+  _scope.tagTracked(entry, agentId, _before);
   entry.timestamp = Date.now();
   _sessionToolTracker.set(sessionId, entry);
   // Evict stale entries
@@ -30005,7 +31056,8 @@ function trackToolExecution(sessionId, toolName, status) {
   }
 }
 
-function getTrackedTools(sessionId) {
+// quox#1547: an agentId reads (or clears) only that agent's calls; without one, unchanged.
+function getTrackedTools(sessionId, agentId) {
   if (!sessionId) return [];
   const entry = _sessionToolTracker.get(sessionId);
   if (!entry) return [];
@@ -30013,18 +31065,28 @@ function getTrackedTools(sessionId) {
     _sessionToolTracker.delete(sessionId);
     return [];
   }
-  return entry.tools;
+  return require('./lib/toolTrackerScope.js').scoped(entry, 'tools', agentId);
 }
 
-function getTrackedToolOutcomes(sessionId) {
+function getTrackedToolOutcomes(sessionId, agentId) {
   if (!sessionId) return [];
   const entry = _sessionToolTracker.get(sessionId);
   if (!entry || Date.now() - entry.timestamp > TOOL_CACHE_TTL) return [];
-  return entry.outcomes || [];
+  return require('./lib/toolTrackerScope.js').scoped(entry, 'outcomes', agentId);
 }
 
-function clearTrackedTools(sessionId) {
-  if (sessionId) _sessionToolTracker.delete(sessionId);
+function getTrackedQuoxEvents(sessionId, agentId) {
+  if (!sessionId) return [];
+  const entry = _sessionToolTracker.get(sessionId);
+  if (!entry || Date.now() - entry.timestamp > TOOL_CACHE_TTL) return [];
+  return require('./lib/toolTrackerScope.js').scoped(entry, 'quoxEvents', agentId);
+}
+
+function clearTrackedTools(sessionId, agentId) {
+  if (!sessionId) return;
+  if (agentId === undefined || agentId === null) { _sessionToolTracker.delete(sessionId); return; }
+  const entry = _sessionToolTracker.get(sessionId);
+  if (entry && require('./lib/toolTrackerScope.js').clearScoped(entry, agentId)) _sessionToolTracker.delete(sessionId);
 }
 
 // ============================================================================
@@ -30115,7 +31177,9 @@ function resolveFollowUp(prompt, conversationHistory) {
 // Tool pre-execution: detect which tools to run based on the query
 // Used by the CLI path (OAuth) to execute tools before calling Claude
 // ============================================================================
-async function detectAndExecuteTools(prompt, agentId) {
+// VULCAN FND_01M6M9K01JDMW2C7XXNVK05YT7: baseCtx carries the VERIFIED login org/user (jwtOrgId/jwtUserId), so a
+// pre-executed host tool is judged against the caller's org; with no verified org it is refused (fail closed).
+async function detectAndExecuteTools(prompt, agentId, baseCtx = {}) {
   const results = [];
   const lower = prompt.toLowerCase();
 
@@ -30352,7 +31416,7 @@ async function detectAndExecuteTools(prompt, agentId) {
       try {
         const params = pattern.params();
         console.log(`[Tools] Pre-executing ${pattern.tool}:`, JSON.stringify(params).substring(0, 100));
-        const result = await executeTool(pattern.tool, params, { agentId: agentId });
+        const result = await executeTool(pattern.tool, params, { ...baseCtx, agentId: agentId });
         if (result.success === false) {
           console.warn(`[Tools] Pre-execution failed for ${pattern.tool}: ${result.error}`);
           results.push({ tool: pattern.tool, result, error: true });
@@ -30385,7 +31449,7 @@ async function detectAndExecuteTools(prompt, agentId) {
         const command = isFirstHost ? hostOrCmd : cmdOrHost;
         try {
           console.log(`[Tools] Pre-executing ssh_exec on ${host}: ${command.substring(0, 60)}`);
-          const result = await executeTool('ssh_exec', { host, command });
+          const result = await executeTool('ssh_exec', { host, command }, { ...baseCtx, agentId: agentId });
           results.push({ tool: 'ssh_exec', result });
         } catch (err) {
           console.error(`[Tools] SSH pre-execution error:`, err.message);
@@ -30403,7 +31467,7 @@ async function detectAndExecuteTools(prompt, agentId) {
     if (matchCount >= 2) {
       try {
         console.log(`[Tools] Infrastructure fallback — running fleet_status (${matchCount} infra signals detected)`);
-        const result = await executeTool('fleet_status', {}, { agentId: agentId });
+        const result = await executeTool('fleet_status', {}, { ...baseCtx, agentId: agentId });
         if (result.success !== false) {
           results.push({ tool: 'fleet_status', result });
         }
@@ -30494,6 +31558,17 @@ app.post('/chat/complete', chatLimiter, requireServiceOrUserAuth(), async (req, 
     // catch branch.
     const anthropicModelDefault = configResolver.getSetting(orgId || null, 'ANTHROPIC_MODEL').value || 'claude-sonnet-5';
     candidates = [{ provider: 'anthropic', model: requestedModelRaw || anthropicModelDefault, source: 'default' }];
+  }
+
+  // QLLAMA-P1d: a local request the resolver swapped for a cloud default (or whose plan failed), or
+  // an org default that resolved to a local provider this endpoint cannot speak, fails honestly.
+  {
+    const { localRouteRefusal, isLocalProvider } = require('./lib/localProviderGuard.js');
+    const localRefusal = localRouteRefusal({ requestedProvider: requestedProviderRaw, plan: failoverPlan })
+      || (failoverPlan && isLocalProvider(failoverPlan.provider, failoverPlan.preset)
+        ? { error: 'local_provider_unavailable', message: `Completions are not available on the local provider ${failoverPlan.provider} here. A local request is not sent to a cloud provider.` }
+        : null);
+    if (localRefusal) return res.status(503).json({ error: localRefusal.error, message: localRefusal.message });
   }
 
   // LLM-CHOICE Phase 1 parity: a lane with allow_oauth=false must never fall
@@ -30592,13 +31667,21 @@ app.post('/chat/complete', chatLimiter, requireServiceOrUserAuth(), async (req, 
 const { handleTelegramWebhook, getWebhookConfig, clearConfigCache } = require('./lib/telegramWebhook');
 const { registerWebhook: registerTelegramWebhook, setCommands: setTelegramCommands, getWebhookInfo: getTelegramWebhookInfo, getBotInfo: getTelegramBotInfo } = require('./utils/telegramSetup');
 
-app.post('/webhook/telegram/:botId?', express.json(), (req, res) => {
-  handleTelegramWebhook(req, res, { storeAuditEnvelope, botId: req.params.botId });
-});
+// VULCAN (ENG_01M72R5765F2YC6W13D9CS6PW4): the bot webhook and the owner chat binding are INSTANCE-WIDE (one bot, one
+// owner chat), so setup, deactivate, bind-owner and send-owner need a HUMAN INSTANCE ADMIN or a service-key caller
+// (the TG_BACKEND=botapi shell shim calls send-owner with X-Service-Key). Any other signed-in user gets 403.
+// requireInstanceAdminMw is a hoisted function declaration further down this file.
+async function requireServiceOrInstanceAdminMw(req, res, next) {
+  if (req.service === true) return next();
+  return requireInstanceAdminMw(req, res, next);
+}
+
+// The public inbound route `POST /webhook/telegram/:botId?` is registered AFTER the admin routes below: registered
+// first, ":botId" swallowed "setup" and "deactivate" and those handlers were unreachable.
 
 // Admin endpoint for Telegram bot setup (requires service or user auth)
 // Accepts optional org_id and bot_id in body for multi-bot registration
-app.post('/webhook/telegram/setup', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/webhook/telegram/setup', requireServiceOrUserAuth(), requireServiceOrInstanceAdminMw, async (req, res) => {
   const { webhook_url, org_id, bot_id } = req.body;
   if (!webhook_url) {
     return res.status(400).json({ error: 'webhook_url is required' });
@@ -30684,7 +31767,7 @@ app.post('/webhook/telegram/setup', requireServiceOrUserAuth(), async (req, res)
 });
 
 // Deactivate webhook
-app.post('/webhook/telegram/deactivate', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/webhook/telegram/deactivate', requireServiceOrUserAuth(), requireServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const config = await getWebhookConfig();
     const botToken = config.bot_token;
@@ -30740,6 +31823,11 @@ app.get('/webhook/telegram/info', requireServiceOrUserAuth(), async (req, res) =
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// Public inbound webhook (Stream D1). Registered after setup/deactivate/info on purpose, see above.
+app.post('/webhook/telegram/:botId?', express.json(), (req, res) => {
+  handleTelegramWebhook(req, res, { storeAuditEnvelope, botId: req.params.botId });
 });
 
 // ============================================================================
@@ -30817,7 +31905,7 @@ app.get('/telegram-pro/onboarding/status', requireServiceOrUserAuth(), async (re
   }
 });
 
-app.post('/telegram-pro/onboarding/bind-owner', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/telegram-pro/onboarding/bind-owner', requireServiceOrUserAuth(), requireServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const result = await onboardingService.bindOwner({
       botId: req.body?.bot_id || undefined,
@@ -30837,7 +31925,7 @@ app.post('/telegram-pro/onboarding/bind-owner', requireServiceOrUserAuth(), asyn
 // fall back to Matrix instead of treating it as an unexpected server error.
 const ownerChannel = require('./lib/telegramPro/ownerChannel');
 
-app.post('/telegram-pro/send-owner', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/telegram-pro/send-owner', requireServiceOrUserAuth(), requireServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const { text, session, bot_id } = req.body || {};
     if (!text) {
@@ -31241,12 +32329,12 @@ app.post('/api/notification/send', express.json(), async (req, res) => {
     return res.status(401).json({ error: 'unauthorized' });
   }
   try {
-    const { channel, recipient, title, message, priority, orgId } = req.body;
+    const { channel, recipient, title, message, priority, orgId, severity, kind } = req.body;
     if (!channel || !recipient || !message) {
       return res.status(400).json({ error: 'channel, recipient, and message are required' });
     }
 
-    const result = await sendNotif({ channel, recipient, title, message, priority, orgId });
+    const result = await sendNotif({ channel, recipient, title, message, priority, orgId, severity, kind });
     auditOp('ops.notification.sent', { channel: req.body.channel, type: req.body.type });
     res.json(result);
   } catch (err) {
@@ -31507,6 +32595,9 @@ app.post('/api/v1/actions', requireAuth(), async (req, res) => {
       }
     );
     const data = await authRes.json();
+    // EVIDENCE: a human's Action Tracker write (CLI `quox actions`, the TUI /todo, the dashboard) is witnessed, so
+    // "prove my todo was done" is answered from envelopes, not from the board's current state.
+    if (authRes.ok) require('./lib/actionToolHandlers.js').emitActionAudit('action_add', { from: `human.${req.user?.id || 'service'}`, userId: req.user?.id, orgId, corr: (req.headers['x-quox-correlation'] || '').trim() || undefined }, { item_id: (data.item || data).id, title: (data.item || data).title || (req.body && req.body.title), priority: (data.item || data).priority, status: (data.item || data).status, via: 'rest' });
     res.status(authRes.status).json(data);
   } catch (err) {
     console.error('[Actions] Failed to create action:', err);
@@ -31537,6 +32628,9 @@ app.patch('/api/v1/actions/:id', requireAuth(), async (req, res) => {
       }
     );
     const data = await authRes.json();
+    // EVIDENCE: a human's Action Tracker write (CLI `quox actions`, the TUI /todo, the dashboard) is witnessed, so
+    // "prove my todo was done" is answered from envelopes, not from the board's current state.
+    if (authRes.ok) require('./lib/actionToolHandlers.js').emitActionAudit(req.body && req.body.status ? 'action_move' : 'action_update', { from: `human.${req.user?.id || 'service'}`, userId: req.user?.id, orgId, corr: (req.headers['x-quox-correlation'] || '').trim() || undefined }, { item_id: req.params.id, title: (data.item || data).title, ...(req.body && req.body.status ? { status: req.body.status } : { changedFields: Object.keys(req.body || {}).slice(0, 20) }), via: 'rest' });
     res.status(authRes.status).json(data);
   } catch (err) {
     console.error('[Actions] Failed to update action:', err);
@@ -31566,6 +32660,9 @@ app.delete('/api/v1/actions/:id', requireAuth(), async (req, res) => {
       }
     );
     const data = await authRes.json();
+    // EVIDENCE: a human's Action Tracker write (CLI `quox actions`, the TUI /todo, the dashboard) is witnessed, so
+    // "prove my todo was done" is answered from envelopes, not from the board's current state.
+    if (authRes.ok) require('./lib/actionToolHandlers.js').emitActionAudit('action_delete', { from: `human.${req.user?.id || 'service'}`, userId: req.user?.id, orgId, corr: (req.headers['x-quox-correlation'] || '').trim() || undefined }, { item_id: req.params.id, title: data.title, via: 'rest' });
     res.status(authRes.status).json(data);
   } catch (err) {
     console.error('[Actions] Failed to delete action:', err);
@@ -31595,8 +32692,13 @@ function ensureCodebaseDb() {
  * Trigger a codebase scan for a project path.
  * Body: { path: string, projectName?: string, orgId?: string }
  */
-app.post('/api/v1/codebase/scan', scanLimiter, requireServiceOrUserAuth(), async (req, res) => {
-  const { path: rawPath, projectName, orgId = 'default' } = req.body;
+// VULCAN FND_01M6PT575K0ZR6N4F6ZPQWJSDJ: a scan reads THIS server's files (the collector mounts the operator's home), so
+// it is the instance operator's (operator org or instance admin; internal service calls pass); a user's scan is stored
+// under the user's own org, never an org named in the body.
+app.post('/api/v1/codebase/scan', scanLimiter, requireServiceOrUserAuth(), instanceOperatorRouteGate("Scanning this server's files"), async (req, res) => {
+  const { path: rawPath, projectName } = req.body;
+  const orgId = req.user ? (req.user.org_id || req.user.orgId || null) : ((req.body && req.body.orgId) || 'default');
+  if (!orgId) return res.status(403).json({ success: false, error_code: 'no_org', error: 'The calling organisation could not be established, so nothing was scanned.' });
   if (!rawPath) {
     return res.status(400).json({ success: false, error: 'path is required' });
   }
@@ -32150,6 +33252,194 @@ async function requireInstanceAdminMw(req, res, next) {
     return res.status(403).json({ success: false, error: 'instance admin required' });
   } catch { return res.status(403).json({ success: false, error: 'instance admin required' }); }
 }
+
+// DEVFLEET CX-2: the server roles registry is instance-wide, so set/unset must be INSTANCE OWNER (superadmin) only;
+// an org admin, or even a non-owner instance admin, must not repoint a role for every tenant. Fails closed.
+async function requireInstanceOwnerMw(req, res, next) {
+  try {
+    const verdict = await require('./lib/pluginBackendAdmin.js').checkInstanceOwner(req, { isHumanAdmin });
+    if (verdict === 'yes') return next();
+    if (verdict === 'unavailable') return res.status(503).json({ success: false, error: 'instance-owner check unavailable' });
+    return res.status(403).json({ success: false, error: 'instance owner required' });
+  } catch { return res.status(403).json({ success: false, error: 'instance owner required' }); }
+}
+
+// --- DEVFLEET CX-2: server roles registry (role -> url, read before env by resolveServiceUrl) ---------------------
+// GET list is readable by any instance admin; set/unset/test mutate instance-wide state so are instance-OWNER only.
+const _serverRoles = () => require('./lib/serverRolesStore.js');
+app.get('/api/v1/server/roles', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const { roles, corrupt, error } = _serverRoles().listRoles();
+  const bySource = new Map(roles.map((r) => [r.role, { role: r.role, url: r.url, source: 'registry', updatedAt: r.updatedAt }]));
+  // Known roles not in the registry report their env-derived source, so `list` shows the whole picture.
+  for (const role of _serverRoles().KNOWN_ROLES) {
+    if (!bySource.has(role)) {
+      const envUrl = role === 'brain' ? (process.env.QUOXBRAIN_URL || '') : '';
+      bySource.set(role, { role, url: envUrl || null, source: envUrl ? 'env' : 'unset', updatedAt: null });
+    }
+  }
+  res.json({ success: true, roles: [...bySource.values()].sort((a, b) => a.role.localeCompare(b.role)), corrupt, error });
+});
+app.put('/api/v1/server/roles/:role', requireAuth({ required: true }), requireInstanceOwnerMw, (req, res) => {
+  const { role } = req.params; const { url } = req.body || {};
+  const r = _serverRoles().setRole(role, url);
+  if (!r.ok) return res.status(400).json({ success: false, error: r.error });
+  auditOp('server.roles.set', { role, url: r.url, actor: req.user && req.user.id });
+  res.json({ success: true, role: r.role, url: r.url });
+});
+app.delete('/api/v1/server/roles/:role', requireAuth({ required: true }), requireInstanceOwnerMw, (req, res) => {
+  const { role } = req.params;
+  const r = _serverRoles().unsetRole(role);
+  if (!r.ok) return res.status(400).json({ success: false, error: r.error });
+  auditOp('server.roles.unset', { role, removed: r.removed, actor: req.user && req.user.id });
+  res.json({ success: true, role, removed: r.removed });
+});
+// --test: probe a candidate URL for health + version. Short timeout, NEVER follow redirects (SSRF hygiene).
+app.post('/api/v1/server/roles/:role/test', requireAuth({ required: true }), requireInstanceOwnerMw, async (req, res) => {
+  const { url } = req.body || {};
+  const bad = _serverRoles().roleUrlRefusal(url);
+  if (bad) return res.status(400).json({ success: false, error: bad });
+  try {
+    const r = await fetch(`${String(url).replace(/\/$/, '')}/health`, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
+    let version = null; try { const j = await r.json(); version = j.version || j.commit || null; } catch {}
+    return res.json({ success: r.ok, status: r.status, version });
+  } catch (e) {
+    return res.json({ success: false, error: (e && e.name === 'TimeoutError') ? 'timed out after 3s' : `unreachable: ${(e && e.message) || 'error'}` });
+  }
+});
+
+// AQ-9H LADON-P1B (plan v6.2 A9, owner decision S9): the scratch-org registry. Fixture mail and calendar
+// providers load only for an org a PLATFORM (instance) admin has marked scratch here, and only while the
+// instance setting "Fixture data for test orgs" (FIXTURE_PROVIDERS) is on (lib/fixtureProviderGate.js).
+// Human instance admin only, fails closed; every mark, unmark, enable and disable is audited.
+const _scratchOrgs = () => require('./lib/scratchOrgsStore.js');
+app.get('/api/v1/admin/scratch-orgs', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const { orgs, corrupt, error } = _scratchOrgs().listScratchOrgs();
+  const fixtureProviders = require('./lib/fixtureProviderGate.js').readFixtureProvidersSwitch();
+  res.json({ success: true, orgs, corrupt, error, fixtureProviders });
+});
+app.put('/api/v1/admin/scratch-orgs/:orgId', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const { orgId } = req.params;
+  const r = _scratchOrgs().markScratch(orgId, { by: req.user && req.user.id, note: (req.body && req.body.note) || null });
+  if (!r.ok) return res.status(400).json({ success: false, error: r.error });
+  auditOp('platform.scratch_org.mark', { orgId, actor: req.user && req.user.id });
+  res.json({ success: true, orgId, marked: true });
+});
+app.delete('/api/v1/admin/scratch-orgs/:orgId', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const { orgId } = req.params;
+  const r = _scratchOrgs().unmarkScratch(orgId);
+  if (!r.ok) return res.status(400).json({ success: false, error: r.error });
+  auditOp('platform.scratch_org.unmark', { orgId, removed: r.removed, actor: req.user && req.user.id });
+  res.json({ success: true, orgId, removed: r.removed });
+});
+// AQ-9H LADON-P1B (owner rule: no hidden env-only settings): the instance switch "Fixture data for test
+// orgs" (FIXTURE_PROVIDERS, instanceOnly in lib/platformCapabilities.js). Stored in the instance scope of the
+// platform settings store, audited in its history table and by auditOp. Human instance admin only (same bar
+// as the scratch mark); the service-key instance-settings route refuses this key.
+app.put('/api/v1/admin/fixture-providers', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const enabled = req.body && req.body.enabled;
+  if (enabled !== true && enabled !== false) {
+    return res.status(400).json({ success: false, error: 'enabled must be true or false' });
+  }
+  const pss = require('./lib/platformSettingsStore.js');
+  let r;
+  try {
+    r = pss.setInstanceSetting(voltDb, 'FIXTURE_PROVIDERS', enabled ? 'true' : 'false', {
+      actorId: req.user && req.user.id,
+      actorLabel: (req.user && (req.user.email || req.user.id)) || null,
+      actorSource: 'human-instance-admin',
+    });
+  } catch (e) {
+    return res.status(500).json({ success: false, error: String((e && e.message) || e) });
+  }
+  auditOp('platform.fixture_providers.set', {
+    key: 'FIXTURE_PROVIDERS', old_value: r.old_value, new_value: r.new_value, actor: req.user && req.user.id,
+  }, { from: `human.${(req.user && req.user.id) || 'unknown'}` });
+  res.json({ success: true, enabled, old_value: r.old_value, new_value: r.new_value });
+});
+
+// QORTEX-VNEXT P7 (2026-11-15, owner rule: no hidden env-only settings): which orgs QuoxDream runs for. The list is
+// the instance setting QUOXDREAM_ORG_LIST (instanceOnly), set only by a human instance admin (same bar as
+// FIXTURE_PROVIDERS); quoxbrain reads it with the service key and falls back to its env QUOXDREAM_ORGS when unset.
+app.get('/api/v1/admin/quoxdream/orgs', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const pss = require('./lib/platformSettingsStore.js');
+  const raw = pss.getOrgSettingRaw(voltDb, pss.INSTANCE_SCOPE_ORG_ID, 'QUOXDREAM_ORG_LIST');
+  if (raw === undefined || raw === null || raw === '') {
+    return res.json({ success: true, stored: false, orgs: null, note: 'No list stored: QuoxBrain uses its env QUOXDREAM_ORGS (empty means no org).' });
+  }
+  const orgs = raw === 'none' ? [] : raw.split(',').map((x) => x.trim()).filter(Boolean);
+  return res.json({ success: true, stored: true, orgs });
+});
+app.put('/api/v1/admin/quoxdream/orgs', requireAuth({ required: true }), requireInstanceAdminMw, (req, res) => {
+  const list = req.body && req.body.orgs;
+  const idRe = /^[A-Za-z0-9_-]{1,64}$/;
+  if (!Array.isArray(list) || list.some((o) => typeof o !== 'string' || !idRe.test(o) || o.toLowerCase() === 'none')) {
+    return res.status(400).json({ success: false, error: 'orgs must be a list of org ids (letters, digits, _ or -, up to 64 characters)' });
+  }
+  const orgs = [...new Set(list)];
+  const pss = require('./lib/platformSettingsStore.js');
+  let r;
+  try {
+    r = pss.setInstanceSetting(voltDb, 'QUOXDREAM_ORG_LIST', orgs.length ? orgs.join(',') : 'none', {
+      actorId: req.user && req.user.id,
+      actorLabel: (req.user && (req.user.email || req.user.id)) || null,
+      actorSource: 'human-instance-admin',
+    });
+  } catch (e) {
+    return res.status(400).json({ success: false, error: String((e && e.message) || e) });
+  }
+  auditOp('platform.quoxdream_orgs.set', {
+    key: 'QUOXDREAM_ORG_LIST', old_value: r.old_value, new_value: r.new_value, actor: req.user && req.user.id,
+  }, { from: `human.${(req.user && req.user.id) || 'unknown'}` });
+  return res.json({ success: true, orgs, old_value: r.old_value, new_value: r.new_value });
+});
+app.get('/api/internal/quoxdream/orgs', requireInstanceServiceKey, (req, res) => {
+  const pss = require('./lib/platformSettingsStore.js');
+  const raw = pss.getOrgSettingRaw(voltDb, pss.INSTANCE_SCOPE_ORG_ID, 'QUOXDREAM_ORG_LIST');
+  return res.json({ stored: raw === undefined || raw === null || raw === '' ? null : raw });
+});
+
+// HYPERION-NEXT P12 (owner rule: no env-only switches): org infra egress exceptions as a visible instance-admin
+// setting (`quox admin egress exceptions list|add|remove`, `quox admin egress cidrs`). Writes: human instance admin +
+// step-up PIN, AEE-witnessed. The env PROXMOX_ORG_INFRA_EXCEPTIONS stays the seed. Auth's vault test reads one org's
+// stored entries over the service-key internal route. All logic in lib/proxmoxEgressExceptionRoutes.js.
+{
+  const egressExc = require('./lib/proxmoxEgressExceptionRoutes.js').createProxmoxEgressExceptionHandlers({
+    checkInstanceAdmin: (req) => require('./lib/pluginBackendAdmin.js').checkInstanceAdmin(req, { isHumanAdmin }),
+    audit: (e) => storeAuditEnvelope(e),
+  });
+  app.get('/api/v1/admin/egress/exceptions', requireAuth({ required: true }), egressExc.list);
+  app.post('/api/v1/admin/egress/exceptions', requireAuth({ required: true }), egressExc.add);
+  app.delete('/api/v1/admin/egress/exceptions', requireAuth({ required: true }), egressExc.remove);
+  app.get('/api/v1/admin/egress/cidrs', requireAuth({ required: true }), egressExc.cidrs);
+  app.get('/api/internal/proxmox-egress/exceptions', requireInstanceServiceKey, egressExc.internalForOrg);
+}
+
+// TRUST-LAYER P1: the served key set (GET /.well-known/quox-keyset.json, unauthenticated, allowlisted in
+// utils/collectorAuthGate.js) and the human-instance-admin trust settings: ward.chain_hash_version
+// (WARD_CHAIN_HASH_VERSION, `quox trust ward-format`) and the key set config trust.keyset_path +
+// trust.root_public_key (TRUST_SIGNER_SET_PATH + TRUST_ROOT_ANCHOR, `quox trust keys config`). All logic in lib/trust/.
+require('./lib/trust/trustRoutes.js').mountTrustRoutes(app, { requireAuth, requireInstanceAdminMw, voltDb, auditOp, signerClient: trustSigner.client, signerModeResolver: trustSignerMode, getWard: async () => (await wardApiModule.getWardService?.()) || null });
+
+
+// DEVFLEET EV-1: read-only size/rows/span/growth/archive/backup status of the AEE, WARD and VOLT stores.
+// Instance admin only; all logic (and the cheap-queries-only rule) lives in lib/evidenceStatus.js.
+app.get('/api/v1/admin/evidence/status', requireAuth({ required: true }), requireInstanceAdminMw, async (req, res) => {
+  // Runs in a worker thread with a hard wall budget (EVIDENCE_STATUS_BUDGET_MS, default 2000) so it can never block the loop.
+  try {
+    const budget = parseInt(process.env.EVIDENCE_STATUS_BUDGET_MS, 10);
+    const r = await require('./lib/evidenceStatusRun.js').runEvidenceStatus({
+      budgetMs: Number.isFinite(budget) && budget > 0 ? budget : 2000,
+      orgId: req.user && req.user.org_id,
+      fetchImpl: (...a) => fetch(...a),
+      stores: [
+        { name: 'aee', path: AEE_DB_PATH, table: 'envelopes', tsCol: 'ts', tsIndexed: true },
+        { name: 'ward', path: process.env.WARD_DB_PATH || '/var/lib/quox/ward.db', table: 'ward_entries', tsCol: 'witnessed_at', tsIndexed: false },
+        { name: 'volt', path: VOLT_DB_PATH, table: 'volt_events', tsCol: 'ts', tsIndexed: false, archiveTable: 'volt_archive_anchors' },
+      ],
+    });
+    res.status(r.status).json(r.body);
+  } catch (e) { res.status(500).json({ error: String((e && e.message) || e) }); }
+});
 app.get('/api/v1/grafana/config', requireServiceOrUserAuth(), (req, res) => {
   res.json({ success: true, url: getGrafanaUrl() });
 });
@@ -32202,7 +33492,7 @@ app.post('/api/v1/grafana/test', requireServiceOrUserAuth(), async (req, res) =>
 // plane while the client page gate looked authoritative. Same middleware
 // contract as the lens/discord-pro/github mounts (402 LICENSE_REQUIRED,
 // pure INTERNAL_SERVICE_KEY calls bypass, fail closed).
-app.get('/api/v1/bastion/config', requireServiceOrUserAuth(), requireFleetAllowance('bastion-fleet'), (req, res) => {
+app.get('/api/v1/bastion/config', requireServiceOrUserAuth(), instanceOperatorRouteGate('The instance Bastion fleet'), requireFleetAllowance('bastion-fleet'), (req, res) => {
   const configured = !!process.env.BASTION_API_TOKEN;
   if (!configured) {
     return res.json({ success: false, error: 'BASTION_API_TOKEN not configured on server' });
@@ -32210,166 +33500,15 @@ app.get('/api/v1/bastion/config', requireServiceOrUserAuth(), requireFleetAllowa
   res.json({ success: true, proxied: true, baseUrl: '/collector/api/v1/bastion/proxy' });
 });
 
-// ============================================================================
-// SECURITY FIX C3 — Bastion proxy
-// The browser must never hold BASTION_API_TOKEN. All fleet-admin bastion
-// calls go through this collector-side proxy: it injects the token
-// server-side and authorizes the call by the caller's dashboard role.
-// ============================================================================
-
-/**
- * Map a dashboard role to the bastion scopes it is authorized for.
- *   admin/owner            -> read, exec, keys, admin (everything)
- *   operator                -> read, exec
- *   member/viewer/unknown   -> read only
- * `req.service` (INTERNAL_SERVICE_KEY) callers are treated as admin, matching
- * the existing isAdminCaller()/requireWebhookAdmin() convention elsewhere in
- * this file (internal callers are inside the trust boundary already).
- */
-function bastionScopesForRole(role) {
-  if (role === 'admin' || role === 'owner') return new Set(['read', 'exec', 'keys', 'admin']);
-  if (role === 'operator') return new Set(['read', 'exec']);
-  return new Set(['read']);
-}
-
-/**
- * Determine the bastion scope required for a given method + subpath.
- * Any write route not explicitly enumerated defaults to 'admin' (default-deny).
- *
- * NOTE (GAP-2): POST /tools/run is a single generic endpoint whose actual
- * privilege depends on the `tool_id` in the request body — see
- * bastionToolScope() below, which the proxy handler consults instead of the
- * flat 'exec' this function would otherwise return for /tools/run.
- */
-function bastionScopeForRequest(method, subpath) {
-  const m = (method || '').toUpperCase();
-  if (m === 'GET' || m === 'HEAD') return 'read';
-  if (m === 'POST' && (subpath === '/exec' || subpath === '/exec/stream' || subpath === '/tools/run')) return 'exec';
-  if ((m === 'POST' || m === 'DELETE') && subpath.startsWith('/keys')) return 'keys';
-  if (m === 'POST' && subpath === '/sudo/setup') return 'admin';
-  if ((m === 'POST' || m === 'PUT' || m === 'DELETE') && subpath.startsWith('/hosts')) return 'admin';
-  if (m === 'POST' && subpath === '/registry/import') return 'admin';
-  // Anything else that isn't a plain read (e.g. POST /groups) — default-deny.
-  return 'admin';
-}
-
-/**
- * GAP-2 (CRITICAL) — collector-side per-tool scope enforcement for
- * POST /tools/run.
- *
- * The collector proxies every bastion call with the single `*`
- * BASTION_API_TOKEN, so the bastion's own per-tool scope check cannot by
- * itself restrict what a given dashboard USER is allowed to trigger through
- * it — from the bastion's perspective every proxied call looks like the
- * same fleet-admin credential. bastionScopeForRequest() maps POST
- * /tools/run to a flat 'exec' scope, but /tools/run's body (`tool_id`) can
- * invoke tools that are far more privileged than plain exec — e.g.
- * sudo-setup (grants passwordless sudo) or ssh-key-deploy (installs SSH
- * keys). The collector MUST look inside the body and require the tool's
- * real scope before forwarding.
- *
- * Keep this map in sync with the bastion-side tool→scope map (see
- * internal/tools/builtins/*.go in QuoxBastion — sudo_setup.go,
- * ssh_key_deploy.go, install_*.go, cert_check.go, health_check.go,
- * motd_set.go for the current tool_id constants).
- */
-function bastionToolScope(toolId) {
-  const id = String(toolId || '');
-  if (id === 'sudo-setup') return 'admin';
-  if (id === 'ssh-key-deploy') return 'keys';
-  if (id.startsWith('install-')) return 'exec';
-  if (id === 'cert-check' || id === 'health-check') return 'read';
-  if (id === 'motd-set') return 'exec';
-  // Unknown/unrecognized tool_id — fail-safe to the most restrictive scope
-  // rather than defaulting to 'exec'.
-  return 'admin';
-}
-
-const BASTION_PROXY_PREFIX = '/api/v1/bastion/proxy';
+// SECURITY FIX C3: Bastion proxy. The handler, the role/scope maps and the
+// approval-grant + timeout logic live in lib/bastionProxy.js (testable there).
+const { BASTION_PROXY_PREFIX, createBastionProxyHandler } = require('./lib/bastionProxy.js');
 
 // LL-7 D3: entitlement-gated (see /api/v1/bastion/config note above).
-app.all(`${BASTION_PROXY_PREFIX}/*`, requireServiceOrUserAuth(), requireFleetAllowance('bastion-fleet'), async (req, res) => {
-  const bastionUrl = process.env.BASTION_URL;
-  const bastionToken = process.env.BASTION_API_TOKEN;
-  if (!bastionUrl || !bastionToken) {
-    return res.status(503).json({ error: 'Bastion is not configured on this installation.' });
-  }
-
-  // req.path is the full matched path (not route-relative) — strip the proxy
-  // prefix to get the bastion subpath. Query string is taken from
-  // originalUrl since req.path never includes it.
-  const subpath = req.path.slice(BASTION_PROXY_PREFIX.length) || '/';
-  const qIdx = req.originalUrl.indexOf('?');
-  const rawQuery = qIdx === -1 ? '' : req.originalUrl.slice(qIdx);
-
-  if (subpath.includes('..') || !/^\/[a-zA-Z0-9_\-/]*$/.test(subpath)) {
-    return res.status(400).json({ error: 'invalid bastion proxy subpath' });
-  }
-
-  let requiredScope = bastionScopeForRequest(req.method, subpath);
-  // GAP-2: /tools/run's real privilege depends on which tool is being
-  // invoked, not just the route — enforce the tool's actual scope.
-  if (req.method === 'POST' && subpath === '/tools/run') {
-    requiredScope = bastionToolScope(req.body?.tool_id);
-  }
-  const role = req.service ? 'admin' : (req.user?.dashboardRole || null);
-  const allowedScopes = bastionScopesForRole(role);
-  if (!allowedScopes.has(requiredScope)) {
-    return res.status(403).json({ error: `insufficient role for bastion ${requiredScope}` });
-  }
-
-  const targetUrl = `${bastionUrl.replace(/\/+$/, '')}/api/v1${subpath}${rawQuery}`;
-  const actor = req.user?.email || req.user?.id || req.serviceAgent || 'service';
-  const isGetLike = req.method === 'GET' || req.method === 'HEAD';
-  const isStream = subpath === '/exec/stream';
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 60_000);
-
-  try {
-    const fetchOpts = {
-      method: req.method,
-      headers: {
-        'Authorization': `Bearer ${bastionToken}`,
-        'X-Actor': String(actor),
-        'Content-Type': 'application/json',
-      },
-      signal: controller.signal,
-    };
-    if (!isGetLike) {
-      fetchOpts.body = JSON.stringify(req.body || {});
-    }
-
-    const bastionRes = await fetch(targetUrl, fetchOpts);
-    clearTimeout(timeout);
-
-    if (isStream && bastionRes.body) {
-      // SSE: pipe the bastion stream straight through to the client.
-      res.status(bastionRes.status);
-      res.setHeader('Content-Type', bastionRes.headers.get('content-type') || 'text/event-stream');
-      const { Readable } = require('stream');
-      Readable.fromWeb(bastionRes.body).pipe(res);
-      return;
-    }
-
-    const contentType = bastionRes.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const data = await bastionRes.json().catch(() => null);
-      return res.status(bastionRes.status).json(data ?? {});
-    }
-    const text = await bastionRes.text();
-    res.status(bastionRes.status).send(text);
-  } catch (err) {
-    clearTimeout(timeout);
-    if (err.name === 'AbortError') {
-      return res.status(504).json({ error: 'bastion request timed out' });
-    }
-    console.error('[BastionProxy] forward error:', err.message);
-    if (!res.headersSent) {
-      res.status(502).json({ error: 'bastion_unreachable', detail: err.message });
-    }
-  }
-});
+// VULCAN FND_01M71F2EPV0MRP1WF0F5KD1MXQ: the proxy forwards the instance's all-scope BASTION_API_TOKEN and scopes
+// by the caller's role in THEIR org, so only the operator org (or an instance admin) may reach it at all; the
+// operator gate runs before the licence gate, whose 402 would otherwise tell any org the operator's host count.
+app.all(`${BASTION_PROXY_PREFIX}/*`, requireServiceOrUserAuth(), instanceOperatorRouteGate('The instance Bastion fleet'), requireFleetAllowance('bastion-fleet'), createBastionProxyHandler());
 
 // ============================================================
 // Unified Monitoring Config & Discovery
@@ -32409,14 +33548,21 @@ const MONITORING_DEFAULTS = {
 // the Proxmox specialist, mirroring wazuhCredentials.js's 'argus' pattern), falling back
 // to the static env-derived defaults above only when the vault has nothing (or the
 // resolver throws, e.g. a lease-blocked credential — never silently swallow a lease block).
+// VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the env defaults and the saved monitoring config are the instance operator's
+// cluster; only the operator org falls back to them (operator:true tells the routes to honour saved config too).
+// Any other org gets its own vault credential or nothing.
 async function resolveProxmoxCredentialDefaults(orgId) {
+  // Both operator checks must agree (FND_01M6M9GA5AF135ZPF1R5THSX43 monitoring org + the Proxmox verdict).
+  const operator = (await require('./lib/alertmanagerConfig.js').isMonitoringOperatorOrg(orgId)) && (await proxmoxEnvFallbackAllowed({ orgId }));
+  const envUrl = operator ? MONITORING_DEFAULTS.proxmox.url : '';
+  const envToken = operator ? MONITORING_DEFAULTS.proxmox.token : '';
   try {
     const resolved = await resolveCredentialForAgent(orgId, 'atlas', 'proxmox');
     const { url, token, tlsFingerprint } = resolveProxmoxConnection(resolved);
-    return { url: url || MONITORING_DEFAULTS.proxmox.url, token: token || MONITORING_DEFAULTS.proxmox.token, tlsFingerprint };
+    return { url: url || envUrl, token: token || envToken, tlsFingerprint, operator };
   } catch (err) {
-    console.warn('[Monitoring] Proxmox vault credential resolution failed, using env fallback:', err.message);
-    return { url: MONITORING_DEFAULTS.proxmox.url, token: MONITORING_DEFAULTS.proxmox.token };
+    console.warn('[Monitoring] Proxmox vault credential resolution failed:', err.message);
+    return { url: envUrl, token: envToken, operator };
   }
 }
 
@@ -32424,7 +33570,14 @@ async function resolveProxmoxCredentialDefaults(orgId) {
  * GET /api/v1/monitoring/config
  * Returns saved monitoring service URLs for all services.
  */
-app.get('/api/v1/monitoring/config', requireAuth({ required: false }), (req, res) => {
+app.get('/api/v1/monitoring/config', requireAuth({ required: true }), async (req, res) => {
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: these URLs are the instance operator's monitoring.
+  const { isMonitoringOperatorOrg, MONITORING_NOT_CONFIGURED_FOR_ORG } = require('./lib/alertmanagerConfig.js');
+  if (!(await isMonitoringOperatorOrg(req.user && req.user.org_id))) {
+    const services = {};
+    for (const svc of [...Object.keys(MONITORING_DEFAULTS), 'grafana']) services[svc] = { url: '', configured: false };
+    return res.json({ success: true, services, notConfiguredForOrg: true, detail: MONITORING_NOT_CONFIGURED_FOR_ORG });
+  }
   const saved = loadMonitoringConfig();
   const config = {};
   for (const [svc, defaults] of Object.entries(MONITORING_DEFAULTS)) {
@@ -32442,6 +33595,13 @@ app.get('/api/v1/monitoring/config', requireAuth({ required: false }), (req, res
   config.grafana = { url: getGrafanaUrl(), configured: true };
   res.json({ success: true, services: config });
 });
+
+/**
+ * GET /api/v1/monitoring/silences[?all=1]
+ * WAZ: the caller org's Alertmanager silences (active only unless all=1), read
+ * through the same org boundary as the alerts_silences tool. Backs `quox mon silences`.
+ */
+app.get('/api/v1/monitoring/silences', requireAuth({ required: true }), (req, res) => require('./lib/alertmanagerSilences.js').handleListSilences(req, res));
 
 /**
  * PUT /api/v1/monitoring/config/:service
@@ -32502,7 +33662,12 @@ app.delete('/api/v1/monitoring/config/:service/status-page/:slug', requireAuth({
  * POST /api/v1/monitoring/discover
  * Probe known monitoring service URLs and return which are reachable.
  */
-app.post('/api/v1/monitoring/discover', requireAuth({ required: false }), async (req, res) => {
+app.post('/api/v1/monitoring/discover', requireAuth({ required: true }), async (req, res) => {
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: probing discloses the operator's monitoring URLs and buildinfo.
+  const { isMonitoringOperatorOrg, MONITORING_NOT_CONFIGURED_FOR_ORG } = require('./lib/alertmanagerConfig.js');
+  if (!(await isMonitoringOperatorOrg(req.user && req.user.org_id))) {
+    return res.json({ success: true, services: {}, notConfiguredForOrg: true, detail: MONITORING_NOT_CONFIGURED_FOR_ORG });
+  }
   const saved = loadMonitoringConfig();
   const results = {};
 
@@ -32512,12 +33677,15 @@ app.post('/api/v1/monitoring/discover', requireAuth({ required: false }), async 
     // VAULT-INTEG P3: proxmox resolves its url/token vault-first per request
     // (org-scoped credential), env fallback — see resolveProxmoxCredentialDefaults().
     const defaults = svc === 'proxmox' ? await resolveProxmoxCredentialDefaults(discoverOrgId) : staticDefaults;
-    const url = saved[svc]?.url || defaults.url;
+    // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the saved Proxmox url/token are the operator's; another org never probes them.
+    if (svc === 'proxmox' && !defaults.operator && !defaults.url) { results[svc] = { url: '', reachable: false, configured: false, no_proxmox_for_org: true }; continue; }
+    const savedSvc = svc === 'proxmox' && !defaults.operator ? undefined : saved[svc];
+    const url = savedSvc?.url || defaults.url;
     const healthUrl = url.replace(/\/+$/, '') + (staticDefaults.healthPath);
     try {
       // Use https.request for self-signed certs (Proxmox)
       if (healthUrl.startsWith('https:')) {
-        const apiToken = saved[svc]?.token || defaults.token || '';
+        const apiToken = savedSvc?.token || defaults.token || '';
         const httpsOpts = { rejectUnauthorized: false, timeout: 5000 };
         // DEVFLEET-A2: proxmox shares the pinned agent with the REST read client.
         if (svc === 'proxmox') httpsOpts.agent = require('./lib/proxmoxApi.js').getPveAgent(defaults.tlsFingerprint);
@@ -32574,68 +33742,16 @@ app.post('/api/v1/monitoring/discover', requireAuth({ required: false }), async 
  * POST /api/v1/monitoring/test
  * Test connectivity to an arbitrary URL for a specific service type.
  */
-app.post('/api/v1/monitoring/test', requireAuth({ required: false }), async (req, res) => {
-  const { url, service } = req.body;
-  if (!url) return res.status(400).json({ success: false, error: 'url is required' });
-
-  const healthPaths = {
-    grafana: '/api/health',
-    prometheus: '/api/v1/status/buildinfo',
-    'uptime-kuma': '/api/entry-page',
-    proxmox: '/api2/json/version',
-  };
-
-  // If a statusPageSlug is provided, test that specific status page
-  const statusPageSlug = req.body.statusPageSlug;
-  let healthPath;
-  if (statusPageSlug && service === 'uptime-kuma') {
-    healthPath = `/api/status-page/${statusPageSlug}`;
-  } else {
-    healthPath = healthPaths[service] || '/health';
-  }
-  const targetUrl = `${url.replace(/\/+$/, '')}${healthPath}`;
-  try {
-    // Use https.request for self-signed certs (Proxmox, etc.)
-    const fetchOpts = { signal: AbortSignal.timeout(8000) };
-    if (targetUrl.startsWith('https:')) {
-      // Use node https.get for self-signed cert support
-      // Include API token if provided (Proxmox auth verification)
-      const httpsOpts = { rejectUnauthorized: false, timeout: 8000 };
-      const apiToken = req.body.token;
-      if (apiToken && service === 'proxmox') {
-        httpsOpts.headers = { Authorization: `PVEAPIToken=${apiToken}` };
-      }
-      const result = await new Promise((resolve, reject) => {
-        const req = https.get(targetUrl, httpsOpts, (resp) => {
-          let body = '';
-          resp.on('data', c => body += c);
-          resp.on('end', () => {
-            let data = null;
-            try { data = JSON.parse(body); } catch { /* not JSON */ }
-            // 401 = reachable but needs auth (e.g. Proxmox API token required)
-            if (resp.statusCode === 401) {
-              return resolve({ success: true, needsAuth: true, url, data });
-            }
-            if (resp.statusCode >= 400) return reject(new Error(`HTTP ${resp.statusCode}`));
-            resolve({ success: true, url, data });
-          });
-        });
-        req.on('error', reject);
-        req.on('timeout', () => { req.destroy(); reject(new Error('Connection timed out')); });
-      });
-      return res.json(result);
-    }
-    const resp = await fetch(targetUrl, fetchOpts);
-    // 401 = reachable but needs auth
-    if (resp.status === 401) {
-      return res.json({ success: true, needsAuth: true, url });
-    }
-    if (!resp.ok) return res.json({ success: false, error: `HTTP ${resp.status}`, url });
-    const data = await resp.json().catch(() => null);
-    res.json({ success: true, url, data });
-  } catch (err) {
-    res.json({ success: false, error: err.message, url });
-  }
+// WAZ 2026-11-24 (FND_01M85DSN88E92YKMHB0X4K01Z0 route walk): was required:false, an unauthenticated fetch of any URL with
+// the JSON body returned. Now a signed-in user of the monitoring operator org only.
+app.post('/api/v1/monitoring/test', requireAuth({ required: true }), async (req, res) => {
+  if (await require('./lib/monitoringCacheRoute.js').refuseUnlessOperatorUser(req, res)) return;
+  // FND_01M85E0V4Q2R4P5XCQAWE78MCW: instance admin for any URL, the saved URL only for operator members, egress-checked,
+  // the body never echoed, TLS on by default (see lib/monitoringTestRoute.js).
+  return require('./lib/monitoringTestRoute.js').handleMonitoringTest(req, res, {
+    checkInstanceAdmin: (r) => require('./lib/pluginBackendAdmin.js').checkInstanceAdmin(r, { isHumanAdmin }),
+    savedUrlFor: (svc) => (svc === 'grafana' ? getGrafanaUrl() : ((loadMonitoringConfig()[svc] || {}).url || (MONITORING_DEFAULTS[svc] || {}).url || '')),
+  });
 });
 
 /**
@@ -32652,12 +33768,23 @@ app.all('/api/v1/monitoring/proxy/:service/*', requireServiceOrUserAuth(), async
   if (service === 'proxmox' && req.method !== 'GET' && req.method !== 'HEAD') {
     return res.status(405).json({ success: false, error: 'method_not_allowed', detail: 'proxmox monitoring proxy is read-only' });
   }
-  const saved = loadMonitoringConfig();
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: instance monitoring is operator-only, read-only; see monitoringProxyAccess.
+  const { monitoringProxyAccess, MONITORING_NOT_CONFIGURED_FOR_ORG } = require('./lib/alertmanagerConfig.js');
+  const access = await monitoringProxyAccess({ service, method: req.method, orgId: req.user && req.user.org_id });
+  if (!access.allow) return res.status(access.status).json(access.body);
+  const saved = access.instance ? loadMonitoringConfig() : {};
   // VAULT-INTEG P3: proxmox resolves its url/token vault-first (org-scoped
   // credential), env fallback — see resolveProxmoxCredentialDefaults().
   const proxyOrgId = (req.user && req.user.org_id) || 'system';
   const defaults = service === 'proxmox' ? await resolveProxmoxCredentialDefaults(proxyOrgId) : MONITORING_DEFAULTS[service];
-  const serviceUrl = saved[service]?.url || defaults?.url;
+  // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the saved Proxmox url/token are the instance operator's. Another org proxies
+  // only to its own vault credential; with none, an honest "no Proxmox connected", never the operator's cluster.
+  const savedSvc = service === 'proxmox' && !defaults.operator ? undefined : saved[service];
+  if (service === 'proxmox' && !defaults.operator && !defaults.url) {
+    return res.status(404).json({ success: false, error: 'no_proxmox_for_org', detail: 'No Proxmox is connected for this organisation' });
+  }
+  const serviceUrl = savedSvc?.url || defaults?.url;
+  if (!serviceUrl && !access.instance) return res.status(404).json({ success: false, error: 'not_configured_for_org', detail: MONITORING_NOT_CONFIGURED_FOR_ORG });
   if (!serviceUrl) return res.status(404).json({ success: false, error: `Unknown service: ${service}` });
 
   // Build target URL: strip the proxy prefix, keep the rest
@@ -32668,7 +33795,7 @@ app.all('/api/v1/monitoring/proxy/:service/*', requireServiceOrUserAuth(), async
   try {
     // Use https.request for self-signed certs
     if (targetUrl.startsWith('https:')) {
-      const apiToken = saved[service]?.token || defaults?.token || '';
+      const apiToken = savedSvc?.token || defaults?.token || '';
       const data = await new Promise((resolve, reject) => {
         const opts = require('url').parse(targetUrl);
         opts.rejectUnauthorized = false;
@@ -32902,55 +34029,22 @@ app.get('/api/v1/admin/plugins/backends', requireServiceOrUserAuth(), (req, res)
  * external event logs tamper-evident without sharing service keys.
  * Body: { chainId, sourceId, payloadHash, sourceTs?, tags? }.
  */
-app.post('/api/v1/ward/witness', toolLimiter, requireServiceOrUserAuth(), async (req, res) => {
-  const { chainId, sourceId, payloadHash, sourceTs, tags } = req.body || {};
-  // AUDIT CRITICAL: chainId was caller-chosen — an org-A user could witness
-  // forged entries into org-B's chain or the CORE audit chain
-  // (ward:org/quox/env/production). Confine external witnesses to the plugin
-  // namespace AND the caller's own org segment, derived from the verified JWT:
-  //   ward:plugin/<plugin>/org/<callerOrg>[/...]
-  // This blocks the core `ward:org/...` audit chains entirely and prevents
-  // cross-org anchoring.
-  const callerOrg = req.user?.org_id;
-  if (!callerOrg) {
-    return res.status(403).json({ error: 'org_context_required' });
-  }
-  const scopeOk = typeof chainId === 'string'
-    && /^ward:plugin\/[a-z0-9-]{1,64}\/org\//.test(chainId)
-    && chainId.split('/org/')[1]?.split('/')[0] === callerOrg;
-  if (!scopeOk) {
-    return res.status(403).json({
-      error: 'chain_scope_denied',
-      detail: `chainId must match ward:plugin/<plugin>/org/${callerOrg}`,
-    });
-  }
-  if (!chainId || typeof chainId !== 'string' || chainId.length > 200) {
-    return res.status(400).json({ error: 'chainId required' });
-  }
-  if (!sourceId || typeof sourceId !== 'string' || sourceId.length > 200) {
-    return res.status(400).json({ error: 'sourceId required' });
-  }
-  if (!/^[0-9a-f]{64}$/.test(payloadHash || '')) {
-    return res.status(400).json({ error: 'payloadHash must be sha256 hex' });
-  }
-  try {
-    const ward = await wardApiModule.getWardService?.() || (await import('../ward/index.js'));
-    const entry = ward.witness({
+// The handler (scope guards, durable receipt, duplicate vs failure) is lib/wardExternalWitness.js;
+// the witness call below is the wiring: EXTERNAL kind and a durable commit are fixed here.
+app.post('/api/v1/ward/witness', toolLimiter, requireServiceOrUserAuth(), require('./lib/wardExternalWitness.js').makeExternalWitnessHandler({
+  getWard: async () => (await wardApiModule.getWardService?.()) || (await import('../ward/index.js')),
+  auditOp: (op, data) => auditOp(op, data),
+  witnessExternal: (ward, { chainId, sourceId, payloadHash, sourceTs, tags, scope }) => ward.witness({
       chainId,
       sourceKind: 'EXTERNAL',            // never caller-controlled
       sourceId,
       payloadHash,
-      sourceTs: sourceTs || new Date().toISOString(),
-      tags: Array.isArray(tags) ? tags.slice(0, 8).map(String) : [],
-      scope: `external witness via api (org=${req.user?.org_id || 'unknown'})`,
-    });
-    if (!entry) return res.json({ success: true, duplicate: true });
-    auditOp('ops.ward.external.witnessed', { chain_id: chainId, source_id: sourceId, org_id: req.user?.org_id });
-    res.json({ success: true, entryId: entry.id, chainId });
-  } catch (err) {
-    res.status(500).json({ error: 'witness_failed', detail: err.message });
-  }
-});
+      sourceTs,
+      tags,
+      scope,
+      durable: true,                     // the response is a receipt: commit before returning
+    }),
+}));
 
 // F01 A': quarantined legacy files are assigned to an org only by a human instance admin (lib/filesQuarantineAdmin.js).
 {
@@ -32978,7 +34072,7 @@ app.post('/api/internal/ward/auth-audit', async (req, res) => {
   try { ward = await wardApiModule.getWardService?.(); } catch { ward = null; }
   if (!ward) return res.status(503).json({ success: false, error: 'ward_unavailable' });
   return require('./lib/authAuditWitness.js').makeAuthAuditWitnessHandler({
-    wardHookAOCL: (env) => ward.wardHookAOCL(env),
+    wardHookAOCL: (env) => ward.wardHookAOCL(env, { durable: true }), // receipt: committed before the response
     getHookChainId: () => ward.getHookChainId(),
     getEntryBySource: (chainId, kind, id) => ward.getEntryBySource(chainId, kind, id),
   })(req, res);
@@ -32990,7 +34084,7 @@ app.post('/api/internal/ward/approval-event', async (req, res) => {
   try { ward = await wardApiModule.getWardService?.(); } catch { ward = null; }
   if (!ward) return res.status(503).json({ success: false, error: 'ward_unavailable' });
   return require('./lib/authAuditWitness.js').makeApprovalEventWitnessHandler({
-    wardHookApproval: (e) => ward.wardHookApproval(e),
+    wardHookApproval: (e) => ward.wardHookApproval(e, { durable: true }), // receipt: committed before the response
     getHookChainId: () => ward.getHookChainId(),
     getEntryBySource: (chainId, kind, id) => ward.getEntryBySource(chainId, kind, id),
   })(req, res);
@@ -33070,36 +34164,14 @@ function saveMonitoringCache(cache) {
  * Returns the last cached scan data for a monitoring service.
  * Used by frontends to show data instantly before live refresh completes.
  */
-app.get('/api/v1/monitoring/cache/:service', requireServiceOrUserAuth(), (req, res) => {
-  const { service } = req.params;
-  const cache = loadMonitoringCache();
-  const cached = cache[service];
-  if (cached) {
-    res.json({ success: true, cached: true, ...cached });
-  } else {
-    res.json({ success: false, cached: false, error: 'No cached data' });
-  }
-});
+app.get('/api/v1/monitoring/cache/:service', requireServiceOrUserAuth(), (req, res) => require('./lib/monitoringCacheRoute.js').handleCacheGet(req, res, { loadMonitoringCache }));
 
 /**
  * PUT /api/v1/monitoring/cache/:service
  * Store scan results for a monitoring service.
  * Frontend pushes scan results here after each successful refresh.
  */
-app.put('/api/v1/monitoring/cache/:service', requireServiceOrUserAuth(), (req, res) => {
-  const { service } = req.params;
-  const { data } = req.body;
-  if (!data) return res.status(400).json({ success: false, error: 'data is required' });
-
-  const cache = loadMonitoringCache();
-  cache[service] = {
-    data,
-    scannedAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
-  saveMonitoringCache(cache);
-  res.json({ success: true, service, scannedAt: cache[service].scannedAt });
-});
+app.put('/api/v1/monitoring/cache/:service', requireServiceOrUserAuth(), (req, res) => require('./lib/monitoringCacheRoute.js').handleCachePut(req, res, { loadMonitoringCache, saveMonitoringCache }));
 
 // ============================================================
 // Uptime Kuma — Server-side fetch + cache per slug
@@ -33111,6 +34183,7 @@ app.put('/api/v1/monitoring/cache/:service', requireServiceOrUserAuth(), (req, r
  * @returns {Promise<object>} Combined status data
  */
 async function fetchKumaStatus(slug) {
+  const { kumaUptimePct } = require('./lib/uptimeKuma/statusParse.js');
   const saved = loadMonitoringConfig();
   const defaults = MONITORING_DEFAULTS['uptime-kuma'];
   const baseUrl = (saved['uptime-kuma']?.url || defaults?.url || '').replace(/\/+$/, '');
@@ -33138,8 +34211,8 @@ async function fetchKumaStatus(slug) {
       ping: latest.ping,
       message: latest.msg,
       time: latest.time,
-      uptime24h: ((uptimeList[monitorId]?.['24'] || 0) * 100).toFixed(2),
-      uptime30d: ((uptimeList[monitorId]?.['720'] || 0) * 100).toFixed(2),
+      uptime24h: kumaUptimePct(uptimeList, monitorId, 24),
+      uptime30d: kumaUptimePct(uptimeList, monitorId, 720),
     };
   });
 
@@ -33175,6 +34248,31 @@ async function fetchKumaStatus(slug) {
   };
 }
 
+// NQ-KUMA P3: VIGIL's kuma_status / kuma_down read the same cached snapshot as the route below.
+// Cache first; refetch when there is none or it is older than 10 min; on a failed refetch serve
+// the old snapshot with the error (shapeKumaStatus flags it stale), never a silent empty list.
+require('./lib/kumaTools.js').setStatusProvider(async () => {
+  const kc = loadMonitoringConfig()['uptime-kuma'] || {};
+  const slug = kc.statusPageSlug || (kc.statusPages && kc.statusPages[0] && kc.statusPages[0].slug);
+  if (!slug) return { success: false, code: 'not_configured', error: 'No Uptime Kuma status page slug is configured' };
+  const { STALE_AFTER_MS } = require('./lib/uptimeKuma/statusView.js');
+  const cache = loadMonitoringCache();
+  const cached = cache[`uptime-kuma:${slug}`];
+  const age = cached && cached.scannedAt ? Date.now() - Date.parse(cached.scannedAt) : Infinity;
+  if (cached && age <= STALE_AFTER_MS) return { data: cached.data, scannedAt: cached.scannedAt, cached: true };
+  try {
+    const data = await fetchKumaStatus(slug);
+    if (data && data.success === false) throw new Error(data.error || 'fetch failed');
+    const now = new Date().toISOString();
+    cache[`uptime-kuma:${slug}`] = { data, scannedAt: now, updatedAt: now };
+    saveMonitoringCache(cache);
+    return { data, scannedAt: now, cached: false };
+  } catch (err) {
+    if (cached) return { data: cached.data, scannedAt: cached.scannedAt, cached: true, error: err.message };
+    return { success: false, code: 'status_unavailable', error: err.message };
+  }
+});
+
 /**
  * GET /api/v1/monitoring/uptime-kuma/status/:slug
  * Returns cached status data for a Kuma status page.
@@ -33183,6 +34281,9 @@ async function fetchKumaStatus(slug) {
  *   (default)      — return cached data if available, else fetch fresh
  */
 app.get('/api/v1/monitoring/uptime-kuma/status/:slug', requireServiceOrUserAuth(), async (req, res) => {
+  // WAZ 2026-11-24 (FND_01M85DSN88E92YKMHB0X4K01Z0): the operator's Kuma pages; a user of another org reads and fetches nothing.
+  if (req.user && await require('./lib/monitoringCacheRoute.js').refuseUnlessOperatorUser(req, res)) return;
+  if (require('./lib/monitoringTestRoute.js').refuseBadKumaSlug(req, res)) return; // FND_01M85E1K411MN250D2BB9CSDEV
   const { slug } = req.params;
   const wantRefresh = req.query.refresh === 'true';
   const cacheKey = `uptime-kuma:${slug}`;
@@ -33215,29 +34316,7 @@ app.get('/api/v1/monitoring/uptime-kuma/status/:slug', requireServiceOrUserAuth(
  * Refresh all configured status pages in the background.
  * Returns immediately with acknowledgement.
  */
-app.post('/api/v1/monitoring/uptime-kuma/refresh', requireServiceOrUserAuth(), async (req, res) => {
-  const config = loadMonitoringConfig();
-  const kumaConfig = config['uptime-kuma'];
-  const pages = kumaConfig?.statusPages || [];
-  if (kumaConfig?.statusPageSlug && !pages.length) {
-    pages.push({ slug: kumaConfig.statusPageSlug, label: kumaConfig.statusPageSlug });
-  }
-
-  res.json({ success: true, refreshing: pages.map(p => p.slug) });
-
-  // Refresh in background
-  const cache = loadMonitoringCache();
-  for (const page of pages) {
-    try {
-      const data = await fetchKumaStatus(page.slug);
-      const now = new Date().toISOString();
-      cache[`uptime-kuma:${page.slug}`] = { data, scannedAt: now, updatedAt: now };
-    } catch (err) {
-      console.warn(`[UptimeKuma] Background refresh failed for ${page.slug}:`, err.message);
-    }
-  }
-  saveMonitoringCache(cache);
-});
+app.post('/api/v1/monitoring/uptime-kuma/refresh', requireServiceOrUserAuth(), (req, res) => require('./lib/kumaRefreshRoute.js').handleKumaRefresh(req, res, { loadMonitoringConfig, loadMonitoringCache, saveMonitoringCache, fetchKumaStatus }));
 
 /**
  * GET /api/v1/grafana/health
@@ -33761,12 +34840,18 @@ app.post('/quoxflow/triggers/webhooks/fire', requireServiceOrUserAuth(), async (
   if (!path) {
     return res.status(400).json({ error: 'missing_path', message: 'path is required in request body' });
   }
-  const url = `${QUOXFLOW_BASE_URL}/webhooks/${path.replace(/^\//, '')}`;
+  // VULCAN FND_01M6PQZ0CQ3G4PTGQW6NSYT3WA: plain segments only, encoded, and NO service key (QuoxFlow /webhooks
+  // is public and copies request headers into the workflow's execution input). lib/quoxflowWebhookFire.js.
+  const fire = require('./lib/quoxflowWebhookFire.js').buildWebhookFireRequest(path, QUOXFLOW_BASE_URL);
+  if (!fire.ok) {
+    return res.status(400).json({ error: 'invalid_path', message: fire.error });
+  }
+  const url = fire.url;
   let upstreamRes;
   try {
     upstreamRes = await fetch(url, {
       method: 'POST',
-      headers: { ...quoxflowServiceHeaders(), 'Content-Type': 'application/json' },
+      headers: fire.headers,
       body: JSON.stringify({ _testFire: true }),
       signal: AbortSignal.timeout(10000),
     });
@@ -34078,6 +35163,44 @@ app.get('/__routes', requireInternalServiceKey, (req, res) => {
 
 // Start server
 server.listen(PORT, '0.0.0.0', () => {
+  collectorBootState.markListening(); // COLLECTOR-RES P0c: the serving gate's 60 s quiet window starts here
+  // COLLECTOR-RES: warm the turn tool selector once (lazy route regexes + CLI candidate index, ~1s cold), deferred
+  // with setImmediate so listen is never delayed and the first chat turn after a restart does not pay it. One-shot, no retry.
+  require('./lib/turnSelectorWarm.js').scheduleTurnSelectorWarm();
+  // QUOXON 2026-11-12: warm the quoxslots licence cache once, a few seconds after boot, for every
+  // org that has a slot, so the first slot verbs after a restart do not race auth on a loaded host
+  // with an empty cache (observed: ~97 fail-closed checks in 2 min). One bounded pass, unref'd,
+  // failures counted in its log line; a failed warm caches nothing and the gate still fails closed.
+  if (aeeDb) {
+    require('./lib/licenseGate.js').scheduleLicensePrewarm(
+      () => aeeDb.prepare('SELECT DISTINCT org_id FROM dev_slots LIMIT 200').all()
+        .map((r) => ({ orgId: r.org_id, pluginId: 'quoxslots' })),
+      { delayMs: 3000 },
+    );
+  }
+  // WAZ-2: one-time env -> owner-org vault import (idempotent, bounded retries, no values logged).
+  if (process.env.WAZUH_HOST && process.env.WAZUH_API_PASSWORD) {
+    setTimeout(() => {
+      require('./lib/wazuhEnvImport.js').importWazuhEnvOnce({
+        emit: (intent, payload) => { try { storeAuditEnvelope({ type: 'event', from: 'system', to: 'agent.argus', intent, corr: `WAZ_${Date.now()}`, payload }); } catch (e) { console.error('[WazuhEnvImport] AEE emit failed:', e.message); } },
+      }).catch((e) => console.error('[WazuhEnvImport] boot import failed:', e.message));
+    }, 10000);
+  }
+  // QLOOP durability: this process just started, so any core-local loop still marked running lost its child. Resume it
+  // from its last witnessed turn or end it with a named reason (never leave it streaming forever).
+  if (aeeDb) {
+    setTimeout(() => {
+      // COLLECTOR-RES P0c: queued as boot catch-up (starts once the collector is serving, one at a time, paced). The
+      // inner run() is the same run as the catch-up turn (jobRunner), kept so the runner-wiring check still sees it.
+      collectorJobs.catchup('qloop-boot-recovery', () => collectorJobs.run('qloop-boot-recovery', () => require('./lib/coreLocalRecovery.js').recoverCoreLocalLoops({
+        db: aeeDb,
+        collectorUrl: `http://127.0.0.1:${PORT}`,
+        startFn: (a) => require('./lib/coreLocalLoopRunner.js').startCoreLocalLoop(a),
+      }))).then((r) => {
+        if (r.resumed.length || r.interrupted.length || r.closed.length) console.warn(`[CoreLoopRecovery] boot: resumed ${r.resumed.length}, interrupted ${r.interrupted.length}, closed ${r.closed.length}`);
+      }).catch((e) => console.error('[CoreLoopRecovery] boot sweep failed:', e.message));
+    }, 3000);
+  }
   // Check encryption configuration
   const encConfig = checkEncryptionConfig();
   const storageDisabled = isStorageDisabled();
@@ -34107,7 +35230,8 @@ server.listen(PORT, '0.0.0.0', () => {
           await new Promise((r) => setTimeout(r, 1000));
         }
       } catch { /* no ward module — proceed, stored beats lost */ }
-      const reRes = reEmitOwedReceiptsNow(200);
+      // COLLECTOR-RES P0c: boot catch-up, not boot rush: waits for serving, one catch-up job at a time (jobRunner).
+      const reRes = await collectorJobs.catchup('evidence-outbox-boot-reemit', () => collectorJobs.run('evidence-outbox-boot-reemit', () => reEmitOwedReceiptsNow(200)));
       if (reRes.reEmitted > 0 || reRes.stillOwed > 0) {
         console.warn(`[AEE] WP4.1b evidence-outbox recovery: ${reRes.delivered}/${reRes.reEmitted} owed receipts re-emitted, ${reRes.stillOwed} still owed`);
       }
@@ -34132,8 +35256,8 @@ server.listen(PORT, '0.0.0.0', () => {
   // APPROVAL-SPAM 3/6 (owner yes 2026-10-03): expire "do it now" execution
   // approvals nobody decided within the hour and close their inbox card via
   // the governed auth route. Bounded, idempotent (CAS pending->expired), and
-  // failure-counted; see lib/approvalExpirySweeper.js. First run 2 min after
-  // boot, then every 5 min. Overlapping ticks are skipped.
+  // failure-counted; see lib/approvalExpirySweeper.js. Every 5 min, never
+  // inside the 30-60 min post-boot settle. Overlapping ticks are skipped.
   try {
     const { createApprovalExpirySweeper } = require('./lib/approvalExpirySweeper.js');
     const _expirySweeper = createApprovalExpirySweeper({
@@ -34147,6 +35271,10 @@ server.listen(PORT, '0.0.0.0', () => {
         });
         return r.ok;
       },
+      // 2026-11-09 (boot-jobs-guard): no sweep inside a 30-60 min post-boot settle (the first run used to
+      // fire 2 min after every boot, two full status scans of tool_approvals: the likely 41 s loop block).
+      bootMs: Date.now(),
+      settleMs: 30 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000),
     });
     let _expiryRunning = false;
     const _expiryTick = async () => {
@@ -34156,9 +35284,8 @@ server.listen(PORT, '0.0.0.0', () => {
       catch (e) { console.warn('[ApprovalExpiry] tick failed:', e && e.message); }
       finally { _expiryRunning = false; }
     };
-    setTimeout(_expiryTick, 2 * 60 * 1000).unref?.();
     setInterval(_expiryTick, 5 * 60 * 1000).unref?.();
-    console.log('[ApprovalExpiry] stale execution-approval sweeper armed (1h TTL, every 5 min)');
+    console.log('[ApprovalExpiry] stale execution-approval sweeper armed (1h TTL, every 5 min after a 30-60 min boot settle, chunked walk)');
   } catch (axErr) {
     console.warn('[ApprovalExpiry] sweeper failed to arm:', axErr.message);
   }
@@ -34181,10 +35308,15 @@ server.listen(PORT, '0.0.0.0', () => {
           console.log('[QUOXTRUST] evidence reconciler disabled (ward service or hook chain unavailable)');
           return;
         }
-        const { createEvidenceReconciler } = require('./lib/evidenceReconciler.js');
+        const { createEvidenceReconciler, OPEN_QTRUST_INCIDENTS_SQL } = require('./lib/evidenceReconciler.js');
+        const { reconcilerEnvelopeFromRow } = require('./lib/reconcilerEnvelopeSource.js');
         _evidenceReconciler = createEvidenceReconciler({
           aeeDb,
           incidentDb: voltDb,
+          // COLLECTOR-RES: the open-incident count behind /health runs in a read-only worker lane, never on the loop
+          // (it froze the first /health after a boot 72.5 s, then 127 s, on 2026-11-24). Generous timeout: a cold
+          // count can take minutes and must finish to fill the value; a timeout kills only this lane's worker.
+          countOpenIncidentsAsync: () => require('./lib/sqliteProbeWorker.js').runProbe(VOLT_DB_PATH, OPEN_QTRUST_INCIDENTS_SQL, [], { lane: 'reconciler-status', timeoutMs: 600000 }).then((r) => (r ? r.c : 0)),
           chainId: hookChain,
           ward: {
             verifyReceipt: (opts) => ward.verifyReceipt(opts),
@@ -34196,7 +35328,8 @@ server.listen(PORT, '0.0.0.0', () => {
           getEnvelopeById: (id) => {
             try {
               const row = aeeStatements && aeeStatements.getById ? aeeStatements.getById.get(id) : null;
-              return row ? decryptEnvelopeRow(row) : null;
+              // F10: carry org_id from the SOURCE ROW (synced envelopes decrypt without it).
+              return reconcilerEnvelopeFromRow(row, decryptEnvelopeRow);
             } catch { return null; }
           },
           // Retention floor = oldest surviving envelope ts. The AEE store
@@ -34238,6 +35371,8 @@ server.listen(PORT, '0.0.0.0', () => {
         const reconLoop = async () => {
           try {
             const flushed = reEmitOwedReceiptsNow(100);
+            // Hand the loop back between the synchronous re-emit and the reconciler pass.
+            await require('./lib/bootYield.js').yieldToEventLoop();
             const res = await _evidenceReconciler.tick();
             const progress = res.progress || flushed.delivered > 0;
             if (res.failed) {
@@ -34254,9 +35389,20 @@ server.listen(PORT, '0.0.0.0', () => {
           const t = setTimeout(reconLoop, reconDelay);
           if (t.unref) t.unref();
         };
-        const t0 = setTimeout(reconLoop, 90 * 1000);
+        // 2026-11-09: the first tick was armed 90 s after every boot and froze the loop ~10.6 s after the
+        // 21:19:50 boot. A boot never triggers it now: the first tick waits a 30-60 min jittered settle
+        // (state is persisted in evidence_reconciliation_state, so it resumes where the last process stopped).
+        const { reconcilerSettleMs, reconcilerFirstTickDelayMs } = require('./lib/evidenceReconcilerSchedule.js');
+        let lastTickMs = null;
+        try {
+          // One primary-key read (getStatus() would also COUNT governance_incidents: a scan, not at boot).
+          const row = aeeDb.prepare("SELECT last_tick_ts FROM evidence_reconciliation_state WHERE key = 'tick'").get();
+          lastTickMs = row && row.last_tick_ts ? Date.parse(row.last_tick_ts) : null;
+        } catch { lastTickMs = null; }
+        const reconFirstDelay = reconcilerFirstTickDelayMs({ now: Date.now(), settleMs: reconcilerSettleMs(), lastTickMs, baseMs: RECON_BASE_MS });
+        const t0 = setTimeout(reconLoop, reconFirstDelay);
         if (t0.unref) t0.unref();
-        console.log(`[QUOXTRUST] evidence reconciler armed (chain=${hookChain}, base=${RECON_BASE_MS / 60000}min)`);
+        console.log(`[QUOXTRUST] evidence reconciler armed (chain=${hookChain}, base=${RECON_BASE_MS / 60000}min, first tick in ${Math.round(reconFirstDelay / 60000)}min after the boot settle)`);
       })();
     } else if (process.env.EVIDENCE_RECONCILER_DISABLED === '1') {
       console.warn('[QUOXTRUST] evidence reconciler DISABLED by EVIDENCE_RECONCILER_DISABLED=1 (visible as state=disabled on /health)');
@@ -34313,9 +35459,44 @@ server.listen(PORT, '0.0.0.0', () => {
     issuerId: 'ward:collector',
     keyPubPath: `${WARD_KEY_DIR}/ward-pub.pem`,
     keyPrivPath: `${WARD_KEY_DIR}/ward-priv.pem`,
-    metaChainId: WARD_META_CHAIN_ID
+    metaChainId: WARD_META_CHAIN_ID,
+    // TRUST-LAYER P1: the governed ward.chain_hash_version (instance setting WARD_CHAIN_HASH_VERSION, default 0.1).
+    chainHashVersion: require('./lib/trust/trustSettings.js').makeWardChainHashVersionResolver(),
+    // TRUST-LAYER P2: trust.signer_mode (default local) and the quox-signer facade used in signer mode.
+    signerMode: trustSignerMode,
+    signer: trustSigner.facade,
   })
-    .then(() => { mountWardRoutes(app); console.log('[WARD] API routes mounted'); })
+    .then(() => {
+      // VULCAN FND_01M7391KT61BM0RDQDD6SAAZZ5: POST /ward/verify of a chain outside the caller's own org
+      // (the meta chain, another org's chain) needs a human instance admin; the check fails closed.
+      if (typeof wardApiModule.setWardInstanceAdminCheck === 'function') {
+        wardApiModule.setWardInstanceAdminCheck((req) => require('./lib/pluginBackendAdmin.js').checkInstanceAdmin(req, { isHumanAdmin }));
+      }
+      // TRUST-LAYER P1: WARD verify routes resolve tip signatures through the governed key set (if any).
+      if (typeof wardApiModule.setWardTrustProvider === 'function') {
+        wardApiModule.setWardTrustProvider(() => require('./lib/trust/keysetSource.js').loadTrustContext());
+      }
+      // FND_01M8FMZT112ZPZA3RAS4BE9114: POST /ward/verify-receipt answers an org caller only for its own org's
+      // source; the owning org of an AEE source is the envelope row's org_id in this AEE store.
+      if (typeof wardApiModule.setWardReceiptSourceOrgResolver === 'function') {
+        const { makeWardReceiptSourceOrg } = require('./lib/wardReceiptSourceOrg.js');
+        wardApiModule.setWardReceiptSourceOrgResolver(makeWardReceiptSourceOrg((id) => (aeeStatements && aeeStatements.getById ? aeeStatements.getById.get(id) : null)));
+      }
+      // A service-key verify naming an acting user (chat ward_verify_chain) asks auth about that user.
+      if (typeof wardApiModule.setWardActingUserAdminCheck === 'function') {
+        wardApiModule.setWardActingUserAdminCheck((req) => require('./lib/wardVerifyAdminCheck.js').wardInstanceAdminCheck(req));
+      }
+      mountWardRoutes(app, { chainScope: wardChainScope }); console.log('[WARD] API routes mounted');
+      // FND_01M85RQW698NNFTKPZFB4V3TRC: retry WARD tips whose sink publish failed (bounded, backoff, retirement;
+      // services/ward/lib/tipPublish.js). On by default like the evidence reconciler; state on /health under
+      // ward_hooks.tipPublishBackfill. A boot never triggers it: the first tick waits the 30 to 60 min settle.
+      if (typeof wardHooksModule.startTipPublishBackfill === 'function') {
+        const { reconcilerSettleMs } = require('./lib/evidenceReconcilerSchedule.js');
+        const firstDelayMs = reconcilerSettleMs();
+        const st = wardHooksModule.startTipPublishBackfill({ firstDelayMs });
+        if (st) console.log(`[WARD] tip publish backfill armed (batch=${st.limits.batch}, max_attempts=${st.limits.max_attempts}, first tick in ${Math.round(firstDelayMs / 60000)}min after the boot settle)`);
+      }
+    })
     .catch(err => console.warn('[WARD] Init failed (non-fatal):', err.message));
   const encStatus = storageDisabled ? 'DISABLED (no storage)' :
                     encConfig.configured ? 'ENCRYPTED' : `FALLBACK (${encConfig.warning})`;
@@ -34387,6 +35568,8 @@ server.listen(PORT, '0.0.0.0', () => {
     },
     listChatSessionsFn: ({ orgId, after, limit }) => require('./lib/chatSessionHistory.js').listOrgSessionsSince({ orgId, after, limit }),
     listChatTurnsFn: (args) => require('./lib/chatSessionHistory.js').listSessionTurnsSince(args),
+    // COLLECTOR-RES P0b: each org's mining run is attributed (known-heavy: 69 s + 49 s boot blocks, 2026-10-16).
+    runFn: (args) => collectorJobs.run('reflection-mining', () => require('./lib/reflectionMiningScheduler.js').runReflectionMining(args), { org: args?.orgId || null }),
   });
 
   // The Feed (WP2): collector-side autopilot ingestion scheduler — dark
@@ -34399,6 +35582,9 @@ server.listen(PORT, '0.0.0.0', () => {
   // uses (see isMiningEnabledFn above) so an org admin's stored override
   // actually gates the scheduler/dispatch, not just the Settings UI display.
   startFeedScheduler({
+    // COLLECTOR-RES 2026-12-01: skip the whole feed tick while the event loop is degraded (the same gate the
+    // read-model drain and backfill have); feed-ingest was the job named in most loop blocks of the 11:0xZ storm.
+    loopDegraded: () => collectorBootState.loopDegraded(),
     listIdleConversationsFn: reflectionMiningListIdleConversations,
     getConversationEnvelopesFn: reflectionMiningGetConversationEnvelopes,
     // getEffectiveFlag() is safe with a null voltDb (falls back to env —
@@ -34428,6 +35614,9 @@ server.listen(PORT, '0.0.0.0', () => {
       },
       fetchOpenApprovals: approvalsqAdapters.fetchOpenApprovals,
       fetchApprovalById: approvalsqAdapters.fetchApprovalById,
+      // QUOX-VOICE-OUTBOUND P6 S3: `quox ask --call` decision cards ring too, answered by a single-use ticket.
+      fetchOpenQuestions: approvalsqAdapters.fetchOpenQuestions,
+      mintQuestionTicket: approvalsqAdapters.mintQuestionTicket,
       placeApprovalCall: approvalsqAdapters.placeApprovalCall,
       // URL the BRIDGE (on the host) uses to report the call outcome back.
       callbackBase: process.env.QUOX_APPROVALSQ_CALLBACK_BASE || `http://127.0.0.1:${process.env.COLLECTOR_PORT || 9848}`,
@@ -34449,6 +35638,17 @@ server.listen(PORT, '0.0.0.0', () => {
   // Restart-safe by construction: due-ness comes from the durable
   // scheduled_publish_at column, never from process uptime, so a restart loop
   // cannot manufacture or re-fire a publish. See lib/xPublishScheduler.js.
+  // CO-P4: ContentQ publishes on this SAME loop as a lane (no second timer): X through xTools.executeXDecision and
+  // the x_post_claims ledger, the blog as a quox-website draft PR (CONTENTQ_WEBSITE_REPO_DIR). Evidence via
+  // storeAuditEnvelope; a retired slot files an inbox notice. See lib/contentq/publishLane.js.
+  try {
+    const { registerPublishLane } = require('./lib/xPublishScheduler.js');
+    const { createContentPublishLane } = require('./lib/contentq/publishLane.js');
+    const { createXAdapter, createBlogAdapter } = require('./lib/contentq/adapters.js');
+    registerPublishLane(createContentPublishLane({ audit: storeAuditEnvelope, adapters: { x: createXAdapter(), blog: createBlogAdapter() } }));
+  } catch (err) {
+    console.error(`[ContentQPublish] lane not registered: ${err.message}`);
+  }
   startXPublishScheduler({ db: voltDb });
 
   // BLAST-RADIUS-P4: weekly reach least-privilege digest — opt-in per org
@@ -34460,6 +35660,8 @@ server.listen(PORT, '0.0.0.0', () => {
   if (aeeDb) {
     startReachDigestScheduler({
       db: aeeDb,
+      // PERF: the 7-day active-org DISTINCT scan runs in the read-only probe worker, not on the main thread.
+      listActiveOrgsFn: require('./lib/reach/digestScheduler.js').makeWorkerOrgScan(AEE_DB_PATH),
       isDigestEnabledFn: (orgId) => platformSettingsStore.getEffectiveFlag(voltDb, orgId, 'REACH_WEEKLY_DIGEST').value === 'on',
       getCachedStaticReach,
       fetchCredentialUsage: fetchAgentCredentialUsageForLeastPrivilege,

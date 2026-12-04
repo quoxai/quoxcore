@@ -13,7 +13,7 @@
  * environmental (clock, sleep, probe, signals, fs dir) is injected.
  */
 
-import { decideWake, wakeText, draftLines, promptBoxState, isWakeLine, wakeQueued, WAKE_SETTLE_MS } from './slotWake.js';
+import { decideWake, wakeText, draftLines, promptBoxState, isWakeLine, isWakePrefix, wakeQueued, WAKE_SETTLE_MS } from './slotWake.js';
 import {
   openSync, closeSync, writeSync, readFileSync, unlinkSync, appendFileSync,
   statSync, writeFileSync, mkdirSync, chmodSync,
@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { execFile as execFileCb } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
-import { QuoxApiError } from './errors.js';
+import { QuoxApiError, QuoxNetworkError } from './errors.js';
 
 export const KEEP_INTERVAL_MS = 5 * 60 * 1000;
 export const BACKOFF_BASE_MS = 30 * 1000;
@@ -36,6 +36,10 @@ export const MAX_FAILS = 24;
 // #893: consecutive re-leases allowed without a good heartbeat in between.
 export const MAX_REACQUIRES = 3;
 export const MAX_AUTH_FAILS = 3;
+// SLOTS resilience (owner 2026-11-20: "these slots are fragile. Constantly fail > wake > resend"): how long
+// a collector that has just come back from an outage may answer 401/403/404/409 before that is believed.
+// Shared with `slot wait` and `slot say` (cli/lib/commands/slot.js).
+export const BOOT_WINDOW_MS = 3 * 60 * 1000;
 export const LOG_MAX_BYTES = 256 * 1024;
 // QUOX-CLAUDE-3: the control queue is polled far more often than the 5-min
 // heartbeat so `!compact` feels immediate. Poll failures back off (doubling,
@@ -79,6 +83,11 @@ export function sameProcess(probe, pid, starttime) {
   return starttime == null || String(probe.starttime(pid)) === String(starttime);
 }
 
+function isTransientFault(err) {
+  return err instanceof QuoxNetworkError || err?.transient === true
+    || (err instanceof QuoxApiError && (err.status >= 500 || err.status === 429));
+}
+
 function isHoldLost(err) {
   if (!(err instanceof QuoxApiError)) return false;
   // 409: held by someone else or freed. 404: the slot itself is gone.
@@ -98,6 +107,10 @@ export async function runKeeper(opts) {
     // #893: optional. Re-lease after the hold LAPSED (expired, not taken over).
     // Must never take over; a refusal (409) means someone else holds it.
     reacquire = null,
+    // SLOTS resilience: optional. Re-claim a slot hold (plain checkout, same session, never force or
+    // take) that lapsed ACROSS a collector outage this keeper saw. Not used without an outage, so a
+    // deliberate release is never undone. A 409 naming another holder means it was taken.
+    reclaim = null,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     rand = Math.random,
     dir = keeperDir(),
@@ -201,6 +214,9 @@ export async function runKeeper(opts) {
     log(`keeper started session=${session} claude=${claude?.pid}:${claude?.starttime}`);
     let fails = 0;
     let reacquires = 0;
+    let authFails = 0; // consecutive 401s outside a boot window (MAX_AUTH_FAILS)
+    let outageAt = null; // first transient fault of the current failure run
+    let refusingSince = null; // first refusal (401/403/404/409) answered after that outage
     let delay = KEEP_INTERVAL_MS * (1 + rand() * 0.2);
 
     // Control queue state: ids already executed (never re-run if an ack failed,
@@ -336,7 +352,7 @@ export async function runKeeper(opts) {
     };
     // WAKE-REAL: the two outcomes a waker is told apart: a turn started, or Claude Code queued the line mid-turn.
     const wokeResult = (r, extra = '') => (r.queued
-      ? `queued in ${tmuxPane}${extra}: the session is mid-turn, so Claude Code holds the wake line and sends it when the turn ends; it reads slot ${name} then`
+      ? `queued in ${tmuxPane}${extra}: the session is mid-turn, so Claude Code holds the wake line (typed but not submitted yet) and sends it when the turn ends; it reads slot ${name} then`
       : `woke ${tmuxPane}${extra}: the wake line was submitted and a turn started; it is reading slot ${name} now`);
     // WAKE-REAL: type the fixed line (unless it is already in the box), let it land, Enter, and verify it left the
     // box. Enter is re-pressed only while the box holds exactly this slot's wake line, so nothing else is ever sent.
@@ -347,32 +363,51 @@ export async function runKeeper(opts) {
         for (let k = 0; k < WAKE_LAND_STEPS; k += 1) {
           await settle(FORCE_STEP_MS);
           const b = draftLines(await capture());
-          if (isWakeLine(b, name) || (Array.isArray(b) && b.length)) break;
+          // AS-23: a box showing only part of our line is still rendering; keep waiting for the whole line.
+          if (isWakeLine(b, name) || (Array.isArray(b) && b.length && !isWakePrefix(b, name))) break;
         }
       }
       for (let t = 0; t < WAKE_ENTER_TRIES; t += 1) {
         const b = draftLines(await capture());
         if (Array.isArray(b) && b.length && !isWakeLine(b, name)) {
+          // AS-23: our own line never finished rendering: take it back out (not on a force: C-u feeds the kill
+          // ring holding the human's draft) so it is never left sitting in the box.
+          if (isWakePrefix(b, name) && clearOnFail) {
+            for (let k = 0; k < 12 && isWakePrefix(draftLines(await capture()), name); k += 1) { await keys('C-u'); await settle(FORCE_STEP_MS); }
+            log(`wake ${id}: outcome typed but not submitted (the line never fully showed in the box; cleared it, no Enter sent)`);
+            return { ok: false, why: 'the wake line was typed but not submitted: it never fully showed in the prompt box, so it was cleared and no Enter was sent' };
+          }
           log(`wake ${id}: the box holds something other than the wake line; no Enter sent`);
-          return { ok: false, why: 'the prompt box changed while waking (someone is typing), so nothing was sent' };
+          log(`wake ${id}: outcome typed but not submitted`);
+          return { ok: false, why: 'the wake line was typed but not submitted: the prompt box changed while waking (someone is typing), so nothing was sent' };
         }
-        if (t > 0 && !(Array.isArray(b) && b.length)) return { ok: true, queued: wakeQueued(await capture()) };
+        if (t > 0 && !(Array.isArray(b) && b.length)) {
+          const queued = wakeQueued(await capture());
+          log(`wake ${id}: outcome ${queued ? 'typed but not submitted (held in Claude Code\'s queue until the turn ends)' : 'submitted'}`);
+          return { ok: true, queued };
+        }
         await keys('Enter');
         if (t > 0) log(`wake ${id}: Enter was not taken; pressed it again (${t + 1} of ${WAKE_ENTER_TRIES})`);
         for (let k = 0; k < WAKE_ENTER_WAIT_STEPS; k += 1) {
           const screen = await capture();
           const after = draftLines(screen);
-          if (Array.isArray(after) && !after.length) { log(`wake ${id}: wake line submitted (${t + 1} Enter${t ? 's' : ''})`); return { ok: true, queued: wakeQueued(screen) }; }
+          if (Array.isArray(after) && !after.length) {
+            log(`wake ${id}: wake line submitted (${t + 1} Enter${t ? 's' : ''})`);
+            const queued = wakeQueued(screen);
+            log(`wake ${id}: outcome ${queued ? 'typed but not submitted (held in Claude Code\'s queue until the turn ends)' : 'submitted'}`);
+            return { ok: true, queued };
+          }
           if (!isWakeLine(after, name)) break;
           await settle(FORCE_STEP_MS);
         }
       }
       // Still ours in the box after every try: take it back out, so it never sits there as a fake draft (not on a
       // force: C-u would overwrite the kill ring that holds the human's draft; the next wake submits it instead).
-      if (!clearOnFail) return { ok: false, why: `Claude Code did not take Enter (${WAKE_ENTER_TRIES} tries)` };
+      log(`wake ${id}: outcome typed but not submitted`);
+      if (!clearOnFail) return { ok: false, why: `Claude Code did not take Enter (${WAKE_ENTER_TRIES} tries); the wake line was typed but not submitted` };
       for (let k = 0; k < 12 && isWakeLine(draftLines(await capture()), name); k += 1) { await keys('C-u'); await settle(FORCE_STEP_MS); }
       log(`wake ${id}: Claude Code did not take Enter after ${WAKE_ENTER_TRIES} tries; wake line cleared`);
-      return { ok: false, why: `Claude Code did not take Enter (${WAKE_ENTER_TRIES} tries), so the wake line was cleared from the box` };
+      return { ok: false, why: `Claude Code did not take Enter (${WAKE_ENTER_TRIES} tries), so the wake line was typed but not submitted and was cleared from the box` };
     };
     // FORCE-WAKE (owner 2026-10-16: "wake needs to wake"): a human wake at a draft sets the draft aside and
     // puts it back UNSENT. Proven live on Claude Code v2.1.288: C-u kills one visual line (consecutive kills
@@ -488,9 +523,52 @@ export async function runKeeper(opts) {
         if (fails > 0) log(`heartbeat recovered after ${fails} failure(s)`);
         fails = 0;
         reacquires = 0;
+        authFails = 0;
+        outageAt = null;
+        refusingSince = null;
         log('heartbeat ok');
         delay = KEEP_INTERVAL_MS * (1 + rand() * 0.2);
       } catch (err) {
+        if (isTransientFault(err)) {
+          if (outageAt === null) outageAt = now();
+        } else if (outageAt !== null && refusingSince === null) {
+          refusingSince = now();
+        }
+        // The collector is back from an outage but still booting: its refusals are not believed yet.
+        const inBoot = outageAt !== null && !isTransientFault(err) && now() - refusingSince < BOOT_WINDOW_MS;
+        const backoff = () => { fails += 1; delay = Math.min(BACKOFF_BASE_MS * 2 ** (fails - 1), BACKOFF_CAP_MS); };
+        if (isHoldLost(err) && outageAt !== null) {
+          // The hold may have lapsed while the collector was unreachable: re-claim it as the same session.
+          if (reclaim && err.status !== 404) {
+            try {
+              await reclaim();
+              log(`hold lapsed across the outage (${err.status || ''} ${err.message}); re-claimed as ${session}`);
+              fails = 0; authFails = 0; outageAt = null; refusingSince = null;
+              delay = 0;
+              continue;
+            } catch (re) {
+              const other = re instanceof QuoxApiError && re.status === 409 ? re.detail?.holder_session : null;
+              if (other && other !== session) {
+                log(`HOLD LOST: ${name} was taken by ${other} while the collector was unreachable; keeper exiting`);
+                try { forget(); } catch { /* best effort */ }
+                return { code: 0, reason: 'hold-lost' };
+              }
+              log(`re-claim not possible yet: ${re.status || ''} ${re.message}`);
+              if (isTransientFault(re) || inBoot) {
+                backoff();
+                if (fails >= MAX_FAILS) { log(`RETIRED after ${fails} consecutive failures; hold will lapse`); return { code: 1, reason: 'retired' }; }
+                continue;
+              }
+            }
+          } else if (inBoot) {
+            log(`heartbeat refused while the collector boots (${err.status || ''} ${err.message}); retrying, slot kept`);
+            backoff();
+            continue;
+          }
+          log(`HOLD LOST: ${name} is no longer held by ${session} (${err.status || ''} ${err.message}, after the collector came back); keeper exiting`);
+          try { forget(); } catch { /* best effort */ }
+          return { code: 0, reason: 'hold-lost' };
+        }
         if (isHoldLost(err)) {
           // #893: a lease that merely EXPIRED (e.g. auth stalled past the TTL)
           // also answers 409. Try one non-takeover re-lease per lapse, at most
@@ -512,9 +590,14 @@ export async function runKeeper(opts) {
           return { code: 0, reason: 'hold-lost' };
         }
         fails += 1;
-        const limit = err instanceof QuoxApiError && err.status === 401 ? MAX_AUTH_FAILS : MAX_FAILS;
-        log(`heartbeat FAILED (${fails}/${limit}): ${err.status || ''} ${err.message}`);
-        if (fails >= limit) {
+        // A 401 counts toward the short auth limit only outside a boot window (a booting collector
+        // answers 401 while auth warms up); inside one it rides the ordinary backoff.
+        const auth401 = err instanceof QuoxApiError && err.status === 401 && !inBoot;
+        if (auth401) authFails += 1; else authFails = 0;
+        const limit = auth401 ? MAX_AUTH_FAILS : MAX_FAILS;
+        const count = auth401 ? authFails : fails;
+        log(`heartbeat FAILED (${count}/${limit}): ${err.status || ''} ${err.message}`);
+        if (count >= limit) {
           log(`RETIRED after ${fails} consecutive failures; hold will lapse`);
           return { code: 1, reason: 'retired' };
         }

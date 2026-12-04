@@ -42,7 +42,7 @@ function NameStep({ onCreated, onSkip }) {
   return (
     <div className="qx-stack">
       <p className="qx-hint" style={{ margin: 0 }}>
-        Give your org's roadmap a name. QuoxPlan tracks streams, phases, plans and action items under it.
+        Give your org's roadmap a name. QuoxPlan tracks streams, phases, plans and follow-ups under it.
       </p>
       <label className="qx-stack qx-stack--tight">
         <span className="qx-hint qx-hint--sm">Name</span>
@@ -117,7 +117,7 @@ function ToolsStep() {
         </li>
         <li>The QuoxPlan skill + suggested rules block ships with the plugin for Claude sessions</li>
         <li>
-          <a href="https://quox.ai/docs/plugins/quoxplan" target="_blank" rel="noreferrer">
+          <a href="https://quox.ai/docs/quoxplan" target="_blank" rel="noreferrer">
             Full docs
           </a>
         </li>

@@ -2,57 +2,35 @@
  * SnapshotViewer — Read-only terminal snapshot viewer
  *
  * Renders a shared workspace snapshot: layout + buffered terminal output.
- * No live connections — just static output replay via xterm.js.
+ * No live connections, just static output replay through TerminalEmbed's
+ * replay mode.
  *
  * Route: /terminal/share/:shareId
  */
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
+import TerminalEmbed from '../../components/terminal/TerminalEmbed';
 import { getSnapshot } from '../../services/snapshotClient';
 import './snapshot-viewer.css';
 
+const SNAPSHOT_THEME = {
+  background: '#0a0a0a',
+  foreground: '#d4d4d8',
+  cursor: 'transparent',
+};
+
+const SNAPSHOT_OPTIONS = {
+  fontSize: 13,
+  fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+  scrollback: 5000,
+};
+
 /**
- * Minimal xterm renderer — writes pre-captured output into a terminal div.
- * Uses @xterm/xterm from the existing dependency.
+ * One captured pane: TerminalEmbed in replay mode (static, read-only, no
+ * socket) writes the pre-captured output.
  */
 function SnapshotPane({ mode, hostId, output }) {
-  const containerRef = useRef(null);
-  const termRef = useRef(null);
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-
-    const term = new Terminal({
-      cursorBlink: false,
-      disableStdin: true,
-      fontSize: 13,
-      fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-      theme: {
-        background: '#0a0a0a',
-        foreground: '#d4d4d8',
-        cursor: 'transparent',
-      },
-      scrollback: 5000,
-    });
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.open(containerRef.current);
-    try { fitAddon.fit(); } catch { /* best effort */ }
-    if (output) {
-      term.write(output);
-    }
-    termRef.current = term;
-
-    return () => {
-      term.dispose();
-      termRef.current = null;
-    };
-  }, [output]);
-
   return (
     <div className="snapshot-pane">
       <div className="snapshot-pane__header">
@@ -60,7 +38,13 @@ function SnapshotPane({ mode, hostId, output }) {
         {hostId && <span className="snapshot-pane__host">{hostId}</span>}
         {!output && <span className="snapshot-pane__empty">No output captured</span>}
       </div>
-      <div className="snapshot-pane__terminal" ref={containerRef} />
+      <div className="snapshot-pane__terminal">
+        <TerminalEmbed
+          replay={output || ''}
+          theme={SNAPSHOT_THEME}
+          terminalOptions={SNAPSHOT_OPTIONS}
+        />
+      </div>
     </div>
   );
 }

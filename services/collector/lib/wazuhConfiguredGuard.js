@@ -14,6 +14,8 @@ async function checkWazuhConfigured(orgId, { resolveCredentialForAgent, resolveW
   try {
     resolved = await resolveCredentialForAgent(orgId, 'argus', 'wazuh');
   } catch (err) {
+    // WAZ-11: a credential store that did not answer keeps its code so a caller can say so, not "not configured".
+    if (err && err.code === 'credential_store_unavailable') return { ok: false, code: err.code, error: `The Wazuh credential could not be used: ${err.message}. No approval was filed.` };
     return { ok: false, error: `The Wazuh credential could not be used: ${err.message}. No approval was filed.` };
   }
   try {

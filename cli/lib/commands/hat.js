@@ -4,6 +4,7 @@
  *   quox hat list
  *   quox hat show <id|key> [--rev <n>]
  *   quox hat reset <id|key> --yes      (audited reset-to-template, built-ins)
+ *   quox hat upgrade <id|key> [--dry-run|--yes]  (3-way merge of an org-edited built-in onto the current template)
  *   quox hat create <key> --name "<Name>" [--from <hat>] [--agents a,b] [--tools x,y] [--mode m] [--offer o]
  *   quox hat edit <hat> [--name N] [--add-agents|--remove-agents|--agents] [--add-tools|--remove-tools|--tools] [--mode m]
  *   quox hat delete <hat> --yes        (custom hats only)
@@ -42,6 +43,12 @@ export function templateLabel(hat) {
   const latestAuthor = Array.isArray(hat.revisions) && hat.revisions[0] ? hat.revisions[0].created_by : null;
   const customised = typeof latestAuthor === 'string' && !latestAuthor.startsWith('template:');
   if (latest && cur && cur < latest) return `v${cur} (template v${latest} available)`;
+  // Merge-upgrade: the last applied 3-way merge (org edits carried onto the new template).
+  const u = hat.last_upgrade;
+  if (u && u.to_template_version === cur) {
+    const k = Number(u.org_changes_kept) || 0;
+    return `v${cur}, upgraded from v${u.from_template_version}, ${k} org change${k === 1 ? '' : 's'} kept`;
+  }
   return customised ? `v${cur || '?'} (edited)` : `v${cur || '?'}`;
 }
 
@@ -88,6 +95,30 @@ export async function findUnknownAgents(client, orgId, ids) {
 }
 
 function isBuiltin(h) { return !!h?.template_key; }
+
+const fmtItem = (e) => (e.item !== undefined ? `${e.path}: ${e.item}` : e.path);
+
+/** Human preview of a merge upgrade (exported for reuse by other surfaces). */
+export function renderUpgradePreview(key, p) {
+  const out = [];
+  out.push(chalk.bold(`Hat ${key}: template v${p.from_template_version} -> v${p.to_template_version}`) + chalk.dim(`  (from rev ${p.from_revision})`));
+  out.push(`Tools added:    ${(p.tools_added || []).join(', ') || 'none'}`);
+  out.push(`Tools removed:  ${(p.tools_removed || []).join(', ') || 'none'}`);
+  const changed = (p.template_changed || []).map(c => c.path);
+  if (changed.length) out.push(`Template changed: ${changed.join(', ')}`);
+  out.push(chalk.bold(`Org changes kept (${(p.org_changes || []).length}):`));
+  for (const c of p.org_changes || []) out.push(`  ${c.change.padEnd(7)} ${fmtItem(c)}`);
+  if (!(p.org_changes || []).length) out.push('  none');
+  out.push(chalk.bold(`Conflicts, org choice kept (${(p.conflicts || []).length}):`));
+  for (const c of p.conflicts || []) out.push(`  ${c.path}${c.reason ? ` (${c.reason})` : ''}`);
+  if (!(p.conflicts || []).length) out.push('  none');
+  out.push(chalk.bold(`Held, would widen authorization (${(p.held || []).length}):`));
+  for (const c of p.held || []) out.push(`  ${c.path} ${(c.fields || []).join(', ')}`);
+  if (!(p.held || []).length) out.push('  none');
+  out.push(`Valid:          ${p.valid ? 'yes' : `NO: ${(p.errors || []).join('; ')}`}`);
+  out.push(`Digest:         ${p.from_digest || '-'} -> ${p.digest}`);
+  return out;
+}
 
 export function registerHatCommands(program, ctx) {
   const { client, auth } = ctx;
@@ -234,6 +265,51 @@ export function registerHatCommands(program, ctx) {
       if (program.opts().output === 'json') { console.log(JSON.stringify({ hat: h }, null, 2)); return; }
       console.log(`  Ⓠ QUOX │ hat ${h.key} reset to template │ rev ${h.current_revision} · ${templateLabel(h)} ✔`);
     });
+  // ── hat upgrade ─────────────────────────────────────────────────────────────
+  hat
+    .command('upgrade <hat>')
+    .description('Carry an org-edited built-in hat onto the current template (3-way merge: org changes kept, conflicts keep the org choice, widening authz changes held); previews unless --yes')
+    .option('--dry-run', 'preview the merge only (writes nothing); the default without --yes')
+    .option('--yes', 'apply the previewed merge as a new system-authored revision (audited)')
+    .action(async (ref, options) => {
+      auth.requireAuth();
+      if (options.dryRun && options.yes) throw new Error('Pass either --dry-run (preview) or --yes (apply), not both.');
+      const orgId = resolveOrgId(auth, program);
+      const list = await fetchList(client, orgId);
+      const found = findHat(list?.hats, ref);
+      if (!found) {
+        const keys = (list?.hats || []).map(h => h.key).join(', ') || 'none';
+        throw new Error(`No hat '${ref}' in this org. Available: ${keys}`);
+      }
+      const pep = resolveEndpoint('hat.upgrade.preview', { orgId, hatId: found.id });
+      let data;
+      try {
+        data = await client.get(pep.path, { service: pep.service });
+      } catch (err) {
+        const code = err?.response?.data?.error || err?.data?.error || err?.body?.error;
+        if (code === 'up_to_date') { console.log(`  Ⓠ QUOX │ hat ${found.key} upgrade │ already on template v${found.template_version} ✔`); return; }
+        throw err;
+      }
+      const p = data?.preview;
+      if (!p) throw new Error(`Upgrade preview for '${ref}' returned nothing`);
+      const json = program.opts().output === 'json';
+
+      if (!options.yes) {
+        if (json) { console.log(JSON.stringify({ preview: p, applied: false }, null, 2)); return; }
+        console.log(renderUpgradePreview(found.key, p).join('\n'));
+        console.log('');
+        console.log(`  dry run: nothing written. Apply with: quox hat upgrade ${found.key} --yes`);
+        return;
+      }
+      if (!p.valid) throw new Error(`The merged hat does not validate: ${(p.errors || []).join('; ')}`);
+      const aep = resolveEndpoint('hat.upgrade', { orgId, hatId: found.id });
+      const res = await client.post(aep.path, { service: aep.service, body: { expected_revision: p.from_revision } });
+      const h = res?.hat;
+      if (!h) throw new Error(`Upgrade of '${ref}' returned no hat`);
+      if (json) { console.log(JSON.stringify({ hat: h, preview: res.preview || p, applied: true }, null, 2)); return; }
+      console.log(`  Ⓠ QUOX │ hat ${h.key} upgraded │ rev ${h.current_revision} · ${templateLabel(h)} ✔`);
+    });
+
   // ── hat create (custom) ───────────────────────────────────────────────────────
   hat
     .command('create <key>')

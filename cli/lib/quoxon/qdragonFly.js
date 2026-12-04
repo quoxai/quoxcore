@@ -37,17 +37,18 @@ export function flyPose(ms) {
 /** The frame at `ms` since the pass began. still: the one fixed frame (mid-sky, wings raised). mono: shapes only. */
 /** The sky's size for a terminal `termRows` tall: the mid Q, or the small Q (headroom scaled to match) when the mid sky would
  *  not leave 10 rows for the transcript and composer. Never taller than max(12, termRows - 10). */
-export function flySky(termRows) {
-  const room = Math.max(12, (termRows || 40) - 10);
+export function flySky(termRows, chromeH = null) {
+  const room = chromeH == null ? Math.max(12, (termRows || 40) - 10) : (termRows || 40) - chromeH - 2; // measured chrome (app.js): the sky + margin + chrome must stay under the terminal height or Ink wipes the screen
   const fits = (size, top) => dragonLayout(120, { size, lm: 0, ty: top }).rows <= room;
-  if (fits(SIZE, TOP)) return { size: SIZE, top: TOP, bob: BOB };
+  if (fits(SIZE, TOP)) return { size: SIZE, top: TOP, bob: BOB, fits: true };
   const k = DSIZES.small / DSIZES[SIZE];
-  return { size: 'small', top: Math.round(TOP * k), bob: Math.max(1, Math.round(BOB * k)) };
+  const top = Math.round(TOP * k);
+  return { size: 'small', top, bob: Math.max(1, Math.round(BOB * k)), fits: chromeH == null || dragonLayout(120, { size: 'small', lm: 0, ty: top }).rows <= room };
 }
 
-export function flyFrame(ms, cols, { still = false, mono = false, theme = 'dark', termRows } = {}) {
+export function flyFrame(ms, cols, { still = false, mono = false, theme = 'dark', termRows, chromeH = null } = {}) {
   const t = still ? 0 : Math.max(0, Math.min(ms, FLY_PASS_MS));
-  const { size: SIZE, top: TOP, bob: BOB } = flySky(termRows);
+  const { size: SIZE, top: TOP, bob: BOB } = flySky(termRows, chromeH);
   const probe = dragonLayout(cols, { size: SIZE, lm: 0, ty: TOP });
   const rows = probe.rows;
   const xc = still ? cols / 2 : -SPAN + (cols + 2 * SPAN) * kf(t, [[0, 0], [FLY_PASS_MS, 1]]);

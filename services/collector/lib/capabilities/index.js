@@ -88,9 +88,10 @@ async function checkRequirement(req, orgId, p, ctx) {
       if (Object.keys(PROVIDER_NAMES).some((k) => r[k] === true)) return verdict('installed');
       return verdict('requires_setup', 'No AI provider connected');
     }
-    // Z2H-425: public prebuilt images ship without the Claude CLI; a Claude sign-in cannot work there.
+    // Z2H-425: public prebuilt images ship without the Claude CLI; a Claude sign-in cannot work there until it is
+    // installed (LAZY-AI-CLI: quox provider install claude-code, or the Quox terminal's y/N offer).
     if (req.provider === 'claude_subscription' && r.claude_cli === false) {
-      return verdict('unavailable', 'needs a local build (Claude CLI not in prebuilt images)');
+      return verdict('unavailable', 'not installed yet: run quox provider install claude-code');
     }
     if (r[req.provider]) return verdict('installed');
     // null = this provider's status could not be read (B5 presets on a vault error).

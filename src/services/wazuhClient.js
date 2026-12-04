@@ -11,6 +11,18 @@
 import { getPluginConfig } from './pluginConfigStorage'
 import { csrfFetch } from '../utils/csrfFetch'
 import { VAULT_CREATE, VAULT_LIST } from '../config/apiPaths'
+import {
+  collectorErrorText,
+  wazuhUpstreamError,
+  managerHealth,
+  countAgentStates,
+  toolPendingId,
+  toolFailed,
+  toolErrorText,
+  toolResultOf,
+  padAgentId,
+  govMoveError,
+} from './wazuhFormat'
 
 const COLLECTOR_BASE = '/collector/api/v1/wazuh'
 
@@ -61,14 +73,20 @@ async function wazuhFetch(endpoint, options = {}, orgId) {
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw new Error(body.error || body.detail || `Wazuh API error: ${res.status}`)
+    // The proxy's own refusal (403 method_not_allowed) carries the reason in `detail`.
+    throw new Error(collectorErrorText(`Wazuh API error (${options.method || 'GET'} ${endpoint.split('?')[0]})`, res.status, body))
   }
 
   const json = await res.json()
-  if (json.success === false) {
-    throw new Error(json.error || 'Wazuh API request failed')
-  }
+  // A Wazuh error (401/404) arrives as a collector 200 with the failure inside: never data.
+  const upstream = wazuhUpstreamError(json)
+  if (upstream) throw new Error(`Wazuh API request ${endpoint.split('?')[0]} failed: ${upstream}`)
   return json.data || json
+}
+
+/** A Wazuh feature with no collector route behind it: refuse plainly instead of calling a proxy that 403s. */
+function noCollectorRoute(what, why) {
+  return Promise.reject(new Error(`${what} is not available from the dashboard: ${why}`))
 }
 
 // ── Manager ──────────────────────────────────────────────
@@ -80,8 +98,10 @@ export async function getManagerStatus(orgId) {
   const headers = {}
   if (orgId) headers['X-Org-Id'] = orgId
   const res = await fetch(`${COLLECTOR_BASE}/manager/status`, { headers, credentials: 'include' })
-  if (!res.ok) throw new Error(`Manager status failed: ${res.status}`)
+  if (!res.ok) throw new Error(collectorErrorText('Manager status failed', res.status, await res.json().catch(() => ({}))))
   const json = await res.json()
+  const upstream = wazuhUpstreamError(json)
+  if (upstream) throw new Error(`Manager status failed: ${upstream}`)
   // Unwrap collector envelope: { success, data: { data: { affected_items } } } → { data: { affected_items } }
   return json.data || json
 }
@@ -118,8 +138,10 @@ export async function getAgents(params = {}, orgId) {
   const headers = {}
   if (orgId) headers['X-Org-Id'] = orgId
   const res = await fetch(`${COLLECTOR_BASE}/agents${query ? `?${query}` : ''}`, { headers, credentials: 'include' })
-  if (!res.ok) throw new Error(`Agents list failed: ${res.status}`)
+  if (!res.ok) throw new Error(collectorErrorText('Agents list failed', res.status, await res.json().catch(() => ({}))))
   const json = await res.json()
+  const upstream = wazuhUpstreamError(json)
+  if (upstream) throw new Error(`Agents list failed: ${upstream}`)
   // Unwrap collector envelope: { success, data: { data: { affected_items } } } → { data: { affected_items } }
   return json.data || json
 }
@@ -132,30 +154,35 @@ export async function getAgent(agentId, orgId) {
 }
 
 /**
- * Register a new agent (pre-enrollment)
+ * Register a new agent (pre-enrollment).
+ * WAZ P8: POST /agents is not on the collector's proxy allowlist (lib/wazuhProxyGuard.js)
+ * and no `quox wazuh` verb does it; enrolment happens through a governed deploy.
  */
-export async function registerAgent(name, ip = 'any', orgId) {
-  return wazuhFetch('/agents', {
-    method: 'POST',
-    body: JSON.stringify({ name, ip }),
-  }, orgId)
+export async function registerAgent(_name, _ip = 'any', _orgId) {
+  return noCollectorRoute('Registering a Wazuh agent', 'the collector has no route for it; deploy the agent (held for approval) instead')
 }
 
 /**
- * Remove an agent
+ * Remove an agent. WAZ P8: the governed wazuh_agent_remove tool, the path
+ * `quox wazuh remove` uses. It is held for a human approval; see requestAgentRemove.
  */
 export async function removeAgent(agentId, orgId) {
-  return wazuhFetch(`/agents/${agentId}`, { method: 'DELETE' }, orgId)
+  return requestAgentRemove(agentId, orgId)
 }
 
 /**
- * Get agent key for manual enrollment
+ * Get agent key for manual enrollment.
+ * WAZ P8: /agents/:id/key was removed from the proxy allowlist (FND_01M62W4RTE8T95Y4DNDDGG73RW,
+ * it returned a live enrolment key), so the dashboard does not read it.
  */
-export async function getAgentKey(agentId, orgId) {
-  return wazuhFetch(`/agents/${agentId}/key`, {}, orgId)
+export async function getAgentKey(_agentId, _orgId) {
+  return noCollectorRoute('Reading an agent enrolment key', 'the collector refuses it on purpose (it is a live secret)')
 }
 
 /**
+ * LEGACY (WAZ P8): the dashboard now deploys through requestAgentDeploy(), the
+ * governed wazuh_deploy_agent tool `quox wazuh deploy` uses (no browser-local config).
+ *
  * Deploy Wazuh agent to a host via bastion SSH
  * This calls a collector endpoint that handles the two-hop SSH deployment
  */
@@ -210,12 +237,13 @@ export async function deployAgentToHost(hostname, hostIp, options = {}, orgId) {
 export async function getDeployHistory(mode = 'latest', orgId) {
   const headers = {}
   if (orgId) headers['X-Org-Id'] = orgId
-  return fetch(`/collector/api/v1/wazuh/deploy-history?mode=${mode}`, { headers, credentials: 'include' })
-    .then(async (res) => {
-      if (!res.ok) return { deploys: [] }
-      return res.json()
-    })
-    .catch(() => ({ deploys: [] }))
+  // WAZ P8: an error body is not data. A failed read throws; it is never "no deploys".
+  const res = await fetch(`/collector/api/v1/wazuh/deploy-history?mode=${mode}`, { headers, credentials: 'include' })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok || body.success === false || !Array.isArray(body.deploys)) {
+    throw new Error(collectorErrorText('Deploy history failed', res.status, body))
+  }
+  return body
 }
 
 /**
@@ -268,18 +296,22 @@ export async function getAlerts(params = {}, orgId) {
   const headers = {}
   if (orgId) headers['X-Org-Id'] = orgId
   const res = await fetch(`${COLLECTOR_BASE}/alerts${query ? `?${query}` : ''}`, { headers, credentials: 'include' })
-  if (!res.ok) throw new Error(`Alerts fetch failed: ${res.status}`)
-  return res.json()
+  if (!res.ok) throw new Error(collectorErrorText('Alerts fetch failed', res.status, await res.json().catch(() => ({}))))
+  const json = await res.json()
+  // The route answers { success, data: [alert _source...], total }; anything else is an error, never "no alerts".
+  if (!json || json.success === false || !Array.isArray(json.data)) {
+    throw new Error(collectorErrorText('Alerts fetch failed', null, json && (json.message || json.error) ? json : { error: 'no alerts array' }))
+  }
+  return json
 }
 
 /**
- * Get alert summary (counts by severity, agent, rule)
+ * Get alert summary (counts by severity, agent, rule).
+ * WAZ P8: POST /alerts/summary is not on the proxy allowlist. The grouped view the
+ * CLI shows is `quox wazuh triage`: use getTriage().
  */
-export async function getAlertSummary(params = {}, orgId) {
-  return wazuhFetch('/alerts/summary', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  }, orgId)
+export async function getAlertSummary(_params = {}, _orgId) {
+  return noCollectorRoute('The alert summary', 'the collector has no route for it; use the triage view (GET /alerts/triage)')
 }
 
 // ── Vulnerability Detection ──────────────────────────────
@@ -296,8 +328,12 @@ export async function getVulnerabilities(agentId, params = {}, orgId) {
   const headers = {}
   if (orgId) headers['X-Org-Id'] = orgId
   const res = await fetch(`${COLLECTOR_BASE}/vulnerabilities?${query}`, { headers, credentials: 'include' })
-  if (!res.ok) throw new Error(`Vulnerabilities fetch failed: ${res.status}`)
-  return res.json()
+  if (!res.ok) throw new Error(collectorErrorText('Vulnerabilities fetch failed', res.status, await res.json().catch(() => ({}))))
+  const json = await res.json()
+  if (!json || json.success === false || !Array.isArray(json.data)) {
+    throw new Error(collectorErrorText('Vulnerabilities fetch failed', null, json && (json.message || json.error) ? json : { error: 'no vulnerabilities array' }))
+  }
+  return json
 }
 
 /**
@@ -319,10 +355,11 @@ export async function getSyscheck(agentId, params = {}, orgId) {
 }
 
 /**
- * Trigger a FIM scan on an agent
+ * Trigger a FIM scan on an agent.
+ * WAZ P8: PUT /syscheck/:id is not on the proxy allowlist and no governed tool runs it.
  */
-export async function triggerSyscheck(agentId, orgId) {
-  return wazuhFetch(`/syscheck/${agentId}`, { method: 'PUT' }, orgId)
+export async function triggerSyscheck(_agentId, _orgId) {
+  return noCollectorRoute('Starting a FIM scan', 'the collector has no route for it; Wazuh runs syscheck on its own schedule')
 }
 
 // ── SCA (Compliance) ─────────────────────────────────────
@@ -344,6 +381,10 @@ export async function getScaChecks(agentId, policyId, orgId) {
 // ── Active Response ──────────────────────────────────────
 
 /**
+ * LEGACY (WAZ P8): the dashboard now uses requestActiveResponse(), the governed
+ * wazuh_active_response tool path `quox wazuh active-response` takes. This
+ * dedicated route still files an inbox approval and is kept for its callers/tests.
+ *
  * Trigger an active response on agent(s) via the HITL-gated collector route.
  * Returns 202 awaiting_approval with an inbox_item_id — the caller does NOT
  * see immediate execution. The HITL Inbox approval card runs the command on
@@ -383,36 +424,46 @@ export const ACTIVE_RESPONSE_COMMANDS = [
 // ── Convenience ──────────────────────────────────────────
 
 /**
- * Get a full status overview (manager + agents + alert count)
+ * Full status overview (manager + agents), judged exactly like `quox wazuh status`:
+ * the same two routes (GET /manager/status, GET /agents?limit=500), the same
+ * required/optional daemon sets, the same agent state counts.
+ *
+ * WAZ P8: a failed read THROWS. It used to resolve to an empty manager and zero
+ * agents, which rendered an outage as "0 agents" (an error body is not data).
  */
 export async function getOverview(orgId) {
   const [manager, agents] = await Promise.all([
-    getManagerStatus(orgId).catch(() => ({ data: { affected_items: [] } })),
-    getAgents({ limit: '500' }, orgId).catch(() => ({ data: { affected_items: [], total_affected_items: 0 } })),
+    getManagerStatus(orgId),
+    getAgents({ limit: '500' }, orgId),
   ])
 
-  const agentList = agents?.data?.affected_items || []
-  const activeAgents = agentList.filter(a => a.status === 'active').length
-  const disconnectedAgents = agentList.filter(a => a.status === 'disconnected').length
-  const totalAgents = agents?.data?.total_affected_items || agentList.length
+  const daemonItems = manager?.data?.affected_items
+  if (!Array.isArray(daemonItems)) throw new Error('Manager status returned an unexpected body (no affected_items)')
+  const agentList = agents?.data?.affected_items
+  if (!Array.isArray(agentList)) throw new Error('Agents list returned an unexpected body (no affected_items)')
 
-  // Extract daemon statuses
-  const daemons = manager?.data?.affected_items?.[0] || {}
-
-  // Only these daemons must be running for a healthy manager
-  const CRITICAL_DAEMONS = ['wazuh-db', 'wazuh-modulesd', 'wazuh-analysisd', 'wazuh-remoted', 'wazuh-syscheckd']
-  const healthy = CRITICAL_DAEMONS.every(d => !daemons[d] || daemons[d] === 'running')
+  const daemons = daemonItems[0] && typeof daemonItems[0] === 'object' ? daemonItems[0] : {}
+  const health = managerHealth(daemons)
+  if (!health.names.length) throw new Error('Manager status returned no daemons')
+  const counts = countAgentStates(agentList)
+  const reportedTotal = agents?.data?.total_affected_items
+  const totalAgents = Number.isFinite(reportedTotal) && reportedTotal > agentList.length ? reportedTotal : agentList.length
 
   return {
     manager: {
       daemons,
-      healthy,
+      healthy: health.healthy,
+      stoppedCore: health.stoppedCore,
+      stopped: health.stopped,
+      running: health.running,
     },
     agents: {
       total: totalAgents,
-      active: activeAgents,
-      disconnected: disconnectedAgents,
-      neverConnected: agentList.filter(a => a.status === 'never_connected').length,
+      counted: agentList.length,
+      active: counts.active,
+      disconnected: counts.disconnected,
+      neverConnected: counts.never_connected,
+      pending: counts.pending,
       list: agentList,
     },
   }
@@ -576,6 +627,294 @@ export async function checkWazuhConfiguredServer(orgId, authFetch) {
   }
 }
 
+// ── WAZ P8: the CLI's routes, one client function per `quox wazuh` verb ─────
+//
+// Every function below calls the SAME collector route the matching CLI verb calls
+// (cli/lib/api/endpoints/mon.js, cli/lib/commands/wazuh*.js). A non-2xx, a
+// success:false body, or a body without the expected shape THROWS with the
+// collector's own words: it is never rendered as an empty list.
+
+const TOOLS_EXECUTE = '/collector/api/v1/tools/execute'
+/** The CLI's SLOW_READS budget for a full-fleet CVE ranking and a report build (two indexer passes + feeds). */
+export const WAZUH_SLOW_READ_MS = 180000
+
+/**
+ * One collector JSON call. Throws Error(message) with .status and .body on a
+ * non-2xx or a success:false body; returns the parsed body otherwise.
+ */
+async function collectorJson(path, { method = 'GET', body, orgId, timeoutMs, label } = {}) {
+  const headers = {}
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (orgId) headers['X-Org-Id'] = orgId
+  const ctl = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null
+  let res
+  try {
+    res = await fetch(`/collector${path}`, {
+      method,
+      headers,
+      credentials: 'include',
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(ctl ? { signal: ctl.signal } : {}),
+    })
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new Error(`${label || `${method} ${path}`} timed out after ${Math.round(timeoutMs / 1000)} s`)
+    throw new Error(`${label || `${method} ${path}`} failed: ${err && err.message ? err.message : 'network error'}`)
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  const json = await res.json().catch(() => null)
+  if (!res.ok || !json || json.success === false) {
+    const e = new Error(collectorErrorText(label || `${method} ${path}`, res.status, json || { error: 'the collector returned no JSON body' }))
+    e.status = res.status
+    e.body = json
+    throw e
+  }
+  return json
+}
+
+/** Reject a body that lacks the field the CLI requires, with the collector's words if it has any. */
+function requireShape(label, json, ok, what) {
+  if (!ok) throw new Error(collectorErrorText(label, null, { error: (json && (json.message || json.error)) || what }))
+  return json
+}
+
+/**
+ * Run one governed Wazuh tool through POST /api/v1/tools/execute, the path every
+ * `quox wazuh` write (and fim/sca) takes. A write is held for a human: the result
+ * is { pending: true, approvalId } and NOTHING has run yet. The policy layer may
+ * answer a held write with HTTP 403 + { pending, approvalId }; that is pending too.
+ *
+ * @returns {Promise<{ pending: boolean, approvalId: string|null, result: object, raw: object }>}
+ */
+export async function executeWazuhTool(tool, input, orgId) {
+  const headers = { 'Content-Type': 'application/json' }
+  if (orgId) headers['X-Org-Id'] = orgId
+  const res = await fetch(TOOLS_EXECUTE, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    // agent_id argus: every wazuh_* tool is in ARGUS's hat, so the call is never auto-delegated into prose.
+    body: JSON.stringify({ tool_name: tool, input: input || {}, agent_id: 'argus', ...(orgId ? { org_id: orgId } : {}) }),
+  })
+  const data = await res.json().catch(() => null)
+  const approvalId = toolPendingId(data)
+  if (approvalId) return { pending: true, approvalId, result: toolResultOf(data), raw: data }
+  if (!res.ok) {
+    const e = new Error(collectorErrorText(`${tool} (POST /api/v1/tools/execute)`, res.status, data || {}))
+    e.status = res.status
+    e.body = data
+    throw e
+  }
+  if (toolFailed(data)) throw new Error(toolErrorText(tool, data))
+  return { pending: false, approvalId: null, result: toolResultOf(data), raw: data }
+}
+
+/**
+ * Active response through the governed wazuh_active_response tool, exactly the
+ * input `quox wazuh active-response` sends. Held for a human approval: the caller
+ * must say "sent for approval", never "done".
+ */
+export async function requestActiveResponse(agentIds, command, reason, args = [], orgId) {
+  const ids = (Array.isArray(agentIds) ? agentIds : [agentIds]).map(padAgentId).filter(Boolean)
+  if (!ACTIVE_RESPONSE_COMMANDS.some((c) => c.id === command)) {
+    throw new Error(`command must be one of: ${ACTIVE_RESPONSE_COMMANDS.map((c) => c.id).join(', ')}`)
+  }
+  if (!ids.length) throw new Error('at least one agent id is required')
+  const why = String(reason || '').trim()
+  if (why.length < 10) throw new Error('reason is required, at least 10 characters (the approver sees it)')
+  const input = { command, agent_ids: ids, reason: why }
+  const a = (Array.isArray(args) ? args : []).map((x) => String(x).trim()).filter(Boolean)
+  if (a.length) input.args = a
+  return executeWazuhTool('wazuh_active_response', input, orgId)
+}
+
+/** Remove an agent through the governed wazuh_agent_remove tool (`quox wazuh remove`). Held for approval. */
+export async function requestAgentRemove(agentId, orgId) {
+  const id = padAgentId(agentId)
+  if (!id) throw new Error('agent id is required')
+  return executeWazuhTool('wazuh_agent_remove', { agent_id: id }, orgId)
+}
+
+/**
+ * Install the agent on one host through the governed wazuh_deploy_agent tool
+ * (`quox wazuh deploy <host> --ip`). hostname and host_ip are both required. Held for approval.
+ */
+export async function requestAgentDeploy({ hostname, hostIp, sshUser, sshPort } = {}, orgId) {
+  if (!hostname || !hostIp) throw new Error('hostname and host address are both required')
+  const input = { hostname: String(hostname), host_ip: String(hostIp) }
+  if (sshUser) input.ssh_user = String(sshUser)
+  if (sshPort) input.ssh_port = Number(sshPort)
+  return executeWazuhTool('wazuh_deploy_agent', input, orgId)
+}
+
+/** FIM (syscheck) for one agent through the wazuh_fim read tool (`quox wazuh fim --agent`). */
+export async function getFim(agentId, { limit = 20, file, search } = {}, orgId) {
+  const input = { agent_id: padAgentId(agentId), limit: Number(limit) || 20 }
+  if (file) input.file = file
+  if (search) input.search = search
+  const { result } = await executeWazuhTool('wazuh_fim', input, orgId)
+  const list = ['events', 'files', 'items', 'affected_items'].map((k) => result[k]).find(Array.isArray)
+  if (!list) throw new Error('wazuh_fim returned an unexpected body (no events)')
+  return { events: list, total: Number.isFinite(Number(result.total)) ? Number(result.total) : list.length }
+}
+
+/** SCA policies (and with policyId, that policy's failed checks) through the wazuh_sca read tool (`quox wazuh sca`). */
+export async function getSca(agentId, { policyId, limit } = {}, orgId) {
+  const input = { agent_id: padAgentId(agentId) }
+  if (policyId) input.policy_id = policyId
+  if (limit) input.limit = Number(limit)
+  const { result } = await executeWazuhTool('wazuh_sca', input, orgId)
+  if (!Array.isArray(result.policies)) throw new Error('wazuh_sca returned an unexpected body (no policies)')
+  return { policies: result.policies, failedChecks: Array.isArray(result.failed_checks) ? result.failed_checks : null, failedTotal: result.failed_total ?? null }
+}
+
+/** `quox wazuh triage`: GET /api/v1/wazuh/alerts/triage { since, level, limit } -> { window, min_level, groups, total_alerts }. */
+export async function getTriage({ since, level, limit } = {}, orgId) {
+  const q = new URLSearchParams()
+  if (since) q.set('since', String(since))
+  if (level !== undefined && level !== null && level !== '') q.set('level', String(level))
+  if (limit) q.set('limit', String(limit))
+  const qs = q.toString()
+  const label = 'Triage (GET /api/v1/wazuh/alerts/triage)'
+  const json = await collectorJson(`/api/v1/wazuh/alerts/triage${qs ? `?${qs}` : ''}`, { orgId, label })
+  return requireShape(label, json, Array.isArray(json.groups), 'no groups array')
+}
+
+/** `quox wazuh coverage`: GET /api/v1/wazuh/coverage -> { summary, missing_agent, disconnected, no_vuln_inventory, unknown_to_fleet, fleet_error?, vuln_error? }. */
+export async function getCoverage(orgId) {
+  const label = 'Coverage (GET /api/v1/wazuh/coverage)'
+  const json = await collectorJson('/api/v1/wazuh/coverage', { orgId, label })
+  return requireShape(label, json, json.summary && typeof json.summary === 'object', 'no summary')
+}
+
+/**
+ * `quox wazuh vulns --priority`: GET /api/v1/wazuh/vulnerabilities/priority
+ * { limit, kev_only, agent_id | agent_name } -> { summary, coverage, items }. Up to 180 s.
+ */
+export async function getVulnPriority({ limit, kevOnly, agent } = {}, orgId) {
+  const q = new URLSearchParams()
+  if (limit) q.set('limit', String(limit))
+  if (kevOnly) q.set('kev_only', 'true')
+  if (agent) {
+    if (/^\d+$/.test(String(agent))) q.set('agent_id', padAgentId(agent))
+    else q.set('agent_name', String(agent))
+  }
+  const qs = q.toString()
+  const label = 'Exploit priority (GET /api/v1/wazuh/vulnerabilities/priority)'
+  const json = await collectorJson(`/api/v1/wazuh/vulnerabilities/priority${qs ? `?${qs}` : ''}`, { orgId, label, timeoutMs: WAZUH_SLOW_READ_MS })
+  return requireShape(label, json, Array.isArray(json.items) && json.summary, 'no items array')
+}
+
+/** `quox wazuh incidents [--open --since --limit]`: GET /api/v1/wazuh/incidents -> { incidents }. */
+export async function listIncidents({ open, since, limit } = {}, orgId) {
+  const q = []
+  if (open) q.push('open=1')
+  if (since) q.push(`since=${encodeURIComponent(since)}`)
+  if (limit) q.push(`limit=${encodeURIComponent(limit)}`)
+  const label = 'Incidents (GET /api/v1/wazuh/incidents)'
+  const json = await collectorJson(`/api/v1/wazuh/incidents${q.length ? `?${q.join('&')}` : ''}`, { orgId, label })
+  return requireShape(label, json, Array.isArray(json.incidents), 'no incidents array')
+}
+
+/** `quox wazuh incidents show <id>`: GET /api/v1/wazuh/incidents/:id -> { incident }. */
+export async function getIncident(id, orgId) {
+  const label = `Incident ${id} (GET /api/v1/wazuh/incidents/:id)`
+  const json = await collectorJson(`/api/v1/wazuh/incidents/${encodeURIComponent(id)}`, { orgId, label })
+  return requireShape(label, json, json.incident && typeof json.incident === 'object', 'no incident')
+}
+
+/** `quox wazuh incidents close <id> --reason`: POST /api/v1/wazuh/incidents/:id/close { reason } -> { incident }. */
+export async function closeIncident(id, reason, orgId) {
+  const why = String(reason || '').trim()
+  if (!why) throw new Error('a reason is required (what you found, for the record)')
+  const label = `Close incident ${id} (POST /api/v1/wazuh/incidents/:id/close)`
+  const json = await collectorJson(`/api/v1/wazuh/incidents/${encodeURIComponent(id)}/close`, { method: 'POST', body: { reason: why }, orgId, label })
+  return requireShape(label, json, json.incident && typeof json.incident === 'object', 'no incident')
+}
+
+/**
+ * `quox wazuh incidents diagnose <id>`: POST /api/v1/wazuh/incidents/:id/diagnose -> { incident } with
+ * incident.diagnosis { status, host, checks[{name,status,ok,detail,lines?,approval_id?}], summary }.
+ * Off-allowlist reads come back as needs_approval with their approval ids; they have NOT run.
+ */
+export async function diagnoseIncident(id, orgId) {
+  const label = `Diagnose incident ${id} (POST /api/v1/wazuh/incidents/:id/diagnose)`
+  const json = await collectorJson(`/api/v1/wazuh/incidents/${encodeURIComponent(id)}/diagnose`, { method: 'POST', body: {}, orgId, label })
+  return requireShape(label, json, json.incident && json.incident.diagnosis, 'no diagnosis')
+}
+
+/**
+ * `quox wazuh incidents escalate <id> [--engagement]`: POST /api/v1/wazuh/incidents/:id/escalate
+ * { engagement? } -> { engagement, created_engagement, finding, incident }.
+ */
+export async function escalateIncident(id, engagement, orgId) {
+  const body = engagement && String(engagement).trim() ? { engagement: String(engagement).trim() } : {}
+  const label = `Escalate incident ${id} (POST /api/v1/wazuh/incidents/:id/escalate)`
+  const json = await collectorJson(`/api/v1/wazuh/incidents/${encodeURIComponent(id)}/escalate`, { method: 'POST', body, orgId, label })
+  return requireShape(label, json, json.finding && json.engagement, 'no finding')
+}
+
+/**
+ * WAZ P11: the linked governance incident's lifecycle, through the SAME witnessed route the CLI uses
+ * (`quox monitoring incidents claim|status` -> POST /governance/incidents/:id/transition). Org comes from the signed-in
+ * person on the collector, never the body; claim is self only. -> { incident, transition, witnessed }.
+ */
+async function transitionGovernanceIncident(govId, body, verb) {
+  const label = `${verb} governance incident ${govId} (POST /governance/incidents/:id/transition)`
+  const json = await collectorJson(`/governance/incidents/${encodeURIComponent(govId)}/transition`, { method: 'POST', body, label })
+  return requireShape(label, json, json.incident && typeof json.incident === 'object', 'no incident')
+}
+
+/** `quox monitoring incidents claim <id>`: assigns it to you; open moves to investigating. */
+export async function claimGovernanceIncident(govId) {
+  return transitionGovernanceIncident(govId, { assigned_to: 'me' }, 'Claim')
+}
+
+/** `quox monitoring incidents status <id> <status> [--resolution]`: checked the same way the CLI checks it first. */
+export async function moveGovernanceIncident(govId, status, resolution) {
+  const bad = govMoveError(status, resolution)
+  if (bad) throw new Error(bad)
+  const r = typeof resolution === 'string' ? resolution.trim() : ''
+  return transitionGovernanceIncident(govId, r ? { status, resolution: r } : { status }, 'Move')
+}
+
+/** `quox wazuh report list`: GET /api/v1/wazuh/reports -> { reports }. */
+export async function listReports(orgId) {
+  const label = 'Reports (GET /api/v1/wazuh/reports)'
+  const json = await collectorJson('/api/v1/wazuh/reports', { orgId, label })
+  return requireShape(label, json, Array.isArray(json.reports), 'no reports array')
+}
+
+/** `quox wazuh report generate [--agent]`: POST /api/v1/wazuh/reports { agent? } (up to 180 s) -> signed report. */
+export async function generateReport({ agent } = {}, orgId) {
+  const body = agent ? { agent: String(agent) } : {}
+  const label = 'Generate report (POST /api/v1/wazuh/reports)'
+  const json = await collectorJson('/api/v1/wazuh/reports', { method: 'POST', body, orgId, label, timeoutMs: WAZUH_SLOW_READ_MS })
+  return requireShape(label, json, json.report && json.signature, 'no report')
+}
+
+/** `quox wazuh report show <id>`: GET /api/v1/wazuh/reports/:id -> the stored signed report. */
+export async function getReport(id, orgId) {
+  const label = `Report ${id} (GET /api/v1/wazuh/reports/:id)`
+  const json = await collectorJson(`/api/v1/wazuh/reports/${encodeURIComponent(id)}`, { orgId, label })
+  return requireShape(label, json, json.report && json.signature, 'no report')
+}
+
+/** `quox wazuh report verify <id>`: GET /api/v1/wazuh/reports/:id/verify -> { valid, hash_ok, binding_ok, signature_ok, key_source, trust_anchored, reason? }. */
+export async function verifyReport(id, orgId) {
+  const label = `Verify report ${id} (GET /api/v1/wazuh/reports/:id/verify)`
+  const json = await collectorJson(`/api/v1/wazuh/reports/${encodeURIComponent(id)}/verify`, { orgId, label })
+  return requireShape(label, json, typeof json.valid === 'boolean', 'no verdict')
+}
+
+/** `quox wazuh hooks list`: GET /api/v1/wazuh/hooks -> { hooks }. Never carries a secret (hashes only, server-side). */
+export async function listHooks(orgId) {
+  const label = 'Alert hooks (GET /api/v1/wazuh/hooks)'
+  const json = await collectorJson('/api/v1/wazuh/hooks', { orgId, label })
+  return requireShape(label, json, Array.isArray(json.hooks), 'no hooks array')
+}
+
 export default {
   getManagerStatus,
   getManagerInfo,
@@ -603,4 +942,23 @@ export default {
   migrateLocalCredsToVault,
   saveWazuhConfig,
   checkWazuhConfiguredServer,
+  executeWazuhTool,
+  requestActiveResponse,
+  requestAgentRemove,
+  requestAgentDeploy,
+  getFim,
+  getSca,
+  getTriage,
+  getCoverage,
+  getVulnPriority,
+  listIncidents,
+  getIncident,
+  closeIncident,
+  diagnoseIncident,
+  escalateIncident,
+  listReports,
+  generateReport,
+  getReport,
+  verifyReport,
+  listHooks,
 }

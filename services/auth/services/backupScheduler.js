@@ -19,7 +19,7 @@ import { ulid, createAuditEvent } from '../utils/helpers.js';
 import { emitItemCreated, emitStatsUpdate } from '../utils/inboxEvents.js';
 import { spawn } from 'child_process';
 import { tryLaunchDetachedBackup } from '../lib/backupDetach.js';
-import { classifyBackupExit, parseSkippedRequired, degradedMessage, emptyArchiveMessage, hasArchive } from '../lib/backupStatus.js';
+import { classifyBackupExit, parseSkippedRequired, degradedMessage, emptyArchiveMessage, hasArchive, parseArchivePath } from '../lib/backupStatus.js';
 import * as fs from 'fs/promises';
 import { existsSync } from 'fs';
 import { createHash } from 'crypto';
@@ -351,8 +351,7 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
     let archiveSize = 0;
 
     // Find the created archive
-    const archiveMatch = String(stdout || '').match(/Created archive: ([^\s]+\.tar\.gz)/);
-    const archivePath = archiveMatch ? archiveMatch[1] : null;
+    const archivePath = parseArchivePath(stdout);
     if (archivePath && existsSync(archivePath)) {
         archiveSize = (await fs.stat(archivePath)).size;
     }

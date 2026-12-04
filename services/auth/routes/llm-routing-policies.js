@@ -8,6 +8,7 @@ import {
     saveLlmRoutingPolicy,
     validateStoredLlmRoutingPolicy,
 } from './llmRoutingPolicy.js';
+import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
 
 const router = Router();
 
@@ -87,7 +88,7 @@ router.get('/internal/orgs/:orgId/llm-routing-policy', (req, res) => {
     const expectedKey = process.env.INTERNAL_SERVICE_KEY;
     if (!expectedKey) return res.status(401).json({ error: 'Service key not configured' });
     const serviceKey = req.headers['x-service-key'];
-    if (!serviceKey || serviceKey !== expectedKey) {
+    if (!serviceKeyMatches(serviceKey, expectedKey)) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 

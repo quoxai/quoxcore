@@ -135,4 +135,74 @@ const objective_get = {
   },
 };
 
-module.exports = { AGGREGATE_READ_TOOLS: { objective_counts, objective_checkpoints_pending, objective_get } };
+// OBJECTIVES-CHAT (objeng journey round 2): "show me the evidence for that" answered with workflow ids and no
+// envelope ids, and WARD verify on the objective id was NOT_WITNESSED (the id was never an envelope). The
+// objective's own envelope log (QuoxTasks, the log `GET /api/objectives/:id/envelopes` serves) names each
+// envelope; each one is checked against WARD with the same read ward_verify uses. Org + user from the turn.
+const objective_evidence = {
+  name: 'objective_evidence',
+  description: 'For ONE objective, list each recorded envelope id (what happened, when) with its WARD receipt status, so the user can verify each with `quox governance ward verify --envelope <id>`. Use this for "show me the evidence for that objective / task", "prove it ran", "what envelopes did it produce". NOT_WITNESSED means no WARD entry exists for that envelope; UNKNOWN means WARD could not be read. Quote the real envelope ids; never invent one, and never offer the objective id or a workflow id as an envelope id. Read-only.',
+  input_schema: { type: 'object', properties: { objective_id: { type: 'string', description: 'The objective id (e.g. 01J...).' } }, required: ['objective_id'] },
+  execute: async (input, ctx) => {
+    const orgId = ctx && ctx.orgId;
+    if (!orgId) return { success: false, error: 'No organization context for this turn; refusing to read.' };
+    const id = input && typeof input.objective_id === 'string' ? input.objective_id.trim() : '';
+    if (!id) return { success: false, error: 'objective_id is required.' };
+    const tasksUrl = `http://${process.env.TASKS_HOST || 'tasks'}:${process.env.TASKS_PORT || '3104'}`;
+    let list;
+    try {
+      const res = await fetch(`${tasksUrl}/api/objectives/${encodeURIComponent(id)}/envelopes`, {
+        headers: { 'X-Org-Id': orgId, 'X-User-Id': (ctx && ctx.userId) || '', 'X-Service-Key': process.env.INTERNAL_SERVICE_KEY || '' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (res.status === 404) return { success: false, error: `No objective ${id} is readable in this org. Say so; do not guess.` };
+      if (!res.ok) return { success: false, error: `The envelope log of objective ${id} could not be read (HTTP ${res.status}). Say so; do not estimate.` };
+      const body = await res.json();
+      list = Array.isArray(body && body.envelopes) ? body.envelopes : [];
+    } catch (e) {
+      return { success: false, error: `The envelope log of objective ${id} could not be read (${(e && e.code) || 'error'}). Say so.` };
+    }
+    if (list.length === 0) {
+      return {
+        success: true, source: 'QuoxTasks objective envelope log', as_of: new Date().toISOString(), objective_id: id,
+        envelope_count: 0, witnessed_count: 0, envelopes: [],
+        message: `Objective ${id} has no envelopes recorded, so there is nothing to verify. Say so plainly; do not substitute the objective id or a workflow id.`,
+      };
+    }
+    const MAX = 50;
+    const shown = list.slice(0, MAX);
+    const wardVerify = require('./parityReadTools.js').PARITY_READ_TOOLS.ward_verify;
+    const envelopes = [];
+    for (const e of shown) {
+      let ward_status = 'UNKNOWN';
+      try {
+        const v = await wardVerify.execute({ envelope_id: e.id }, { orgId });
+        if (v && v.success) ward_status = v.witnessed ? 'WITNESSED' : (v.status || 'NOT_WITNESSED');
+      } catch { /* UNKNOWN: WARD could not be read */ }
+      const row = {
+        envelope_id: e.id, intent: e.intent, type: e.type, at: e.created_at || e.ts || null, task_id: e.task_id || null, ward_status,
+        verify_command: `quox governance ward verify --envelope ${e.id}`,
+      };
+      // EVIDENCE: the tasks outbox still holds this envelope (collector never acked it).
+      // Say why it is not witnessed instead of a bare NOT_WITNESSED.
+      if (e.delivery && ward_status !== 'WITNESSED') {
+        row.ward_status = 'NOT_DELIVERED';
+        row.delivery_note = `not delivered: ${e.delivery.last_error || 'collector has not acknowledged it yet'} (${e.delivery.status}, ${e.delivery.attempts} attempts)`;
+      }
+      envelopes.push(row);
+    }
+    return {
+      success: true,
+      source: 'QuoxTasks objective envelope log + WARD',
+      as_of: new Date().toISOString(),
+      objective_id: id,
+      envelope_count: list.length,
+      truncated: list.length > MAX,
+      witnessed_count: envelopes.filter((e) => e.ward_status === 'WITNESSED').length,
+      unknown_count: envelopes.filter((e) => e.ward_status === 'UNKNOWN').length,
+      envelopes,
+    };
+  },
+};
+
+module.exports = { AGGREGATE_READ_TOOLS: { objective_counts, objective_checkpoints_pending, objective_get, objective_evidence } };

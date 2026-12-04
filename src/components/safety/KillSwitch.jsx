@@ -165,7 +165,15 @@ export function KillSwitch() {
 }
 
 export function DefconIndicator() {
-  const { currentDefcon, dryRunMode, setDryRunMode } = useSafety()
+  // #1432: the badge shows the SERVER-ENFORCED instance DEFCON (killSwitchStore,
+  // via serverDefcon), not the browser-local per-operation classification
+  // (currentDefcon, driven by local health). The old binding could show AMBER
+  // while the server was GREEN, or GREEN while it was RED. serverDefcon is null
+  // until the on-load fetch resolves (and if the collector is unreachable), so
+  // show an honest unknown rather than a GREEN that could mask a RED server.
+  // It is read once on load (a display aid); `quox safety status` is the live
+  // authoritative source.
+  const { serverDefcon, dryRunMode, setDryRunMode } = useSafety()
 
   const defconColors = {
     GREEN: '#30ff90',
@@ -175,15 +183,20 @@ export function DefconIndicator() {
     RED: '#38bdf8'
   }
 
+  const known = serverDefcon != null
+  const level = known ? serverDefcon : 'UNKNOWN'
+
   return (
     <div className="defcon-indicator">
       <div
-        className={`defcon-badge defcon-${currentDefcon.toLowerCase()}`}
-        style={{ '--defcon-color': defconColors[currentDefcon] }}
-        title={`Current DEFCON level: ${currentDefcon}`}
+        className={`defcon-badge defcon-${level.toLowerCase()}`}
+        style={{ '--defcon-color': known ? defconColors[serverDefcon] : '#8a94a6' }}
+        title={known
+          ? `Enforced DEFCON level (server): ${serverDefcon}`
+          : 'Enforced DEFCON level unavailable — server not reached yet'}
       >
         <span className="defcon-dot" />
-        <span className="defcon-label">DEFCON {currentDefcon}</span>
+        <span className="defcon-label">DEFCON {known ? serverDefcon : '—'}</span>
       </div>
       <button
         className={`dry-run-toggle ${dryRunMode ? 'active' : ''}`}

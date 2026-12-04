@@ -25,7 +25,6 @@ import {
 // bastion host directly.
 const DEFAULT_CONFIG = {
   baseUrl: '/collector/api/v1/bastion/proxy',
-  authServiceUrl: '/api/auth',
   timeout: 30000
 }
 
@@ -68,12 +67,13 @@ async function request(path, options = {}) {
     ...options.headers
   }
 
+  const { timeoutMs, ...fetchOptions } = options
   const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), config.timeout)
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs || config.timeout)
 
   try {
     const response = await fetch(url, {
-      ...options,
+      ...fetchOptions,
       headers,
       credentials: 'include',
       signal: controller.signal
@@ -211,6 +211,18 @@ export async function listGroupHosts(group) {
 
 // ============ Execution ============
 
+// BASTION-HARDEN P3 (quoxbastion#40): the browser waits for an exec as long as the exec itself may run
+// (Bastion's `timeout`, seconds) plus a margin, never less than the default request timeout and never more
+// than the collector proxy's hard cap. A fixed 30s wait reported long approved commands as failed.
+const EXEC_WAIT_MARGIN_MS = 20000
+const EXEC_WAIT_MAX_MS = 15 * 60 * 1000
+
+function execWaitMs(timeoutSecs) {
+  const secs = Number(timeoutSecs)
+  if (!Number.isFinite(secs) || secs <= 0) return config.timeout
+  return Math.min(EXEC_WAIT_MAX_MS, Math.max(config.timeout, Math.round(secs * 1000) + EXEC_WAIT_MARGIN_MS))
+}
+
 /**
  * Execute a command on one or more hosts
  * @param {Object} options - Execution options
@@ -218,10 +230,12 @@ export async function listGroupHosts(group) {
  * @param {string} options.group - Target group (alternative to targets)
  * @param {string} options.command - Command to execute
  * @param {number} options.timeout - Execution timeout in seconds
- * @param {string} [options.approvalToken] - Optional approval token for pre-approved commands
+ * @param {string} [options.approvalItemId] - Inbox item id of an APPROVED bastion request. Sent to the
+ *   collector proxy, which checks it is a fresh approval in the caller's org for this exact command and
+ *   host and mints the X-Bastion-Approval-Grant itself. The browser never sends or holds a grant.
  * @returns {Promise<Array>} - Execution results
  */
-export async function execCommand({ targets, group, command, timeout = 60, approvalToken = null }) {
+export async function execCommand({ targets, group, command, timeout = 60, approvalItemId = null }) {
   const requestBody = {
     targets,
     group,
@@ -229,22 +243,14 @@ export async function execCommand({ targets, group, command, timeout = 60, appro
     timeout,
     parallel: true
   }
-
-  // Include approval token in request body if provided
-  if (approvalToken) {
-    requestBody.approval_token = approvalToken
-  }
-
-  const headers = {}
-  // Also include token in header for bastion verification
-  if (approvalToken) {
-    headers['X-Bastion-Approval-Token'] = approvalToken
+  if (approvalItemId) {
+    requestBody.approval_item_id = approvalItemId
   }
 
   const data = await request('/exec', {
     method: 'POST',
-    headers,
-    body: JSON.stringify(requestBody)
+    body: JSON.stringify(requestBody),
+    timeoutMs: execWaitMs(timeout)
   })
   logCommandExecuted(targets || group, command)
   return data.results || []
@@ -254,20 +260,10 @@ export async function execCommand({ targets, group, command, timeout = 60, appro
  * Execute a command on a single host
  * @param {string} hostId - Host ID
  * @param {string} command - Command to execute
- * @param {string} [token] - Optional approval token for pre-approved commands
  * @returns {Promise<Object>} - Execution result
  */
-export async function execOnHost(hostId, command, token = null) {
-  if (token) {
-    // Verify token with auth service before execution
-    const isValid = await verifyApprovalToken(token)
-    if (!isValid) {
-      throw new Error('Invalid or expired approval token')
-    }
-  }
-
-  const options = token ? { approvalToken: token } : {}
-  const results = await execCommand({ targets: [hostId], command, ...options })
+export async function execOnHost(hostId, command) {
+  const results = await execCommand({ targets: [hostId], command })
   return results[0]
 }
 
@@ -281,220 +277,111 @@ export async function execOnGroup(group, command) {
   return await execCommand({ group, command })
 }
 
-// ============ Approval Token Operations ============
+// ============ Approvals (auth service, org-scoped) ============
 
-/**
- * Execute a command with an approval token
- * @param {string} hostId - Host ID
- * @param {string} command - Command to execute
- * @param {string} token - Approval token for verification
- * @returns {Promise<Object>} - Execution result
- */
-export async function execWithApprovalToken(hostId, command, token) {
-  if (!token) {
-    throw new Error('Approval token is required')
+// Reached through the same /api/orgs proxy every org-scoped auth call uses (cookie auth + CSRF).
+async function defaultAuthFetch(path, options = {}) {
+  const csrfMatch = typeof document !== 'undefined' ? document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) : null
+  const headers = { ...options.headers }
+  if (csrfMatch) headers['X-CSRF-Token'] = csrfMatch[1]
+  if (!headers['Content-Type'] && options.body) headers['Content-Type'] = 'application/json'
+  return fetch(path, { ...options, credentials: 'include', headers })
+}
+
+function requireOrg(orgId) {
+  if (!orgId || typeof orgId !== 'string' || orgId === 'default') {
+    throw new Error('A signed-in organization is required to request or check a Bastion approval')
   }
+  return encodeURIComponent(orgId)
+}
 
-  const requestBody = {
-    targets: [hostId],
-    command,
-    timeout: 60,
-    parallel: true,
-    approval_token: token
+async function approvalsCall(path, options, authFetch) {
+  const doFetch = authFetch || defaultAuthFetch
+  const response = await doFetch(path, options)
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    throw new Error((data && (data.error || data.message)) || `HTTP ${response.status}`)
   }
-
-  const data = await request('/exec', {
-    method: 'POST',
-    headers: {
-      'X-Bastion-Approval-Token': token
-    },
-    body: JSON.stringify(requestBody)
-  })
-
-  return data.results?.[0] || null
+  return data
 }
 
 /**
- * Verify an approval token with the auth service
- * @param {string} token - Approval token to verify
- * @returns {Promise<boolean>} - True if token is valid
+ * Execute an APPROVED command on a single host. Only the approval's inbox item id is sent; the collector
+ * mints the Bastion grant for exactly this command and host, once.
+ * @param {string} hostId - Host ID (must be the host the approval names)
+ * @param {string} command - Command (must be the exact command the approval names)
+ * @param {string} approvalItemId - inbox_item_id returned by requestCommandApproval
+ * @param {Object} [options] - { timeout } in seconds
+ * @returns {Promise<Object>} - Execution result
  */
-async function verifyApprovalToken(token) {
-  try {
-    const url = `${config.authServiceUrl}/approvals/verify`
-
-    const headers = {
-      'Content-Type': 'application/json'
-    }
-
-    if (config.token) {
-      headers['Authorization'] = `Bearer ${config.token}`
-    }
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ token })
-    })
-
-    if (!response.ok) {
-      return false
-    }
-
-    const data = await response.json()
-    return data.valid === true
-  } catch {
-    return false
+export async function execApprovedOnHost(hostId, command, approvalItemId, { timeout = 60 } = {}) {
+  if (!approvalItemId) {
+    throw new Error('An approval id is required to run an approved command')
   }
+  const results = await execCommand({ targets: [hostId], command, timeout, approvalItemId })
+  return results[0] || null
 }
 
 /**
  * Check the status of a command approval request
+ * @param {string} orgId - Organization ID (the signed-in org)
  * @param {string} approvalId - Approval request ID
- * @returns {Promise<Object>} - Approval status object
- * @returns {string} return.status - 'pending', 'approved', 'rejected', 'expired'
- * @returns {string} [return.token] - Approval token if approved
- * @returns {string} [return.approvedBy] - User who approved (if approved)
- * @returns {string} [return.approvedAt] - Timestamp of approval (if approved)
- * @returns {string} [return.rejectedBy] - User who rejected (if rejected)
- * @returns {string} [return.rejectedAt] - Timestamp of rejection (if rejected)
- * @returns {string} [return.reason] - Rejection reason (if rejected)
+ * @param {Object} [options] - { authFetch }
+ * @returns {Promise<Object>} - Approval object; status is 'pending', 'approved', 'denied', 'expired' or 'cancelled'
  */
-export async function checkApprovalStatus(approvalId) {
+export async function checkApprovalStatus(orgId, approvalId, { authFetch } = {}) {
+  const org = requireOrg(orgId)
   if (!approvalId) {
     throw new Error('Approval ID is required')
   }
-
-  const url = `${config.authServiceUrl}/approvals/${encodeURIComponent(approvalId)}`
-
-  const headers = {
-    'Content-Type': 'application/json'
-  }
-
-  if (config.token) {
-    headers['Authorization'] = `Bearer ${config.token}`
-  }
-
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), config.timeout)
-
-  try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: controller.signal
-    })
-
-    clearTimeout(timeoutId)
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.error || `HTTP ${response.status}`)
-    }
-
-    return await response.json()
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      throw new Error('Request timed out')
-    }
-    throw err
-  }
+  return approvalsCall(`/api/orgs/${org}/bastion/approvals/${encodeURIComponent(approvalId)}`, { method: 'GET' }, authFetch)
 }
 
 /**
  * Request approval for a command execution
- * @param {string} orgId - Organization ID
+ * @param {string} orgId - Organization ID (the signed-in org)
  * @param {string} hostId - Host ID where command will be executed
  * @param {string} hostName - Human-readable host name
  * @param {string} command - Command to be executed
- * @returns {Promise<Object>} - Approval request object
- * @returns {string} return.approvalId - ID to poll for status
- * @returns {string} return.status - Initial status ('pending')
- * @returns {string} return.expiresAt - When the approval request expires
+ * @param {Object} [options] - { authFetch }
+ * @returns {Promise<Object>} - { approval_id, inbox_item_id, status, expires_at, ... }
  */
-export async function requestCommandApproval(orgId, hostId, hostName, command) {
-  if (!orgId || !hostId || !command) {
-    throw new Error('Organization ID, host ID, and command are required')
+export async function requestCommandApproval(orgId, hostId, hostName, command, { authFetch } = {}) {
+  const org = requireOrg(orgId)
+  if (!hostId || !command) {
+    throw new Error('Host ID and command are required')
   }
-
-  const url = `${config.authServiceUrl}/approvals`
-
-  const headers = {
-    'Content-Type': 'application/json'
-  }
-
-  if (config.token) {
-    headers['Authorization'] = `Bearer ${config.token}`
-  }
-
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), config.timeout)
-
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      signal: controller.signal,
-      body: JSON.stringify({
-        type: 'command_execution',
-        org_id: orgId,
-        host_id: hostId,
-        host_name: hostName || hostId,
-        command,
-        metadata: {
-          requested_at: new Date().toISOString(),
-          client: 'bastion-client'
-        }
-      })
-    })
-
-    clearTimeout(timeoutId)
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.error || `HTTP ${response.status}`)
-    }
-
-    return await response.json()
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      throw new Error('Request timed out')
-    }
-    throw err
-  }
+  return approvalsCall(`/api/orgs/${org}/bastion/request-approval`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command, host_id: hostId, host_name: hostName || hostId })
+  }, authFetch)
 }
 
+const FINAL_APPROVAL_STATES = new Set(['approved', 'denied', 'rejected', 'expired', 'cancelled'])
+
 /**
- * Poll for approval status until approved, rejected, or timeout
+ * Poll for approval status until it reaches a final state, or give up
+ * @param {string} orgId - Organization ID
  * @param {string} approvalId - Approval request ID
- * @param {Object} [options] - Polling options
- * @param {number} [options.interval=2000] - Polling interval in ms
- * @param {number} [options.maxAttempts=30] - Maximum polling attempts
- * @param {function} [options.onStatus] - Callback for status updates
+ * @param {Object} [options] - { interval=2000, maxAttempts=30, onStatus, authFetch, isCancelled }
  * @returns {Promise<Object>} - Final approval status
  */
-export async function pollApprovalStatus(approvalId, options = {}) {
+export async function pollApprovalStatus(orgId, approvalId, options = {}) {
   const {
     interval = 2000,
     maxAttempts = 30,
-    onStatus = null
+    onStatus = null,
+    authFetch,
+    isCancelled = null
   } = options
 
-  let attempts = 0
-
-  while (attempts < maxAttempts) {
-    const status = await checkApprovalStatus(approvalId)
-
-    if (onStatus) {
-      onStatus(status, attempts + 1, maxAttempts)
-    }
-
-    if (status.status === 'approved' || status.status === 'rejected' || status.status === 'expired') {
-      return status
-    }
-
-    attempts++
-    if (attempts < maxAttempts) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (isCancelled && isCancelled()) throw new Error('Approval polling cancelled')
+    const status = await checkApprovalStatus(orgId, approvalId, { authFetch })
+    if (onStatus) onStatus(status, attempt, maxAttempts)
+    if (FINAL_APPROVAL_STATES.has(status.status)) return status
+    if (attempt < maxAttempts) {
       await new Promise(resolve => setTimeout(resolve, interval))
     }
   }
@@ -781,7 +668,7 @@ export default {
   execCommand,
   execOnHost,
   execOnGroup,
-  execWithApprovalToken,
+  execApprovedOnHost,
   checkApprovalStatus,
   requestCommandApproval,
   pollApprovalStatus,

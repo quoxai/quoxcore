@@ -25,6 +25,7 @@ import { ProxmoxContextMenu } from '../../components/monitoring/ProxmoxContextMe
 import { ProxmoxNodes } from '../../components/monitoring/ProxmoxNodes'
 import { ProxmoxBackups } from '../../components/monitoring/ProxmoxBackups'
 import { ProxmoxPoolPanel } from '../../components/monitoring/ProxmoxPoolPanel'
+import { ProxmoxPoolSection } from '../../components/monitoring/ProxmoxPoolSection'
 import { ProxmoxDoctorPanel } from '../../components/monitoring/ProxmoxDoctorPanel'
 import { usePoolStatus, poolSummary } from '../../components/monitoring/useProxmoxPool'
 import { useActionExecution } from '../../components/core/actions/useActionExecution'
@@ -251,6 +252,9 @@ export function ProxmoxDashboard({ onReconfigure, onConnected }) {
               onAction={executeAction}
             />
           )}
+          {/* HYPERION VM pool, read only (mirrors `quox hyperion deck`); renders only after a successful,
+              operator-gated read. The Pool tab keeps the lease and release controls. */}
+          {typeFilter !== 'pool' && <ProxmoxPoolSection pool={pool} />}
           {viewMode === 'table' || typeFilter === 'nodes' || typeFilter === 'backups' || typeFilter === 'pool' ? (
             <ProxmoxTable
               items={allItems}
@@ -351,7 +355,7 @@ export default function ProxmoxView() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
-          body: JSON.stringify({ url: data.services.proxmox.url, service: 'proxmox' })
+          body: JSON.stringify({ url: data.services.proxmox.url, service: 'proxmox', selfSigned: true })
         })
         const testData = await testResp.json()
         setConnected(testData.success ? 'yes' : 'no')

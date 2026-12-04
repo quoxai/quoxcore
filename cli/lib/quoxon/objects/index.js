@@ -11,6 +11,7 @@ import { agentCard } from './agent.js';
 import { memoryFacts } from './memory.js';
 import { rulesLadder } from './ladder.js';
 import { proofChain, reconcileView } from './proof.js';
+import { wrapHang } from './model.js';
 import { awayCard } from './away.js';
 import { sitrepCard } from './sitrep.js';
 import { fleetView } from './fleet.js';
@@ -91,10 +92,27 @@ export async function runObjectCommand(cmd, arg, ctx) {
       });
     }
     case '/proof': {
-      const calls = toolCalls(ctx.items).filter(b => b.envelopeId);
-      const t = a ? calls.find(b => b.envelopeId === a || b.callId === a) : calls[calls.length - 1];
-      if (!t) return { note: a ? `No tool call "${a}" with an envelope in this session.` : 'No tool call with an envelope id in this session yet.', tone: 'warn' };
-      return wrap('proof', () => o.proof({ tool: t.tool, status: t.status, envelopeId: t.envelopeId, callId: t.callId }));
+      const all = toolCalls(ctx.items);
+      const calls = all.filter(b => b.envelopeId);
+      const newest = [...calls].reverse(); // 1 = newest
+      const num = /^\d{1,3}$/.test(a) ? Number(a) : 0;
+      const pick = (b) => wrap('proof', () => o.proof({ tool: b.tool, status: b.status, envelopeId: b.envelopeId, callId: b.callId }));
+      if (num >= 1 && newest[num - 1]) return pick(newest[num - 1]);
+      const t = a && !num ? calls.find(b => b.envelopeId === a || b.callId === a) : (calls.length === 1 ? calls[0] : null);
+      if (t) return pick(t);
+      if (a) return { note: `No tool call "${a}" with an envelope in this session. /proof lists them; /evidence exports the whole conversation.`, tone: 'warn' };
+      if (!calls.length) {
+        const ran = all.length ? ` ${all.length} tool call${all.length === 1 ? '' : 's'} ran, but the server reported no envelope id for ${all.length === 1 ? 'it' : 'them'}.` : '';
+        return { note: `No tool call with an envelope id in this session yet.${ran} /evidence exports what the server filed for this conversation.`, tone: 'warn' };
+      }
+      // Several calls: list the envelope ids, newest first (ten), then how many more.
+      const shown = newest.slice(0, 10);
+      const W = Math.max(20, (ctx.cols || 1e9) - 4);
+      const lines = [...wrapHang(`${calls.length} tool call${calls.length === 1 ? '' : 's'} with an envelope in this conversation (newest first):`, W, 2),
+        ...shown.flatMap((b, i) => wrapHang(`  ${i + 1}. ${b.envelopeId}  ${b.tool || 'tool'} ${b.status || ''}`.trimEnd(), W, 5))];
+      if (newest.length > shown.length) lines.push(`  ${newest.length - shown.length} more (older)`);
+      lines.push(...wrapHang('/proof <number or id> shows one chain. /evidence exports the signed bundle of all of them.', W, 2));
+      return { note: lines.join('\n'), lines, tone: 'dim' };
     }
     case '/reconcile': {
       const unk = toolCalls(ctx.items).filter(b => b.status === 'effect_unknown');

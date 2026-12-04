@@ -139,19 +139,19 @@ if [ -f .env ]; then
     if grep -qE "CHANGE_ME|change-this" .env 2>/dev/null; then
         warn "  .env exists but has placeholder values"
         if confirm "  Regenerate secrets?"; then
-            bash "$SCRIPT_DIR/generate-secrets.sh"
+            QUOX_SETUP_DRIVEN=1 bash "$SCRIPT_DIR/generate-secrets.sh"
         fi
     elif ! grep -q "^JWT_SECRET=" .env 2>/dev/null; then
         warn "  .env exists but is missing required variables"
         if confirm "  Run secret generator to fill missing values?"; then
-            bash "$SCRIPT_DIR/generate-secrets.sh"
+            QUOX_SETUP_DRIVEN=1 bash "$SCRIPT_DIR/generate-secrets.sh"
         fi
     else
         log "  .env exists and looks complete"
     fi
 else
     log "  No .env found — generating from template"
-    bash "$SCRIPT_DIR/generate-secrets.sh"
+    QUOX_SETUP_DRIVEN=1 bash "$SCRIPT_DIR/generate-secrets.sh"
 fi
 
 # Validate critical vars exist
@@ -655,6 +655,18 @@ CLI_FAILED=0
 record_install_dir "$PROJECT_ROOT"
 install_host_cli "$PROJECT_ROOT" "https://localhost:${EDGE_PORT:-3000}" || CLI_FAILED=1
 # REL-423: host quox CLI (end)
+
+# #1328: a leftover .env is NOT proof an owner exists (a failed first setup leaves one). Only the
+# server knows: ask setup status for hasAdmin. Anything but an explicit true (down, 5xx, no admin)
+# gets the create-owner guidance.
+# #1328 owner detection (start)
+if [ "${SETUP_RERUN:-0}" = "1" ]; then
+    SETUP_STATUS_JSON=$(curl -sk --max-time 10 "https://localhost:${EDGE_PORT:-3000}/api/setup/status" 2>/dev/null || true)
+    if ! printf '%s' "$SETUP_STATUS_JSON" | tr -d ' \n' | grep -q '"hasAdmin":true'; then
+        SETUP_RERUN=0
+    fi
+fi
+# #1328 owner detection (end)
 
 # Z2H-3c: final banner (start)
 # The address saved in CORS_ORIGINS is from the FIRST install; a DHCP change makes it stale. Print the

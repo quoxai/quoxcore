@@ -40,7 +40,8 @@ async function prefetchLiveData({ message, pool, plan = false, toolCtx, deps = {
     // Z2H-7B4: fleet_status counts REPORTING agents only; the Bastion registry lists every registered host. A read
     // failure is recorded as a failure, never as an empty list.
     if (tool === 'fleet_status' && typeof getFleetRegistry === 'function') {
-      try { item.registry = await getFleetRegistry(); } catch (e) { item.registry = { success: false, error: String((e && e.message) || e) }; }
+      // VULCAN: the turn's ctx goes to the reader, which applies the instance-fleet org boundary.
+      try { item.registry = await getFleetRegistry(toolCtx); } catch (e) { item.registry = { success: false, error: String((e && e.message) || e) }; }
     }
     // Z2H-7B4: "is web01 down?" is about ONE host: only that host's rows go on (to the direct answer and to the model).
     const focus = tool === 'fleet_status' ? singleHostFrom(message) : null;

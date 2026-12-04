@@ -22,6 +22,7 @@
   "infoUrl": "https://quox.ai/plugins/local-inference",
   "docsUrl": "https://quox.ai/docs/plugins/local-inference",
   "icon": "server",
+  "route": "/qllama",
   "heroGradient": "linear-gradient(135deg, #22c55e 0%, #16a34a 50%, #15803d 100%)",
   "accentColor": "#22c55e",
   "marketingPoints": [
@@ -345,6 +346,17 @@
   },
   "requirements": {
     "quox": ">=1.0.0"
+  },
+  "aware": {
+    "feed": "qllama",
+    "subjects": [
+      {
+        "prefix": "qllama:host:",
+        "area": "systems",
+        "kind": "qllama"
+      }
+    ],
+    "heartbeat_s": 60
   },
   "activation": {
     "type": "beta",

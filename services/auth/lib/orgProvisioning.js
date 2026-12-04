@@ -88,7 +88,13 @@ export function createOrgWithDefaults({ name, slug, description = null, userId }
             owner_user_id: userId,
             plan: 'free',
             mfa_policy: 'optional',
-            settings_json: '{}'
+            // Secure by default: a user-created org starts in ENFORCED lease
+            // mode, so the vault releases a lease_required secret only with an
+            // active lease (the /solutions/quoxvault "agent holds a lease, a
+            // person grants access first" claim). Written explicitly here; any
+            // other path that creates an org with no setting resolves enforced
+            // too, via the vault.lease_enforced_since cutoff in leaseEnforcement.js.
+            settings_json: JSON.stringify({ vault: { lease_enforcement: 'enforced' } })
         });
 
         // Add creator as owner

@@ -337,10 +337,10 @@ function registerWorkflowTriggers(
       const workflowOrgIdForEvent = resolveWorkflowOrgId(stored, deps);
       eventBus.subscribe(config.pattern, async (envelope) => {
         const firedAt = new Date().toISOString();
-        // Prefer envelope's tenant org_id (it carries the originating org),
-        // then fall back to the workflow's owning org, then bootstrap-level orgId.
-        const envelopeTenantOrgId = (envelope as any)?.tenant?.org_id as string | undefined;
-        const resolvedOrgId = envelopeTenantOrgId || workflowOrgIdForEvent;
+        // VULCAN cross-tenant fix: the fired run ALWAYS runs under the
+        // triggering workflow's own org. The envelope's tenant field is
+        // publisher-supplied data and must never choose the run's org.
+        const resolvedOrgId = workflowOrgIdForEvent;
 
         // STABILITY-AUDITS Fix 2: hop count carried through the dispatch
         // chain via the ORIGINATING execution's own stored metadata — every

@@ -15,6 +15,8 @@
 
 import { convertTasksToWorkflow } from './workflowConverter.js'
 import { appendTaskSummary } from './teamLoader.js'
+import { describeTransportFailure, fetchErrorText } from './failureReason.js'
+import { notifyObjectiveFinished } from './objectiveNotify.js'
 import { recordPerformance, computeQualityScore, inferDomainFromTitle } from './agentScorer.js'
 
 // AEE-FULL Gap 3: dual-read both legacy and canonical LLM completion/failure
@@ -25,6 +27,83 @@ import { recordPerformance, computeQualityScore, inferDomainFromTitle } from './
 // frontend source. Update both if the intent union changes.
 const LLM_COMPLETED_INTENTS = ['quox.flow.llm.completed', 'quox.flow.agent.completed', 'ops.assistant.invoked', 'agentic.think']
 const LLM_FAILED_INTENTS = ['quox.flow.llm.failed', 'quox.flow.agent.failed']
+
+// OBJECTIVES (2026-10-25): a node envelope with success !== false is not
+// proof the step worked. A governance denial (l7_denied, policy_denied ...)
+// or a model/tool error comes back as a "completed" node whose completion text
+// IS the denial and whose finish_reason is 'error'. Those are failures.
+const DENIAL_TEXT = /^(l7_[a-z0-9_]+|[a-z0-9_]*_denied|denied|access_denied|blocked_by_[a-z0-9_]+)$/i
+// Refusal wording the collector hands back to the model (systemActor.js
+// systemActorRefusal, operatorOnlyRefusal, unknown tool, missing permission).
+// The envelope carries only tool NAMES, so the model's own completion text is
+// the only place a refusal can surface when no structured outcomes ride along.
+const REFUSAL_TEXT = /(is not available to a scheduled or workflow run|not permitted for (the )?system actor|so it did not run\b)/i
+
+// Collector tool_outcomes: { tool, status: ok | failed | denied | effect_unknown, error? }.
+// effect_unknown is neither a success nor a refusal, so it never decides a step.
+function outcomeError(o) {
+  if (!o || typeof o !== 'object') return null
+  const st = typeof o.status === 'string' ? o.status.toLowerCase() : ''
+  const failed = o.success === false || o.ok === false || o.system_actor === true || o.operator_only === true
+    || st === 'denied' || st === 'failed' || st === 'error' || st === 'refused'
+  if (!failed) return null
+  const err = typeof o.error === 'string' && o.error ? o.error : typeof o.result === 'string' ? o.result : (st || 'refused')
+  return err.replace(/\s+/g, ' ').slice(0, 160)
+}
+
+// Split structured tool outcomes into refused vs ok. Entries may live in
+// payload.tool_outcomes or as objects inside payload.tool_calls.
+function toolRefusals(payload) {
+  const lists = [payload.tool_outcomes, payload.result?.tool_outcomes, payload.tool_calls, payload.tools_used]
+  const refused = []
+  let ok = 0
+  let structured = false
+  const seen = new Set()
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue
+    for (const o of list) {
+      if (!o || typeof o !== 'object') continue
+      structured = true
+      const name = String(o.tool ?? o.name ?? 'tool')
+      const key = `${name}|${o.status}|${o.success}|${o.error ?? ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const err = outcomeError(o)
+      if (err) refused.push({ tool: name, error: err })
+      else if (o.status !== 'effect_unknown' && o.success !== false) ok++
+    }
+  }
+  return { refused, ok, structured }
+}
+
+export function nodeFailureReason(payload) {
+  if (!payload || typeof payload !== 'object') return null
+  const raw = payload.completion?.value ?? payload.result?.completion?.value
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (text && text.length <= 80 && DENIAL_TEXT.test(text)) return `Step was denied: ${text}`
+  if (payload.finish_reason === 'error') return `Step ended in error${text ? `: ${text.slice(0, 200)}` : ''}`
+  const { refused, ok, structured } = toolRefusals(payload)
+  if (refused.length && ok === 0) {
+    return `Step failed, its tools were refused: ${refused.map(r => `${r.tool} (${r.error})`).join('; ')}`
+  }
+  // Only a step that actually called tools can have had them refused; a report
+  // step quoting an earlier refusal called none and stays completed.
+  const attempted = [payload.tool_calls, payload.tools_used, payload.result?.tools_used].some(l => Array.isArray(l) && l.length > 0)
+  if (!structured && attempted && text && REFUSAL_TEXT.test(text)) {
+    // Last resort only: no structured tool_outcomes arrived (older quoxflow/collector). Text matching can lie, so say so.
+    console.warn(`[QuoxFlow] refusal classified from completion TEXT (no structured tool_outcomes) for node ${payload.nodeId || '?'}`)
+    return `Step failed, its tools were refused: ${text.slice(0, 300)}`
+  }
+  return null
+}
+
+// Partial success: some tools ran, some were refused. Keep the status, list them.
+export function partialRefusalNote(payload) {
+  if (!payload || typeof payload !== 'object') return ''
+  const { refused, ok } = toolRefusals(payload)
+  if (!refused.length || ok === 0) return ''
+  return `\n\nRefused tools: ${refused.map(r => `${r.tool} (${r.error})`).join('; ')}`
+}
 
 const QUOXFLOW_URL = process.env.QUOXFLOW_URL || 'http://quoxflow:3200'
 
@@ -112,7 +191,7 @@ export async function executeViaQuoxFlow(tasks, options = {}) {
       return { success: false, error: 'QuoxFlow workflow creation returned no ID' }
     }
   } catch (err) {
-    return { success: false, error: `QuoxFlow workflow creation failed: ${err.message}` }
+    return { success: false, error: `QuoxFlow workflow creation failed: ${describeTransportFailure(err, { service: 'QuoxFlow', url: baseUrl }) || fetchErrorText(err)}` }
   }
 
   // 3. Execute workflow
@@ -149,7 +228,7 @@ export async function executeViaQuoxFlow(tasks, options = {}) {
     const execData = await execRes.json()
     executionId = execData?.data?.executionId || execData?.executionId || execData?.data?.id
   } catch (err) {
-    return { success: false, error: `QuoxFlow execution failed: ${err.message}`, workflowId }
+    return { success: false, error: `QuoxFlow execution failed: ${describeTransportFailure(err, { service: 'QuoxFlow', url: baseUrl }) || fetchErrorText(err)}`, workflowId }
   }
 
   return {
@@ -311,9 +390,14 @@ export async function pollExecutionStatus(executionId, objectiveId, taskIds, opt
                     : Array.isArray(env.payload?.tools_used) ? env.payload.tools_used
                     : Array.isArray(env.payload?.result?.tools_used) ? env.payload.result.tools_used
                     : []
+                  const failureReason = env.payload?.success === false ? null : nodeFailureReason(env.payload)
                   nodeResults.set(nodeId, {
-                    success: env.payload?.success !== false,
-                    result: env.payload?.result || env.payload,
+                    success: env.payload?.success !== false && !failureReason,
+                    result: failureReason
+                      ? `${failureReason} (${JSON.stringify(env.payload?.result || env.payload).slice(0, 300)})`
+                      : (partialRefusalNote(env.payload)
+                        ? `${JSON.stringify(env.payload?.result || env.payload)}${partialRefusalNote(env.payload)}`
+                        : (env.payload?.result || env.payload)),
                     duration_ms: env.payload?.duration_ms || 0,
                     tokens_used: tokensUsed,
                     tools_used: normalizeToolsUsed(rawToolCalls),
@@ -373,6 +457,7 @@ export async function pollExecutionStatus(executionId, objectiveId, taskIds, opt
           const nodeResult = nodeResults.get(nodeId)
 
           let taskStatus, taskResult, durationMs, tokensUsed, toolsUsed
+          let engineFailure = false
           if (nodeResult) {
             taskStatus = nodeResult.success ? 'completed' : 'failed'
             const r = nodeResult.result
@@ -381,9 +466,23 @@ export async function pollExecutionStatus(executionId, objectiveId, taskIds, opt
             tokensUsed = nodeResult.tokens_used
             toolsUsed = nodeResult.tools_used
           } else {
-            // Node has no result envelope — it was skipped or never reached
-            taskStatus = 'skipped'
-            taskResult = 'No execution result — node was skipped or not reached'
+            if (exec.status === 'failed') {
+              // OBJECTIVES (2026-10-25): the whole execution failed (e.g. a
+              // dependency such as the collector was unreachable) before this
+              // node produced a result. That is a FAILURE with a reason and is
+              // retryable, not a silent skip.
+              const why = exec.error?.message || (typeof exec.error === 'string' ? exec.error : null) || exec.output?.error || 'QuoxFlow execution failed before this step ran'
+              taskStatus = 'failed'
+              engineFailure = true
+              const named = describeTransportFailure(String(why), { service: 'collector', objectiveId })
+              taskResult = named
+                ? `Execution failed before this step ran: ${named}`
+                : `Execution failed before this step ran: ${String(why).slice(0, 500)} (engine error; retryable with \`quox objective retry ${objectiveId}\`)`
+            } else {
+              // Node has no result envelope — it was skipped or never reached
+              taskStatus = 'skipped'
+              taskResult = 'No execution result — node was skipped or not reached'
+            }
             durationMs = 0
             tokensUsed = 0
             toolsUsed = []
@@ -418,7 +517,7 @@ export async function pollExecutionStatus(executionId, objectiveId, taskIds, opt
           // failed insert is logged, never breaks the poll. Once per task: the
           // reconciler can re-poll an objective (same reason the envelopes
           // below check hasTaskEnvelope), and a re-poll must not double-count.
-          if ((taskStatus === 'completed' || taskStatus === 'failed') &&
+          if ((taskStatus === 'completed' || (taskStatus === 'failed' && !engineFailure)) &&
               !db.prepare('SELECT 1 FROM agent_performance WHERE task_id = ? LIMIT 1').get(taskIds[i])) {
             try {
               const meta = taskMetaById.get(taskIds[i]) || {}
@@ -581,5 +680,6 @@ export async function pollExecutionStatus(executionId, objectiveId, taskIds, opt
     db.prepare(`UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ? WHERE id = ?`)
       .run(timeoutMsg, objectiveId)
     emitProgress(objectiveId, { type: 'objective_failed', message: timeoutMsg })
+    notifyObjectiveFinished(objectiveId).catch(() => {})
   } catch { /* best effort */ }
 }

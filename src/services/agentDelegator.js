@@ -20,7 +20,7 @@
 
 import { getAssistant, generateSelfKnowledge, listAssistants, getRuntimeAssistantConfig } from './entityRegistry.js'
 import { getRecommendedAgent as getBasicRecommendedAgent, getAllAgents } from '../config/agentRegistry.js'
-import { OUTAGE_DOWN } from '../config/outagePattern.js'
+import { OUTAGE_DOWN, KUMA_ROUTE } from '../config/outagePattern.js'
 import { getBuiltInTeams, getTeamMemberIds } from '../config/teams/index.js'
 import { logDelegationRouted, logDelegationFallback } from './delegationAudit'
 import { getFullIndex } from './mirrorIndex.js'
@@ -143,9 +143,7 @@ function scoreAgentMatch(query, agent) {
   // match the 'architect' agent id.
   const agentName = (agent.name || agent.identity?.name || '').toLowerCase()
   const agentId = agent.id?.toLowerCase()
-  const nameMentioned = agentName && new RegExp(`\\b${escapeRegex(agentName)}\\b`, 'i').test(q)
-  const idMentioned = agentId && new RegExp(`\\b${escapeRegex(agentId)}\\b`, 'i').test(q)
-  if (nameMentioned || idMentioned) {
+  if (isExplicitMention(q, agentId, agentName)) {
     score += DELEGATION_CONFIG.explicitMentionBonus
   }
 
@@ -154,7 +152,8 @@ function scoreAgentMatch(query, agent) {
                        (agent.capabilities?.domains || agent.capabilities?.intents || [])
   for (const cap of capabilities) {
     const capLower = (typeof cap === 'string' ? cap : '').toLowerCase()
-    if (capLower && q.includes(capLower)) {
+    // Whole words, same rule as the domain keywords: the 'brand' capability matched "Brandon" and "brandy".
+    if (capLower && matchesDomainKeyword(q, capLower)) {
       score += DELEGATION_CONFIG.capabilityMatchBonus
     }
   }
@@ -221,15 +220,15 @@ function scoreAgentMatch(query, agent) {
 function getDomainKeywords(agentId) {
   const keywordMap = {
     sentinel: ['security', 'threat', 'security audit', 'firewall', 'breach', 'malware', 'auth failure', 'authentication failure', 'security policy', 'security investigation'],
-    cipher: ['network', 'ping', 'connectiv', 'bandwidth', 'port', 'dns', 'traffic', 'vpn', 'route', 'latency'],
-    nova: ['deploy', 'docker', 'container', 'ci/cd', 'ansible', 'automat', 'pipeline', 'build', 'release', 'backup', 'restore', 'migration', 'scp', 'rsync', 'ssh_exec', 'volume'],
-    atlas: ['vm', 'proxmox', 'cluster', 'snapshot', 'migrat', 'qemu', 'virtual', 'hypervisor'],
-    metrics: ['prometheus', 'metric', 'promql', 'alert', 'scrape', 'target', 'cpu', 'memory', 'disk usage'],
-    insight: ['grafana', 'dashboard', 'visuali', 'chart', 'graph', 'panel'],
-    scholar: ['research', 'troubleshoot', 'how to', 'best practice', 'document', 'why', 'explain'],
+    cipher: ['network', 'ping', 'connectiv', 'connectivity', 'bandwidth', 'port', 'dns', 'traffic', 'vpn', 'route', 'latency'],
+    nova: ['deploy', 'deployment', 'deploying', 'deployed', 'docker', 'container', 'ci/cd', 'ansible', 'automat', 'automate', 'automated', 'automating', 'automation', 'pipeline', 'build', 'release', 'backup', 'restore', 'migration', 'scp', 'rsync', 'ssh_exec', 'volume'],
+    atlas: ['vm', 'proxmox', 'cluster', 'snapshot', 'migrat', 'migrate', 'migrated', 'migrating', 'migration', 'qemu', 'virtual', 'virtualization', 'virtualisation', 'hypervisor'],
+    metrics: ['prometheus', 'metric', 'promql', 'alert', 'alerting', 'scrape', 'target', 'cpu', 'memory', 'disk usage'],
+    insight: ['grafana', 'dashboard', 'visuali', 'visualize', 'visualise', 'visualization', 'visualisation', 'chart', 'graph', 'panel'],
+    scholar: ['research', 'troubleshoot', 'troubleshooting', 'how to', 'best practice', 'document', 'why', 'explain'],
     // A keyword may be a RegExp: bare 'down' matched "jot this down",
     // "download" and "markdown" as substrings (AQ-9D, see OUTAGE_DOWN).
-    beacon: ['uptime', 'availab', 'sla', 'status page', OUTAGE_DOWN, 'downtime', 'outage', 'health check'],
+    beacon: ['uptime', 'availab', 'availability', 'available', 'sla', 'status page', OUTAGE_DOWN, KUMA_ROUTE, 'kuma', 'uptime kuma', 'kuma monitor', 'monitor list', 'downtime', 'outage', 'health check'],
     // QUOXIFY pass 1: FORGE already HOLDS the qlarity_* tools (governed
     // headless-browser inspection) but had no keyword that would ever route a
     // runtime-page question to it, so the capability was unreachable by
@@ -250,9 +249,25 @@ function getDomainKeywords(agentId) {
     // those queries to CIPHER, which is why the phrasings here are long.
     nucleus: ['where is', 'where does', 'codebase', 'code base', 'call site', 'call sites', 'defined in', 'definition of', 'source code', 'find the function', 'find the component', 'how does this code', 'how is this implemented', 'read the code', 'repobrain', 'file:line', 'which file', 'search the code'],
 
+    // BOB-DEVSUITE (owner 2026-10-28, "u should be the master of the dev suite"): BOB had NO entry here, so general
+    // chat could only reach him by /attach. Phrases, not bare words: matching is by SUBSTRING and bare 'build' /
+    // 'deploy' already belong to NOVA (docker, ci/cd, release), so they stay hers. These are the dev-suite nouns.
+    bob: ['dev server', 'dev servers', 'dev-server', 'dev host', 'dev hosts', 'dev suite', 'dev-suite', 'devsuite', 'skill pack', 'skill packs', 'skill-pack', 'skillpack', 'resync', 're-sync', 'build daemon', 'build queue', 'build history', 'build status', 'build receipt', 'build receipts', 'build log', 'build fail', 'build pass', 'build passed', 'build failed', 'last build', 'the build', 'my build', 'quox-build', 'verify the deploy', 'deploy verification', 'my dev ', 'the dev suite', 'dev sessions', 'dev session', 'dev doctor', 'dispatch a build'],
+
+    // QUOXIDENTITY AS-12: OCULUS watches a person's sessions. Phrases about the person's OWN sessions and what waits on
+    // them; bare 'session' and 'watch' are absent (bob owns 'dev sessions', loop-q 'loop session', inboxq has watches),
+    // so "watch" routes here only when a session is named ("watch the VULCAN session", "watch session hyperion").
+    oculus: ['oculus', 'my sessions', 'across my sessions', 'all my sessions', 'waiting on me', 'waiting for me', "what's waiting", 'whats waiting', 'what is waiting', 'needs me across', "what's stuck", 'whats stuck', 'what is stuck', 'anything stuck', 'who is stuck', "who's stuck", 'stuck session', 'stuck sessions', 'session is stuck', /\bwatch\s+(?:the\s+)?session\s+[\w-]+/, /\bwatch\s+(?:the\s+)?[\w-]+\s+session\b/],
+    // QLLAMA P2: the org's local model servers. Engine names and the nouns of a model server; bare 'model' and 'gpu'
+    // are absent (imagesq, gemini and perplexity are model-backed agents, and 'gpu' alone is fleet hardware).
+    // CO P2: BRANDO, the brand profile. Brand nouns and phrases only; bare 'voice' (the voice agents), 'colour',
+    // 'audience' and 'tone' are absent so receptionistq, sesha, seer and the social agents keep their domains. Bare
+    // 'brando' is absent too (a surname: film and actor questions); see MENTION_ONLY_AGENTS.
+    brando: ['brand', 'our brand', 'brand voice', 'tone of voice', 'brand guidelines', 'brand guide', 'style guide', 'palette', 'colour palette', 'color palette', 'brand colours', 'brand colors', 'brand colour', 'brand color', 'positioning', 'audience persona', 'audience personas', 'on brand', 'on-brand', 'off brand', 'off-brand', 'brand profile', 'brand canon', 'brand values', 'brand identity'],
+    qllama: ['qllama', 'ollama', 'lm studio', 'lmstudio', 'vllm', 'local model', 'local models', 'local llm', 'local llms', 'model server', 'model servers', 'local inference', 'vram', 'gguf', 'quantization', 'quantisation', 'loaded model', 'loaded models', 'models loaded', 'models are loaded', 'models installed', 'installed models', 'keep-alive', 'keep alive', 'embeddings host'],
     'loop-q': ['loop', 'loops', 'qloop', 'running loop', 'loop session', 'loop sessions', 'witnessed turn', 'witnessed turns', 'turn record', 'halt the loop', 'stop the loop', 'loop stuck', 'going in circles', 'loop budget', 'what is the loop doing', 'agentic loop'],
     archivist: ['file', 'document', 'summarize', 'compare', 'extract', 'folder', 'upload', 'contradiction', 'quiz'],
-    prism: ['classif', 'analyze', 'summar', 'validat', 'cross-check', 'pattern', 'categorize'],
+    prism: ['classif', 'classify', 'classified', 'classification', 'analyze', 'summar', 'summary', 'summaries', 'summarize', 'summarise', 'summarization', 'summarisation', 'validat', 'validate', 'validated', 'validating', 'validation', 'cross-check', 'pattern', 'categorize'],
     corey: ['topology', 'implant', 'cognitive', 'memory lattice', 'introspection', 'self-awareness', 'reflection map'],
     tester: ['test', 'tests', 'testing', 'validate', 'validation', 'working', 'verify', 'qa', 'quality', 'smoke test', 'regression', 'pass', 'fail', 'test coverage', 'code coverage'],
     netwatch: ['mikrotik', 'routeros', 'router', 'dhcp', 'ip conflict', 'firewall rule', 'switch', 'vlan', 'bridge', 'nat', 'pppoe', 'capsman', 'wireless'],
@@ -263,9 +278,11 @@ function getDomainKeywords(agentId) {
     gemini: ['review', 'second opinion', 'sanity check', 'cross-check', 'independent review', 'another perspective', 'content generation', 'synthesize', 'synthesis', 'large context', 'analyze logs', 'review code', 'code review', 'proofread', 'draft', 'write a report'],
     perplexity: ['search the web', 'web search', 'look up', 'find online', 'current', 'latest', 'recent news', 'fact check', 'fact-check', 'verify claim', 'is it true', 'cite sources', 'citations', 'academic papers', 'scholarly', 'what changed in'],
     'browser-q': ['screenshot', 'webpage', 'browser', 'scrape', 'extract data', 'web page', 'navigate', 'fill form', 'monitor website', 'web automation', 'login to', 'capture page', 'website'],
-    auditus: ['compliance', 'compliant', 'non-compliant', 'compliance report', 'compliance score', 'compliance status', 'compliance posture', 'soc2', 'soc 2', 'hipaa', 'gdpr', 'iso 27001', 'iso27001', 'eu ai act', 'volt certification', 'volt certif', 'volt verify', 'volt bundle', 'volt evidence', 'volt run', 'ward chain', 'ward witness', 'ward verify', 'ward integrity', 'ward source', 'aee envelope', 'audit trail', 'aocl policy', 'aocl layer', 'aocl decision', 'aocl', 'volt', 'ward', 'policy enforcement', 'framework coverage', 'coverage gap', 'framework', 'governance', 'tamper evident', 'hash chain', 'evidence chain', 'evidence integrity', 'evidence bundle', 'scheduled report', 'compliance job', 'certification tier', 'certif', 'regulatory', 'attestation', 'conformity', 'posture'],
+    auditus: ['compliance', 'compliant', 'non-compliant', 'compliance report', 'compliance score', 'compliance status', 'compliance posture', 'soc2', 'soc 2', 'hipaa', 'gdpr', 'iso 27001', 'iso27001', 'eu ai act', 'volt certification', 'volt certif', 'volt certify', 'volt certified', 'volt verify', 'volt bundle', 'volt evidence', 'volt run', 'ward chain', 'ward witness', 'ward verify', 'ward integrity', 'ward source', 'aee envelope', 'audit trail', 'aocl policy', 'aocl layer', 'aocl decision', 'aocl', 'volt', 'ward', 'policy enforcement', 'framework coverage', 'coverage gap', 'framework', 'governance', 'tamper evident', 'hash chain', 'evidence chain', 'evidence integrity', 'evidence bundle', 'scheduled report', 'compliance job', 'certification tier', 'certif', 'certify', 'certified', 'certification', 'regulatory', 'attestation', 'conformity', 'posture',
+      // TRUST-LAYER AUDITUS-B: AUDITUS owns the trust-layer audit and the served key set.
+      'trust audit', 'trust layer', 'trust score', 'key set', 'keyset', 'served key', 'served keyset', 'signer key', 'signature verify', 'receipt trust', 'ward key'],
     janus: ['bastion', 'gateway', 'fleet', 'fleet-wide', 'fleet wide', 'ssh', 'ssh key', 'ssh keys', 'passwordless', 'authorized_keys', 'authorized keys', 'ssh-copy-id', 'gw-01', 'host registry', 'add host', 'remove host', 'remove a host', 'unreachable', 'reachable', 'reachability', 'audit trail', 'audit log', 'audit events', 'audit review', 'who ran', 'who logged', 'command history', 'key rotation', 'rotate key', 'deploy key', 'revoke key', 'host group', 'pve-cluster', 'run on all', 'run on group', 'fleet status', 'fleet health', 'fleet summary', 'bastion host', 'jump host', 'permission denied', 'failed login', 'failed command'],
-    argus: ['wazuh', 'siem', 'alert triage', 'alert rule', 'rule level', 'mitre', 'att&ck', 'ioc', 'log analysis', 'cve', 'vulnerab', 'cvss', 'exploit', 'package vulnerab', 'security update', 'patch order', 'fim', 'file integrity', 'syscheck', 'tamper', 'rootkit', 'file changed', 'checksum', 'sca', 'cis benchmark', 'wazuh sca', 'policy fail', 'control fail', 'wazuh agent', 'wazuh manager', 'enrol agent', 'enroll agent', 'agent disconnect', 'never_connected', 'active response', 'block source ip', 'isolate host', 'intrusion'],
+    argus: ['wazuh', 'siem', 'alert triage', 'alert rule', 'rule level', 'mitre', 'att&ck', 'ioc', 'log analysis', 'cve', 'security posture', 'posture report', 'signed report', 'vulnerab', 'vulnerability', 'vulnerabilities', 'vulnerable', 'cvss', 'exploit', 'package vulnerab', 'package vulnerability', 'package vulnerabilities', 'security update', 'patch order', 'fim', 'file integrity', 'syscheck', 'tamper', 'rootkit', 'file changed', 'checksum', 'sca', 'cis benchmark', 'wazuh sca', 'policy fail', 'control fail', 'wazuh agent', 'wazuh manager', 'enrol agent', 'enroll agent', 'agent disconnect', 'never_connected', 'active response', 'block source ip', 'isolate host', 'intrusion'],
     regula: ['settings', 'setting', 'preference', 'preferences', 'configure', 'configuration', 'config', 'toggle', 'enable', 'disable', 'plugin', 'plugins', 'extension', 'addon', 'activate', 'deactivate', 'vault', 'credential', 'credentials', 'api key', 'integration key', 'secret', 'backup', 'backups', 'restore', 'retention', 'schedule', 'licence', 'license', 'trial', 'expire', 'tier', 'appearance', 'theme', 'wallpaper', 'background mode', 'voice settings', 'voice config', 'notification channel', 'telegram channel', 'slack channel', 'email channel', 'notification routing', 'jump host', 'service alert', 'alert rule', 'cookie', 'cookies', 'privacy', 'telemetry', 'opt in', 'opt out', 'reset settings', 'export settings', 'import settings', 'dashboard preference', 'defaults', 'what does this setting', 'what happens if i disable', 'recommend settings', 'walk me through my settings'],
     // X-PLUGIN phase 11: HERALD had NO keyword entry at all, so no query could
     // ever route to it by delegation. Its tools were reachable from the /x view
@@ -278,7 +295,17 @@ function getDomainKeywords(agentId) {
     // documents for agent ids. The phrasings below are long enough to mean what
     // they say.
     // 'post' alone is likewise out: it matches "postgres" and "post-mortem".
-    xtwitter: ['tweet', 'tweets', 'tweeted', 'twitter', 'post to x', 'posting to x', 'post on x', 'publish to x', 'send a tweet', 'draft a tweet', 'thread on x', 'x thread', 'retweet', 'mentions', 'mentioned us', 'x account', 'x post', 'x posts', 'x api', 'x credentials', 'x budget', 'social post', '@quox_ai'],
+    xtwitter: ['tweet', 'tweets', 'tweeted', 'twitter', 'post to x', 'posting to x', 'post on x', 'publish to x', 'send a tweet', 'draft a tweet', 'thread on x', 'x thread', 'retweet', 'mentions', 'mentioned us', 'x account', 'x post', 'x posts', 'x api', 'x credentials', 'x budget', 'social post', '@quox_ai',
+      // CO-P3b: the blog and newsletter writing phrases moved to SCRIBE (owner card 01M8H1D3JMW7NKZHSQJKED9HNE: SCRIBE
+      // writes every format, HERALD keeps the calendar, queue and publishing). X posting stays here.
+      ],
+    // CO-P3b: SCRIBE, the brand-voice writer. Writing phrases only: bare 'write' and 'draft' are absent (notesq's
+    // "write that down", inboxq's "draft a reply"), bare 'newsletter' stays inboxq's (mail about newsletters), bare
+    // 'blog' and 'post' are absent, and X posting phrases ('draft a tweet', 'x post') stay HERALD's. 'caption' alone
+    // loses to 'instagram caption' and 'tiktok caption' on those agents.
+    scribe: ['newsletter section', 'our newsletter', 'write a newsletter', 'draft a newsletter', 'blog post', 'write a blog', 'draft a blog',
+      'rewrite this', 'rewrite the', 'rewrite our', 'rewrite it', 'rewrite my', 'caption', 'captions', 'copywriting', 'copywriter', 'write copy',
+      'marketing copy', 'web copy', 'content brief', 'write an article', 'draft an article', 'in our voice', 'make it warmer', 'make it punchier'],
     // Social publishers (2026-09-19): xtwitter was the only tuned one; the rest
     // relied on weak generic scoring. Phrases only (substring match) — no bare
     // 'insta'/'meta'/'post' that would collide with instance/metadata/postgres.
@@ -288,6 +315,9 @@ function getDomainKeywords(agentId) {
     linkedin: ['linkedin', 'linked in', 'linkedin post', 'post to linkedin', 'posting to linkedin', 'publish to linkedin', 'linkedin article', 'linkedin update', 'linkedin company page'],
     youtube: ['youtube', 'you tube', 'youtube video', 'upload to youtube', 'youtube upload', 'youtube description', 'youtube title', 'youtube channel', 'youtube short'],
 
+    // QINTEL-PRAXIS: PRAXIS, the Strategic Proposal Architect. Its own nouns only; bare 'proposal' stays unclaimed
+    // so reading the proposals queue keeps its current route.
+    praxis: ['praxis', 'make the case', 'business case', 'case for', 'draft a proposal', 'write a proposal', 'proposal for', 'cost benefit', 'cost-benefit', 'pros and cons', 'recommended action'],
     roady: ['roadmap', 'stream', 'streams', 'priority', 'priorities', 'tier 1', 'tier 2', 'tier 3', 'phase', 'phases', 'what should i work on', 'what to work on', 'work on next', 'active streams', 'blocked streams', 'completed streams', 'depends on', 'dependency', 'dependencies', 'plan doc', 'plan document', 'stream plan', 'sprint', 'backlog', 'progress', 'phases done', 'effort', 'roadmap status', 'roadmap stats', 'strategic', 'which stream', 'show stream', 'move priority', 'update stream', 'add stream'],
     concierge: ['discord', 'discord pro', 'discord bot', 'discord channel', 'discord channels', 'discord binding', 'discord bindings', 'bind a channel', 'bind channel', 'unbind', 'unbind channel', 'channel bound', 'channel binding', 'bot not responding', 'bot is not responding', 'bot went quiet', 'bot isn\'t responding', 'bot silent', 'discord mode', 'binding mode', 'echo mode', 'quoxchat mode', 'roundtable mode', 'team mode', 'bridge mode', 'discord daemon', 'qdp', 'discord webhook', 'discord persona', 'view channel permission', 'bot permission', 'discord role permission'],
     // AQ-9D: NotesQ capture phrases. Overlapping entries are deliberate so a
@@ -306,6 +336,12 @@ function getDomainKeywords(agentId) {
     // above - 'day' alone would route "today's status" and "yesterday's
     // logs" here too), except where the brief's own term is already long
     // enough to be safe ('calendar', 'agenda', 'clash').
+    // AQ-9H LADON Phase 2: Ladon, the office chief of staff. Its own nouns (diary, owe, promised,
+    // commitments, prep me, remind, brief, my day). Bare 'calendar' and 'inbox' are deliberately ABSENT:
+    // calendar-q and inboxq own a single-domain ask, so Ladon takes them only as a cross-office ask
+    // ("my calendar and inbox"). 'owe' is three letters, so it matches on word boundaries only; 'owed' and
+    // 'promise' are absent because substring matching would catch "allowed" and "compromised".
+    ladon: ['ladon', 'diary', 'owe', 'i owe', 'owed to me', 'promised', 'commitments', 'my commitments', 'prep me', 'remind', 'brief me', 'brief on my', 'my brief', 'office brief', 'morning brief', 'my day', 'calendar and inbox', 'calendar and my inbox', 'inbox and calendar', 'inbox and my calendar', 'diary and inbox', 'inbox and diary', 'chief of staff'],
     'calendar-q': ['calendar', 'agenda', 'schedule', 'scheduled', 'meeting', 'meetings', 'clash', 'clashes', 'double-booked', 'double booked', 'free/busy', 'free or busy', 'am i free', 'am i busy', 'what\'s on my calendar', 'whats on my calendar', 'this week\'s agenda', 'today\'s agenda', 'calendar layer', 'calendar layers', 'calendar coverage', 'calendar connection'],
     // GITQ Stream A: the GitQ onboarding concierge. Keywords are deliberately
     // onboarding/credential/indexing-specific and avoid forge's operational Git
@@ -325,6 +361,21 @@ export function unregisterPluginKeywords(agentId) {
   _pluginKeywords.delete(agentId)
 }
 
+// CO P2: agents whose name is an everyday word or a well-known name (Brando the actor). A bare word is not a
+// mention for these: only '@brando' or an address ('ask brando', 'tell brando', 'hey brando') routes by name. Their
+// domain phrasings still route by keywords.
+const MENTION_ONLY_AGENTS = new Set(['brando'])
+
+/** True when the query names this agent explicitly (word-boundary name or id; address forms for MENTION_ONLY_AGENTS). */
+function isExplicitMention(q, agentId, agentName) {
+  const forms = [agentName, agentId].filter(Boolean).map(escapeRegex)
+  if (!forms.length) return false
+  if (MENTION_ONLY_AGENTS.has(agentId)) {
+    return forms.some((f) => new RegExp(`(?:^|\\s)@${f}\\b|\\b(?:ask|tell|hey|hi|get|have)\\s+${f}\\b`, 'i').test(q))
+  }
+  return forms.some((f) => new RegExp(`\\b${f}\\b`, 'i').test(q))
+}
+
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -339,7 +390,12 @@ function matchesDomainKeyword(query, keyword) {
     return new RegExp(`\\b${escapeRegex(normalized)}\\b`, 'i').test(query)
   }
 
-  return query.includes(normalized)
+  // Whole words only (VULCAN 2026-11-28): 'brand' matched "Brandon" and "brandy" as a substring. A keyword must
+  // start and end on a word boundary, allowing only a plural 's' or 'es' at the end. A keyword edge that is not a
+  // word character (a trailing space in 'ring ', a leading '@' in '@quox_ai') carries its own boundary.
+  const start = /^\w/.test(normalized) ? '\\b' : ''
+  const end = /\w$/.test(normalized) ? '(?:e?s)?\\b' : ''
+  return new RegExp(`${start}${escapeRegex(normalized)}${end}`, 'i').test(query)
 }
 
 /**
@@ -381,9 +437,7 @@ export function selectAgent(query, options = {}) {
     // silently swallow an unrelated query as an explicit mention — the
     // highest-priority, always-wins routing path. \b anchors require the
     // full name/id to appear as its own token.
-    const nameMatches = agentName && new RegExp(`\\b${escapeRegex(agentName)}\\b`, 'i').test(q)
-    const idMatches = agentId && new RegExp(`\\b${escapeRegex(agentId)}\\b`, 'i').test(q)
-    if (agentId && agentId !== 'quox' && (nameMatches || idMatches)) {
+    if (agentId && agentId !== 'quox' && isExplicitMention(q, agentId, agentName)) {
       if (DELEGATION_CONFIG.logDelegations) {
         console.log(`[AgentDelegator] Explicit mention: ${agent.id}`)
       }

@@ -24,7 +24,7 @@ const TURN_TOKEN_AUDIENCE = 'quox:tools-execute';
 const TURN_TOKEN_MARGIN_SEC = 60;
 const TURN_TOKEN_MAX_TTL_SEC = 3600;
 
-function mintTurnToken({ userId, orgId, conversationId, agentId, turnIntent, turnMode, ttlMs, turnId, turnDeadlineAt, secret = process.env.JWT_SECRET, noShell, systemActor, toolsGated } = {}) {
+function mintTurnToken({ userId, orgId, conversationId, agentId, turnIntent, turnMode, ttlMs, turnId, turnDeadlineAt, secret = process.env.JWT_SECRET, noShell, systemActor, toolsGated, orgRole, delegatedHop } = {}) {
   if (!secret) throw new Error('turn token: JWT_SECRET not configured');
   // RunActor slice 2 (quox#1274): a workflow/scheduled turn has no user. It may run as a named
   // SYSTEM actor (never a human), only with the agent and the org. A real user always wins.
@@ -60,6 +60,12 @@ function mintTurnToken({ userId, orgId, conversationId, agentId, turnIntent, tur
   if (noShell === true) claims.no_shell = true;
   // 2026-10-19: the turn registered the tools its prompt lists (lib/turnToolGate.js); tools/execute runs only those
   if (toolsGated === true) claims.tools_gated = true;
+  // Q-ORCH GW-P0 (VULCAN follow-up 2): a verified delegate_to_agent hop's turn. tools/execute fails a marked token CLOSED when
+  // its invocation binding is gone (never bound, evicted, expired), instead of running it as a root turn.
+  if (delegatedHop === true) claims.delegated_hop = true;
+  // VULCAN MCP-02 (owner decision 2a): the human caller's org role, so tools/execute caps a viewer's or runner's
+  // CLI-backend turn to read tools (lib/roleToolCap.js). Only for a real user; a system actor has no org role.
+  if (!system && typeof orgRole === 'string' && orgRole.trim()) claims.org_role = orgRole.trim().toLowerCase();
   if (turnMode === 'plan') claims.turn_mode = 'plan'; // PLAN MODE: /api/v1/tools/execute refuses state-changing calls
   // quox#1090: the END of the turn (from the caller's turn budget), signed, so a delegation hop may wait
   // past this short token's own expiry. It never lengthens the token: exp stays ttl + margin.

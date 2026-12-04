@@ -14,20 +14,27 @@ import { presenceText } from './presence.js';
 import { readInstalledBuild, CLI_DIR } from '../core/cliBuild.js';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, openSync, closeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { formatDetail, formatOutput, printSuccess, printWarning, printInfo } from '../core/output.js';
+import { formatDetail, formatOutput, printSuccess, printWarning, printInfo, wantsHumanView, ageText } from '../core/output.js';
 import { events, printEvent } from '../core/quoxglyph.js';
+import { announce, announceOnFail } from '../core/announce.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxApiError, QuoxNetworkError } from '../core/errors.js';
 import { resolveOrgId } from './helpers.js';
 import { parseBroadcastArgs, broadcastSummary, deliveryLine, parseAckArgs } from '../quoxon/slash/broadcast.js';
 import { claudeSessionInfo, procStartTime, resolveMyAttach, readSlotState } from './agentAttach.js';
-import { runKeeper, keeperDir, makeProcessProbe, sameProcess } from '../core/slotKeeper.js';
+import { runKeeper, keeperDir, makeProcessProbe, sameProcess, BOOT_WINDOW_MS } from '../core/slotKeeper.js';
 import { loadConfig } from '../core/config.js';
 import { createAuth } from '../core/auth.js';
 import { createClient } from '../core/client.js';
+import { RUN_BAD_RE } from '../quoxon/hiddenChars.js';
+import { safeForeignText, safeForeignLine } from '../quoxon/foreignText.js';
+import slotStructure from '../quoxon/slotStructure.cjs';
+import chalk from 'chalk';
+import { parseSendAt, formatSendAt, AT_FORMS } from '../core/sendAt.js';
 
 // Local record of the slots checked out from this box, written at checkout
 // and cleared at release. Consumers (the slot-inbox hook) re-verify each
@@ -190,6 +197,14 @@ function isNearMiss(a, b) {
   return prev[y.length] <= 2;
 }
 
+/**
+ * QUOXIDENTITY AS-20 (live proof ev_mwoz6hzc_96d5e9): a slot name as it is said ("harbour desk") is the slot
+ * harbour-desk. Trim, lowercase, runs of spaces or underscores to one hyphen; the same rule the chat slot tools use.
+ */
+export function spokenSlotName(name) {
+  return String(name ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
 // Unforgeable authorship (migrations/aee/022): from_label is the caller's
 // chosen display name and stays useful (many sessions share one
 // authenticated account, so the label is the only thing that tells them
@@ -210,12 +225,64 @@ export function formatFromCell(m) {
 
 // P10: render claim/address state next to the message text. Old servers send
 // neither field, so the text is returned untouched.
+// QUOXIDENTITY AS-13 (VULCAN): a person's typed attach request (source 'attach' plus the server's attach_request
+// field). Its next step is built ONLY from the typed fields, each checked against its exact shape, never from the
+// message text, so a say that merely mentions attaching (or a forged-looking record) prints no command.
+const ATTACH_AGENT_SHAPE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const ATTACH_ID_SHAPE = /^slotmsg_[0-9a-f]{24}$/;
+function typedAttach(m) {
+  if (!m || m.source !== 'attach' || !m.attach_request || typeof m.attach_request !== 'object') return null;
+  const agent = m.attach_request.agent;
+  if (typeof agent !== 'string' || !ATTACH_AGENT_SHAPE.test(agent) || typeof m.id !== 'string' || !ATTACH_ID_SHAPE.test(m.id)) return null;
+  // VULCAN: takeover is typed; only exactly true on the request adds --takeover to the next step.
+  return { agent, id: m.id, takeover: m.attach_request.takeover === true };
+}
+/** The SOURCE cell: `attach` for a typed attach request, else the server's source. */
+export function messageSource(m) {
+  return typedAttach(m) ? 'attach' : m.source;
+}
+/** The next-step lines for typed attach requests, one per request. */
+export function attachRequestHints(messages) {
+  return (messages || []).map(typedAttach).filter(Boolean)
+    .map((a) => `This is a verified person's attach request: run quox agent attach ${a.agent} --request ${a.id}${a.takeover ? ' --takeover' : ''}`);
+}
+
 export function messageText(m) {
   const tags = [];
   if (m.claimed_by) tags.push(`[claimed by ${m.claimed_by}]`);
   if (m.addressed_to) tags.push(`[@${m.addressed_to}]`);
   return tags.length ? `${tags.join(' ')} ${m.text}` : m.text;
 }
+
+/**
+ * QUOXON-OUTPUT (owner 2026-11-20, "think for the poor human's eyes"): on a terminal, slot read/peek/wait print one
+ * block per message instead of a table that cut every message at 57 characters:
+ *   ── FROM · 10:31 (12m ago) · say ──
+ *   the WHOLE body, structured like the TUI and Discord (slotStructure.cjs), indented
+ *   (blank line)
+ * Text another party wrote is made safe first (no escapes or control characters reach the terminal).
+ * `-o table` keeps the old table (with --full for whole cells), --json the API records; piped output stays the table.
+ */
+const blockTime = (iso, now) => {
+  const t = Date.parse(iso || '');
+  if (!Number.isFinite(t)) return '';
+  const d = new Date(t);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} (${ageText(iso, now)})`;
+};
+export function messageBlockLines(messages, { now = Date.now(), slotOf = null } = {}) {
+  const out = [];
+  for (const m of messages || []) {
+    const parts = [slotOf ? slotOf(m) : null, safeForeignLine(formatFromCell(m)), blockTime(m.created_at, now), messageSource(m) ? safeForeignLine(String(messageSource(m))) : null].filter(Boolean);
+    const [first, ...rest] = parts;
+    out.push(`${chalk.dim('── ')}${chalk.bold(first)}${chalk.dim(`${rest.length ? ` · ${rest.join(' · ')}` : ''} ──`)}`);
+    const body = slotStructure.structureSlotText(safeForeignText(String(messageText(m) ?? '')));
+    for (const line of body.split('\n')) out.push(line.trim() ? `  ${line.replace(/\*\*([^*\n]+)\*\*/g, (_, t) => chalk.bold(t))}` : ''); // no raw ** markers in a terminal
+    out.push('');
+  }
+  return out;
+}
+/** Blocks only for a person at a terminal who asked for no particular format (core/output.js wantsHumanView). */
+export const wantsMessageBlocks = wantsHumanView;
 
 // Is this message for the member described by held entry `e`? Unaddressed,
 // @all and @M<id> are for everyone; @S<n> only for that splinter. @M<id>
@@ -279,8 +346,12 @@ function toRow(slot) {
   // correctly-provisioned slot looked identical to an unprovisioned one, which
   // is exactly why slots read as "not spawning channels". Show which surfaces
   // are wired (full ids stay in --output json and are long/noisy for a table).
+  // QUOXIDENTITY AS-4: Discord is off by default for new slots, and off keeps the
+  // channel id cached on the row, so the flag (not the id) says whether Discord is
+  // wired. A record from a pre-flag server carries no discord_enabled: id only, as before.
+  const discordOn = slot.discord_enabled !== false && !!slot.discord_channel_id;
   const channel = [
-    slot.discord_channel_id ? 'discord' : null,
+    discordOn ? 'discord' : null,
     slot.matrix_room_id ? 'matrix' : null,
   ].filter(Boolean).join('+') || null;
   return {
@@ -313,9 +384,36 @@ function isPermanentSlotRefusal(err) {
   return [err?.code, err?.body?.code, err?.body?.error].some((c) => typeof c === 'string' && PERMANENT_SLOT_CODES.has(c.trim().toLowerCase().replace(/\s+/g, '_')));
 }
 
+// SLOTS resilience (owner 2026-11-20: "these slots are fragile. Constantly fail > wake > resend").
+// A say during a collector restart retries transient failures for this long, with one idempotency key per
+// say so a retry after a lost response cannot post twice (the collector replays the first result).
+const SAY_RETRY_WINDOW_MS = BOOT_WINDOW_MS;
+// 401/403 while the collector boots (auth warming, licence lease not loaded) get a shorter window: a
+// genuinely unlicensed org should not hang a say for the whole window.
+const SAY_AUTH_WINDOW_MS = 2 * 60 * 1000;
+// A 404 "unknown slot" from a collector that is still loading, for a slot this wait already saw: ridden out
+// for this long before it is believed.
+const WAIT_BOOT_404_WINDOW_MS = BOOT_WINDOW_MS;
+function isTransientFault(err) {
+  return err instanceof QuoxNetworkError || err?.transient === true
+    || (err instanceof QuoxApiError && (err.status >= 500 || err.status === 429));
+}
+// The holder / membership 403s the say route sends are definitive answers about THIS call, never boot noise.
+function isDefinitiveSay403(err) {
+  const said = [err?.message, err?.code, err?.body?.error, err?.body?.message].filter(Boolean).join(' ');
+  return /not (the current )?slot holder|not the current holder|not a room member/i.test(said) || !!err?.detail?.holder_session;
+}
+function retryDelay(failures, err) {
+  let delay = Math.min(2000 * 2 ** Math.min(failures - 1, 4), 30000);
+  delay = Math.round(delay * (0.75 + Math.random() * 0.5));
+  if (Number.isFinite(err?.retryAfterMs)) delay = Math.min(Math.max(delay, err.retryAfterMs), 60000);
+  return delay;
+}
+
 export function registerSlotCommands(program, ctx) {
   const { client, auth, config } = ctx;
   const sleep = ctx.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const nowDate = () => (ctx.now ? new Date(ctx.now()) : new Date()); // AS-21: --at times (tests pin the clock)
   // Injectable process seams (tests): who am I, is that pid alive, launch keeper.
   const deps = {
     claudeSessionInfo,
@@ -400,6 +498,23 @@ export function registerSlotCommands(program, ctx) {
     }
   }
 
+  // SLOT-FROM: the session name this process holds a slot under (held-slots.json lists it, or QUOX_SLOT
+  // names a held slot), sent as holder_session so the server's hold record stamps from_slot even when
+  // senderSlot() could not bind a live process. The server re-checks identity + session; never trusted.
+  function heldSessionFor(from) {
+    try {
+      const all = readHeldSlots();
+      const want = from ? String(from).toLowerCase() : null;
+      const bySlot = process.env.QUOX_SLOT ? all[String(process.env.QUOX_SLOT).trim()] : null;
+      if (bySlot && !bySlot.member && bySlot.session && (!want || String(bySlot.session).toLowerCase() === want)) return bySlot.session;
+      if (!want) return null;
+      const hit = Object.values(all).find((e) => e && !e.member && String(e.session || '').toLowerCase() === want);
+      return hit ? hit.session : null;
+    } catch {
+      return null;
+    }
+  }
+
   // P10: the collector recognises splinter members only via the ATTACH token.
   // When this Claude session is attached to an agent whose recorded slot is
   // `name`, send that token (same noAuth + Authorization pattern as
@@ -413,6 +528,28 @@ export function registerSlotCommands(program, ctx) {
       return { noAuth: true, headers: { Authorization: `Bearer ${mine.token}` } };
     } catch {
       return {};
+    }
+  }
+
+  // SLOTS resilience (2026-11-20): re-claim a hold lost across a collector outage, as the same session (plain
+  // checkout, no force or take). 'ok' keeps listening, 'retry' tries again next round, 'taken' / 'refused' end it.
+  async function reassertHoldFor(name, session) {
+    const co = resolveEndpoint('v1.slots.checkout', { name });
+    try {
+      await client.post(co.path, {
+        service: co.service, ...attachAuthFor(name),
+        body: { holder_session: session, org_id: resolveOrgId(auth, program), force: false, create: false },
+      });
+      printInfo(`hold re-asserted: ${name} had lapsed while the collector was unreachable; ${session} holds it again and is still listening`);
+      return { state: 'ok' };
+    } catch (err) {
+      const other = err instanceof QuoxApiError && err.status === 409 ? err.detail?.holder_session : null;
+      if (other && other !== session) return { state: 'taken', line: `HOLD LOST: ${name} was taken by ${other} while the collector was unreachable; ${session} is no longer listening there` };
+      if (isTransientFault(err) || (err instanceof QuoxApiError && (err.status === 401 || err.status === 403) && !isPermanentSlotRefusal(err))) {
+        printWarning(`wait: could not re-assert the hold yet (${err.message}); retrying`);
+        return { state: 'retry' };
+      }
+      return { state: 'refused', line: `HOLD LOST: ${name} is no longer held by ${session} and re-claiming it failed (${err.message}); re-run quox slot checkout ${name} --session ${session}` };
     }
   }
 
@@ -712,6 +849,34 @@ export function registerSlotCommands(program, ctx) {
     });
 
   slot
+    .command('discord')
+    .description('Turn a slot\'s Discord channel on or off (human org admin). New slots start with Discord off; on provisions or heals the channel, off stops the bridge and deletes nothing')
+    .argument('<name>', 'slot name')
+    .argument('<state>', 'on or off')
+    .action(async (name, state) => {
+      const want = String(state || '').toLowerCase();
+      if (want !== 'on' && want !== 'off') throw new Error(`state must be on or off (got "${state}")`);
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.slots.discord', { name });
+      const data = await client.post(ep.path, { service: ep.service, body: { enabled: want === 'on', org_id: resolveOrgId(auth, program) } });
+      if (program.opts().output === 'json') {
+        formatDetail(data, { format: 'json' });
+        return;
+      }
+      const ch = (data.discord && data.discord.channel) || {};
+      if (want === 'on') {
+        if (ch.channel_id) {
+          printSuccess(`Discord on for ${name}: channel ${ch.channel_id}${ch.provisioned ? ' (provisioned)' : ' (existing channel reused)'}.`);
+        } else {
+          printWarning(`Discord on for ${name}, but no channel yet: ${ch.error || 'the Discord channel could not be provisioned'}.`);
+          process.exitCode = 1;
+        }
+      } else {
+        printSuccess(`Discord off for ${name}: the bridge is stopped${ch.kept ? `; channel ${ch.channel_id} and its history are kept` : ''}. Nothing was deleted.`);
+      }
+    });
+
+  slot
     .command('assign')
     .description('Assign a slot to an expected holder (session name); slot stays free until claimed')
     .argument('<name>', 'slot name')
@@ -865,15 +1030,46 @@ export function registerSlotCommands(program, ctx) {
     .argument('<text...>', 'message text')
     .option('--session <s>', 'session name to speak as (default: $QUOX_STREAM)')
     .option('--room', 'post as a joined room member (no hold needed); signed "session (person)" by the server')
-    .option('--run <command>', 'ask the human to run ONE command in their own terminal (the text is why); the quox TUI shows it in full and runs it only on their y. Never run server-side')
-    .action(async (name, textParts, options) => {
+    .option('--run <command>', 'ask the human to run ONE command in their own terminal (the text is why); the quox TUI shows it in full and runs it only on their y (in the background) or r (here, interactive). Never run server-side')
+    .option('--interactive', 'with --run: it needs their terminal (a password, an OTP, a prompt), so their card recommends r (run here, interactive) instead of y (background)')
+    .option('--needs-terminal', 'with --run: it prompts (a y/N, a password, an OTP), so their card says it needs their terminal and they type run here to run it in their terminal, not in the background')
+    // QUOXIDENTITY AS-21: file it for later; the collector delivers it once at that time through the normal say.
+    .option('--at <time>', `send it later instead of now: ${AT_FORMS}; at most 30 days ahead. quox slot scheduled lists them`)
+    // SLOT-RICH (owner 2026-11-11): say how to send a readable, multi-line message.
+    .addHelpText('after', [
+      '',
+      'Multi-line messages (line breaks and blank lines are kept end to end):',
+      "  quox slot say quoxon $'**Done.**\\n\\n- fixed A\\n- fixed B'      # bash $'...' turns \\n into a line break",
+      "  quox slot say quoxon - <<'EOF'                                  # or read the message from stdin",
+      '  **Offload race repaired.**',
+      '',
+      '  - per-worker lease lock, landed as 4f2c9a1e',
+      '  - run `quox offload status` to check',
+      '  EOF',
+      'Inside plain "double quotes" a \\n is NOT a line break; use $\'...\' or stdin.',
+      '',
+      'Formatting the quox TUI and Discord render: a blank line between paragraphs, **bold**, `code`,',
+      '```fenced blocks```, "- " bullets (indent two spaces to nest), "1." and "(1)" numbered items.',
+      'A long one-paragraph message is split one sentence per line for the reader; the stored text is unchanged.',
+    ].join('\n'))
+    .action(announceOnFail('quoxslots', (name) => `say into ${name}`, async (name, textParts, options) => {
       auth.requireAuth();
       // SLOT-RUN: same rule as the collector (one line, max 2000, no control/bidi characters), checked before sending.
+      if (options.interactive && options.run === undefined) throw new Error('--interactive needs --run: it marks a run request as needing the human\'s terminal');
+      if (options.needsTerminal && options.run === undefined) throw new Error('--needs-terminal needs --run: it marks a run request as needing the human\'s terminal');
       if (options.run !== undefined) {
-        const run = String(options.run);
+        const run = String(options.run); // FND_01M7NEY5Q68N0SSH9V7RS2FMQ2: the one shared class (quoxon/hiddenChars.js)
         if (!run.trim()) throw new Error('--run is empty');
         if (run.length > 2000) throw new Error('--run too long (max 2000 characters)');
-        if (/[\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/.test(run)) throw new Error('--run must be one command on one line, without control, bidi or zero-width characters');
+        if (RUN_BAD_RE.test(run)) throw new Error('--run must be one command on one line, without control, bidi or zero-width characters');
+      }
+      // QUOXIDENTITY AS-21: --at files a plain say for later; a run request or a room post is only ever sent now.
+      let sendAt = null;
+      if (options.at !== undefined) {
+        if (options.run !== undefined || options.room) throw new Error('--at schedules a plain message: it cannot carry --run or --room');
+        const p = parseSendAt(options.at, nowDate());
+        if (!p.ok) throw new Error(p.error);
+        sendAt = p.iso;
       }
       // `say <name> -` reads the message from stdin (owner 2026-10-05: slot
       // channels were "enormous single paragraphs" because multi-line text is
@@ -896,10 +1092,24 @@ export function registerSlotCommands(program, ctx) {
       if (options.room && !from) throw new Error('--room needs a session: pass --session or set QUOX_STREAM');
       const body = { text, ...(options.room ? { room_session: from } : from ? { from } : {}), org_id: resolveOrgId(auth, program) };
       if (options.run !== undefined) body.run = String(options.run);
+      if (options.run !== undefined && options.interactive) body.run_interactive = true; // a hint: the card recommends r
+      if (options.run !== undefined && options.needsTerminal) { body.run_needs_terminal = true; body.run_interactive = true; } // RUN-TTY: y runs it in their terminal; older windows still recommend r
       // SLOTS-REPLY: carry the sender's own slot so the recipient's reply reaches it.
       // A room post already has its address (the room), so it carries none.
       const fromSlot = options.room ? null : senderSlot(from);
       if (fromSlot) body.from_slot = fromSlot;
+      const heldAs = options.room ? null : heldSessionFor(from);
+      if (heldAs) body.holder_session = heldAs;
+      if (sendAt) {
+        const sep = resolveEndpoint('v1.slots.schedule', { name });
+        const sayVia = sayClientFor(name, from);
+        const out = await sayVia.client.post(sep.path, { service: sep.service, ...attachAuthFor(name), body: { ...body, send_at: sendAt } });
+        const sc = out?.scheduled || {};
+        announce('quoxslots', `scheduled into ${name}`, { result: formatSendAt(sc.send_at || sendAt) });
+        printSuccess(`Scheduled for ${formatSendAt(sc.send_at || sendAt)} (${sc.id || 'no id returned'}). quox slot scheduled lists it; quox slot scheduled cancel ${sc.id || '<id>'} stops it.`);
+        if (program.opts().output === 'json') formatDetail(out, { format: 'json' });
+        return;
+      }
       // A freshly created slot gets its Matrix room a few seconds AFTER
       // checkout returns (provisioning is async), so a say straight after
       // checkout used to fail with 409 "no Matrix room yet" (slots audit
@@ -908,9 +1118,15 @@ export function registerSlotCommands(program, ctx) {
       let data;
       const sayVia = options.room ? { client, profile: null } : sayClientFor(name, from);
       if (sayVia.profile) printInfo(`Speaking as profile ${sayVia.profile}: it checked out ${name} for ${from}, and the hold is bound to its identity.`);
+      // One key per say, sent on every attempt: a retry whose first attempt landed is replayed, not re-posted.
+      body.idempotency_key = randomUUID();
+      const sayStarted = Date.now();
+      let faults = 0;
+      let authSince = null;
       for (let attempt = 1; ; attempt += 1) {
         try {
           data = await sayVia.client.post(ep.path, { service: ep.service, ...attachAuthFor(name), body });
+          if (faults > 0) printInfo(`say: collector back after ${Math.round((Date.now() - sayStarted) / 1000)}s`);
           break;
         } catch (err) {
           // The collector sends {error: '<text>'}, which the client stores
@@ -921,6 +1137,22 @@ export function registerSlotCommands(program, ctx) {
           if (pending && attempt < SAY_PROVISION_ATTEMPTS) {
             await sleep(SAY_PROVISION_DELAY_MS);
             continue;
+          }
+          // Collector restarting: ride it out for a bounded window instead of failing once and
+          // making the sender resend. 401/403 count only while they look like boot noise.
+          const authRetry = err instanceof QuoxApiError && (err.status === 401 || err.status === 403)
+            && !isPermanentSlotRefusal(err) && !isDefinitiveSay403(err);
+          if (isTransientFault(err) || authRetry) {
+            if (authRetry) { if (authSince === null) authSince = Date.now(); } else authSince = null;
+            faults += 1;
+            const delay = retryDelay(faults, err);
+            const inWindow = Date.now() + delay - sayStarted <= SAY_RETRY_WINDOW_MS
+              && (!authRetry || Date.now() + delay - authSince <= SAY_AUTH_WINDOW_MS);
+            if (inWindow) {
+              printWarning(`say: ${err.message}, retry ${faults} in ${Math.round(delay / 1000)}s (same message, it will not post twice)`);
+              await sleep(delay);
+              continue;
+            }
           }
           if (err instanceof QuoxApiError && err.status === 403 && !err.detail?.holder_session && /not the current holder|not slot holder/i.test(said)) {
             // quox#661: the hold LAPSED (no heartbeat, so the 15m TTL freed
@@ -952,6 +1184,7 @@ export function registerSlotCommands(program, ctx) {
           throw err;
         }
       }
+      announce('quoxslots', `said into ${name}`, { result: data?.presence?.state === 'listening' ? 'delivered, listening' : 'posted' });
       printSuccess(`Said into ${name}.`);
       if (!options.room && !fromSlot) {
         printWarning(`${from || 'This session'} holds no slot, so replies cannot reach it. Claim one: quox slot checkout <name> --create --session ${from || '<session>'}`);
@@ -962,7 +1195,44 @@ export function registerSlotCommands(program, ctx) {
       reportHumanPresence(data?.human_presence);
       reportBridgeDelivery(data?.bridges);
       if (program.opts().output === 'json') formatDetail(data, { format: 'json' });
-    });
+    }));
+
+  // QUOXIDENTITY AS-21: the scheduled messages this caller filed (--all: the whole org's, org admins only) and cancel.
+  const scheduled = slot
+    .command('scheduled')
+    .description('List your scheduled slot messages (slot say --at); --all lists the whole org (org admins)');
+  scheduled
+    .command('list', { isDefault: true })
+    .description('List pending scheduled messages (yours; --all: the org, org admins only; --recent: sent, refused, cancelled or failed in the last 24 h)')
+    .option('--all', "every pending scheduled message in the org (org admins only)")
+    .option('--recent', 'finished messages from the last 24 h with their state and reason (a refused one says why)')
+    .action(announceOnFail('quoxslots', () => 'list scheduled messages', async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.slots.scheduled');
+      const data = await client.get(ep.path, { service: ep.service, query: { org_id: resolveOrgId(auth, program), ...(options.all ? { all: '1' } : {}), ...(options.recent ? { state: 'recent' } : {}) } });
+      // QUOXIDENTITY AS-20: --recent adds STATE and REASON so a refused message is visible to its author.
+      const rows = (data?.scheduled || []).map((r) => ({
+        ID: r.id, SLOT: r.slot, SEND_AT: formatSendAt(r.send_at),
+        ...(options.recent ? { STATE: r.status || '', REASON: String(r.last_error || '').slice(0, 80) } : {}),
+        ...(options.all ? { AUTHOR: r.author_identity || '' } : {}), TEXT: String(r.text || '').split('\n')[0].slice(0, 60),
+      }));
+      formatOutput(rows, {
+        format: program.opts().output, columns: ['ID', 'SLOT', 'SEND_AT', ...(options.recent ? ['STATE', 'REASON'] : []), ...(options.all ? ['AUTHOR'] : []), 'TEXT'],
+        emptyMessage: options.recent ? 'No scheduled messages finished in the last 24 hours.' : options.all ? 'No scheduled messages in this org.' : 'You have no scheduled messages.', raw: data?.scheduled || [],
+      });
+    }));
+  scheduled
+    .command('cancel')
+    .description('Cancel a scheduled message (its author or an org admin)')
+    .argument('<id>', 'the scheduled message id (slotsched_...)')
+    .action(announceOnFail('quoxslots', (id) => `cancel scheduled ${id}`, async (id) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.slots.scheduled.cancel', { id });
+      const data = await client.post(ep.path, { service: ep.service, body: { org_id: resolveOrgId(auth, program) } });
+      announce('quoxslots', `cancelled ${id}`, { result: 'never sent' });
+      printSuccess(`Cancelled ${id}; it will not be sent.`);
+      if (program.opts().output === 'json') formatDetail(data, { format: 'json' });
+    }));
 
   // QUOXON-BROADCAST: one call fans a message out to every held slot in the org (or --slots).
   slot
@@ -972,24 +1242,38 @@ export function registerSlotCommands(program, ctx) {
     .option('--slots <list>', 'comma-separated slot names instead of every held slot')
     .option('--priority <p>', 'normal or urgent', 'normal')
     .option('--ack', 'ask recipients to acknowledge with /ack <id>')
+    .option('--active', 'only sessions listening right now; dormant slots are skipped, not woken')
+    .option('--dry-run', 'with --active: print who would be reached and who is skipped dormant, send nothing')
     .option('--session <s>', 'session name to sign as (default: $QUOX_STREAM)')
-    .action(async (textParts, options) => {
+    .action(announceOnFail('quoxslots', 'broadcast', async (textParts, options) => {
       auth.requireAuth();
       const parsed = parseBroadcastArgs([
-        options.slots ? `--slots ${options.slots}` : '', `--priority ${options.priority}`, options.ack ? '--ack' : '', textParts.join(' '),
+        options.slots ? `--slots ${options.slots}` : '', `--priority ${options.priority}`, options.ack ? '--ack' : '', options.active ? '--active' : '', options.dryRun ? '--dry-run' : '', textParts.join(' '),
       ].filter(Boolean).join(' '));
       if (!parsed.ok) throw new Error(parsed.message);
       const from = options.session || process.env.QUOX_STREAM || null;
+      const bcFromSlot = senderSlot(from);
+      const bcHeldAs = heldSessionFor(from);
       const ep = resolveEndpoint('v1.slots.broadcast');
       const data = await client.post(ep.path, {
         service: ep.service, retries: 0,
-        body: { text: parsed.text, priority: parsed.priority, ack: parsed.ack, ...(parsed.slots ? { slots: parsed.slots } : {}), ...(from ? { from } : {}), org_id: resolveOrgId(auth, program) },
+        body: { text: parsed.text, priority: parsed.priority, ack: parsed.ack, ...(parsed.active ? { active: true } : {}), ...(parsed.dryRun ? { dry_run: true } : {}), ...(parsed.slots ? { slots: parsed.slots } : {}), ...(from ? { from } : {}), ...(bcFromSlot ? { from_slot: bcFromSlot } : {}), ...(bcHeldAs ? { holder_session: bcHeldAs } : {}), org_id: resolveOrgId(auth, program) },
       });
       if (program.opts().output === 'json') return formatDetail(data, { format: 'json' });
+      if (data?.dry_run) { // BROADCAST-ACTIVE --dry-run: nothing was sent
+        const would = data.would_reach || []; const dorm = data.skipped_dormant || [];
+        announce('quoxslots', 'broadcast to active', { result: `${would.length} would reach \u00B7 ${dorm.length} skipped dormant` });
+        if (would.length) printInfo(`  would reach: ${would.join(', ')}`);
+        if (dorm.length) printInfo(`  skipped dormant: ${dorm.join(', ')}`);
+        return printInfo('Dry run: nothing was sent.');
+      }
+      if (parsed.active && data?.skipped_dormant) {
+        announce('quoxslots', 'broadcast to active', { result: `${data.counts?.delivered || 0} reached \u00B7 ${data.skipped_dormant.length} skipped dormant` });
+      } else announce('quoxslots', 'broadcast sent', { result: data?.id || data?.broadcast?.id });
       for (const [line, kind] of broadcastSummary(data)) (kind === 'warn' ? printWarning : printInfo)(line);
       reportHumanPresence(data?.human_presence);
       return undefined;
-    });
+    }));
 
   slot
     .command('broadcast-status')
@@ -1052,16 +1336,19 @@ export function registerSlotCommands(program, ctx) {
   }
   function reportBridgeDelivery(bridges) {
     if (!Array.isArray(bridges) || bridges.length === 0) return;
-    for (const b of bridges) {
-      const where = b.target ? `${b.platform} (${b.target})` : b.platform || 'bridge';
+    // Two bridges that both report "still sending" with no platform/target printed two identical "bridge:" lines;
+    // number them so each line says which bridge it is about.
+    bridges.forEach((b, i) => {
+      const where = b.target ? `${b.platform} (${b.target})` : b.platform || (bridges.length > 1 ? `bridge ${i + 1} of ${bridges.length}` : 'bridge');
       if (b.ok === true) printInfo(`  rendered to ${where}`);
       else if (b.ok === null) printInfo(`  ${where}: still sending, check \`quox slot read\``);
       else printWarning(`  NOT rendered to ${where}: ${b.reason}`);
-    }
+    });
   }
 
-  async function readMessages(name, options) {
+  async function readMessages(spoken, options) {
     auth.requireAuth();
+    const name = spokenSlotName(spoken); // AS-20: "harbour desk" reads harbour-desk
     const ep = resolveEndpoint('v1.slots.messages', { name });
     const query = {};
     if (options.since) query.since = options.since;
@@ -1074,11 +1361,16 @@ export function registerSlotCommands(program, ctx) {
     if (session) query.holder_session = session;
     query.org_id = resolveOrgId(auth, program);
     const data = await client.get(ep.path, { service: ep.service, ...attachAuthFor(name), query });
+    if (wantsMessageBlocks(program) && (data.messages || []).length) {
+      for (const line of messageBlockLines(data.messages)) console.log(line);
+      return;
+    }
     formatOutput((data.messages || []).map((m) => ({
-      TIME: m.created_at, FROM: formatFromCell(m), SOURCE: m.source, TEXT: messageText(m),
+      TIME: m.created_at, FROM: formatFromCell(m), SOURCE: messageSource(m), TEXT: messageText(m),
     })), {
       format: program.opts().output,
       columns: ['TIME', 'FROM', 'SOURCE', 'TEXT'],
+      full: options.full === true,
       emptyMessage: `No messages yet in ${name}.`,
       // --json gets the API records (created_at/from/source/text), never
       // the table cells — same rule as slot list.
@@ -1093,6 +1385,7 @@ export function registerSlotCommands(program, ctx) {
     .option('--since <ts>', 'only messages after this ISO-8601 timestamp')
     .option('--limit <n>', 'max messages (default 50)', (v) => parseInt(v, 10))
     .option('--session <s>', 'your session name: marks the channel read if you are the current holder (default: $QUOX_STREAM)')
+    .option('--full', 'do not truncate long messages in -o table output (the terminal default and --json never truncate)')
     .action(readMessages);
 
   slot
@@ -1100,6 +1393,7 @@ export function registerSlotCommands(program, ctx) {
     .description('Alias of `quox slot read <name> --limit 10`')
     .argument('<name>', 'slot name')
     .option('--session <s>', 'your session name: marks the channel read if you are the current holder (default: $QUOX_STREAM)')
+    .option('--full', 'do not truncate long messages in -o table output (the terminal default and --json never truncate)')
     .action((name, options) => readMessages(name, { ...options, limit: 10 }));
 
   slot
@@ -1112,6 +1406,7 @@ export function registerSlotCommands(program, ctx) {
     .option('--once', 'single server round-trip (~50s max), exit even if silent')
     .option('--join', 'join the slot as a room first (read without holding it; your own posts are not echoed)')
     .option('--also <slots>', 'also listen on these peer slots (comma-separated, read-only): hear replies another session posts in ITS slot')
+    .option('--full', 'do not truncate long messages in -o table output (the terminal default and --json never truncate)')
     .action(async (name, options) => {
       if (options.also) return waitMany(name, options);
       // Why this verb exists (2026-08-22): slot read-back is pull, and a
@@ -1134,6 +1429,16 @@ export function registerSlotCommands(program, ctx) {
       let cursor = options.since || null;
       let netFailures = 0;
       let authSince = null; // start of the current run of consecutive 401/403s
+      let downSince = null; // start of the current outage, for the single resume line
+      // SLOTS resilience (2026-11-20): an outage this wait rode out since its hold was last confirmed. A hold
+      // that went missing across one is re-asserted (same session) instead of exiting HOLD LOST; one that went
+      // missing with no outage (a deliberate release, say) still exits as before.
+      let outageSinceHeld = false;
+      let slotSeen = false; // a round succeeded, so the slot exists: a later 404 is boot noise for a while
+      let notFoundSince = null;
+      // Re-claim the hold as the same session after an outage. 'ok' keeps listening, 'retry' tries again next
+      // round (collector still flaky), 'taken' / 'refused' end the wait with a clear line.
+      const reassertHold = () => reassertHoldFor(name, session);
 
       for (;;) {
         const query = { org_id: resolveOrgId(auth, program), timeout_ms: 50000 };
@@ -1145,8 +1450,11 @@ export function registerSlotCommands(program, ctx) {
         let data;
         try {
           data = await client.get(ep.path, { service: ep.service, ...attachAuthFor(name), query, timeout: 65000 });
+          if (downSince !== null) { printInfo(`reconnected after ${Math.round((Date.now() - downSince) / 1000)}s`); downSince = null; }
           netFailures = 0;
           authSince = null;
+          notFoundSince = null;
+          slotSeen = true;
         } catch (err) {
           // An unattended watcher must ride through transient faults (a
           // collector redeploy mid-long-poll killed the first live one with
@@ -1174,7 +1482,17 @@ export function registerSlotCommands(program, ctx) {
           // server marks permanent, ends the wait.
           const authRetry = err instanceof QuoxApiError && (err.status === 401 || err.status === 403)
             && !isPermanentSlotRefusal(err);
-          if (!(transient || authRetry) || options.once) throw err;
+          // A collector still loading answers 404 "unknown slot" for a slot this wait has already seen; ride
+          // that out for a bounded boot window. A 404 on a slot never seen is a real wrong name: exit at once.
+          const bootNotFound = slotSeen && err instanceof QuoxApiError && err.status === 404 && !isPermanentSlotRefusal(err);
+          if (!(transient || authRetry || bootNotFound) || options.once) throw err;
+          if (bootNotFound) {
+            if (notFoundSince === null) notFoundSince = Date.now();
+            if (Date.now() - notFoundSince >= WAIT_BOOT_404_WINDOW_MS) throw err;
+          } else {
+            notFoundSince = null;
+          }
+          outageSinceHeld = true;
           if (authRetry) {
             if (authSince === null) authSince = Date.now();
             if (Date.now() - authSince >= WAIT_AUTH_WINDOW_MS) throw err;
@@ -1182,6 +1500,7 @@ export function registerSlotCommands(program, ctx) {
             authSince = null;
           }
           netFailures += 1;
+          if (downSince === null) downSince = Date.now();
           let delay = Math.min(2000 * 2 ** Math.min(netFailures - 1, 5), 60000);
           delay = Math.round(delay * (0.75 + Math.random() * 0.5));
           if (Number.isFinite(err.retryAfterMs)) delay = Math.min(Math.max(delay, err.retryAfterMs), 300000);
@@ -1199,15 +1518,26 @@ export function registerSlotCommands(program, ctx) {
         // quox#662/C: a wait whose hold is gone used to warn once and keep
         // polling forever: deaf AND unheld. Exit non-zero so whatever
         // supervises this process (the Claude background-task wake) notices.
-        const holdLost = !!session && !options.join && data.held === false;
-        const holdLostLine = `HOLD LOST: ${name} is no longer held by ${session}; re-run quox slot checkout ${name} --session ${session}`;
+        let holdLost = !!session && !options.join && data.held === false;
+        let holdLostLine = `HOLD LOST: ${name} is no longer held by ${session}; re-run quox slot checkout ${name} --session ${session}`;
+        let reassertPending = false;
+        if (data.held === true) outageSinceHeld = false;
+        // A shared-slot member never holds the slot itself, so it never re-claims one.
+        if (holdLost && outageSinceHeld && ownHeldEntry(name, deps.claudeSessionInfo(), deps.probe)?.member !== true) {
+          const r = await reassertHold();
+          if (r.state === 'ok') { holdLost = false; outageSinceHeld = false; }
+          else if (r.state === 'retry') { holdLost = false; reassertPending = true; }
+          else holdLostLine = r.line;
+        }
 
         if ((data.messages || []).length > 0) {
-          formatOutput(data.messages.map((m) => ({
-            TIME: m.created_at, FROM: formatFromCell(m), SOURCE: m.source, TEXT: messageText(m),
+          if (wantsMessageBlocks(program)) for (const line of messageBlockLines(data.messages)) console.log(line);
+          else formatOutput(data.messages.map((m) => ({
+            TIME: m.created_at, FROM: formatFromCell(m), SOURCE: messageSource(m), TEXT: messageText(m),
           })), {
             format: program.opts().output,
             columns: ['TIME', 'FROM', 'SOURCE', 'TEXT'],
+            full: options.full === true,
             raw: data.messages,
           });
           printInfo(`  resume cursor: ${cursor}`);
@@ -1231,6 +1561,7 @@ export function registerSlotCommands(program, ctx) {
               for (const m of needing) printInfo(`    quox slot claim ${name} ${m.id} --session ${s}`);
             }
           }
+          for (const line of attachRequestHints(data.messages)) printInfo(`  ${line}`);
           printInfo(`  NEXT, before any long work: (1) acknowledge now: quox slot say ${name} "seen, on it" --session ${s}`);
           printInfo(`  (2) re-arm in the background: quox slot wait ${name} --session ${s} --since ${cursor}`);
           printInfo('  then do the work and post the full answer with say. The hold lapses 15m after the last wait.');
@@ -1241,6 +1572,10 @@ export function registerSlotCommands(program, ctx) {
           printWarning(holdLostLine);
           process.exitCode = 3;
           return;
+        }
+        if (reassertPending) {
+          netFailures += 1;
+          await sleep(retryDelay(netFailures, null));
         }
 
         if (options.once || (deadline && Date.now() >= deadline)) {
@@ -1269,6 +1604,7 @@ export function registerSlotCommands(program, ctx) {
         : deps.claudeSessionInfo();
       const hb = resolveEndpoint('v1.slots.heartbeat', { name });
       const rel = resolveEndpoint('v1.slots.release', { name });
+      const co = resolveEndpoint('v1.slots.checkout', { name });
       const pend = resolveEndpoint('v1.slots.control.pending', { name });
       const tmuxPane = validTmuxPane(options.tmuxPane) ? options.tmuxPane : (validTmuxPane(process.env.TMUX_PANE) ? process.env.TMUX_PANE : null);
       const res = await runKeeper({
@@ -1294,6 +1630,9 @@ export function registerSlotCommands(program, ctx) {
           return client.post(ack.path, { service: ack.service, body: { holder_session: session, org_id: orgId, status, result } });
         },
         heartbeat: () => client.post(hb.path, { service: hb.service, body: { holder_session: session, org_id: orgId } }),
+        // SLOTS resilience: a hold that lapsed across a collector outage is re-claimed as the same session
+        // (plain checkout, never force or take); the keeper calls this only after an outage it saw.
+        reclaim: () => client.post(co.path, { service: co.service, body: { holder_session: session, org_id: orgId, force: false, create: false } }),
         release: () => client.post(rel.path, { service: rel.service, body: { holder_session: session, force: false, org_id: orgId } }),
         forget: () => forgetHeldSlot(name),
       });
@@ -1311,6 +1650,10 @@ export function registerSlotCommands(program, ctx) {
     const slots = [name, ...peers];
     const cursors = Object.fromEntries(slots.map((sl) => [sl, options.since || null]));
     const deadline = Number.isFinite(options.timeout) && options.timeout > 0 ? Date.now() + options.timeout * 60 * 1000 : null;
+    // SLOTS resilience (2026-11-20): same hold handling as plain wait, and a backoff while the collector is
+    // down (this loop used to retry a dead collector with no pause at all).
+    let outageSinceHeld = false;
+    let failures = 0;
     for (;;) {
       const rounds = await Promise.all(slots.map(async (sl) => {
         const ep = resolveEndpoint('v1.slots.wait', { name: sl });
@@ -1323,19 +1666,46 @@ export function registerSlotCommands(program, ctx) {
         try {
           const data = await client.get(ep.path, { service: ep.service, query, timeout: 30000 });
           cursors[sl] = data.cursor || cursors[sl];
-          return { slot: sl, messages: data.messages || [] };
+          return { slot: sl, messages: data.messages || [], held: data.held };
         } catch (err) {
           printWarning(`wait: ${sl}: ${err.message}`);
-          return { slot: sl, messages: [] };
+          return { slot: sl, messages: [], failed: true };
         }
       }));
+      const mine = rounds[0];
+      if (mine.held === true) outageSinceHeld = false;
+      let holdLostLine = null;
+      if (session && mine.held === false) {
+        holdLostLine = `HOLD LOST: ${name} is no longer held by ${session}; re-run quox slot checkout ${name} --session ${session}`;
+        if (outageSinceHeld && ownHeldEntry(name, deps.claudeSessionInfo(), deps.probe)?.member !== true) {
+          const r = await reassertHoldFor(name, session);
+          if (r.state === 'ok') { holdLostLine = null; outageSinceHeld = false; }
+          else if (r.state === 'retry') { holdLostLine = null; mine.failed = true; }
+          else holdLostLine = r.line;
+        }
+      }
       const heard = rounds.flatMap((r) => r.messages.map((m) => ({ ...m, slot: r.slot })));
       if (heard.length) {
-        formatOutput(heard.map((m) => ({ SLOT: m.slot, TIME: m.created_at, FROM: formatFromCell(m), SOURCE: m.source, TEXT: m.text })), {
-          format: program.opts().output, columns: ['SLOT', 'TIME', 'FROM', 'SOURCE', 'TEXT'], raw: heard,
+        if (wantsMessageBlocks(program)) for (const line of messageBlockLines(heard, { slotOf: (m) => m.slot })) console.log(line);
+        else formatOutput(heard.map((m) => ({ SLOT: m.slot, TIME: m.created_at, FROM: formatFromCell(m), SOURCE: messageSource(m), TEXT: m.text })), {
+          format: program.opts().output, columns: ['SLOT', 'TIME', 'FROM', 'SOURCE', 'TEXT'], full: options.full === true, raw: heard,
         });
         for (const sl of slots) printInfo(`  resume cursor ${sl}: ${cursors[sl]}`);
+        for (const line of attachRequestHints(heard)) printInfo(`  ${line}`);
+        if (holdLostLine) { printWarning(holdLostLine); process.exitCode = 3; }
         return;
+      }
+      if (holdLostLine) {
+        printWarning(holdLostLine);
+        process.exitCode = 3;
+        return;
+      }
+      if (rounds.some((r) => r.failed)) {
+        if (mine.failed) outageSinceHeld = true;
+        failures += 1;
+        if (!options.once) await sleep(retryDelay(failures, null));
+      } else {
+        failures = 0;
       }
       if (options.once || (deadline && Date.now() >= deadline)) {
         printInfo(`No messages in ${slots.join(', ')}.`);

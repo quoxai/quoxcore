@@ -54,6 +54,7 @@ export function parseDragonArg(restArg) {
     case 'hero': return rest.length ? null : { mode: 'hero' };
     // `/dragon explain <thing>` is a question about that thing (owner 2026-10-15: it used to print usage).
     case 'explain': return rest.length ? { mode: 'ask', question: rest.join(' ').trim() } : { mode: 'explain' };
+    case 'companion': return { mode: 'companion', arg: rest.join(' ') };
     case 'sleep': return rest.length ? null : { mode: 'sleep' };
     case 'fly': return rest.length ? null : { mode: 'fly' };
     case 'ask': return { mode: 'ask', question: rest.join(' ').trim() };

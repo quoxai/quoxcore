@@ -404,12 +404,25 @@ function toLayerPayload(layerRow, coverage) {
  * An invisible layer (visible: false) is still listed with its coverage —
  * only its occurrences are omitted from the merged feed.
  */
-async function getOverlay(orgId, { userId = null, windowStartLocalDate, windowEndLocalDateExclusive, timezone = 'UTC', fetchImpl = fetch, nowMs = Date.now() } = {}) {
+async function getOverlay(orgId, { userId = null, connectionIds = null, windowStartLocalDate, windowEndLocalDateExclusive, timezone = 'UTC', fetchImpl = fetch, nowMs = Date.now() } = {}) {
   if (!orgId) throw new Error('getOverlay requires orgId');
   seedDefaultLayers(orgId, userId);
 
   const allLayers = store.listLayers(orgId);
-  const scopedLayers = allLayers.filter((l) => l.scope === 'org' || l.userId === userId);
+  // AQ-1C: when the caller passes the person's readable connection set, a provider layer for
+  // any other connection is dropped BEFORE its occurrences are read (authorize before
+  // retrieval). null = unrestricted (internal callers only). The readable set is resolved once
+  // by the caller; here only provider layers OUTSIDE it are checked for existence, by id, in
+  // this org (no whole-table read per call).
+  const readable = Array.isArray(connectionIds) ? new Set(connectionIds.map(String)) : null;
+  const existsMemo = new Map();
+  const connectionExists = (id) => {
+    if (!existsMemo.has(id)) existsMemo.set(id, Boolean(store.getConnection(orgId, id)));
+    return existsMemo.get(id);
+  };
+  const scopedLayers = allLayers
+    .filter((l) => l.scope === 'org' || l.userId === userId)
+    .filter((l) => l.kind !== 'provider' || !readable || readable.has(String(l.sourceRef)) || !connectionExists(l.sourceRef));
 
   const results = await Promise.all(scopedLayers.map((layerRow) =>
     listLayerOccurrences(orgId, { layer: layerRow, userId, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl, nowMs })

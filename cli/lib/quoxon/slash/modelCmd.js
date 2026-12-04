@@ -29,7 +29,7 @@ import {
   currentKey,
   label,
 } from '../modelPrefs.js';
-import { clip } from '../theme.js';
+import { whole } from '../theme.js';
 
 /**
  * deps: api, say, command, mc (ref to the stored choice), mp (ref { prefs, touched, warned }),
@@ -71,8 +71,8 @@ export function createModelCmd({ api, say, command, mc, mp, picker, state, bump,
       sub.kind === 'fav-add' ? addFav(prefs, pid, chk.model) : setDefault(prefs, pid, chk.model);
     if (r.added === false || r.ok === false) return say(r.text, r.tone);
     await save(r.prefs);
-    say(clip(r.text, cols() - 4), r.tone);
-    if (chk.note) say(clip(chk.note, cols() - 4), 'warn');
+    say(whole(r.text), r.tone);
+    if (chk.note) say(whole(chk.note), 'warn');
     return undefined;
   }
 
@@ -87,7 +87,7 @@ export function createModelCmd({ api, say, command, mc, mp, picker, state, bump,
       case 'error':
         return Promise.resolve(say(sub.text, 'warn'));
       case 'fav-list':
-        for (const [t, tone] of favLines(prefs, current())) say(clip(t, cols() - 4), tone);
+        for (const [t, tone] of favLines(prefs, current())) say(whole(t), tone);
         return Promise.resolve();
       case 'use': {
         const f = prefs.favourites[sub.n - 1];

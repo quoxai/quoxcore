@@ -20,7 +20,9 @@ const MIN_USEFUL_MS = 3000;
 
 /** Start the budget for the current async context (call once per request). */
 function enterDeadline(totalMs = DEFAULT_BUDGET_MS, now = Date.now()) {
-  const state = { deadlineAt: now + totalMs, totalMs };
+  // quox#1951: the route's hard deadline aborts this controller so an
+  // in-flight provider call stops once the visitor already has the fallback.
+  const state = { deadlineAt: now + totalMs, totalMs, controller: new AbortController() };
   store.enterWith(state);
   return state;
 }
@@ -28,6 +30,19 @@ function enterDeadline(totalMs = DEFAULT_BUDGET_MS, now = Date.now()) {
 function currentDeadline() {
   const s = store.getStore();
   return s ? s.deadlineAt : null;
+}
+
+/** Abort signal for the current request (null when no budget is active). */
+function currentSignal() {
+  const s = store.getStore();
+  return s && s.controller ? s.controller.signal : null;
+}
+
+/** End the request: abort in-flight provider calls and expire the budget. */
+function abortDeadline(state, reason = deadlineError()) {
+  if (!state) return;
+  state.deadlineAt = Math.min(state.deadlineAt, Date.now());
+  if (state.controller && !state.controller.signal.aborted) state.controller.abort(reason);
 }
 
 /** Milliseconds left, or Infinity when no budget is active. */
@@ -63,6 +78,8 @@ module.exports = {
   MIN_USEFUL_MS,
   enterDeadline,
   currentDeadline,
+  currentSignal,
+  abortDeadline,
   remainingMs,
   expired,
   hasBudgetFor,

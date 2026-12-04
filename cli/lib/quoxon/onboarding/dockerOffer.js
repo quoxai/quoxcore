@@ -12,6 +12,7 @@
 import { spawnSync } from 'node:child_process';
 import { askText } from '../ask.js';
 import * as T from './copy.js';
+import { isWebPty, SHELL_REFUSED } from '../webPty.js';
 
 export const DOCKER_INSTALL_CMD = 'curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker "$USER"';
 export const DOCKER_GROUP_CMD = 'sudo usermod -aG docker "$USER"';
@@ -31,7 +32,8 @@ export function dockerOffer(rows) {
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
 /** Runs the offer with the terminal attached. -> { action: 'exit', status } */
-export function runDockerOffer(kind, { spawn = spawnSync, out = (s) => process.stdout.write(s), node = process.execPath, bin } = {}) {
+export function runDockerOffer(kind, { spawn = spawnSync, out = (s) => process.stdout.write(s), node = process.execPath, bin, env = process.env } = {}) {
+  if (isWebPty(env)) { out(`\n${SHELL_REFUSED}\n`); return { action: 'exit', status: 126 }; } // QUOXON web PTY
   const command = COMMANDS[kind];
   if (command) {
     out(`\n${T.DOCKER_OFFER_RUNNING}\n  ${command}\n\n`);

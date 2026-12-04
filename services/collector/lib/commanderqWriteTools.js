@@ -56,6 +56,26 @@ const { mintInboxItem } = require('./inboxMint.js');
 // input.org_id on these compliance WRITE tools (see commanderqReachTools.js).
 const { resolveToolOrgId } = require('./toolExecuteOrgScope.js');
 const FETCH_TIMEOUT_MS = 15000;
+// QINTEL 1b (2026-11-10): /api/v1/lens/apply runs a model call (up to 5 min, lensPanel.defaultRunModel), so the 15s
+// default made the chat tool time out on every real critique under load. It waits past the model's own ceiling.
+const LENS_APPLY_TIMEOUT_MS = 5.5 * 60 * 1000;
+// QINTEL Phase 2a item 2: a lens panel runs the panel `runs` times, so the chat tool waits one apply's ceiling per
+// run, capped at 15 minutes.
+const LENS_PANEL_TIMEOUT_CAP_MS = 15 * 60 * 1000;
+function lensPanelTimeoutMs(runs) {
+  const n = Number.isInteger(runs) && runs > 0 ? runs : 1;
+  return Math.min(n * LENS_APPLY_TIMEOUT_MS, LENS_PANEL_TIMEOUT_CAP_MS);
+}
+
+/** Inline text artifact without an id gets a stable id from its content (same text, same id). */
+function inlineLensArtifact(artifact) {
+  if (typeof artifact === 'string' && artifact.trim()) artifact = { kind: 'text', content: artifact };
+  if (artifact && typeof artifact === 'object' && !artifact.id && typeof artifact.content === 'string' && artifact.content.trim()) {
+    const digest = require('crypto').createHash('sha256').update(artifact.content).digest('hex').slice(0, 16);
+    artifact = { ...artifact, id: `inline-${digest}` };
+  }
+  return artifact;
+}
 
 /** Self-fetch helper: GET/POST/PUT/PATCH/DELETE the collector's own routes
  * on loopback. Returns { ok, status, data } — `ok` mirrors res.ok, `data`
@@ -65,7 +85,7 @@ const FETCH_TIMEOUT_MS = 15000;
  * commanderqReachTools.js's readCollector — kept as a separate copy here
  * (rather than a shared import) so the read and write tool families stay
  * independently reviewable. */
-async function writeCollector(path, ctx, { method = 'POST', body } = {}) {
+async function writeCollector(path, ctx, { method = 'POST', body, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
   const url = `${COLLECTOR_URL}${path}`;
   const headers = {
     'Content-Type': 'application/json',
@@ -78,7 +98,7 @@ async function writeCollector(path, ctx, { method = 'POST', body } = {}) {
       method,
       headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     let data = null;
     try {
@@ -114,6 +134,21 @@ async function fileInboxCard({ orgId, title, bodyMd, kind = 'info', priority = '
 // Hard ceiling for quoxlens_apply — a Lens judgment run is never allowed to
 // be unbounded regardless of what the caller requests.
 const MAX_APPLY_BUDGET_TOKENS = 50000;
+
+// QINTEL (SEER scratch run 2026-11-18, lens-red-team-code-scratch): the verdict is an object, and an answer that quoted
+// the findings dropped the call the Lens made. verdict_line is the Lens disposition (lensPanel: pass | concerns | fail |
+// inconclusive) in plain words with what it means, for the answer to open with. A missing disposition is said, never guessed.
+const VERDICT_MEANING = {
+  pass: 'nothing the Lens checks needs changing as shown',
+  concerns: 'revise it before relying on it',
+  fail: 'do not rely on it as written',
+  inconclusive: 'the Lens could not reach a verdict',
+};
+function lensVerdictLine(verdict) {
+  const d = verdict && typeof verdict.disposition === 'string' ? verdict.disposition : '';
+  if (!Object.prototype.hasOwnProperty.call(VERDICT_MEANING, d)) return 'Lens verdict: none (the Lens returned no disposition)';
+  return `Lens verdict: ${d} (${VERDICT_MEANING[d]})`;
+}
 
 // compliance_update: statuses that count as "advancing towards a decision"
 // per artifact family — any of these must be proposed via the inbox, never
@@ -161,7 +196,7 @@ const COMMANDERQ_WRITE_TOOLS = {
 
   quoxlens_apply: {
     name: 'quoxlens_apply',
-    description: `Run one QuoxLens judgment lens against an artifact (DIRECT write, but never unbounded — a hard ${MAX_APPLY_BUDGET_TOKENS}-token budget ceiling is enforced here regardless of what is requested). Returns the verdict, findings and applied metadata for a single-lens run; panel mode is not supported.`,
+    description: `Run one QuoxLens judgment lens against an artifact (DIRECT write, but never unbounded — a hard ${MAX_APPLY_BUDGET_TOKENS}-token budget ceiling is enforced here regardless of what is requested). Returns the verdict, verdict_line (the disposition in plain words: open the answer with it), findings and applied metadata for a single-lens run; panel mode is not supported.`,
     input_schema: {
       type: 'object',
       properties: {
@@ -182,9 +217,18 @@ const COMMANDERQ_WRITE_TOOLS = {
       required: ['lens_id', 'artifact'],
     },
     execute: async (input, ctx) => {
-      const { lens_id, artifact, depth } = input;
+      const { lens_id, depth } = input;
+      let { artifact } = input;
       if (!lens_id) return { success: false, error: 'lens_id is required' };
-      if (!artifact || typeof artifact !== 'object' || !artifact.id) return { success: false, error: 'artifact.id is required' };
+      // QUOXON-TOOLS 2026-11-05: a person pasting text has no id to give. Inline content without an id gets a
+      // stable one derived from the content (same text, same id, so finding fingerprints stay stable).
+      // The live call shape gives the pasted text as a plain string artifact.
+      if (typeof artifact === 'string' && artifact.trim()) artifact = { kind: 'text', content: artifact };
+      if (artifact && typeof artifact === 'object' && !artifact.id && typeof artifact.content === 'string' && artifact.content.trim()) {
+        const digest = require('crypto').createHash('sha256').update(artifact.content).digest('hex').slice(0, 16);
+        artifact = { ...artifact, id: `inline-${digest}` };
+      }
+      if (!artifact || typeof artifact !== 'object' || !artifact.id) return { success: false, error: 'artifact.id is required (or give the text inline as artifact.content)' };
       // Hard ceiling — never accept an unbounded or over-ceiling budget from the caller.
       const requestedBudget = typeof input.budget === 'number' ? input.budget : undefined;
       const budgetTokens = (requestedBudget === undefined || requestedBudget > MAX_APPLY_BUDGET_TOKENS)
@@ -194,9 +238,74 @@ const COMMANDERQ_WRITE_TOOLS = {
         const { ok, status, data } = await writeCollector('/api/v1/lens/apply', ctx, {
           method: 'POST',
           body: { mode: 'single', lens_id, artifact, depth: depth || 'standard', budget: { max_tokens: budgetTokens } },
+          timeoutMs: LENS_APPLY_TIMEOUT_MS,
         });
         if (!ok) return { success: false, error: `QuoxLens apply returned ${status}`, status, data };
-        return { success: true, budget_tokens_used_ceiling: budgetTokens, verdict: data && data.verdict, findings: data && data.findings, applied: data && data.applied };
+        return { success: true, budget_tokens_used_ceiling: budgetTokens, verdict: data && data.verdict, verdict_line: lensVerdictLine(data && data.verdict), findings: data && data.findings, applied: data && data.applied };
+      } catch (err) {
+        return { success: false, error: err.message };
+      }
+    },
+  },
+
+  quoxlens_panel: {
+    name: 'quoxlens_panel',
+    description: 'Run the QuoxLens Critic panel: several judgment lenses (default honesty-and-claims + enterprise-compliance-auditor) over one artifact, repeated `runs` times; a finding is kept only when it appears in at least min_agreement runs, and each kept finding carries its agreement (e.g. 2/3 runs) and verbatim quotes. Use it when the person asks for a panel, a consensus, or a more reliable critique; a single critique stays quoxlens_apply. Bounded: the server applies a default cost cap (a budget here can only lower it) and stops further runs at the cap, returning a result marked partial. Unproven lenses (e.g. adversarial-red-team) are refused unless allow_unproven is true. Report usage exactly as returned; when it is null, say it was not available and why.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        artifact: {
+          type: 'object',
+          description: 'Artifact to judge: { id?, kind ("text" or "record"), content }; inline text without an id gets a stable one',
+          properties: {
+            id: { type: 'string' },
+            kind: { type: 'string' },
+            content: { type: 'string' },
+          },
+        },
+        lens_ids: { type: 'array', items: { type: 'string' }, description: '2 to 5 lens ids; defaults to honesty-and-claims and enterprise-compliance-auditor' },
+        runs: { type: 'integer', description: 'How many times to run the panel, 1 to 5 (default 1)' },
+        min_agreement: { type: 'integer', description: 'Runs a finding must appear in to be kept (default: a majority of runs)' },
+        depth: { type: 'string', description: 'quick, standard (default) or thorough' },
+        budget: { type: 'number', description: 'Optional token cap for the whole critique; can only lower the server default' },
+        allow_unproven: { type: 'boolean', description: 'Run unproven lenses anyway (the result says so)' },
+      },
+      required: ['artifact'],
+    },
+    execute: async (input, ctx) => {
+      const artifact = inlineLensArtifact(input.artifact);
+      if (!artifact || typeof artifact !== 'object' || !artifact.id) return { success: false, error: 'artifact.id is required (or give the text inline as artifact.content)' };
+      const body = { artifact };
+      if (Array.isArray(input.lens_ids)) body.lens_ids = input.lens_ids;
+      if (input.runs !== undefined) body.runs = input.runs;
+      if (input.min_agreement !== undefined) body.min_agreement = input.min_agreement;
+      if (input.depth !== undefined) body.depth = input.depth;
+      if (typeof input.budget === 'number') body.budget = { max_tokens: input.budget };
+      if (input.allow_unproven === true) body.allow_unproven = true;
+      try {
+        const { ok, status, data } = await writeCollector('/api/v1/lens/panel', ctx, {
+          method: 'POST',
+          body,
+          timeoutMs: lensPanelTimeoutMs(input.runs),
+        });
+        if (!ok) return { success: false, error: `QuoxLens panel returned ${status}`, status, data };
+        return {
+          success: true,
+          verdict: data && data.verdict,
+          findings: data && data.findings,
+          below_agreement: data && data.below_agreement,
+          lenses: data && data.lenses,
+          runs_requested: data && data.runs_requested,
+          runs_completed: data && data.runs_completed,
+          min_agreement: data && data.min_agreement,
+          partial: data && data.partial,
+          stop_reason: data && data.stop_reason,
+          stop_detail: data && data.stop_detail,
+          unproven_lenses: data && data.unproven_lenses,
+          warnings: data && data.warnings,
+          budget: data && data.budget,
+          evidence: data && data.evidence,
+        };
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -524,9 +633,21 @@ const COMMANDERQ_WRITE_TOOLS = {
         const path = `/api/v1/policies/${encodeURIComponent(policy_id)}`;
         // enforce_4eyes is ALWAYS forced true here — never read from input —
         // so the server's second-approver gate always stages this change.
+        // The change reason travels as reason_for_change (what the route records
+        // on the history entry); `reason` is the policy's own field and is only
+        // sent when the user asked to change it. The actor is the human behind
+        // the turn, set last so caller input can never spoof it.
+        const actor = {
+          actor_id: ctx?.userId || undefined,
+          actor_label: ctx?.userEmail || ctx?.userName || ctx?.userId || undefined,
+        };
+        const updates = { ...(input.updates || {}) };
+        // VULCAN (policy review): the model fills `updates`; the org and system flag are never its to set (the acting org is
+        // the turn's x-org-id) and the creator is not a field to rewrite.
+        for (const k of ['enforce_4eyes', 'reason_for_change', 'actor_id', 'actor_email', 'actor_label', 'org_id', 'is_system', 'created_by']) delete updates[k];
         const body = isDelete
-          ? { reason, enforce_4eyes: true }
-          : { ...(input.updates || {}), reason, enforce_4eyes: true };
+          ? { reason_for_change: reason, ...actor, enforce_4eyes: true }
+          : { ...updates, reason_for_change: reason, ...actor, enforce_4eyes: true };
         const { ok, status, data } = await writeCollector(path, ctx, { method: isDelete ? 'DELETE' : 'PATCH', body });
         if (!ok) return { success: false, error: `Governance ${isDelete ? 'delete' : 'update'} returned ${status}`, status, data };
 

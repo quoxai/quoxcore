@@ -20,6 +20,7 @@
 
 import { pickAgentClaims } from '../utils/principal.js';
 import { agentClaims } from '../utils/agentClaims.js';
+import { residentClaimRefusal } from '../utils/residentClaimGuard.js';
 import { Router } from 'express';
 import contentDisposition from 'content-disposition';
 import {
@@ -1066,6 +1067,13 @@ router.post('/refresh', async (req, res) => {
             refreshRole = membership?.status === 'active' ? membership.role : null;
         }
 
+        // AS-0 (VULCAN review): never renew a resident_host claim for a revoked
+        // (or other-org / other-host) resident identity.
+        const residentRefusal = residentClaimRefusal(getDb(), { user, prior: payload, orgId: refreshOrgId });
+        if (residentRefusal) {
+            return res.status(residentRefusal.status).json({ error: residentRefusal.error, message: residentRefusal.message });
+        }
+
         // Create new access token (carry session_id so per-request
         // session-policy enforcement still has a handle after refresh)
         const accessToken = createAccessToken({
@@ -1198,6 +1206,13 @@ router.post('/switch-org', authenticate({ required: true }), async (req, res) =>
                     ? 'Enroll in multi-factor authentication before switching to this organisation.'
                     : 'Re-verify multi-factor authentication for this organisation.',
             });
+        }
+
+        // AS-0 (VULCAN review): a token that would carry resident_host is only
+        // re-minted while that resident identity is ACTIVE for this org + host.
+        const residentRefusal = residentClaimRefusal(switchDb, { user, prior: req.user, orgId: org_id });
+        if (residentRefusal) {
+            return res.status(residentRefusal.status).json({ error: residentRefusal.error, message: residentRefusal.message });
         }
 
         // Update session org_id so token refresh preserves org context

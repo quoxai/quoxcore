@@ -5,6 +5,8 @@
 import { useMemo, useState } from 'react'
 import { relativeTime } from './lib/listQuery'
 import { tagChipClass } from './lib/tagHue'
+import { isSealedNote } from './lib/sealed'
+import { LockIcon } from './icons'
 import {
   BASE_COLUMNS, COLUMN_LABELS, cellText, cellValue, discoverColumns, discoverDateKeys, sortNotes, nextSort, groupNotes, bucketTimeline,
 } from './lib/propertyViews'
@@ -65,7 +67,7 @@ function TableView({ notes, onOpen, selectedId }) {
                 {columns.map((k) => (
                   <td key={k}>
                     {k === 'title' ? (
-                      <button type="button" className="nq-cell-link" onClick={(e) => { e.stopPropagation(); onOpen(n.id) }}>{n.title || 'Untitled'}</button>
+                      <button type="button" className="nq-cell-link" onClick={(e) => { e.stopPropagation(); onOpen(n.id) }}>{isSealedNote(n) ? <><span role="img" aria-label="Sealed" title="Sealed"><LockIcon /></span>{' '}</> : null}{n.title || 'Untitled'}</button>
                     ) : k === 'updated' ? relativeTime(n.updated_at) : k === 'tags' ? (
                       <span className="nq-row-item__tags">{(cellValue(n, 'tags') || []).map((t) => <span key={t} className={tagChipClass(t)}>#{t}</span>)}</span>
                     ) : cellText(n, k)}
@@ -84,7 +86,7 @@ function NoteCard({ n, onOpen, selectedId }) {
   return (
     <button type="button" onClick={() => onOpen(n.id)} aria-current={n.id === selectedId ? 'true' : undefined}
       className={`nq-row-item qx-card qx-card--compact qx-card--lift${n.id === selectedId ? ' qx-enabled-glow' : ''}`}>
-      <span className="nq-row-item__top"><span className="nq-row-item__title">{n.title || 'Untitled'}</span></span>
+      <span className="nq-row-item__top"><span className="nq-row-item__title">{n.title || 'Untitled'}</span>{isSealedNote(n) ? <span role="img" aria-label="Sealed" title="Sealed"><LockIcon /></span> : null}</span>
       {n.excerpt ? <span className="nq-row-item__excerpt nq-clamp3 qx-hint">{n.excerpt}</span> : null}
       <span className="nq-row-item__tags">
         {cellText(n, 'collection') ? <span className="qx-pill qx-pill--xs qx-pill--purple">{cellText(n, 'collection')}</span> : null}

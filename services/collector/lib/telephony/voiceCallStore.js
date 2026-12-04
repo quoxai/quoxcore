@@ -44,6 +44,21 @@ function toMs(v) {
   return Number.isNaN(t) ? null : t;
 }
 
+// Outcome is derived only from what the record holds. "answered" needs evidence both
+// sides spoke; missed / voicemail are not recorded anywhere, so they are never guessed.
+function deriveOutcome(transcript) {
+  const roles = new Set((transcript || []).map((t) => String((t && (t.role || t.speaker)) || '').toLowerCase()));
+  const caller = roles.has('user') || roles.has('caller');
+  const agent = roles.has('assistant') || roles.has('agent');
+  if (caller && agent) return { outcome: 'answered', outcome_reason: 'both sides spoke in the transcript' };
+  return {
+    outcome: 'unknown',
+    outcome_reason: transcript && transcript.length
+      ? 'transcript has only one side; the record has no answered/missed/voicemail field'
+      : 'no transcript and the record has no answered/missed/voicemail field',
+  };
+}
+
 function rowToCall(r) {
   if (!r) return null;
   let transcript = [];
@@ -58,6 +73,7 @@ function rowToCall(r) {
     ended_at: r.ended_at,
     summary: r.summary || '',
     transcript,
+    ...deriveOutcome(transcript),
   };
 }
 
@@ -99,6 +115,21 @@ function listForOrg(orgId, limit = 50) {
     .prepare('SELECT * FROM voice_calls WHERE org_id = ? ORDER BY COALESCE(started_at, ended_at, 0) DESC LIMIT ?')
     .all(orgId, n)
     .map(rowToCall);
+}
+
+// Fixture teardown only (lib/telephony/callFixtures.js): delete this org's calls whose call_sid starts with prefix.
+// The prefix must look like a fixture prefix, so a caller can never wipe an org's real calls with an empty one.
+function deleteByPrefixForOrg(orgId, prefix) {
+  const db = requireDb();
+  if (!orgId || typeof prefix !== 'string' || !/^fixture-[a-z0-9-]+-$/.test(prefix)) throw fail('invalid_prefix', 'a fixture-<seed>- prefix is required');
+  return db.prepare("DELETE FROM voice_calls WHERE org_id = ? AND substr(call_sid, 1, ?) = ?").run(orgId, prefix.length, prefix).changes;
+}
+
+// One call, org-scoped: another org's call_sid is indistinguishable from a missing one.
+function getForOrg(orgId, callSid) {
+  const db = requireDb();
+  if (!orgId || !callSid) return null;
+  return rowToCall(db.prepare('SELECT * FROM voice_calls WHERE org_id = ? AND call_sid = ?').get(orgId, String(callSid))) || null;
 }
 
 const EMPTY_STATS = {
@@ -158,4 +189,4 @@ function statsForOrg(orgId) {
   };
 }
 
-module.exports = { ensure, upsertCall, listForOrg, statsForOrg };
+module.exports = { deleteByPrefixForOrg, ensure, upsertCall, listForOrg, getForOrg, statsForOrg };

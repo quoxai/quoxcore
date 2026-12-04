@@ -73,6 +73,12 @@ export function mergeShadowedGlobals(rootCommand, actionCommand) {
     // 2. Otherwise fill an empty leaf from the root (its default included),
     //    as before. A subcommand default is a real value and is left alone.
     const rootOpts = rootCommand.opts();
+    // quox#1699: never fill a value-taking leaf option (--color <color>) from a root on/off switch of the same name
+    // (--no-color, default true): the leaf would send `true` as its value.
+    const rootOpt = rootCommand.options.find((o) => o.attributeName() === name);
+    const leafTakesValue = option.required || option.optional;
+    const rootIsSwitch = rootOpt && !rootOpt.required && !rootOpt.optional;
+    if (leafTakesValue && rootIsSwitch) continue;
     if (localValue === undefined && rootOpts[name] !== undefined) {
       actionCommand.setOptionValue(name, rootOpts[name]);
       merged.push(name);
@@ -87,7 +93,7 @@ const HONOURS_GLOBAL_DRY_RUN = Symbol.for('quox.forwardsRawArgs');
 /**
  * Mark a leaf that honours a --dry-run WITHOUT declaring its own option,
  * because it forwards every raw argv token after its verb word to a wrapped
- * tool (claude, codex, gemini, wrap). Such a leaf honours the flag only when
+ * tool (claude, codex, wrap). Such a leaf honours the flag only when
  * it is typed AFTER the verb (it then reaches the wrapped tool); typed before
  * the verb it reaches nothing, so it is refused like any other.
  */

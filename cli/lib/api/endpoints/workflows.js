@@ -100,6 +100,16 @@ export const workflows = {
     path: ({ workflowId }) => `/api/workflows/${workflowId}`,
     tags: ['live-write'],
   },
+  // PRAXIS (2026-11-23, ev_mwtmtkl2_b830c5): QuoxFlow's own workflow approvals,
+  // quoxflow/src/api/routes/approvals.ts app.get('/'), query status|workflowId|limit.
+  // A user JWT is scoped to its own org by quoxflow's resolveOrgScope, so no org
+  // header is sent. Read by `quox approvals workflows`.
+  'workflows.approvalsList': {
+    method: 'GET',
+    service: 'quoxflow',
+    path: () => `/api/approvals`,
+    tags: ['live-safe'],
+  },
   'workflows.create': {
     method: 'POST',
     service: 'auth',

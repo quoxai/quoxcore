@@ -23,6 +23,7 @@ import { EvidenceStore } from '../../evidence/index.js';
 import { BudgetEvaluator } from '../../budget/budget-evaluator.js';
 import { PolicyEvaluator } from '../../policy/evaluator.js';
 import { ApprovalEngine, type ApproverPrincipal } from '../../approval/approval-engine.js';
+import { governedDeciderRefusal, type StepUpVerdict } from '../middleware/decider-gate.js';
 import type { SkillFirewall } from '../../security/skill_firewall.js';
 import type { SkillFirewallLogStore } from '../../store/skill-firewall-log-store.js';
 import type { ReplayOnlyResolveParams } from '../../store/replay-only-flags-store.js';
@@ -105,6 +106,20 @@ export function resolveWorkflowMaxConcurrency(settings?: WorkflowSettings): numb
   return Math.min(base, HARD_MAX_CONCURRENCY);
 }
 
+/** RUNS: poll the collector /health every 10s for up to 10 min. */
+async function waitForCollectorHealthy(maxMs = 600_000, everyMs = 10_000): Promise<boolean> {
+  const base = process.env.COLLECTOR_URL || 'http://collector:9848';
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(5000) });
+      if (r.ok) return true;
+    } catch { /* still down */ }
+    await new Promise(res => setTimeout(res, everyMs));
+  }
+  return false;
+}
+
 export class ExecutionService {
   private pipeline: ControlPipeline;
   /** AEE-FULL Gap 4: in-process AbortController registry for cancellation */
@@ -138,6 +153,46 @@ export class ExecutionService {
       );
     }
     this.inFlightByWorkflow.set(workflow.id, current + 1);
+  }
+
+  /**
+   * RUNS: a scheduled run that failed ONLY because the collector was unreachable (error.details.retryable,
+   * set by agent:invoke after its own bounded backoff) is retried exactly once, at the next healthy
+   * moment, instead of silently waiting a full schedule period. The failed row is marked retryable with a
+   * `quox run create` hint either way, and linked to the retry run via metadata.retryExecutionId.
+   */
+  private async maybeRetryScheduledRun(
+    workflow: Workflow,
+    triggerData: unknown,
+    options: ExecutionOptions,
+    failedId: string,
+    error?: { code: string; message: string; details?: unknown },
+  ): Promise<void> {
+    const td = (triggerData && typeof triggerData === 'object' ? triggerData : {}) as Record<string, unknown>;
+    const details = (error?.details && typeof error.details === 'object' ? error.details : {}) as Record<string, unknown>;
+    if (details.retryable !== true) return;
+    const row = await this.config.executionStore.get(failedId, SYSTEM_SCOPE);
+    const retryHint = `quox run create --workflow ${workflow.id}`;
+    const baseMeta = { ...(row?.metadata ?? {}), retryable: true, retryHint };
+    const isFirstScheduled = td.trigger === 'schedule' && !td.retryOf;
+    if (!isFirstScheduled || this.config.scheduledRetry?.disabled) {
+      await this.config.executionStore.update(failedId, SYSTEM_SCOPE, { metadata: baseMeta });
+      return;
+    }
+    try {
+      const healthy = this.config.scheduledRetry?.waitForHealthy
+        ? await this.config.scheduledRetry.waitForHealthy()
+        : await waitForCollectorHealthy();
+      if (!healthy) {
+        await this.config.executionStore.update(failedId, SYSTEM_SCOPE, { metadata: { ...baseMeta, retryNote: 'collector did not become healthy; not retried' } });
+        return;
+      }
+      const retryId = await this.executeAsync(workflow, { ...td, retryOf: failedId, attempt: 2 }, { ...options, executionId: undefined, triggeredBy: options.triggeredBy ? `${options.triggeredBy}:retry` : 'system:schedule:retry' });
+      await this.config.executionStore.update(failedId, SYSTEM_SCOPE, { metadata: { ...baseMeta, retryExecutionId: retryId } });
+    } catch (err) {
+      console.warn(`[execution-service] scheduled retry of ${failedId} failed to start: ${err instanceof Error ? err.message : String(err)}`);
+      await this.config.executionStore.update(failedId, SYSTEM_SCOPE, { metadata: { ...baseMeta, retryNote: 'automatic retry could not start' } }).catch(() => {});
+    }
   }
 
   /** STABILITY-AUDITS Fix 1: release a slot acquired by acquireSlot(). */
@@ -186,6 +241,9 @@ export class ExecutionService {
        * absent means parent pointers are still recorded but no failure lesson
        * is ever generated. */
       lineageLlmClient?: LineageAnalyzerLlmClient;
+      /** RUNS: one automatic retry of a scheduled run that failed only on transient collector
+       * unreachability. waitForHealthy resolves true when the collector is healthy again. */
+      scheduledRetry?: { waitForHealthy?: () => Promise<boolean>; disabled?: boolean };
     }
   ) {
     let hooks: LifecycleHooks | undefined;
@@ -328,6 +386,7 @@ export class ExecutionService {
         completedAt: new Date().toISOString(),
         duration: result.duration,
         envelopeCount: result.envelopes.length,
+        nodeCount: result.nodeCount,
       });
 
       this.cancellationMap.delete(execId);
@@ -360,7 +419,13 @@ export class ExecutionService {
     principal?: ApproverPrincipal,
     /** quox#1037: async answers once every check has passed and the run is marked running; the post-gate part
      * continues in the background (same cancel registration and terminal writes as a synchronous resume). */
-    options: { async?: boolean } = {}
+    options: {
+      async?: boolean;
+      /** VULCAN: the route's verdict on the caller's X-Step-Up-Token, and whether step-up is enforced.
+       * Only consulted for a JWT caller (principal set); service-key callers (the auth inbox callback)
+       * already passed auth's own human-decider + step-up gate before calling back. */
+      stepUp?: StepUpVerdict;
+    } = {}
   ): Promise<ExecutionResult> {
     const execution = await this.config.executionStore.get(executionId, SYSTEM_SCOPE);
     if (!execution) {
@@ -393,6 +458,40 @@ export class ExecutionService {
     // cancelled, expired or denied approval. Refuse when the linked approval has
     // reached a terminal-negative state, and leave the execution paused so the
     // decision is not silently lost.
+    const refuse = (code: string, message: string, details?: unknown): ExecutionResult => ({
+      success: false,
+      output: execution.output,
+      error: { code, message, ...(details !== undefined ? { details } : {}) },
+      executionId,
+      correlationId: execution.correlationId,
+      envelopes: [],
+      duration: execution.duration ?? 0,
+      stored: execution,
+    });
+
+    // QUOXPROPOSALS-P1: a pause whose approval decides a proposal revision is decided ONLY by the collector's
+    // proposals decide(). No resume reaches it, whoever calls (the service key and the auth inbox HV2 callback
+    // included); the decision arrives through resumeDecidedByProposals() after a receipt is verified.
+    if (pauseState.approvalId && this.config.approvalEngine) {
+      const gate = await this.config.approvalEngine.get(pauseState.approvalId, SYSTEM_SCOPE);
+      if (gate?.subject) {
+        return refuse('decision_owned_by_proposals', `Execution ${executionId} waits on a proposal decision; only the proposals decision authority can decide it`);
+      }
+    }
+
+    // VULCAN (FND_01M72S7W8Z0TKVTBNV9HQRMPXJ): a JWT caller deciding a pause directly is held to the same
+    // rules as the auth inbox decide path: a human, never an agent; an approval record it is authorized on
+    // (no record means nothing to check authority against, so it is refused, never waved through); not the
+    // person who started the run; and a live step-up token when step-up is enforced.
+    if (principal) {
+      const approval = pauseState.approvalId && this.config.approvalEngine
+        ? await this.config.approvalEngine.get(pauseState.approvalId, SYSTEM_SCOPE)
+        : null;
+      if (!approval) {
+        return refuse('APPROVER_NOT_AUTHORIZED', `Execution ${executionId} has no approval record to decide; resume it through the inbox`);
+      }
+    }
+
     if (pauseState.approvalId && this.config.approvalEngine) {
       const approval = await this.config.approvalEngine.get(pauseState.approvalId, SYSTEM_SCOPE);
       if (approval && ['cancelled', 'expired', 'denied'].includes(approval.status)) {
@@ -408,31 +507,112 @@ export class ExecutionService {
       // holder who names themselves as approver still can't resume a gate
       // they were never listed on.
       if (approval && !this.config.approvalEngine.isAuthorizedApprover(approval, decision.approver, principal)) {
-        return {
-          success: false,
-          output: execution.output,
-          error: {
-            code: 'APPROVER_NOT_AUTHORIZED',
-            message: `Approver ${decision.approver} is not authorized to resume execution ${executionId}`,
-          },
-          executionId,
-          correlationId: execution.correlationId,
-          envelopes: [],
-          duration: execution.duration ?? 0,
-          stored: execution,
-        };
+        return refuse('APPROVER_NOT_AUTHORIZED', `Approver ${decision.approver} is not authorized to resume execution ${executionId}`);
       }
     }
 
-    // Mark as running again
-    const running = await this.config.executionStore.update(executionId, SYSTEM_SCOPE, { status: 'running' });
+    // The shared decider gate (agent, self-approval, step-up), the same one POST /api/approvals/:id/approve uses.
+    const gate = governedDeciderRefusal({ principal, starter: actor, stepUp: options.stepUp, subject: `execution ${executionId}` });
+    if (gate) {
+      return refuse(gate.code, gate.message, gate.details);
+    }
+
+    // VULCAN: consume the approval this resume relies on, with the SAME conditional pending->decided update
+    // POST /api/approvals/:id/approve uses (store.resolve: WHERE status = 'pending'). Exactly one of resume /
+    // approve / a second resume wins a record; the loser is refused and runs nothing. Consumed before the
+    // run moves, so a record already decided elsewhere never lets a resume proceed.
+    if (pauseState.approvalId && this.config.approvalEngine) {
+      const consumeMeta = { via: 'resume', executionId, ...(decision.requestChanges ? { decision: 'request_changes' } : {}) };
+      try {
+        if (decision.approved && !decision.requestChanges) {
+          await this.config.approvalEngine.approve(pauseState.approvalId, decision.approver, decision.reason, consumeMeta, SYSTEM_SCOPE);
+        } else {
+          await this.config.approvalEngine.deny(pauseState.approvalId, decision.approver, decision.reason, consumeMeta, SYSTEM_SCOPE);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not pending|not found/i.test(msg)) {
+          return refuse('RESUME_CONFLICT', `Approval ${pauseState.approvalId} for execution ${executionId} was already decided`);
+        }
+        throw err;
+      }
+    }
+
+    return this.startResumed(executionId, execution, workflow, pauseState, decision, actor, refuse, { async: options.async });
+  }
+
+  /**
+   * QUOXPROPOSALS-P1: resume a run whose proposal gate was ALREADY decided by a verified collector receipt
+   * (ApprovalEngine.applyProposalDecision stamped the operation id). Nothing is decided here: the approval
+   * must be a subject approval, decided, carrying an operation id, and the decision must match it. The run
+   * then moves through the same compare-and-set and remainder as any governed resume, so of any number of
+   * concurrent callers exactly one runs the remaining steps.
+   */
+  async resumeDecidedByProposals(
+    executionId: string,
+    workflow: Workflow,
+    approvalId: string,
+    decision: { approved: boolean; approver: string; reason?: string; variables?: Record<string, unknown> },
+    options: { async?: boolean } = {}
+  ): Promise<ExecutionResult> {
+    const execution = await this.config.executionStore.get(executionId, SYSTEM_SCOPE);
+    if (!execution) throw new Error(`Execution ${executionId} not found`);
+    const refuse = (code: string, message: string): ExecutionResult => ({
+      success: false,
+      output: execution.output,
+      error: { code, message },
+      executionId,
+      correlationId: execution.correlationId,
+      envelopes: [],
+      duration: execution.duration ?? 0,
+      stored: execution,
+    });
+    if (execution.status !== 'paused') return refuse('RESUME_CONFLICT', `Execution ${executionId} is not paused (status: ${execution.status})`);
+    const pauseState = (execution.metadata as Record<string, unknown>)?.pauseState as PauseState | undefined;
+    if (!pauseState || pauseState.approvalId !== approvalId) {
+      return refuse('RESUME_CONFLICT', `Execution ${executionId} is not paused on approval ${approvalId}`);
+    }
+    const approval = this.config.approvalEngine ? await this.config.approvalEngine.get(approvalId, SYSTEM_SCOPE) : null;
+    const expected = decision.approved ? 'approved' : 'denied';
+    if (!approval?.subject || !approval.decisionOperationId || approval.status !== expected) {
+      return refuse('RESUME_CONFLICT', `Approval ${approvalId} is not a proposal gate decided ${expected} by a verified receipt`);
+    }
+    // VULCAN FIND 2: a gate only ever resumes a run in its own org.
+    if (!approval.orgId || approval.orgId !== execution.orgId) {
+      return refuse('ORG_MISMATCH', `Approval ${approvalId} is not in the org of execution ${executionId}`);
+    }
+    const actor = actorFromString(execution.triggeredBy);
+    if (!actor) {
+      return refuse('RUN_STARTER_UNKNOWN', `Execution ${executionId} has no recorded initiator; it must be re-run`);
+    }
+    const { variables, ...pipelineDecision } = decision;
+    return this.startResumed(executionId, execution, workflow, pauseState, pipelineDecision, actor, refuse, { async: options.async, variables });
+  }
+
+  /** The shared tail of every resume, once the approval it relies on is consumed. */
+  private async startResumed(
+    executionId: string,
+    execution: StoredExecution,
+    workflow: Workflow,
+    pauseState: PauseState,
+    decision: { approved: boolean; approver: string; reason?: string; requestChanges?: boolean; data?: Record<string, unknown> },
+    actor: RunActor,
+    refuse: (code: string, message: string) => ExecutionResult,
+    options: { async?: boolean; variables?: Record<string, unknown> }
+  ): Promise<ExecutionResult> {
+    // Mark as running again. VULCAN: compare-and-set, so of two concurrent resumes exactly one moves the
+    // run out of 'paused'; the other is refused and never runs the remaining steps.
+    const running = await this.config.executionStore.transitionStatus(executionId, SYSTEM_SCOPE, 'paused', 'running');
+    if (!running) {
+      return refuse('RESUME_CONFLICT', `Execution ${executionId} is no longer paused (another resume or a cancel won)`);
+    }
 
     // quoxflow#14: a resumed run registers in the cancellation map like a fresh one, so
     // POST /api/executions/:id/cancel can actually stop it (it used to only write the row).
     const ac = new AbortController();
     this.cancellationMap.set(executionId, { ac, status: 'running', cancelled: false });
 
-    const remainder = this.continueResume(executionId, execution, workflow, pauseState, decision, ac, actor);
+    const remainder = this.continueResume(executionId, execution, workflow, pauseState, decision, ac, actor, options.variables);
     if (!options.async) return remainder;
     // quox#1037: the remainder's own catch already records a failure on the row; this only stops an unhandled rejection.
     remainder.catch(err => console.error(`[resume] background remainder of ${executionId} failed:`, err instanceof Error ? err.message : err));
@@ -456,6 +636,7 @@ export class ExecutionService {
     decision: { approved: boolean; approver: string; reason?: string; requestChanges?: boolean; data?: Record<string, unknown> },
     ac: AbortController,
     actor: RunActor,
+    variables?: Record<string, unknown>,
   ): Promise<ExecutionResult> {
     try {
       // quox#513: thread the ORIGINAL execution's id/orgId through so resume's
@@ -465,6 +646,7 @@ export class ExecutionService {
         executionId,
         orgId: execution.orgId,
         actor,
+        variables,
         cancellationSignal: ac.signal,
         cancellationActorProvider: () => this.cancellationMap.get(executionId)?.actorId,
       });
@@ -626,12 +808,14 @@ export class ExecutionService {
             completedAt: new Date().toISOString(),
             duration: result.duration,
             envelopeCount: result.envelopes.length,
+            nodeCount: result.nodeCount,
           });
           this.cancellationMap.delete(execId);
           if (!result.success) {
             options.onExecutionFailed?.(
               result.error || { code: 'EXECUTION_ERROR', message: 'Workflow failed' }
             );
+            void this.maybeRetryScheduledRun(workflow, triggerData, options, execution.id, result.error).catch(() => {});
           }
         } catch (error) {
           const failure = {

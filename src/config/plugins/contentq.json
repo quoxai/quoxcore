@@ -1,0 +1,41 @@
+{
+  "name": "contentq",
+  "version": "0.1.0",
+  "displayName": "ContentQ",
+  "tagline": "Content work that follows your brand profile.",
+  "description": "ContentQ is the content side of ContentOps: drafting and reviewing content against the brand profile BrandQ holds. In P0 only the licence id and manifest exist; the content surfaces land in later CO phases.",
+  "shortDescription": "Content drafting and review against your brand profile (later CO phases)",
+  "author": "QUOX",
+  "license": "paid",
+  "_pricingNote": "PROVISIONAL. Final pricing is set after CO P4 (owner decision 3a: per org, unlimited brands). This figure exists so the manifest is well-formed, not as an approved price.",
+  "price": 0,
+  "priceDisplay": "Pricing to be announced",
+  "priceModel": "one-time",
+  "tier": "tier_b",
+  "featured": false,
+  "icon": "pen-tool",
+  "accentColor": "#fb923c",
+  "marketingPoints": [
+    "Drafts and reviews checked against your BrandQ brand profile"
+  ],
+  "features": {
+    "drafts": {
+      "name": "Brand-checked drafts",
+      "description": "Planned for a later CO phase.",
+      "icon": "file-text"
+    }
+  },
+  "safety": {
+    "destructiveActions": [],
+    "requiresApproval": [],
+    "aeeRequired": false,
+    "killSwitchEnabled": false
+  },
+  "requirements": {
+    "quox": ">=4.0.0"
+  },
+  "includedIn": [
+    "contentops"
+  ],
+  "category": "Productivity"
+}

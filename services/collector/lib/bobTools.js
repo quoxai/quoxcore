@@ -109,7 +109,11 @@ async function collectorGet(path, { orgId } = {}) {
   return json;
 }
 
-async function collectorPost(reqPath, body) {
+// FND_01M84CHFR99HY7FT3H2ZSQQWTJ: a write names the CALLER's org. The routes resolve a service-key
+// caller's org from body.org_id, so without it a receipt filed under 'default' and a dispatch skipped
+// the host-org check.
+async function collectorPost(reqPath, body, { orgId } = {}) {
+  if (orgId) body = { ...(body || {}), org_id: orgId };
   const headers = { 'Content-Type': 'application/json' };
   if (INTERNAL_SERVICE_KEY) headers['X-Service-Key'] = INTERNAL_SERVICE_KEY;
   let res;
@@ -144,7 +148,7 @@ const BOB_VERIFY_TARGETS = {
   files: { container: 'quox-files', url: () => `${process.env.FILES_SERVICE_URL || 'http://files:3102'}/health` },
   quoxflow: { container: 'quox-quoxflow', url: () => `${process.env.QUOXFLOW_URL || 'http://quoxflow:3200'}/health` },
   repobrain: { container: 'quox-repobrain', url: () => `${process.env.REPOBRAIN_URL || 'http://repobrain:3105'}/healthz` },
-  quoxbrain: { container: 'quox-brain', url: () => `${process.env.QUOXBRAIN_URL || 'http://quoxbrain:3106'}/health` },
+  quoxbrain: { container: 'quox-brain', url: () => `${require('./brainAddress.js').brainUrl()}/health` },
   quoxplan: { container: 'quox-quoxplan', url: () => `${process.env.QUOXPLAN_URL || 'http://quoxplan:3107'}/health` },
   quoxsignal: { container: 'quox-quoxsignal', url: () => `${process.env.QUOXSIGNAL_URL || 'http://quoxsignal:3108'}/health` },
   qlarity: { container: 'quox-qlarity', url: () => `${process.env.QLARITY_URL || 'http://qlarity:3109'}/health` },
@@ -282,7 +286,7 @@ const BOB_TOOLS = {
 
   bob_build_status: {
     name: 'bob_build_status',
-    description: 'Get the most recent build receipt per target from the durable build_receipts store (the same data GET /api/v1/build-status returns, and quox-build status shows). Reflects the last COMPLETED outcome per target only — does not show a currently-in-flight build.',
+    description: 'Answer "what was the latest / most recent build result for <target>": get the most recent build receipt per target (each carries receipt_id, result, stream) from the durable build_receipts store (the same data GET /api/v1/build-status returns, and quox-build status shows). Reflects the last COMPLETED outcome per target only — does not show a currently-in-flight build. A receipt alone is UNVERIFIED: before saying a build or deploy is good, call bob_verify_deploy.',
     input_schema: {
       type: 'object',
       properties: {
@@ -294,7 +298,7 @@ const BOB_TOOLS = {
       try {
         const data = await collectorGet('/api/v1/build-status', { orgId: ctx && ctx.orgId });
         const targets = target ? (data.targets || []).filter((t) => t.target === target) : (data.targets || []);
-        return { success: true, count: targets.length, targets, note: data.note };
+        return { success: true, count: targets.length, targets: targets.map((t) => ({ receipt_id: t.id, ...t })), note: data.note };
       } catch (err) {
         return { success: false, error: err.message };
       }
@@ -330,7 +334,7 @@ const BOB_TOOLS = {
 
   bob_log_tail: {
     name: 'bob_log_tail',
-    description: "Surface the most recent build receipt(s)' own short `message` field for a target — the closest thing to a log tail actually reachable from this process. This is NOT the daemon's raw stdout/stderr build log: that file (/tmp/quox-build-log) lives on the host filesystem outside the collector container's mounts and cannot be read from here today. Always present this as a receipt summary, not a full log, and say so if the caller asked for a full log.",
+    description: "Surface the most recent build receipt(s) for a target: each entry carries its `receipt_id` (cite this when asked for receipt ids), the receipt's short `message` and, for receipts written after BOB-DEVSUITE P1, `log_tail`, a bounded (last ~4000 chars), secret-scrubbed tail of THAT build's output. Older receipts have no tail and say 'no log captured for this receipt'. The daemon's full raw log (/tmp/quox-build-log) is still not reachable from this container, so never present a tail as the full log.",
     input_schema: {
       type: 'object',
       properties: {
@@ -345,17 +349,24 @@ const BOB_TOOLS = {
       try {
         const data = await collectorGet(`/api/v1/build-receipts?target=${encodeURIComponent(target)}&limit=${n}`, { orgId: ctx && ctx.orgId });
         const receipts = data.receipts || [];
+        // The chat inline cap is ~20 KB: 5+ receipts at the full 4000-char tail overflow it and the model loses
+        // the receipt ids. Budget the tails across entries (ids always kept, newest first).
+        const tailBudget = Math.max(300, Math.min(4000, Math.floor(12000 / Math.max(1, receipts.length))));
         return {
           success: true,
           target,
           full_log_available: false,
-          reason: 'Raw build stdout/stderr lives at /tmp/quox-build-log on the host, not mounted into this container. Only each receipt\'s own short message is available.',
+          reason: 'The full raw build log lives at /tmp/quox-build-log on the host, not mounted into this container. Receipts written since BOB-DEVSUITE P1 carry a bounded, scrubbed log_tail of that build; older receipts have only the short message.',
           entries: receipts.map((r) => ({
+            receipt_id: r.id,
+            id: r.id,
             created_at: r.created_at,
             result: r.result,
             message: r.message,
             duration_seconds: r.duration_seconds,
             terminal: r.terminal,
+            log_captured: !!r.log_tail,
+            log_tail: r.log_tail ? String(r.log_tail).slice(-tailBudget) : 'no log captured for this receipt',
           })),
         };
       } catch (err) {
@@ -535,13 +546,17 @@ const BOB_TOOLS = {
       if (!target || !result) return { success: false, error: 'target and result are required' };
       const { withApprovalGate } = require('./approvalGate');
       return withApprovalGate('bob_mark_build_outcome', input, async () => {
+        // FND_01M84CHFR99HY7FT3H2ZSQQWTJ: the receipt is filed for the caller's org (a resume carries the
+        // approval row's org); with none it is not written at all, never under 'default'.
+        const orgId = ctx && ctx.orgId;
+        if (!orgId) return { success: false, error: 'org_required', detail: 'a build outcome is recorded for the caller\'s org; no org in this context' };
         try {
           const data = await collectorPost('/api/v1/build-receipts', {
             target,
             result,
             terminal: 'bob',
             message: message || `BOB-verified outcome: ${result}`,
-          });
+          }, { orgId });
           return { success: true, receipt: data.receipt };
         } catch (err) {
           return { success: false, error: err.message };
@@ -659,11 +674,14 @@ const BOB_TOOLS = {
 
       const { withApprovalGate } = require('./approvalGate');
       return withApprovalGate('bob_dispatch_build', input, async () => {
+        // FND_01M84CHFR99HY7FT3H2ZSQQWTJ: dispatch FOR the caller's org, so the route refuses a host
+        // owned by another org; with no org it does not dispatch.
+        if (!(ctx && ctx.orgId)) return { success: false, error: 'org_required', detail: 'a build is dispatched for the caller\'s org; no org in this context' };
         try {
           const data = await collectorPost(`/api/v1/dev-build/${encodeURIComponent(host_id)}/dispatch`, {
             target,
             message: message || 'dispatched by BOB',
-          });
+          }, { orgId: ctx.orgId });
           return {
             success: true,
             host_id,

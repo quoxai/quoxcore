@@ -33,7 +33,10 @@
 
 const EM = '—';
 
-function scrubEmDashes(text) {
+// Brand Canon P0 (stream CO): opts.enabled === false (the org's brand has
+// default.no-em-dash disabled) returns text untouched. No opts = today.
+function scrubEmDashes(text, opts) {
+  if (opts && opts.enabled === false) return text;
   if (typeof text !== 'string' || text.indexOf(EM) === -1) return text;
   let out = text;
   // 1. line-leading bullet

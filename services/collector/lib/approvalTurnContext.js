@@ -36,8 +36,10 @@ function evict(now) {
 }
 
 /** Record the human's turn on a conversation (resets the delegation edges). */
-function noteTurn(conversationId, { userId, orgId, userName = null, text = '', surface = null, agentId = null } = {}, now = Date.now()) {
+function noteTurn(conversationId, { userId, orgId, userName = null, text = '', surface = null, agentId = null, proofTurn = false } = {}, now = Date.now()) {
   if (!conversationId || !orgId) return false;
+  // #1381: URLs the user wrote are the provenance web_read checks (every turn of the conversation, not just the latest)
+  try { require('./researchProvenance.js').noteUserText(conversationId, text, { orgId, userId: userId || null }); } catch { /* provenance is best-effort */ }
   _byConv.set(String(conversationId), {
     orgId: String(orgId),
     userId: userId ? String(userId) : null,
@@ -45,6 +47,8 @@ function noteTurn(conversationId, { userId, orgId, userName = null, text = '', s
     text: clip(text),
     surface: surface || null,
     agentId: agentId ? String(agentId).toLowerCase() : null,
+    // QUOXON 2026-10-29: a proof turn (X-Quox-Proof-Turn: 1) files no approval at all; createApprovalRequest refuses. Only ever restricts.
+    proofTurn: proofTurn === true,
     edges: [],
     at: now,
   });
@@ -103,6 +107,22 @@ function delegationChainFor(turn, agentId) {
   return { chain, task };
 }
 
+/**
+ * QUOXON RED-A 2026-11-02: a delegated hop that is not given a session of its own runs under a FRESH key, so the proof-turn
+ * flag on the parent's turn was lost and the specialist's ssh_exec filed a real owner card. Record the hop key as a proof turn
+ * (same user and org) when ANY parent key is one. Only ever restricts; returns true when it recorded one.
+ */
+function propagateProofTurn(parentKeys, hopKey, orgId) {
+  if (!hopKey || !orgId) return false;
+  for (const k of parentKeys || []) {
+    const t = getTurn(k, orgId);
+    if (t && t.proofTurn === true) {
+      return noteTurn(hopKey, { userId: t.userId, orgId, userName: t.userName, text: t.text, surface: t.surface, agentId: t.agentId, proofTurn: true });
+    }
+  }
+  return false;
+}
+
 function _clear() { _byConv.clear(); }
 
-module.exports = { noteTurn, noteDelegation, getTurn, delegationChainFor, _clear, TTL_MS };
+module.exports = { propagateProofTurn, noteTurn, noteDelegation, getTurn, delegationChainFor, _clear, TTL_MS };

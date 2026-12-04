@@ -101,6 +101,9 @@ export async function fetchUpstreamEnvelopes(executionId, pausedNodeId) {
  *
  * @param {object} opts
  * @param {Function} opts.authFetch  — authenticated fetch from useAuth()
+ * @param {Function} [opts.stepUpFetch] — VULCAN: the useStepUp() client. QuoxFlow answers a person's
+ *   resume with 403 step_up_required until they confirm with their step-up PIN; when given, the resume
+ *   goes through it (PIN card once, then one retry with X-Step-Up-Token).
  * @param {string}   opts.executionId
  * @param {string}   opts.action     — the chosen action value (e.g. "approve", "reject")
  * @param {string}   [opts.approver] — user identifier; defaults to "user"
@@ -108,7 +111,15 @@ export async function fetchUpstreamEnvelopes(executionId, pausedNodeId) {
  * @param {string}   [opts.comment]  — optional human comment (mapped to `reason`)
  * @returns {Promise<{success: boolean, data?: object, error?: string}>}
  */
-export async function resumeExecution({ authFetch, executionId, action, approver, fields, comment }) {
+/**
+ * VULCAN (FND_01M72S7W8Z0TKVTBNV9HQRMPXJ): the approver QuoxFlow accepts on resume. QuoxFlow binds it to
+ * the JWT subject, which is the user id; an email never matches and is refused APPROVER_IDENTITY_MISMATCH.
+ */
+export function resumeApproverFor(user) {
+  return user?.id || 'user'
+}
+
+export async function resumeExecution({ authFetch, stepUpFetch, executionId, action, approver, fields, comment }) {
   if (!authFetch || !executionId || !action) {
     return { success: false, error: 'authFetch, executionId, and action are required' }
   }
@@ -127,11 +138,15 @@ export async function resumeExecution({ authFetch, executionId, action, approver
   }
 
   try {
-    const res = await authFetch(`/quoxflow/api/executions/${executionId}/resume`, {
+    const url = `/quoxflow/api/executions/${executionId}/resume`
+    const init = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    })
+    }
+    const res = stepUpFetch
+      ? await stepUpFetch(url, init, { scope: 'approve', subject: 'Resume this workflow run' })
+      : await authFetch(url, init)
 
     if (!res.ok) {
       const errBody = await res.json().catch(() => null)

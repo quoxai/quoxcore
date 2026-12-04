@@ -419,20 +419,45 @@ export function getBeliefHistory(id, { org_id, user_ids = [] } = {}) {
   return chain.map(historyEntry)
 }
 
+/**
+ * QORTEX 2026-11-14: the beliefs each id directly replaced (rows whose superseded_by is that id), visible to
+ * `user_ids` in `org_id` only. Search results carry this so any path that finds a decision also sees how it changed.
+ * -> Map<id, [{ id, content, superseded_at, superseded_reason }]>
+ */
+export function replacedFor(ids, { org_id, user_ids = [] } = {}) {
+  const out = new Map()
+  const list = [...new Set((ids || []).filter(Boolean))].slice(0, 100)
+  if (!list.length || !user_ids.length) return out
+  const db = getDatabase()
+  const rows = db.prepare(`SELECT * FROM memories WHERE org_id = ? AND superseded_by IN (${list.map(() => '?').join(',')}) AND user_id IN (${user_ids.map(() => '?').join(',')}) ORDER BY updated_at DESC`)
+    .all(org_id, ...list, ...user_ids)
+  for (const r of rows) {
+    const h = historyEntry(r)
+    if (!out.has(r.superseded_by)) out.set(r.superseded_by, [])
+    out.get(r.superseded_by).push({ id: h.id, content: h.content, superseded_at: h.superseded_at, superseded_reason: h.superseded_reason })
+  }
+  return out
+}
+
 /** Decisions that changed: one entry per chain, newest change first. */
 export function getDecisionTimeline({ org_id, user_ids = [], q = '', limit = 50 } = {}) {
   const db = getDatabase()
   if (!user_ids.length) return []
   const marks = user_ids.map(() => '?').join(',')
   const retired = db.prepare(`SELECT * FROM memories WHERE org_id = ? AND user_id IN (${marks}) AND superseded_by IS NOT NULL ORDER BY updated_at DESC LIMIT 2000`).all(org_id, ...user_ids)
-  const needle = String(q || '').trim().toLowerCase()
+  // Every word of the query must appear somewhere in the chain, in any order ("Kestrel Saturday opening hours" finds
+  // "Kestrel Cycles Saturday opening hours ..."); one exact phrase missed natural asks (proof ev_mwfd1nwo_e4fc9b).
+  const words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12)
   const chains = new Map()
   for (const r of retired) {
     const h = getBeliefHistory(r.id, { org_id, user_ids })
     if (h.length < 2) continue
     const key = h[h.length - 1].id
     if (chains.has(key)) continue
-    if (needle && !h.some((m) => String(m.content).toLowerCase().includes(needle))) continue
+    if (words.length) {
+      const text = h.map((m) => String(m.content).toLowerCase()).join('\n')
+      if (!words.every((w) => text.includes(w))) continue
+    }
     const lastChange = h.reduce((t, m) => (m.superseded_at && m.superseded_at > t ? m.superseded_at : t), '')
     chains.set(key, { current: h[h.length - 1], history: h, last_change: lastChange || null, changes: h.length - 1 })
   }
@@ -458,6 +483,30 @@ export function reinstateBelief(id, { by } = {}) {
     updateMemory(winner.id, { valid: false, superseded_by: old.id, metadata: { ...(winner.metadata || {}), superseded_reason: `corrected by user: reinstated "${String(old.content).slice(0, 120)}"`, superseded_at: at, disputed: true } })
   })()
   return { reinstated: getMemory(old.id), retired: getMemory(winner.id) }
+}
+
+/**
+ * QORTEX (owner option b, 2026-11-13): a person marks one belief as replaced by another (a decision changed).
+ * Both must be the same owner's, in the same org; the old one live, the new one live and different. The old row is
+ * kept (valid=false, superseded_by=new) so `memory timeline` and history show the change. Throws a plain message
+ * the route answers 409 with.
+ */
+export function supersedeBelief(oldId, newId, { by, reason } = {}) {
+  const db = getDatabase()
+  const why = String(reason || '').trim().slice(0, 200) || 'replaced by user'
+  // The checks and the write share one transaction, so a concurrent writer cannot slip a change between them.
+  return db.transaction(() => {
+    const old = getMemory(oldId)
+    const winner = getMemory(newId)
+    if (!old) throw new Error('memory not found')
+    if (!winner || winner.org_id !== old.org_id || winner.user_id !== old.user_id) throw new Error('the replacing memory must be another of the same owner\'s memories')
+    if (winner.id === old.id) throw new Error('a memory cannot replace itself')
+    if (!old.valid || old.superseded_by) throw new Error('memory is already superseded')
+    if (!winner.valid || winner.superseded_by) throw new Error('the replacing memory is itself superseded')
+    const at = new Date().toISOString()
+    updateMemory(old.id, { valid: false, superseded_by: winner.id, metadata: { ...(old.metadata || {}), superseded_reason: why, superseded_at: at, superseded_by_actor: by || null } })
+    return { retired: getMemory(old.id), current: getMemory(winner.id) }
+  })()
 }
 
 function parseMemoryRow(row) {

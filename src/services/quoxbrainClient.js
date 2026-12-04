@@ -209,7 +209,19 @@ class QuoxbrainClient {
     return res.json()
   }
 
-  /** GET /brain/suggestions -> {suggestions:[{question,reason,source,noteId}], message?, generatedAt} (corpus-derived "Ask Qortex" starters). */
+  /**
+   * QORTEX-VNEXT P5: GET /brain/view?session= -> {session, state, version, updatedAt, updatedBy}:
+   * the caller's server-side brain view (display state the CLI and Cortex brain_view tool set).
+   */
+  async getBrainView({ session = 'default' } = {}) {
+    const res = await this._fetch(`${QUOXBRAIN_SERVICE_URL}/brain/view?session=${encodeURIComponent(session)}`)
+    if (!res.ok) {
+      throw new Error((await parseErrorBody(res)) || `HTTP ${res.status}`)
+    }
+    return res.json()
+  }
+
+  /** GET /brain/suggestions ->{suggestions:[{question,reason,source,noteId}], message?, generatedAt} (corpus-derived "Ask Qortex" starters). */
   async brainSuggestions({ count = 8 } = {}) {
     const res = await this._fetch(`${QUOXBRAIN_SERVICE_URL}/brain/suggestions?count=${encodeURIComponent(count)}`)
     if (!res.ok) {

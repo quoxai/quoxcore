@@ -5,7 +5,7 @@
  *
  * Scopes are read-only projections of the org/division/department/team
  * hierarchy — there is no backend write route for scopes. To create,
- * update, or delete a scope, use `quox org`, `quox division`,
+ * update, or delete a scope, use `quox org`, `quox org divisions`,
  * `quox department`, or `quox team` instead.
  */
 
@@ -18,7 +18,7 @@ export function registerScopeCommands(program, ctx) {
 
   const scope = program
     .command('scope')
-    .description('View scopes (read-only — use `quox org`/`quox division`/`quox team` to manage)');
+    .description('View scopes (read-only — use `quox org`/`quox org divisions`/`quox department`/`quox team` to manage)');
 
   scope
     .command('list')

@@ -19,8 +19,21 @@ const ANTHROPIC_WEB_SEARCH_TOOL = Object.freeze({
   max_uses: 5,
 });
 
-// Only the research capability (SCHOLAR) gets native search.
-function isNativeWebSearch({ features, plan } = {}) {
+// quox#1336: an agent that holds the governed web_search tool must use it (receipted, egress-guarded).
+// The research agent (perplexity) resolves to the research capability, which used to open the CLI's
+// WebSearch/WebFetch built-ins: it then answered with tools_used 0 and no Quox receipt.
+function holdsGovernedWebSearch(agentId) {
+  if (!agentId) return false;
+  try {
+    const { AGENT_TOOLS } = require('./agentTools.js');
+    const list = AGENT_TOOLS[String(agentId).toLowerCase()];
+    return Array.isArray(list) && list.includes('web_search');
+  } catch { return false; }
+}
+
+// Only the research capability (SCHOLAR) gets native search, and never an agent holding web_search.
+function isNativeWebSearch({ features, plan, agentId } = {}) {
+  if (holdsGovernedWebSearch(agentId)) return false;
   if (features && typeof features.web_search === 'boolean') return features.web_search;
   return plan?.capability === 'research';
 }
@@ -44,4 +57,4 @@ function appendSearchSources(text, blocks) {
   return `${text}\n\nSources:\n${missing.map((u) => `- ${u}`).join('\n')}`;
 }
 
-module.exports = { NO_WEB_SEARCH_LINE, ANTHROPIC_WEB_SEARCH_TOOL, isNativeWebSearch, withNoWebSearchNote, appendSearchSources };
+module.exports = { holdsGovernedWebSearch, NO_WEB_SEARCH_LINE, ANTHROPIC_WEB_SEARCH_TOOL, isNativeWebSearch, withNoWebSearchNote, appendSearchSources };

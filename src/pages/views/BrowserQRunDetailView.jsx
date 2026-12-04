@@ -13,6 +13,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
+import { useStepUp } from '../../hooks/useStepUp.jsx'
 import { useWorkspace } from '../../contexts/WorkspaceContext'
 import {
   RunMetadataBar, StepTimeline, TimelineScrubber,
@@ -34,6 +35,7 @@ export default function BrowserQRunDetailView() {
   const { objectiveId } = useParams()
   const navigate = useNavigate()
   const { authFetch } = useAuth()
+  const { stepUpFetch, stepUpModal } = useStepUp(authFetch) // BROWSERQ-P2 S7 VULCAN: approve-step needs the step-up PIN
   const { currentOrg } = useWorkspace()
   const orgId = currentOrg?.id || 'default'
 
@@ -265,14 +267,14 @@ export default function BrowserQRunDetailView() {
 
     setApprovingStep(true)
     try {
-      await approveStep(authFetch, objectiveId, pendingStep.id, orgId)
+      await approveStep(authFetch, objectiveId, pendingStep.id, orgId, { stepUpFetch })
       await fetchObjective()
     } catch (err) {
       console.error('Approve failed:', err)
     } finally {
       setApprovingStep(false)
     }
-  }, [objective, objectiveId, orgId, authFetch, fetchObjective])
+  }, [objective, objectiveId, orgId, authFetch, stepUpFetch, fetchObjective])
 
   const handleRerun = useCallback(async () => {
     try {
@@ -423,6 +425,7 @@ export default function BrowserQRunDetailView() {
     const selectedScreenshot = galleryScreenshots[selectedGalleryIdx]
     return (
       <div className="bq-run-detail">
+        {stepUpModal}
         <RunMetadataBar
           objective={objective}
           onBack={handleBack}
@@ -551,6 +554,7 @@ export default function BrowserQRunDetailView() {
 
   return (
     <div className="bq-run-detail">
+      {stepUpModal}
       {/* Top: Metadata bar */}
       <RunMetadataBar
         objective={objective}

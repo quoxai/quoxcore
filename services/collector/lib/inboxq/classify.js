@@ -45,6 +45,34 @@ const FAKE_REPLY_SUBJECT = /^(?:re|fwd?|fw):\s*(?:can we (?:discuss|talk|chat)|q
 const SKETCHY_TLD = /@[^@\s]+\.(?:biz|live|online|buzz|top|xyz|work|click|pw|tk|loan|review|site|link|services|agency|shop|store|fun|icu|cyou)$/i;
 const RECRUITMENT_DOMAIN = /@[a-z0-9-]+rec\.(?:co\.uk|com|net|io|uk)$/i;
 
+// Look-alike credential phishing ("verify your account or it will be
+// suspended" from acc0unt-verify / paypa1 / micr0soft). Content-only on
+// purpose: the SPF/DKIM/DMARC header signals stay advisory (imap.js
+// computePhishingRisk). All THREE signals are required so a genuine provider
+// security notice (real domain) or a customer mentioning their account never
+// screens: a credential ask, a lockout threat, and a digit-for-letter domain.
+const PHISH_CREDENTIAL_ASK = /\b(?:verify|confirm|validate|update|unlock|restore|reactivate)\b.{0,30}\b(?:account|password|identity|login|log-in|sign-in|credentials|payment (?:details|information)|billing (?:details|information))\b/i;
+const PHISH_THREAT = /\b(?:suspend(?:ed|sion)?|locked|disabled|deactivat\w*|terminated|permanently (?:closed|deleted|suspended)|unusual activity|unauthori[sz]ed (?:access|login|sign-in|activity)|within \d+ hours|in \d+ hours)\b/i;
+// A domain label with a 0/1/3/5 standing in for a letter (acc0unt, micr0soft,
+// paypa1). Matched per label so dots/hyphens bound it.
+const LOOKALIKE_LABEL = /[a-z][0135](?:[a-z]|-|$)/i;
+const URL_HOST = /\bhttps?:\/\/([a-z0-9.-]+)/gi;
+
+function hasLookalikeHost(host) {
+  return norm(host).split('.').some((label) => label.length >= 4 && LOOKALIKE_LABEL.test(label));
+}
+
+function isLookalikeCredentialPhish(fromAddr, hay) {
+  if (!PHISH_CREDENTIAL_ASK.test(hay) || !PHISH_THREAT.test(hay)) return false;
+  const addr = norm(fromAddr);
+  const senderDomain = addr.includes('@') ? addr.split('@')[1] : '';
+  if (senderDomain && hasLookalikeHost(senderDomain)) return true;
+  for (const m of hay.matchAll(URL_HOST)) {
+    if (hasLookalikeHost(m[1])) return true;
+  }
+  return false;
+}
+
 function norm(s) {
   return (s || '').toString().toLowerCase();
 }
@@ -76,6 +104,11 @@ function classifyDeterministic({ folder = 'INBOX', fromAddr = '', fromName = '',
     zone = 'screened';
     confidence = 0.95;
   } else if (SPAM_MARKERS.test(hay)) {
+    zone = 'screened';
+    confidence = 0.9;
+  } else if (isLookalikeCredentialPhish(fromAddr, hay)) {
+    // Before the auto check: a look-alike "no-reply@paypa1..." is phishing,
+    // not machine mail.
     zone = 'screened';
     confidence = 0.9;
   } else {

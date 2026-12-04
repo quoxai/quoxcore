@@ -74,7 +74,11 @@ function createRequireLicence({ isPluginLicensed, resolveOrgId, licenseVerdict =
         return res
           .status(503)
           .set('Retry-After', '5')
-          .json({ error: `${name} licence check unavailable, retry shortly` });
+          .json({
+            error: pluginId === 'quoxslots'
+              ? `${name} licence check unavailable. Quox auth is down, so slot messages cannot be sent right now`
+              : `${name} licence check unavailable, retry shortly`,
+          });
       }
 
       if (!licensed) {

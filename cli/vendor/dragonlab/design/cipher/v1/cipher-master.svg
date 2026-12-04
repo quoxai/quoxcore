@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Cipher — network operations, electric-blue listening dragon</title>
+<g id="wings">
+<path id="far-sail" fill="#185a9b" d="M 352 288 Q 363 205 445 105 L 430 222 L 484 181 L 451 285 Z"/>
+<path id="near-sail" fill="#297cc4" d="M 398 302 Q 450 189 564 144 L 531 227 L 579 209 L 537 272 L 572 272 L 483 329 Z"/>
+<path id="sail-ribs" fill="none" stroke="#81ddff" stroke-width="8" d="M 398 302 L 564 144 L 481 272 L 537 272 M 352 288 L 445 105 L 398 246"/>
+</g>
+<g id="tail">
+<path id="tail-ribbon" fill="#2988da" d="M 475 305 C 538 278 625 287 658 327 C 696 378 630 409 589 387 C 547 366 564 328 613 313 C 673 294 711 263 695 218 Q 683 189 654 197 Q 691 201 677 234 C 663 262 600 266 559 295 C 502 337 525 398 576 419 C 644 446 731 395 696 332 C 663 266 548 253 469 275 Z"/>
+<path id="tail-edge" fill="none" stroke="#9aefff" stroke-width="7" d="M 491 294 C 554 274 641 289 665 335 C 686 374 637 404 594 384 M 613 313 C 673 294 711 263 695 218"/>
+<path id="tail-fin" fill="#76dbfb" d="M 688 226 L 641 221 L 658 202 L 635 180 Q 688 178 699 215 Z"/>
+</g>
+<g id="body">
+<path id="torso" fill="#287fc3" d="M 288 246 C 328 225 374 246 402 266 C 445 267 494 287 510 317 Q 524 356 476 367 L 331 354 Q 282 335 278 291 Z"/>
+<path id="silver-belly" fill="#bddceb" d="M 291 265 Q 346 301 426 308 L 480 340 Q 405 365 336 337 Q 295 319 291 265 Z"/>
+<path id="belly-plates" fill="none" stroke="#477b9d" stroke-width="5" d="M 320 295 L 315 325 M 348 306 L 344 339 M 379 311 L 376 345 M 410 315 L 408 348"/>
+<path id="rear-legs" fill="#2367a8" d="M 455 314 Q 496 299 505 338 L 495 386 L 526 399 L 525 412 L 468 412 L 469 362 L 443 347 Z M 388 329 L 405 376 L 435 391 L 429 405 L 382 402 L 366 345 Z"/>
+<path id="front-legs" fill="#409bde" d="M 298 290 Q 323 283 332 307 L 322 378 L 349 400 L 345 416 L 293 415 Q 283 409 290 390 L 291 330 Z M 265 288 L 281 312 L 265 378 L 280 393 L 270 408 L 231 405 L 243 371 Z"/>
+<path id="talons" fill="#e8f7ff" d="M 296 403 L 289 417 L 305 412 L 313 401 L 311 417 L 327 412 L 335 404 L 337 417 L 350 411 M 474 400 L 466 413 L 483 410 L 490 399 L 490 414 L 507 410 L 515 400 L 519 413 L 531 408 M 235 393 L 230 406 L 247 402 L 255 392 L 255 408 L 272 401"/>
+<path id="dorsal-fins" fill="#7ae6ff" d="M 330 249 L 341 224 L 356 258 L 374 238 L 386 269 L 409 251 L 421 276 L 445 260 L 457 289"/>
+</g>
+<g id="neck">
+<path id="neck-mass" fill="#358bd1" d="M 230 180 Q 281 156 310 193 Q 316 231 349 273 Q 305 315 263 281 Q 271 239 230 180 Z"/>
+<path id="neck-silver" fill="#d1e8f4" d="M 237 201 Q 259 214 274 233 Q 281 259 274 282 Q 295 297 314 284 Q 294 249 288 221 Z"/>
+</g>
+<g id="head">
+<path id="antenna-far" fill="none" stroke="#9eeeff" stroke-width="9" d="M 233 127 Q 225 82 263 46 L 283 22"/>
+<path id="antenna-near" fill="none" stroke="#d5f5ff" stroke-width="10" d="M 278 130 Q 286 74 332 55 L 366 33"/>
+<path id="ear-far" fill="#5dc8f5" d="M 216 146 L 166 106 L 185 161 L 165 172 L 218 179 Z"/>
+<path id="head-mass" fill="#469ee0" d="M 203 143 Q 217 112 263 116 Q 301 117 312 152 Q 324 189 295 217 Q 255 245 216 218 L 192 188 Z"/>
+<path id="ear-near" fill="#70d8fa" d="M 291 153 L 354 113 L 332 157 L 362 150 L 334 185 L 347 189 L 302 205 Z"/>
+<path id="ear-cut" fill="none" stroke="#2978bb" stroke-width="5" d="M 305 169 L 337 139 M 309 182 L 336 168"/>
+<path id="muzzle" fill="#9bd7ed" d="M 208 181 Q 187 177 178 190 Q 166 208 191 220 Q 229 238 266 218 L 270 204 Q 237 215 208 181 Z"/>
+<path id="nose" fill="#080d19" d="M 185 194 Q 195 186 202 194 Q 197 202 185 199 Z"/>
+<path id="smile" fill="none" stroke="#164668" stroke-width="5" d="M 185 211 Q 218 231 255 214"/>
+<path id="brow" fill="none" stroke="#a6edff" stroke-width="6" d="M 213 143 Q 230 130 245 143 M 259 140 Q 280 125 295 141"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 210 154 Q 223 138 240 149 Q 253 164 243 184 Q 222 197 211 177 Z"/>
+<path id="far-eye-white" fill="#ffffff" d="M 216 156 Q 227 145 237 155 Q 246 166 238 179 Q 224 188 216 174 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 225 166 C 225 157 234 157 234 166 C 234 175 225 175 225 166 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 253 153 Q 272 134 293 149 Q 310 168 295 190 Q 271 204 254 183 Z"/>
+<path id="near-eye-white" fill="#ffffff" d="M 260 155 Q 275 142 289 154 Q 301 169 290 184 Q 274 194 261 179 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 272 168 C 272 157 283 157 283 168 C 283 179 272 179 272 168 Z"/>
+</g>
+</svg>

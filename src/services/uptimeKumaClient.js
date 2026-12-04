@@ -210,6 +210,140 @@ export async function getOverview(slug, orgId) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// NQ-KUMA P9: governed Kuma surface (/api/v1/kuma/*). Every call resolves to a
+// STATE, never a bare list, so the view can tell "empty" from "refused" from
+// "broken". Writes that return 202 are "awaiting_approval": the effect has NOT
+// happened, the approval id is surfaced and the view must never claim applied.
+// ---------------------------------------------------------------------------
+
+const KUMA_API = '/collector/api/v1/kuma'
+const KUMA_GET_TIMEOUT_MS = 20000
+const KUMA_WRITE_TIMEOUT_MS = 45000
+
+/**
+ * Map an HTTP status + error_code to a view state.
+ * ok | awaiting_approval | not_configured | admin_required | forbidden |
+ * unauthenticated | not_found | invalid | error | network
+ */
+export function kumaStateFor(status, errorCode) {
+  if (status === 202) return 'awaiting_approval'
+  if (status >= 200 && status < 300) return 'ok'
+  if (status === 401) return 'unauthenticated'
+  if (status === 403) return errorCode === 'admin_required' ? 'admin_required' : 'forbidden'
+  if (status === 404) return 'not_found'
+  if (status === 400) return 'invalid'
+  if (status === 422 && errorCode === 'not_configured') return 'not_configured'
+  return 'error'
+}
+
+/**
+ * One governed call. Resolves to
+ * { ok, state, status, data, error, errorCode, approvalId, message }.
+ * Never throws; a transport failure is state 'network' with status 0.
+ */
+export async function kumaCall(path, { method = 'GET', body, orgId, authFetch, timeoutMs } = {}) {
+  const doFetch = authFetch || fetch
+  const headers = {}
+  if (orgId) headers['X-Org-Id'] = orgId
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  // A request that never settles (browser connection pool saturated by long-lived
+  // streams, or an auth refresh that never returns) leaves the view on "Loading"
+  // forever with nothing in the network failure list. Bound it, and race the
+  // timer too in case the supplied fetch ignores the abort signal.
+  const limit = timeoutMs || (method === 'GET' ? KUMA_GET_TIMEOUT_MS : KUMA_WRITE_TIMEOUT_MS)
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+  let timer
+  const timedOut = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { ctrl && ctrl.abort() } catch { /* ignore */ }
+      reject(new Error(`request timed out after ${Math.round(limit / 1000)}s`))
+    }, limit)
+  })
+  timedOut.catch(() => {})
+  try {
+    const resp = await Promise.race([
+      doFetch(`${KUMA_API}${path}`, {
+        method,
+        headers,
+        credentials: 'include',
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+      timedOut,
+    ])
+    let data = null
+    try { data = await Promise.race([resp.json(), timedOut]) } catch (e) {
+      if (e && /timed out/.test(e.message || '')) throw e
+      data = null
+    }
+    const status = resp.status
+    const errorCode = data && data.error_code ? data.error_code : null
+    const state = kumaStateFor(status, errorCode)
+    const ok = state === 'ok' || state === 'awaiting_approval'
+    return {
+      ok,
+      state,
+      status,
+      data,
+      error: ok ? null : ((data && data.error) || `request failed (${status})`),
+      errorCode,
+      approvalId: state === 'awaiting_approval' ? ((data && data.approval_id) || null) : null,
+      message: data && data.message ? data.message : null,
+    }
+  } catch (err) {
+    return { ok: false, state: 'network', status: 0, data: null, error: (err && err.message) || 'network error', errorCode: null, approvalId: null, message: null }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const enc = (v) => encodeURIComponent(String(v))
+
+export const kuma = {
+  listMonitors: (o) => kumaCall('/monitors', o),
+  addMonitor: (monitor, o) => kumaCall('/monitors', { ...o, method: 'POST', body: monitor }),
+  pauseMonitor: (id, o) => kumaCall(`/monitors/${enc(id)}/pause`, { ...o, method: 'POST' }),
+  resumeMonitor: (id, o) => kumaCall(`/monitors/${enc(id)}/resume`, { ...o, method: 'POST' }),
+  removeMonitor: (id, o) => kumaCall(`/monitors/${enc(id)}`, { ...o, method: 'DELETE' }),
+  listIncidents: (o) => kumaCall('/incidents?limit=50', o),
+  diagnose: (incidentId, o) => kumaCall('/diagnose', { ...o, method: 'POST', body: { incident_id: incidentId } }),
+  coverage: (o) => kumaCall('/coverage', o),
+  proposeCoverage: (items, o) => kumaCall('/coverage/propose', { ...o, method: 'POST', body: { items, dry_run: false } }),
+  listReports: (o) => kumaCall('/sla', o),
+  generateReport: (month, o) => kumaCall('/sla', { ...o, method: 'POST', body: { month } }),
+  verifyReport: (id, o) => kumaCall(`/sla/${enc(id)}/verify`, o),
+  listMaintenance: (o) => kumaCall('/maintenance', o),
+  openMaintenance: (win, o) => kumaCall('/maintenance', { ...o, method: 'POST', body: win }),
+  endMaintenance: (id, o) => kumaCall(`/maintenance/${enc(id)}/end`, { ...o, method: 'POST' }),
+  liveStatus: (o) => kumaCall('/status', o),
+}
+
+/** Roll the live monitors up to { up, down, other, total } (active monitors only; paused count as other). */
+export function summariseLive(monitors) {
+  const out = { up: 0, down: 0, other: 0, total: 0 }
+  for (const m of monitors || []) {
+    out.total += 1
+    if (m.active === false) out.other += 1
+    else if (m.status === 1) out.up += 1
+    else if (m.status === 0) out.down += 1
+    else out.other += 1
+  }
+  return out
+}
+
+/** True when a status snapshot is older than 10 minutes (or of unknown age). */
+export function isStatusStale(scannedAt, now = Date.now()) {
+  const t = scannedAt ? Date.parse(scannedAt) : NaN
+  return Number.isNaN(t) || now - t > 10 * 60 * 1000
+}
+
+/** 24h uptime as "99.9%" (the collector already sends a percent), or "n/a" when Kuma has no figure. */
+export function formatUptime(pct) {
+  if (pct === null || pct === undefined || pct === '' || Number.isNaN(Number(pct))) return 'n/a'
+  return `${Number(Number(pct).toFixed(2))}%`
+}
+
 export default {
   getConfiguredPages,
   removeStatusPage,
@@ -219,5 +353,11 @@ export default {
   getOverview,
   getStatusInfo,
   formatPing,
-  STATUS_CODES
+  STATUS_CODES,
+  kuma,
+  kumaCall,
+  kumaStateFor,
+  isStatusStale,
+  formatUptime,
+  summariseLive
 }

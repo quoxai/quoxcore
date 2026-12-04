@@ -29,7 +29,7 @@ import { Node } from '../core/workflow.js';
 import { ExecutionContext } from '../core/execution.js';
 import { Envelope, Intents } from '../core/envelope.js';
 import { ApprovalEngine } from '../approval/index.js';
-import { createTemplateInterpolator } from '../expression/template.js';
+import { createTemplateInterpolator, TemplateUnresolvedError } from '../expression/template.js';
 import { normaliseAssignTo } from '../expression/assignees.js';
 
 interface HumanTaskAction {
@@ -89,7 +89,16 @@ export class HumanTaskExecutor implements NodeExecutor {
     // processValue() then handles the `${...}` form natively.
     const exprContext = context.createExpressionContext(node.id, input);
     const interpolate = createTemplateInterpolator(context, exprContext);
-    const title = interpolate(config.title) || `Human task: ${nodeName}`;
+    // QUOXON: an unresolvable reference FAILS the step (no inbox item); never a literal "{{...}}".
+    let unresolved: TemplateUnresolvedError | undefined;
+    const safeInterp = (v: string | undefined, field: string): string | undefined => {
+      if (unresolved) return v;
+      try { return interpolate(v, field); } catch (err) {
+        if (!(err instanceof TemplateUnresolvedError)) throw err;
+        unresolved = err; return v;
+      }
+    };
+    const title = safeInterp(config.title, 'title') || `Human task: ${nodeName}`;
     // W3 fix #5: WEAVER occasionally writes the body content into `description`
     // instead of `message`. If the message field is empty / a placeholder
     // default, fall back to description so the inbox body shows the actual
@@ -106,7 +115,10 @@ export class HumanTaskExecutor implements NodeExecutor {
     // prose). Workflows authored without an explicit message — common when
     // WEAVER bolts a human:task onto an agentic node — now show the upstream
     // node's output instead of a useless placeholder.
-    const interpolated = interpolate(messageSource);
+    const interpolated = safeInterp(messageSource, messageSource === messageRaw ? 'message' : 'description');
+    if (unresolved) {
+      return { success: false, output: null, error: { code: unresolved.code, message: unresolved.message }, envelopes: emitted };
+    }
     let message: string;
     if (interpolated && interpolated.trim().length > 0) {
       message = interpolated;

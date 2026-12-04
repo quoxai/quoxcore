@@ -1,21 +1,26 @@
 /**
  * UptimeKumaView - Uptime Kuma Plugin
  *
- * Standalone view for service uptime monitoring and status tracking.
- * Supports multiple status pages with tabs.
- * Shows setup wizard when not connected, full status panel when connected.
- * Also available as a tab within NOC when both plugins are active.
+ * Quox surface for Uptime Kuma (NQ-KUMA P9): Status, Monitors, Incidents,
+ * Coverage, Reports and Maintenance tabs plus the VIGIL agent sidebar, in
+ * components/uptime-kuma/UptimeKumaWorkspace. The compact UptimePanel (NOC)
+ * is untouched.
  */
 
 import { useState, useEffect, useCallback } from 'react'
 import { PageLayout } from '../../components/layout'
-import { UptimePanel } from '../../components/core/monitoring/UptimePanel'
+import UptimeKumaWorkspace from '../../components/uptime-kuma/UptimeKumaWorkspace'
+import { useAuth } from '../../contexts/AuthContext'
+import { useWorkspace } from '../../contexts/WorkspaceContext'
 import { MonitoringSetup } from '../../components/monitoring/MonitoringSetup'
 import PluginLicenseNotice from '../../components/plugins/PluginLicenseNotice'
 import { usePluginLicenseDiagnosis } from '../../hooks/usePluginLicensed'
 import './views.css'
 
 export default function UptimeKumaView() {
+  const { authFetch } = useAuth()
+  const { currentOrg } = useWorkspace()
+  const orgId = currentOrg?.id
   const diag = usePluginLicenseDiagnosis('uptime-kuma')
   const licensed = diag.licensed
   const [connected, setConnected] = useState(null) // null | true | false | 'reconfigure'
@@ -30,7 +35,7 @@ export default function UptimeKumaView() {
 
   const checkConnection = useCallback(async () => {
     try {
-      const resp = await fetch('/collector/api/v1/monitoring/config', { credentials: 'include' })
+      const resp = await fetch('/collector/api/v1/monitoring/config', { credentials: 'include', signal: AbortSignal.timeout(10000) })
       const data = await resp.json()
       const kumaConfig = data.services?.['uptime-kuma']
       if (kumaConfig?.url) setCurrentUrl(kumaConfig.url)
@@ -40,6 +45,7 @@ export default function UptimeKumaView() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
+          signal: AbortSignal.timeout(10000),
           body: JSON.stringify({ url: kumaConfig.url, service: 'uptime-kuma' })
         })
         const testData = await testResp.json()
@@ -68,65 +74,52 @@ export default function UptimeKumaView() {
     return <PluginLicenseNotice diag={diag} displayName="Uptime Kuma" accentColor="#10b981" />
   }
 
-  if (connected === null) {
-    return (
-      <PageLayout>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '40vh', color: 'var(--shell-text-muted)' }}>
-          Checking Uptime Kuma connection...
-        </div>
-      </PageLayout>
-    )
-  }
+  // NQ-KUMA P9 fix: never block the workspace on the legacy status-page probe. Monitors, incidents,
+  // coverage, reports and maintenance use the org's vault Kuma; only the Status tab's setup slot waits.
+  const isConnected = connected === true
 
-  // Not connected or reconfiguring — show setup
-  if ((!connected || connected === 'reconfigure') && !adding) {
-    return (
-      <PageLayout>
-        <MonitoringSetup
-          serviceId="uptime-kuma"
-          currentUrl={currentUrl}
-          onConnected={(url) => {
-            if (url) setCurrentUrl(url)
-            checkConnection()
-          }}
-        />
-      </PageLayout>
-    )
-  }
-
-  // Adding a new page (while already connected)
+  // The Status tab shows the status-page setup flow until a page is connected, or
+  // while the user is adding / reconfiguring one. The other tabs use the governed
+  // admin API (vault credential) and work regardless of the status-page setup.
+  let setupSlot = null
   if (adding) {
-    return (
-      <PageLayout>
-        <div style={{ padding: '0 16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-            <button
-              onClick={() => setAdding(false)}
-              style={{
-                padding: '6px 12px', borderRadius: 6, border: '1px solid rgba(255,255,255,0.15)',
-                background: 'transparent', color: 'rgba(255,255,255,0.7)', cursor: 'pointer', fontSize: 13
-              }}
-            >
-              ◀ Back
-            </button>
-            <h3 style={{ fontSize: 15, fontWeight: 600, color: 'rgba(255,255,255,0.9)', margin: 0 }}>
-              Add Status Page
-            </h3>
-          </div>
-          <MonitoringSetup
-            serviceId="uptime-kuma"
-            onConnected={handlePageAdded}
-          />
+    setupSlot = (
+      <div className="qx-stack">
+        <div className="qx-row">
+          <button className="qx-btn qx-btn--sm" onClick={() => setAdding(false)}>Back</button>
+          <strong>Add Status Page</strong>
         </div>
-      </PageLayout>
+        <MonitoringSetup serviceId="uptime-kuma" onConnected={handlePageAdded} />
+      </div>
+    )
+  } else if (connected === null) {
+    setupSlot = (
+      <div className="qx-empty"><div className="qx-spinner" /><p className="qx-empty__body">Checking the public status page...</p></div>
+    )
+  } else if (!isConnected) {
+    setupSlot = (
+      <MonitoringSetup
+        serviceId="uptime-kuma"
+        currentUrl={currentUrl}
+        onConnected={(url) => {
+          if (url) setCurrentUrl(url)
+          checkConnection()
+        }}
+      />
     )
   }
 
   return (
     <PageLayout>
-      <div style={{ padding: '0 16px 16px' }}>
-        <UptimePanel key={panelKey} onAddPage={() => setAdding(true)} onReconfigure={handleReconfigure} />
-      </div>
+      <UptimeKumaWorkspace
+        orgId={orgId}
+        authFetch={authFetch}
+        connected={isConnected && !adding}
+        setupSlot={setupSlot}
+        onAddPage={() => setAdding(true)}
+        onReconfigure={handleReconfigure}
+        reloadKey={panelKey}
+      />
     </PageLayout>
   )
 }

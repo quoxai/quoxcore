@@ -46,7 +46,13 @@ const SERVICE_KEY_DEFAULT = process.env.INTERNAL_SERVICE_KEY || ''
 // BRAIN2-AUDIT 2026-10-05: 500ms (was 5s). A slow settings fetch used to stall
 // the first request after each cache expiry for up to 5s; the caller keeps its
 // env fallback on null, so a short timeout is safe.
-const FETCH_TIMEOUT_MS_DEFAULT = 500
+// DEVFLEET CX-1 (BRAIN2 addendum b): env-configurable, read at CALL TIME so an OFF-BOX quoxbrain (collector
+// reached over the network, not loopback) can widen it past 500ms where RTT+TLS needs it; deps.fetchTimeoutMs
+// still wins per call. On a timeout the caller keeps its env fallback (fail-safe), so a short default stays safe.
+function defaultFetchTimeoutMs() {
+  const v = Number(process.env.QUOXBRAIN_SETTINGS_TIMEOUT_MS)
+  return v > 0 ? v : 500
+}
 const DEFAULT_CACHE_TTL_MS = 30000
 
 const _cache = new Map() // `${scope}::${key}` -> { at, result }
@@ -108,7 +114,7 @@ async function _fetchFlag(url, headers, key, deps) {
  */
 async function _fetchFlagStatus(url, headers, key, deps) {
   const fetchImpl = deps.fetchImpl || fetch
-  const timeoutMs = deps.fetchTimeoutMs ?? FETCH_TIMEOUT_MS_DEFAULT
+  const timeoutMs = deps.fetchTimeoutMs ?? defaultFetchTimeoutMs()
 
   try {
     const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
@@ -186,7 +192,9 @@ export async function getSetting(orgId, key, deps = {}) {
 export async function getSettingStatus(orgId, key, deps = {}) {
   const collectorUrl = deps.collectorUrl || COLLECTOR_URL_DEFAULT
   const serviceKey = deps.serviceKey !== undefined ? deps.serviceKey : SERVICE_KEY_DEFAULT
-  if (!serviceKey || !orgId) return { ok: false, result: null }
+  // reason 'unconfigured': no lookup was attempted (no service key or org),
+  // which callers may treat apart from a lookup that was tried and failed.
+  if (!serviceKey || !orgId) return { ok: false, result: null, reason: 'unconfigured' }
 
   const ttlMs = Number.isFinite(deps.cacheTtlMs) ? deps.cacheTtlMs : _cacheTtlMs
   const cacheKey = `status:org:${orgId}::${key}`
@@ -254,6 +262,7 @@ export async function getInstanceSetting(key, deps = {}) {
 /**
  * Test-only: clears every cached resolution.
  */
+export function _defaultFetchTimeoutMsForTest() { return defaultFetchTimeoutMs() }
 export function _resetForTest() {
   _cache.clear()
   _inflight.clear()
@@ -269,4 +278,4 @@ export function _setCacheTtlMsForTest(ms) {
   _cache.clear()
 }
 
-export default { getSetting, getSettingStatus, getInstanceSetting, _resetForTest, _setCacheTtlMsForTest }
+export default { getSetting, getSettingStatus, getInstanceSetting, _resetForTest, _setCacheTtlMsForTest, _defaultFetchTimeoutMsForTest }

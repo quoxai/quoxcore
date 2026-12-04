@@ -1286,6 +1286,8 @@ tr:hover .qx-row-actions { opacity: 1; }
   width: 100%;
   display: flex;
 }
+/* Many tabs (e.g. the Wazuh panel's 12): wrap onto a second row instead of overflowing the panel. */
+.qx-tabs--wrap { flex-wrap: wrap; max-width: 100%; }
 .qx-tabs--underline .qx-tab {
   border-radius: 0;
   padding: 10px 16px;
@@ -2636,6 +2638,11 @@ tr:hover .qx-row-actions { opacity: 1; }
   position: absolute; top: 8px; right: 8px;
   display: inline-flex; gap: 4px;
 }
+/* --wrap: long unbroken tokens (commands, base64 envelopes) break inside the box instead of overflowing it. */
+.qx-prompt--wrap { overflow-wrap: anywhere; word-break: break-word; margin: 0; }
+.qx-prompt--wrap:has(> .qx-prompt__toolbar) { padding-right: 96px; }
+/* ENQRYPT Script-256: one real Unicode letter per byte (katakana, Bopomofo, Thai, Burmese, Devanagari, cuneiform). */
+.qx-glyphs { font-family: "Noto Sans JP", "Noto Sans TC", "Noto Sans Thai", "Noto Sans Myanmar", "Noto Sans Devanagari", "Noto Sans Cuneiform", "Segoe UI Historic", system-ui, sans-serif; font-size: 22px; line-height: 1.6; letter-spacing: 0.08em; color: #fff; overflow-wrap: anywhere; word-break: break-all; padding: 16px 18px; border-radius: 20px; background: linear-gradient(135deg, rgba(120, 90, 255, 0.14), rgba(0, 200, 255, 0.08)); border: 1px solid rgba(255, 255, 255, 0.14); max-height: 320px; overflow-y: auto; }
 
 /* ═══════════════════════════════════════════════════════════════════════ */
 /* 33. STICKY ACTIONS (save/discard footer for long forms)                   */
@@ -3769,6 +3776,23 @@ tr:hover .qx-row-actions { opacity: 1; }
 
 .qx-btn--success { color: #4ade80; border-color: rgba(52,211,153,0.4); }
 .qx-btn--success:hover { background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.6); }
+
+/* QX-BTN--POSITIVE: the opaque green "go" action (Approve on a decision page).
+   Solid fill per the morphism law: a positive action must never read as a
+   transparent or neutral glass button. Pair with .qx-btn--danger for the "no". */
+.qx-btn--positive {
+  background: linear-gradient(145deg, #16a34a, #15803d);
+  border-color: rgba(134,239,172,0.75);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 0 16px rgba(34,197,94,0.25);
+}
+.qx-btn--positive:hover {
+  background: linear-gradient(145deg, #22c55e, #16a34a);
+  border-color: rgba(187,247,208,0.9);
+  color: #fff;
+}
+.qx-btn--positive:active:not(:disabled) { background: #15803d; }
 
 /* ═══════════════════════════════════════════════════════════════════════ */
 /* 46. QX-GRAPH-HUD — floating overlay chrome for a full-bleed WebGL/canvas */

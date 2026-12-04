@@ -1,0 +1,8 @@
+{
+  "seed": "scratch-office-fortnight",
+  "version": 0,
+  "status": "stub",
+  "description": "TODO (Phase 7): ten back-dated brief rows and receipts over a fortnight, for the Phase 7 journeys. Not built yet: connecting a fixture provider with this seed is refused with seed_not_ready.",
+  "timezone": "Europe/London",
+  "todo": "Phase 7: ten back-dated brief rows and receipts; mail and calendar history across fourteen days."
+}

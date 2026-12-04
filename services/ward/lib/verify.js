@@ -17,9 +17,44 @@
  * DoS. Ties quox#622 (user-verifiable, bounded WARD verify).
  */
 
-import { genesisHash, chainHash } from './crypto.js';
+import { genesisHash, chainHashForEntry, WARD_CHAIN_VERSIONS } from './crypto.js';
 import { getChain, getEntries, getEntriesRange, getTipsInRange, firstTipBelow, firstTipAbove, countTipsOutside, getEntryBySource, getEntryBySourceAnyChain, getCoveringTip } from './store.js';
 import { verifyTipSignature } from './signing.js';
+import { createRequire } from 'module';
+
+// TRUST-LAYER P1: the shared trust core (rule engine, key set resolution). Repo layout:
+// services/ward/lib -> services/shared; collector image layout (Dockerfile: COPY services/shared
+// /app/services-shared, COPY services/ward /app/ward): /app/ward/lib -> /app/services-shared.
+const _require = createRequire(import.meta.url);
+const trustCore = (() => {
+  const errors = [];
+  for (const p of ['../../shared/trust/trustCore.cjs', '../../services-shared/trust/trustCore.cjs']) {
+    try { return _require(p); } catch (e) { errors.push(`${p}: ${e && e.message}`); }
+  }
+  throw new Error(`trust core not found (${errors.join('; ')})`);
+})();
+
+/**
+ * opts.trust (TRUST-LAYER P1), the key set a tip signature is resolved against:
+ *   undefined          pre-P1 caller: the single pinned key path, result unchanged.
+ *   null               no key set configured: the pinned key path, result says keyset 'not configured'.
+ *   { ctx }            a verified key set context ({ keyset, pinnedRoots, lastSeenSeq }).
+ *   { failed: {code} } a key set is configured but did not verify: every signed tip fails with code.
+ */
+const keysetActive = (t) => !!(t && (t.ctx || t.failed));
+
+/** Shared rule engine on one tip. -> { ok:true, warnings } | { ok:false, code, detail } */
+function tipThroughKeyset(tip, t) {
+  const r = t.failed
+    ? { result: t.failed.code, notes: [], warnings: [], detail: t.failed.detail }
+    : trustCore.verifyLegacySignature({
+      keyId: tip.key_id, purpose: trustCore.PURPOSES.WARD_TIP, sig: tip.sig,
+      signedBytes: Buffer.from(String(tip.tip_chain_hash), 'utf8'), claimedTime: tip.created_at,
+    }, t.ctx);
+  if (trustCore.isTrusted(r)) return { ok: true, warnings: r.warnings || [], notes: r.notes || [] };
+  return { ok: false, code: r.result, detail: r.detail || null };
+}
+const tipReason = (code) => (code === 'SIGNATURE_INVALID' ? 'TIP_SIGNATURE_INVALID' : code);
 
 // The most entries a single synchronous verify call will walk. A walk of this
 // many sha256s is milliseconds, not minutes, so it cannot starve the event loop.
@@ -39,9 +74,14 @@ export const DEFAULT_MAX_ENTRIES = 25000;
  *   uniqueness (only meaningful for a full-chain walk; null for a window, where
  *   uniqueness is a whole-chain property that a window cannot establish)
  */
-function walkEntries(entries, chainId, startPrevHash, expectedStartSeq, seenSources) {
+function walkEntries(entries, chainId, startPrevHash, expectedStartSeq, seenSources, startVersion = null) {
   let prevHash = startPrevHash;
   let lastEntry = null;
+  // TRUST-LAYER P1: the chain hash is dispatched PER ENTRY on ward_version
+  // (0.1 pipe form, 0.2 ward-canon-1 body). A chain may move 0.1 -> 0.2 once,
+  // never back (SPEC 4.4 + Appendix A).
+  let prevVersion = startVersion;
+  const versions = new Set();
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
@@ -55,16 +95,9 @@ function walkEntries(entries, chainId, startPrevHash, expectedStartSeq, seenSour
       return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'CHAIN_LINK_BROKEN', details: { seq: entry.seq, ward_entry_id: entry.ward_entry_id, expected_prev: prevHash, found_prev: entry.prev_chain_hash } } };
     }
 
-    const computed = chainHash({
-      prevChainHash: entry.prev_chain_hash,
-      chainId,
-      seq: entry.seq,
-      wardEntryId: entry.ward_entry_id,
-      timestamp: entry.witnessed_at,
-      sourceKind: entry.source_kind,
-      sourceId: entry.source_id,
-      payloadHash: entry.payload_hash
-    });
+    const version = versionCheck(entry, prevVersion, chainId);
+    if (version.broken) return { broken: version.broken };
+    const computed = chainHashForEntry({ ...entry, chain_id: chainId });
 
     if (computed !== entry.chain_hash) {
       return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'CHAIN_HASH_MISMATCH', details: { seq: entry.seq, ward_entry_id: entry.ward_entry_id, expected_chain_hash: computed, found_chain_hash: entry.chain_hash } } };
@@ -80,9 +113,38 @@ function walkEntries(entries, chainId, startPrevHash, expectedStartSeq, seenSour
 
     prevHash = entry.chain_hash;
     lastEntry = entry;
+    prevVersion = entry.ward_version;
+    versions.add(entry.ward_version);
   }
 
-  return { prevHash, lastEntry };
+  return { prevHash, lastEntry, versions };
+}
+
+/**
+ * Per-entry version gate shared by every walk: an unknown ward_version is
+ * WARD_VERSION_UNSUPPORTED (never guessed), a 0.1 entry after a 0.2 entry is
+ * WARD_VERSION_REGRESSION. Returns {} or { broken }.
+ */
+function versionCheck(entry, prevVersion, chainId) {
+  const v = entry.ward_version;
+  if (!WARD_CHAIN_VERSIONS.includes(v)) {
+    return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'WARD_VERSION_UNSUPPORTED', details: { seq: entry.seq, ward_entry_id: entry.ward_entry_id, ward_version: v ?? null, supported: [...WARD_CHAIN_VERSIONS] } } };
+  }
+  if (prevVersion === '0.2' && v === '0.1') {
+    return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'WARD_VERSION_REGRESSION', details: { seq: entry.seq, ward_entry_id: entry.ward_entry_id, message: 'a ward_version 0.1 entry follows a 0.2 entry; a chain moves 0.1 -> 0.2 once and never back' } } };
+  }
+  return {};
+}
+
+/**
+ * The version fields of a result: ward_version is the head entry's version;
+ * ward_versions is added only when the walked entries span more than one
+ * version, so an all-0.1 (or all-0.2) chain reports exactly what it did before.
+ */
+function versionFields(walk) {
+  const vs = walk && walk.versions ? [...walk.versions].sort() : [];
+  const head = walk && walk.lastEntry ? walk.lastEntry.ward_version : (vs[vs.length - 1] || '0.1');
+  return vs.length > 1 ? { ward_version: head, ward_versions: vs } : { ward_version: head || '0.1' };
 }
 
 /**
@@ -121,7 +183,16 @@ function verifyTipsInWindow(chainId, windowFrom, windowTo, windowEntriesBySeq, o
     }
     tipsVerified++;
 
-    if (tip.sig && opts.publicKey) {
+    if (tip.sig && keysetActive(opts.trust)) {
+      const k = tipThroughKeyset(tip, opts.trust);
+      if (!k.ok) {
+        return { broken: { status: 'BROKEN', chain_id: chainId, reason: tipReason(k.code), details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, key_id: tip.key_id, trust_result: k.code, ...(k.detail ? { detail: k.detail } : {}) } } };
+      }
+      signaturesVerified++;
+      for (const w of k.warnings) warnings.push(`Tip ${tip.tip_id} (key ${tip.key_id}): ${w}${w === 'TIME_UNCORROBORATED' ? ' (retired key; no independent time proof yet, the tip\'s own time was used)' : ''}`);
+    } else if (!tip.sig && keysetActive(opts.trust) && opts.requireSignatures) {
+      return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'TIP_UNSIGNED', details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, message: 'tip carries no signature but signatures are required and a key set is configured' } } };
+    } else if (tip.sig && opts.publicKey) {
       if (!verifyTipSignature(tip.tip_chain_hash, tip.sig, opts.publicKey)) {
         return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'TIP_SIGNATURE_INVALID', details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, key_id: tip.key_id } } };
       }
@@ -131,6 +202,10 @@ function verifyTipsInWindow(chainId, windowFrom, windowTo, windowEntriesBySeq, o
         return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'SIGNATURE_REQUIRED', details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, key_id: tip.key_id, message: 'tip carries a signature but no public key was available to verify it (refusing silent downgrade)' } } };
       }
       warnings.push(`Tip ${tip.tip_id} has signature but no public key provided for verification`);
+    } else if (!tip.sig && opts.publicKey && opts.requireSignatures) {
+      // FND_01M7XVFGVEAJA2H96YQ5KZBTDX: a key is configured and signatures are
+      // required, so an unsigned tip is a stripped attestation, not hash-only.
+      return { broken: { status: 'BROKEN', chain_id: chainId, reason: 'TIP_UNSIGNED', details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, message: 'tip carries no signature but signatures are required and a public key is configured' } } };
     }
   }
 
@@ -159,6 +234,37 @@ function verifyTipsInWindow(chainId, windowFrom, windowTo, windowEntriesBySeq, o
  * @returns {object} Verification result (INTACT | BROKEN | PARTIAL)
  */
 export function verifyChain(chainId, opts = {}) {
+  return withKeysetField(verifyChainInner(chainId, opts), opts);
+}
+
+/** When the caller passed opts.trust (even null), every result says which key source was used. */
+function withKeysetField(result, opts) {
+  if (!result || !opts || !Object.prototype.hasOwnProperty.call(opts, 'trust')) return result;
+  return { ...result, keyset: keysetActive(opts.trust) ? 'configured' : 'not configured' };
+}
+
+/**
+ * TRUST-LAYER: the exact window a verify walked. `from`/`to` are the historical keys (CLI, complianceTools,
+ * trust audit read them); `from_seq`/`to_seq` name the same window in the seq vocabulary the routes take.
+ */
+export function verifiedRange(genesis, from, to) {
+  return { genesis, from, to, from_seq: from, to_seq: to };
+}
+
+/**
+ * The window a verifyChain result covered. PARTIAL results carry it; an INTACT result is by definition the full
+ * walk 1..head_seq (Case A), whose shape stays exactly the WARD v0.2 spec's verification-result, so the routes
+ * derive its range here rather than changing that shape. Anything else (BROKEN, WINDOW_TOO_LARGE, empty chain)
+ * walked no reportable window and gets null.
+ */
+export function verifiedRangeOf(result) {
+  if (!result || typeof result !== 'object') return null;
+  if (result.verified_range && typeof result.verified_range === 'object') return result.verified_range;
+  if (result.status === 'INTACT' && Number(result.head_seq) > 0) return verifiedRange(true, 1, Number(result.head_seq));
+  return null;
+}
+
+function verifyChainInner(chainId, opts = {}) {
   const chain = getChain(chainId);
   if (!chain) {
     return { status: 'BROKEN', chain_id: chainId, reason: 'CHAIN_NOT_FOUND', details: { message: 'Chain does not exist' } };
@@ -208,7 +314,7 @@ export function verifyChain(chainId, opts = {}) {
 
     const lastEntry = walk.lastEntry;
     return {
-      status: 'INTACT', chain_id: chainId, ward_version: '0.1',
+      status: 'INTACT', chain_id: chainId, ...versionFields(walk),
       entry_count: entries.length, head_seq: lastEntry.seq, head_chain_hash: lastEntry.chain_hash,
       genesis_verified: true, tips_verified: tipResult.tipsVerified, signatures_verified: tipResult.signaturesVerified,
       warnings: tipResult.warnings
@@ -243,7 +349,7 @@ export function verifyChain(chainId, opts = {}) {
       return { status: 'BROKEN', chain_id: chainId, reason: 'INCOMPLETE_CHAIN', details: { message: 'anchor entry missing for head window', anchor_seq: winFrom - 1 } };
     }
     const winEntries = getEntriesRange(chainId, winFrom, headSeq);
-    const walk = walkEntries(winEntries, chainId, anchor.chain_hash, winFrom, null);
+    const walk = walkEntries(winEntries, chainId, anchor.chain_hash, winFrom, null, anchor.ward_version);
     if (walk.broken) return walk.broken;
 
     const bySeq = new Map(winEntries.map(e => [e.seq, e]));
@@ -252,11 +358,11 @@ export function verifyChain(chainId, opts = {}) {
 
     const lastEntry = walk.lastEntry;
     return {
-      status: 'PARTIAL', chain_id: chainId, reason: 'BOUNDED_LARGE_CHAIN', ward_version: '0.1',
+      status: 'PARTIAL', chain_id: chainId, reason: 'BOUNDED_LARGE_CHAIN', ...versionFields(walk),
       entry_count: totalCount, head_seq: lastEntry ? lastEntry.seq : headSeq,
       head_chain_hash: lastEntry ? lastEntry.chain_hash : null,
       genesis_verified: true,
-      verified_range: { genesis: true, from: winFrom, to: headSeq },
+      verified_range: verifiedRange(true, winFrom, headSeq),
       max_entries: maxEntries,
       tips_verified: tipResult.tipsVerified, signatures_verified: tipResult.signaturesVerified,
       tips_outside_window: tipResult.tipsOutsideWindow,
@@ -266,6 +372,7 @@ export function verifyChain(chainId, opts = {}) {
 
   // ── Case D: an explicit window within the cap (paging) ──
   let startPrevHash;
+  let startVersion = null;
   let genesisVerified = false;
   if (fromSeq === 1) {
     startPrevHash = expectedGenesis;
@@ -277,13 +384,14 @@ export function verifyChain(chainId, opts = {}) {
       return { status: 'BROKEN', chain_id: chainId, reason: 'INCOMPLETE_CHAIN', details: { message: 'anchor entry missing for window', anchor_seq: fromSeq - 1 } };
     }
     startPrevHash = anchor.chain_hash;
+    startVersion = anchor.ward_version;
   }
 
   const winEntries = getEntriesRange(chainId, fromSeq, upToSeq);
   if (fromSeq === 1 && winEntries[0] && winEntries[0].prev_chain_hash !== expectedGenesis) {
     return { status: 'BROKEN', chain_id: chainId, reason: 'GENESIS_MISMATCH', details: { expected: expectedGenesis, found: winEntries[0].prev_chain_hash } };
   }
-  const walk = walkEntries(winEntries, chainId, startPrevHash, fromSeq, null);
+  const walk = walkEntries(winEntries, chainId, startPrevHash, fromSeq, null, startVersion);
   if (walk.broken) return walk.broken;
 
   const fullChain = fromSeq === 1 && upToSeq === headSeq;
@@ -294,12 +402,12 @@ export function verifyChain(chainId, opts = {}) {
   const lastEntry = walk.lastEntry;
   return {
     status: fullChain ? 'INTACT' : 'PARTIAL',
-    chain_id: chainId, ward_version: '0.1',
+    chain_id: chainId, ...versionFields(walk),
     entry_count: totalCount,
     head_seq: lastEntry ? lastEntry.seq : upToSeq,
     head_chain_hash: lastEntry ? lastEntry.chain_hash : null,
     genesis_verified: genesisVerified,
-    verified_range: { genesis: genesisVerified, from: fromSeq, to: upToSeq },
+    verified_range: verifiedRange(genesisVerified, fromSeq, upToSeq),
     tips_verified: tipResult.tipsVerified, signatures_verified: tipResult.signaturesVerified,
     tips_outside_window: tipResult.tipsOutsideWindow,
     warnings: tipResult.warnings,
@@ -331,6 +439,10 @@ export function verifyChain(chainId, opts = {}) {
  *   WITNESSED | NOT_WITNESSED | UNTIPPED | BROKEN
  */
 export function verifyReceipt(opts = {}) {
+  return withKeysetField(verifyReceiptInner(opts), opts);
+}
+
+function verifyReceiptInner(opts = {}) {
   const { sourceKind = 'AEE', sourceId, publicKey, requireSignatures } = opts;
   if (!sourceId) {
     return { status: 'BROKEN', reason: 'SOURCE_REQUIRED', details: { message: 'sourceId is required' } };
@@ -363,16 +475,10 @@ export function verifyReceipt(opts = {}) {
 
   // 1. The entry self-verifies: its stored chain_hash recomputes from its own
   //    fields + stored prev_chain_hash.
-  const computedEntryHash = chainHash({
-    prevChainHash: entry.prev_chain_hash,
-    chainId,
-    seq: entry.seq,
-    wardEntryId: entry.ward_entry_id,
-    timestamp: entry.witnessed_at,
-    sourceKind: entry.source_kind,
-    sourceId: entry.source_id,
-    payloadHash: entry.payload_hash
-  });
+  //    TRUST-LAYER P1: dispatched on the entry's own ward_version.
+  const entryVersion = versionCheck(entry, null, chainId);
+  if (entryVersion.broken) return { ...entryVersion.broken, source_kind: sourceKind, source_id: sourceId };
+  const computedEntryHash = chainHashForEntry({ ...entry, chain_id: chainId });
   if (computedEntryHash !== entry.chain_hash) {
     return {
       status: 'BROKEN', reason: 'CHAIN_HASH_MISMATCH', chain_id: chainId,
@@ -400,6 +506,7 @@ export function verifyReceipt(opts = {}) {
   const segment = getEntriesRange(chainId, entry.seq, tip.tip_seq);
   let prevHash = entry.prev_chain_hash;
   let expectedSeq = entry.seq;
+  let prevVersion = null;
   for (const e of segment) {
     if (e.seq !== expectedSeq) {
       return { status: 'BROKEN', reason: 'SEQ_INVALID', chain_id: chainId, details: { expected_seq: expectedSeq, found_seq: e.seq, ward_entry_id: e.ward_entry_id } };
@@ -407,10 +514,10 @@ export function verifyReceipt(opts = {}) {
     if (e.prev_chain_hash !== prevHash) {
       return { status: 'BROKEN', reason: 'CHAIN_LINK_BROKEN', chain_id: chainId, details: { seq: e.seq, ward_entry_id: e.ward_entry_id, expected_prev: prevHash, found_prev: e.prev_chain_hash } };
     }
-    const c = chainHash({
-      prevChainHash: e.prev_chain_hash, chainId, seq: e.seq, wardEntryId: e.ward_entry_id,
-      timestamp: e.witnessed_at, sourceKind: e.source_kind, sourceId: e.source_id, payloadHash: e.payload_hash
-    });
+    const vc = versionCheck(e, prevVersion, chainId);
+    if (vc.broken) return vc.broken;
+    prevVersion = e.ward_version;
+    const c = chainHashForEntry({ ...e, chain_id: chainId });
     if (c !== e.chain_hash) {
       return { status: 'BROKEN', reason: 'CHAIN_HASH_MISMATCH', chain_id: chainId, details: { seq: e.seq, ward_entry_id: e.ward_entry_id, expected_chain_hash: c, found_chain_hash: e.chain_hash } };
     }
@@ -434,7 +541,14 @@ export function verifyReceipt(opts = {}) {
   // 4. Verify the tip signature (the actual attestation).
   let signatureVerified = false;
   const warnings = [];
-  if (tip.sig && publicKey) {
+  if (tip.sig && keysetActive(opts.trust)) {
+    const k = tipThroughKeyset(tip, opts.trust);
+    if (!k.ok) {
+      return { status: 'BROKEN', reason: tipReason(k.code), chain_id: chainId, details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, key_id: tip.key_id, trust_result: k.code, ...(k.detail ? { detail: k.detail } : {}) } };
+    }
+    signatureVerified = true;
+    for (const w of k.warnings) warnings.push(`Covering tip ${tip.tip_id} (key ${tip.key_id}): ${w}`);
+  } else if (tip.sig && publicKey) {
     if (!verifyTipSignature(tip.tip_chain_hash, tip.sig, publicKey)) {
       return { status: 'BROKEN', reason: 'TIP_SIGNATURE_INVALID', chain_id: chainId, details: { tip_id: tip.tip_id, tip_seq: tip.tip_seq, key_id: tip.key_id } };
     }

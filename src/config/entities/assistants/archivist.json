@@ -4,11 +4,13 @@
   "type": "assistant",
   "id": "archivist",
   "ownership": {
-    "source": "core",
+    "source": "plugin",
+    "plugin": "advanced-memory",
     "createdBy": null,
     "orgId": null,
     "visibility": "system"
   },
+  "family": "knowledge",
   "identity": {
     "name": "ARCHIVIST",
     "shortName": "V",

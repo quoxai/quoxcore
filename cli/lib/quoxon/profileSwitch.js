@@ -23,6 +23,13 @@ export const switchAskLine = (profile, human) => askText('Switch?', {
   action: `switch this window to your login '${human}' (same conversation, attach, slot and groups)`,
 });
 
+/** The startup offer on an agent login (owner 2026-10-28): restart as the human profile; /profile lists the rest. */
+export const startupSwitchAskLine = (profile, human, others = 0) => askText(`Restart as you (${human})?`, {
+  title: `This window would run as the agent '${profile}'.`,
+  action: `restart this window as '${human}' (same directory, nothing else changes)`,
+  reason: others > 0 ? `${others} other signed-in profile${others === 1 ? '' : 's'}: /profile lists them` : '',
+});
+
 /** The ask card for a /slot name that does not exist (the near misses are said on the line above). */
 export const slotCreateAskLine = (nm) => askText('Create it?', { title: `No slot ${nm}.`, action: `create and hold slot ${nm}` });
 

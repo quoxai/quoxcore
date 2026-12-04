@@ -4,7 +4,7 @@
 // private (user-scope) note is never suggested to, or counted for, another user.
 // Links resolve only inside one vault, so every suggestion is same-vault.
 
-import matter from 'gray-matter'
+import matter from './safeMatter.js'
 import { getDatabase } from './db.js'
 import * as store from './vaultStore.js'
 import { APP, NotesqError, visibleNoteRow, relatedNotes, safeParse, excerptOf } from './notesq.js'
@@ -102,7 +102,28 @@ export async function suggestLinks({ orgId, userId, id, limit = 8, deps = {} }) 
     if (vaultOf.get(r.id)?.vault_id !== row.vault_id) continue
     related.push({ id: r.id, title: r.title, excerpt: r.excerpt, score: r.score })
   }
-  return { mentions: topMentions, related, mode: rel?.mode || 'lexical' }
+  // Link state is reported explicitly so an empty mentions list can never be
+  // read as "nothing is linked" (SULLY proof finding ev_mwdfu5oy_d52cbb).
+  // Targets go through the scope clause: a link never names an invisible note.
+  const tgt = store.scopeClause(orgId, userId, { alias: 't' })
+  const linkedRows = db.prepare(`
+    SELECT DISTINCT t.id, t.title FROM note_links nl
+    JOIN notes t ON t.id = nl.target_note_id AND ${tgt.sql}
+    WHERE nl.source_note_id = ? AND nl.resolved = 1
+  `).all(...tgt.params, id)
+  linkedRows.sort((a, b) => String(a.title).localeCompare(String(b.title)))
+  const unresolved = [...new Set(
+    db.prepare("SELECT target_raw FROM note_links WHERE source_note_id = ? AND resolved = 0 AND link_type IN ('wikilink', 'embed')")
+      .all(id).map((r) => String(r.target_raw || '').trim()).filter(Boolean)
+  )].sort()
+
+  return {
+    linked: linkedRows.map((r) => ({ id: r.id, title: r.title })),
+    unresolved,
+    mentions: topMentions,
+    related,
+    mode: rel?.mode || 'lexical'
+  }
 }
 
 // ---- health -----------------------------------------------------------------

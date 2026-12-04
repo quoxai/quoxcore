@@ -193,6 +193,11 @@ function createRetention({ emit }) {
       backoff_until: st && st.next_attempt_at && Date.parse(st.next_attempt_at) > nowMs ? st.next_attempt_at : null,
       next_tick_at: settings.retention_reaper_enabled ? nextTickAt(orgId, nowMs, settings, st) : null,
       pending: pendingCounts(orgId, nowMs),
+      // The retention days live in the org settings; say them here and name the read that holds the rest, so a
+      // "how long are auto-created contacts kept" ask does not stop at the reaper state (CONTACTS-Q 2026-11-30).
+      candidate_retention_days: settings.candidate_retention_days,
+      backup_retention_days: settings.backup_retention_days,
+      other_settings: 'quox contacts settings show (default phone region, quiet hours, strict names, reports)',
     };
   }
 

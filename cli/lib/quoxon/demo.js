@@ -19,13 +19,15 @@ function decisionStore(file) {
   const wait = (ms) => new Promise(r => setTimeout(r, ms || 0));
   return {
     // staleMs: an answered item is still listed for this long (a server that lags behind its own answers)
-    async open() { const d = load(); await wait(d.approvalsDelayMs); return d.items.filter(x => x.status === 'open' || (d.staleMs && x.answeredAt && Date.now() - x.answeredAt < d.staleMs)); },
+    // failAfterAnswers: the server is down once anything was answered (the walkthrough's closing re-check)
+    async open() { const d = load(); await wait(d.approvalsDelayMs); if (d.failAfterAnswers && d.log.length) { const e = new Error('connect ECONNREFUSED'); e.status = 503; throw e; } return d.items.filter(x => x.status === 'open' || (d.staleMs && x.answeredAt && Date.now() - x.answeredAt < d.staleMs)); },
     async answer(id, key, note) {
       const d0 = load(); await wait(d0.answerDelayMs);
       const d = load(); const it = d.items.find(x => x.id === id);
       if (!it || it.status !== 'open') { const e = new Error('already handled'); e.status = 404; throw e; }
       it.status = 'answered'; it.answeredAt = Date.now(); it.answer = { key, note: note || null };
       d.log.push({ id, key, note: note || null, at: Date.now() });
+      if (d.arriveOnAnswer && !d.arrived) { d.items.push(...d.arriveOnAnswer); d.arrived = true; } // arriveOnAnswer: new items land while the owner is answering
       writeFileSync(file, JSON.stringify(d));
       return { ok: true };
     }

@@ -28,6 +28,7 @@
 
 'use strict';
 
+const { runAttributed } = require('../jobs/defaultRunner.js');
 const { computeLeastPrivilege } = require('./leastPrivilege.js');
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -73,13 +74,21 @@ function recordDigestRun(db, { orgId, weekKey, firedAt, status, error }) {
  * or any '*.executed' suffix) directly in SQL rather than pulling every row
  * into JS just to filter — this only needs presence, not the rows.
  */
-function listOrgsWithToolActivity(db, sinceIso) {
-  return db.prepare(`
+const ACTIVE_ORGS_SQL = `
     SELECT DISTINCT org_id FROM envelopes
     WHERE org_id IS NOT NULL
       AND ts >= ?
       AND (intent = 'aocl.tool.execute' OR intent LIKE '%.executed')
-  `).all(sinceIso).map((r) => r.org_id);
+  `;
+
+function listOrgsWithToolActivity(db, sinceIso) {
+  return db.prepare(ACTIVE_ORGS_SQL).all(sinceIso).map((r) => r.org_id);
+}
+
+/** Worker-thread variant (read-only connection via lib/sqliteProbeWorker.js). */
+function makeWorkerOrgScan(dbPath, { timeoutMs = 120000 } = {}) {
+  const { runProbe } = require('../sqliteProbeWorker.js');
+  return async (sinceIso) => (await runProbe(dbPath, ACTIVE_ORGS_SQL, [sinceIso], { mode: 'all', timeoutMs })).map((r) => r.org_id);
 }
 
 /** Up to `cap` distinct agent ids ("agent.<id>" from-address) active in the window for this org. */
@@ -192,7 +201,14 @@ async function runDigestTick(db, deps = {}) {
   const mintInboxItem = deps.mintInboxItem || defaultMintInboxItem;
 
   const stats = { orgs_seen: 0, minted: 0, skipped: 0, failed: 0 };
-  const activeOrgIds = listOrgsWithToolActivity(db, sinceIso);
+  // PERF: this DISTINCT scan over envelopes (leading-wildcard LIKE on a multi-GB
+  // aee.db) froze the event loop 21 s on the first post-boot tick (cold page
+  // cache) and ~1.5 s on warm hourly ticks. When a path-based scan is injected
+  // (the server wires a read-only worker probe) it runs off the main thread;
+  // a probe failure rejects the tick (counted by the caller), never "no orgs".
+  const activeOrgIds = await runAttributed('reach-digest-active-orgs', () => (deps.listActiveOrgsFn
+    ? deps.listActiveOrgsFn(sinceIso)
+    : listOrgsWithToolActivity(db, sinceIso)));
 
   for (const orgId of activeOrgIds) {
     stats.orgs_seen += 1;
@@ -219,21 +235,24 @@ async function runDigestTick(db, deps = {}) {
         continue;
       }
 
-      const agentIds = listActiveAgentIds(db, orgId, sinceIso, agentCap);
-      const perAgent = [];
-      for (const agentId of agentIds) {
-        // eslint-disable-next-line no-await-in-loop
-        const result = await computeLeastPrivilegeFn(
-          { agentId, orgId, windowDays },
-          {
-            getCachedStaticReach: deps.getCachedStaticReach,
-            queryEnvelopes: deps.queryEnvelopes || ((filter) => queryEnvelopesFromDb(db, filter)),
-            fetchCredentialUsage: deps.fetchCredentialUsage,
-            nowIso: deps.nowIso,
-          },
-        );
-        perAgent.push({ agentId, result });
-      }
+      const perAgent = await runAttributed('reach-digest-org', async () => {
+        const agentIds = listActiveAgentIds(db, orgId, sinceIso, agentCap);
+        const perAgentRows = [];
+        for (const agentId of agentIds) {
+          // eslint-disable-next-line no-await-in-loop
+          const result = await computeLeastPrivilegeFn(
+            { agentId, orgId, windowDays },
+            {
+              getCachedStaticReach: deps.getCachedStaticReach,
+              queryEnvelopes: deps.queryEnvelopes || ((filter) => queryEnvelopesFromDb(db, filter)),
+              fetchCredentialUsage: deps.fetchCredentialUsage,
+              nowIso: deps.nowIso,
+            },
+          );
+          perAgentRows.push({ agentId, result });
+        }
+        return perAgentRows;
+      }, { org: orgId });
 
       const bodyMd = renderDigestBodyMd({ weekKey, windowDays, perAgent });
       const mintResult = await mintInboxItem(orgId, {
@@ -313,6 +332,7 @@ module.exports = {
   DEFAULT_AGENT_CAP,
   startReachDigestScheduler,
   runDigestTick,
+  makeWorkerOrgScan,
   isoWeekKey,
   renderDigestBodyMd,
   defaultMintInboxItem,

@@ -15,6 +15,13 @@ import { prepare } from '../db/index.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireOrgMembership, requireOrgMembershipSecure } from '../middleware/org.js';
 import { createAuditEvent, ulid } from '../utils/helpers.js';
+import { createRequire } from 'node:module';
+
+// VAULT-OAUTH P4 (VULCAN V5): the ONE chat secret scrub (services/shared/chatSecretScrub.cjs, also the collector's).
+// This store is a chat transcript sink: a key-shaped secret in a USER message is stored as [hidden] here, on the
+// server, whatever the browser did. Assistant/system content is the model's own words and is stored as sent.
+const { scrubSecrets } = createRequire(import.meta.url)('../../shared/chatSecretScrub.cjs');
+const hideUserSecrets = (role, content) => (role === 'user' && typeof content === 'string' ? scrubSecrets(content).text : content);
 
 const router = Router();
 
@@ -290,7 +297,7 @@ router.post('/orgs/:orgId/conversations/:conversationId/messages', requireOrgMem
         const userId = req.user.id;
         const {
             role,
-            content,
+            content: rawContent,
             content_type = 'text',
             sender_type,
             sender_id,
@@ -316,6 +323,7 @@ router.post('/orgs/:orgId/conversations/:conversationId/messages', requireOrgMem
             // Attachments
             attachments_json
         } = req.body;
+        const content = hideUserSecrets(role, rawContent); // V5: before the hash and the write
 
         // Verify conversation access (F04: ownership, not just org membership)
         const conversation = prepare('SELECT id, message_count, scope_type, scope_id FROM conversations WHERE id = ? AND org_id = ?')
@@ -447,7 +455,8 @@ router.post('/orgs/:orgId/messages/batch', requireOrgMembership, async (req, res
 
         const insertedIds = [];
 
-        for (const msg of messagesToInsert) {
+        for (const rawMsg of messagesToInsert) {
+            const msg = { ...rawMsg, content: hideUserSecrets(rawMsg && rawMsg.role, rawMsg && rawMsg.content), text: hideUserSecrets(rawMsg && rawMsg.role, rawMsg && rawMsg.text) }; // V5
             const id = ulid();
             const now = new Date().toISOString();
             sequenceNum++;
@@ -520,7 +529,7 @@ router.patch('/orgs/:orgId/messages/:messageId', requireOrgMembership, async (re
     try {
         const { orgId, messageId } = req.params;
         const userId = req.user.id;
-        const { content, approval_status, verify_status, verify_flags_json } = req.body;
+        const { content: rawContent, approval_status, verify_status, verify_flags_json } = req.body;
 
         const message = prepare('SELECT * FROM messages WHERE id = ? AND org_id = ?')
             .get(messageId, orgId);
@@ -528,6 +537,7 @@ router.patch('/orgs/:orgId/messages/:messageId', requireOrgMembership, async (re
         if (!message || !isMessageOwner(message, userId)) {
             return res.status(404).json({ error: 'Message not found' });
         }
+        const content = hideUserSecrets(message.role, rawContent); // V5: an edit is a write too
 
         const updates = [];
         const params = [];

@@ -98,4 +98,45 @@ class EventStreamHub {
   }
 }
 
-module.exports = { EventStreamHub };
+/**
+ * VULCAN FND_01M7GP2EEM5GM30AJ321Y3N6MA (CRITICAL): the collector's stream hub. The base hub sent every envelope to
+ * every client; on a shared instance that is every org's audit traffic to anyone connected. Here each client carries
+ * the org its verified token named (addClient's scope), and an envelope goes only to clients of its own org
+ * (broadcast's orgId). A client with no scope or no org, or an envelope with no org, reaches nobody. The layer and
+ * entity filters still apply inside the org.
+ */
+class OrgScopedEventStreamHub extends EventStreamHub {
+  constructor() {
+    super();
+    /** @type {WeakMap<WebSocket, string>} */
+    this._orgOf = new WeakMap();
+  }
+
+  addClient(ws, filters = {}, scope = null) {
+    super.addClient(ws, filters);
+    if (scope && scope.orgId) this._orgOf.set(ws, String(scope.orgId));
+  }
+
+  broadcast(envelope, { orgId = null } = {}) {
+    this._broadcastCount++;
+    if (!orgId) return;
+    const org = String(orgId);
+    const json = JSON.stringify(envelope);
+    for (const [ws, filters] of this._clients) {
+      if (ws.readyState !== 1) continue;
+      if (this._orgOf.get(ws) !== org) continue;
+      if (filters.layers && filters.layers.length > 0) {
+        const intent = envelope.intent || '';
+        if (!filters.layers.some((layer) => intent.startsWith(layer + '.'))) continue;
+      }
+      if (filters.entity && !this._matchesEntity(envelope, filters.entity)) continue;
+      try {
+        ws.send(json);
+      } catch {
+        this._clients.delete(ws);
+      }
+    }
+  }
+}
+
+module.exports = { EventStreamHub, OrgScopedEventStreamHub };

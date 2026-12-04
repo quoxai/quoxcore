@@ -8,7 +8,9 @@
  */
 import { resolveEndpoint } from '../api/endpoints.js';
 
-const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+// Accepts ids the auth ulid() minted before 2026-11-23, whose time part could carry I/L/O/U (base32hex); new ids are
+// strict Crockford. Never reject a real stored id (VULCAN on sdk-ulid).
+const ULID = /^[0-7][0-9A-Z]{25}$/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG = /^[a-z][a-z0-9_-]{0,63}$/i;
 
@@ -19,7 +21,7 @@ export function idShapes(raw) {
   const id = String(raw ?? '').trim();
   if (!id) return { id, kinds: [], shape: 'empty' };
   if (/^ENV_/i.test(id)) return { id, kinds: ['envelope'], shape: 'envelope id' };
-  const obj = id.match(/^OBJ_([0-9A-HJKMNP-TV-Z]{26})$/i); // an objective's corr id
+  const obj = id.match(/^OBJ_([0-7][0-9A-Z]{25})$/i); // an objective's corr id
   if (obj) return { id: obj[1], kinds: ['objective'], shape: 'objective correlation id' };
   if (UUID.test(id)) return { id, kinds: ['receipt', 'inbox'], shape: 'UUID' };
   if (ULID.test(id)) return { id: id.toUpperCase(), kinds: ['envelope', 'inbox', 'objective', 'run'], shape: 'ULID' };

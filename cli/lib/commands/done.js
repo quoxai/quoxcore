@@ -236,9 +236,11 @@ export function registerDoneCommands(program, ctx = {}) {
     .command('checklist [pack]')
     .description('The builder checklist GENERATED from a pack (every gate the engine judges); --check verifies a doc that embeds it')
     .option('--check <file>', 'exit 1 if the checklist block in this file has drifted from the pack')
+    .option('--json', 'the gates as JSON (id, label, evidence, stage, inherited, finish)')
     .action(async (pack, options) => {
       const args = ['--checklist', pack || 'plugin'];
       if (options.check) args.push('--check', path.resolve(options.check));
+      else if (options.json) args.push('--json');
       process.exitCode = await runGuarded(args);
     });
 
@@ -271,14 +273,18 @@ export function registerDoneCommands(program, ctx = {}) {
   done
     .command('history [pack]')
     .description('Movement between snapshots, regressions listed first')
-    .action(async (pack) => {
-      process.exitCode = await runGuarded(pack ? ['--history', '--pack', pack] : ['--history']);
+    .option('--json', 'snapshots, regressions and gains as JSON')
+    .action(async (pack, options) => {
+      const args = pack ? ['--history', '--pack', pack] : ['--history'];
+      if (options.json) args.push('--json');
+      process.exitCode = await runGuarded(args);
     });
 
   done
     .command('packs')
     .description('List available rule packs')
-    .action(async () => {
+    .option('--json', 'the packs as JSON (id, version, name, subjects)')
+    .action(async (options) => {
       const r = await ensureEngine();
       if (r.code !== undefined) { process.exitCode = r.code; return; }
       const dir = path.join(path.dirname(r.engine), 'packs');
@@ -293,7 +299,21 @@ export function registerDoneCommands(program, ctx = {}) {
         process.exitCode = 2;
         return;
       }
-      for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
+      const files = fs.readdirSync(dir).filter((x) => x.endsWith('.json')).sort();
+      if (options.json) {
+        // quox#1738: chat cases and the coverage generator bind facts to --json output.
+        const packs = files.map((f) => {
+          try {
+            const p = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+            return { id: p.id || f.replace(/\.json$/, ''), version: p.version || null, name: p.name || null, subjects: Array.isArray(p.subjects) ? p.subjects.length : null };
+          } catch {
+            return { id: f.replace(/\.json$/, ''), unreadable: true };
+          }
+        });
+        process.stdout.write(`${JSON.stringify({ count: packs.length, packs }, null, 2)}\n`);
+        return;
+      }
+      for (const f of files) {
         try {
           const p = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
           const scoped = p.subjects ? `${p.subjects.length} subjects` : 'base pack';

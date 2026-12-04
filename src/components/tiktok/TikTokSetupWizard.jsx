@@ -7,8 +7,8 @@
  * (access_token, refresh_token, client_key, client_secret), and storing
  * them in the vault. States both hard truths honestly at the point they
  * matter: unaudited apps post SELF_ONLY only, and access tokens live 24
- * hours with NO auto-refresh built yet (a daily manual rotate is the real
- * contract today, not a promise this wizard makes go away).
+ * hours (the connector refreshes them automatically and writes the new
+ * tokens back to the vault, but only if all four fields are pasted).
  */
 
 import { useState, useCallback, useEffect } from 'react'
@@ -123,6 +123,13 @@ const STEPS = [
           <div className="tts-product">
             <CheckIcon />
             <div>
+              <strong>user.info.stats</strong>
+              <span>Read follower, following, likes and video counts on the profile</span>
+            </div>
+          </div>
+          <div className="tts-product">
+            <CheckIcon />
+            <div>
               <strong>video.list</strong>
               <span>List recent videos and read engagement stats</span>
             </div>
@@ -161,9 +168,11 @@ const STEPS = [
           <WarnIcon />
           <span>
             Access tokens live exactly <strong>24 hours</strong>. Refresh tokens live 365 days
-            and rotate on every use. There is <strong>no automatic refresh built yet</strong>
-            (that is a separate stream) — the honest contract today is a daily manual rotate of
-            the access_token, not a background refresh you can forget about.
+            and rotate on every use. Quox refreshes the access token automatically and writes the
+            new tokens back to the vault, but only if the pasted credential has all four fields
+            (<code>access_token</code>, <code>refresh_token</code>, <code>client_key</code>,
+            <code>client_secret</code>). If TikTok rejects the refresh token, re-authorise the app
+            and paste a fresh credential.
           </span>
         </div>
       </>

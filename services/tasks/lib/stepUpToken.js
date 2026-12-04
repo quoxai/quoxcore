@@ -33,3 +33,25 @@ export function verifyStepUpHeader(req, { userId, sessionId = null, orgId = null
 export function stepUpEnforced(env = process.env) {
   return !/^(0|false|off)$/i.test(String(env.QUOX_STEP_UP_ENFORCE || '').trim())
 }
+
+/**
+ * DS-010: org-aware enforcement, same order as auth's stepUpEnforcedFor: a resolved org STEP_UP_ENFORCE
+ * ('true' | 'false') wins; if unreadable fall back to env QUOX_STEP_UP_ENFORCE; unset means ON.
+ */
+// Last value read per org: a slow or down collector must not drop an org that resolved ON back to env=0.
+const lastKnownEnforce = new Map()
+export function _resetStepUpEnforceForTest() { lastKnownEnforce.clear() }
+export async function stepUpEnforcedFor(orgId, { env = process.env, deps = {} } = {}) {
+  let r = null
+  try {
+    const { getSetting } = await import('./configResolver.js')
+    r = orgId ? await getSetting(orgId, 'STEP_UP_ENFORCE', deps) : null
+  } catch { r = null }
+  if (r && (r.value === 'true' || r.value === 'false')) {
+    const on = r.value === 'true'
+    lastKnownEnforce.set(orgId, on)
+    return on
+  }
+  if (orgId && lastKnownEnforce.has(orgId)) return lastKnownEnforce.get(orgId)
+  return stepUpEnforced(env)
+}

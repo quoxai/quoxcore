@@ -81,13 +81,9 @@ export function buildCoreRoutes(views) {
         // /schedules redirect is handled in App.jsx (JSX required; routeRegistry is plain .js)
         { path: '/triggers', element: views.TriggersView },
         { path: '/executions/:id', element: views.ExecutionDetailView },
-        // LICENSE-LAUNCH LL-7 increment 3e: the /terminal row is deliberately GONE.
-        // TerminalView now ships only in the signed web-terminal bundle
-        // (plugins-src/web-terminal/), which re-registers the root path (with its
-        // minRole 'runner' guard from manifest.routeGuards) on activation. Deleting
-        // this edge is what stops Rollup reaching the view from the free build —
-        // enforced by scripts/check-dist-clean.mjs. /terminal/about and
-        // /terminal/share (below) are FREE core surfaces and stay. Do not re-add it.
+        // DEVSUITE-TERMINAL P9: /terminal is a core route (no plugin, no licence).
+        // Inside the view, terminalAccess decides which pane kinds a role sees.
+        { path: '/terminal', element: views.TerminalView, minRole: 'runner' },
 
         // ── Builder+ routes ──
         { path: '/tools', element: views.ToolsView, minRole: 'builder' },
@@ -145,6 +141,10 @@ export function buildCoreRoutes(views) {
         { path: '/notes/*', element: views.NotesQView, pluginId: 'notesq' },
         // CONTACTSQ: governed contacts (core-free; collector-native).
         { path: '/contacts/*', element: views.ContactsQView, pluginId: 'contactsq' },
+        // QLLAMA P10: there is deliberately NO /qllama row. QllamaView belongs to the
+        // LL-7 stripped local-inference plugin and ships only in its signed bundle
+        // (plugins-src/local-inference/), which registers /qllama + its rail row on
+        // activation, exactly as quox-nucleus does for /nucleus. Do not add it here.
         // QUOXVOICE-CONSOLE P0: org telephony numbers + policy. Writes are org-admin enforced server-side.
         { path: '/quox-voice-console', element: views.QuoxVoiceConsoleView },
         // LICENSE-LAUNCH LL-7 increment 3b: the /qlarity/* row is deliberately GONE.
@@ -193,7 +193,7 @@ export function buildCoreRoutes(views) {
         { path: '/topology', element: views.CognitiveTopologyView, minRole: 'builder' },
         { path: '/diagnostics', element: views.DiagnosticsView, minRole: 'builder' },
         { path: '/test-lab', element: views.TestLabView, minRole: 'builder' },
-        { path: '/cli', element: views.QuoxCLIView, minRole: 'builder' },
+        { path: '/cli', element: views.QuoxCLIView, minRole: 'builder' }, // DEVSUITE-TERMINAL P10: builders run in the quox-webterm sandbox; the collector refuses them when it is down
         // LICENSE-LAUNCH LL-7 increment 3c: the /docker row is deliberately GONE.
         // DockerView now ships only in the signed docker-fleet bundle
         // (plugins-src/docker-fleet/), which re-registers the root path (with its
@@ -306,6 +306,9 @@ export function buildCoreRoutes(views) {
         { path: '/assistants', element: views.AssistantsView },
         { path: '/inbox', element: views.InboxView },
         { path: '/inbox/:itemId', element: views.InboxItemDetailView },
+        // QUOXPROPOSALS P3: proposals list + decision page. CORE, ungated (no pluginId).
+        { path: '/proposals', element: views.ProposalsView },
+        { path: '/proposals/:proposalId', element: views.ProposalDetailView },
         // LICENSE-LAUNCH LL-7 increment 3f: the /comms row is deliberately GONE.
         // CommsView now ships only in the signed core-comms bundle
         // (plugins-src/core-comms/), which re-registers the root path on
@@ -379,7 +382,6 @@ export function buildCoreRoutes(views) {
         { path: '/traces/:runId/compare/:otherRunId', element: views.TraceCompareView },
         { path: '/playground', element: views.PlaygroundView },
         { path: '/org', element: views.OrgView },
-        { path: '/terminal/about', element: views.TerminalPromo },
         { path: '/terminal/share/:shareId', element: views.SnapshotViewer },
 
         // ── QuoxChat (Stream CW) ──

@@ -57,7 +57,7 @@ import {
     sha256Hex,
     ensurePluginInstallsCoveringIndex,
 } from './plugins.js';
-import { FIRST_PARTY_PLUGINS, OFFICIAL_LICENSED_PLUGINS, FIRST_PARTY_ACTOR } from '../config/firstPartyPlugins.js';
+import { FIRST_PARTY_PLUGINS, OFFICIAL_LICENSED_PLUGINS, FIRST_PARTY_ACTOR, RETIRED_FIRST_PARTY_PLUGIN_IDS } from '../config/firstPartyPlugins.js';
 import { createHash } from 'crypto';
 import { hasPlugin } from '../lib/entitlements.js';
 
@@ -305,23 +305,63 @@ export function ensureFirstPartyForOrg(db, orgId, bundle, { actor = FIRST_PARTY_
 }
 
 /**
+ * DEVSUITE-TERMINAL P9b: delete one org's auto-provisioned rows of RETIRED
+ * first-party ids (config/firstPartyPlugins.js RETIRED_FIRST_PARTY_PLUGIN_IDS).
+ * Only rows WE installed (installed_by = FIRST_PARTY_ACTOR) are removed; an
+ * admin upload under the same id is not ours to delete. Data rows are kept,
+ * same as the entitlement-lapse path.
+ *
+ * @returns {number} rows removed
+ */
+export function retireFirstPartyForOrg(db, orgId, { retired = RETIRED_FIRST_PARTY_PLUGIN_IDS, actor = FIRST_PARTY_ACTOR } = {}) {
+    let removed = 0;
+    for (const pluginId of retired) {
+        const existing = getInstall(db, orgId, pluginId);
+        if (!existing || existing.installed_by !== actor) continue;
+        deleteInstall(db, orgId, pluginId);
+        removeAssignment(db, orgId, pluginId, 'all_org_members', null);
+        removed++;
+    }
+    return removed;
+}
+
+function retireForOrgCounted(db, orgId, summary, { retired, actor, logger }) {
+    try {
+        summary.retired += retireFirstPartyForOrg(db, orgId, { retired, actor });
+    } catch (err) {
+        summary.failed++;
+        logger.error?.(`[FirstParty] retire @ org ${orgId}: ${err.message}`);
+    }
+}
+
+/**
  * Reconcile EVERY org against EVERY first-party bundle. Boot-time entry point.
  * Per-org/per-bundle failures are isolated (logged, skipped) so one bad row can
  * never block auth startup or the rest of the reconciliation.
  *
  * @returns {{orgs,installed,upgraded,refreshed,current,failed}} summary counts
  */
-export function provisionFirstPartyPlugins(db, { bundles = null, actor = FIRST_PARTY_ACTOR, logger = console, hasEntitlement = hasPlugin } = {}) {
+export function provisionFirstPartyPlugins(db, { bundles = null, actor = FIRST_PARTY_ACTOR, logger = console, hasEntitlement = hasPlugin, retired = RETIRED_FIRST_PARTY_PLUGIN_IDS } = {}) {
     ensurePluginsSchema(db);
     const set = bundles || loadFirstPartyBundles({ logger });
     // LL-7: `removed` and `absent` are first-class outcomes now, not errors —
     // an unentitled org is a correct steady state, not a failure to install.
-    const summary = { orgs: 0, installed: 0, upgraded: 0, refreshed: 0, current: 0, removed: 0, absent: 0, failed: 0 };
-    if (set.length === 0) return summary;
+    const summary = { orgs: 0, installed: 0, upgraded: 0, refreshed: 0, current: 0, removed: 0, absent: 0, retired: 0, failed: 0 };
+    if (set.length === 0) {
+        // No bundles to reconcile (summary.orgs stays 0), but stale rows of
+        // retired ids still go.
+        if (retired.length) {
+            for (const { id: orgId } of db.prepare('SELECT id FROM orgs').all()) {
+                retireForOrgCounted(db, orgId, summary, { retired, actor, logger });
+            }
+        }
+        return summary;
+    }
 
     const orgs = db.prepare('SELECT id FROM orgs').all();
     summary.orgs = orgs.length;
     for (const { id: orgId } of orgs) {
+        retireForOrgCounted(db, orgId, summary, { retired, actor, logger });
         for (const bundle of set) {
             try {
                 const action = ensureFirstPartyForOrg(db, orgId, bundle, { actor, hasEntitlement, logger });
@@ -358,16 +398,27 @@ export async function provisionFirstPartyPluginsChunked(db, {
     hasEntitlement = hasPlugin,
     chunkSize = 1,
     yieldFn = () => new Promise((resolve) => setImmediate(resolve)),
+    retired = RETIRED_FIRST_PARTY_PLUGIN_IDS,
 } = {}) {
     ensurePluginsSchema(db);
     const set = bundles || loadFirstPartyBundles({ logger });
-    const summary = { orgs: 0, installed: 0, upgraded: 0, refreshed: 0, current: 0, removed: 0, absent: 0, failed: 0 };
-    if (set.length === 0) return summary;
+    const summary = { orgs: 0, installed: 0, upgraded: 0, refreshed: 0, current: 0, removed: 0, absent: 0, retired: 0, failed: 0 };
+    if (set.length === 0) {
+        // No bundles to reconcile (summary.orgs stays 0), but stale rows of
+        // retired ids still go.
+        if (retired.length) {
+            for (const { id: orgId } of db.prepare('SELECT id FROM orgs').all()) {
+                retireForOrgCounted(db, orgId, summary, { retired, actor, logger });
+            }
+        }
+        return summary;
+    }
 
     const orgs = db.prepare('SELECT id FROM orgs').all();
     summary.orgs = orgs.length;
     for (let i = 0; i < orgs.length; i++) {
         const { id: orgId } = orgs[i];
+        retireForOrgCounted(db, orgId, summary, { retired, actor, logger });
         for (const bundle of set) {
             try {
                 summary[ensureFirstPartyForOrg(db, orgId, bundle, { actor, hasEntitlement, logger })]++;
@@ -407,7 +458,7 @@ export function scheduleFirstPartyProvisioning(db, options = {}) {
             // AUTH-BOOT: built post-listen, once; keeps every lookup off blob overflow pages.
             ensurePluginInstallsCoveringIndex(db);
             set = rest.bundles || loadFirstPartyBundles({ logger });
-            fingerprint = computeProvisionFingerprint(db, set);
+            fingerprint = computeProvisionFingerprint(db, set, { retired: rest.retired });
             if (!force && readProvisionFingerprint(db) === fingerprint) {
                 logger.log?.(`[FirstParty] bundle set and org list unchanged since last successful run (${fingerprint.slice(0, 12)}); skipping boot sweep`);
                 onComplete?.({ skipped: true, fingerprint });
@@ -420,7 +471,7 @@ export function scheduleFirstPartyProvisioning(db, options = {}) {
         }
         provisionFirstPartyPluginsChunked(db, { logger, ...rest, bundles: set })
             .then((s) => {
-                logger.log?.(`[FirstParty] ${s.installed} installed · ${s.upgraded} upgraded · ${s.refreshed} refreshed · ${s.current} current · ${s.removed} removed · ${s.absent} unentitled · ${s.failed} failed across ${s.orgs} orgs`);
+                logger.log?.(`[FirstParty] ${s.installed} installed · ${s.upgraded} upgraded · ${s.refreshed} refreshed · ${s.current} current · ${s.removed} removed · ${s.retired} retired · ${s.absent} unentitled · ${s.failed} failed across ${s.orgs} orgs`);
                 // Only a fully clean run may arm the skip; a partial run must retry next boot.
                 if (s.failed === 0) {
                     try { writeProvisionFingerprint(db, fingerprint); }
@@ -450,13 +501,16 @@ function ensureStateTable(db) {
  * own events (see ensureFirstPartyForOrg callers), not by this boot sweep.
  * FIRST_PARTY_FORCE=1 forces a sweep.
  */
-export function computeProvisionFingerprint(db, bundles) {
+export function computeProvisionFingerprint(db, bundles, { retired = RETIRED_FIRST_PARTY_PLUGIN_IDS } = {}) {
     const h = createHash('sha256');
     const parts = bundles
         .map((b) => [b.pluginId, b.version, bundleSha(b),
             b.signatureJson ? sha256Hex(Buffer.from(b.signatureJson)) : '', b.entitlementGated ? 'g' : ''].join('|'))
         .sort();
     h.update(parts.join('\n'));
+    // P9b: a change to the retired list must re-run the sweep once, so the
+    // rows it names are actually removed on the first boot after it ships.
+    if (retired.length) h.update('\n--retired--\n' + [...retired].sort().join('\n'));
     h.update('\n--orgs--\n');
     const orgIds = db.prepare('SELECT id FROM orgs ORDER BY id').all().map((r) => r.id);
     h.update(orgIds.join('\n'));

@@ -26,6 +26,22 @@ function _serviceKey() {
   return process.env.INTERNAL_SERVICE_KEY || '';
 }
 
+// Same precedence as cli/lib/commands/quoxchat.js visitorLabel.
+function _visitorLabel(row) {
+  if (!row || typeof row !== 'object') return 'Visitor';
+  if (row.visitor_name && String(row.visitor_name).trim()) return String(row.visitor_name).trim();
+  let attrs = {};
+  if (row.visitor_identified_attrs_json) {
+    try { const parsed = JSON.parse(row.visitor_identified_attrs_json); if (parsed && typeof parsed === 'object') attrs = parsed; } catch { /* fall through */ }
+  }
+  const name = attrs.name || [attrs.first_name, attrs.last_name].filter(Boolean).join(' ');
+  if (name) return name;
+  if (row.visitor_email) return String(row.visitor_email);
+  if (attrs.email) return String(attrs.email);
+  const raw = String(row.visitor_id || '').replace(/^(visitor[-_]?|qc[-_]?)/i, '');
+  return raw ? `Visitor ${raw.slice(0, 8)}` : 'Visitor';
+}
+
 async function _authFetch(path, init = {}) {
   const sk = _serviceKey();
   if (!sk) return { ok: false, status: 503, data: { error: 'service_key_unset' } };
@@ -56,10 +72,16 @@ async function _resolveOwnWidget(ref, ctx) {
   const orgId = ctx && ctx.orgId ? String(ctx.orgId) : null;
   if (!orgId) return { error: NO_ORG };
   const want = String(ref || '').trim();
-  if (!want) return { error: 'widget is required (id, public_key or exact name)' };
   const { ok, status, data } = await _authFetch(`/api/internal/orgs/${encodeURIComponent(orgId)}/widgets`);
   if (!ok) return { error: data?.error || `auth_${status}` };
   const widgets = Array.isArray(data?.widgets) ? data.widgets : [];
+  // No widget named (a general "is chat working?" ask): answer for the only widget, say there are
+  // none, or, with several, ask which one and name them. Never guess between several.
+  if (!want) {
+    if (widgets.length === 1) return { orgId, widget: widgets[0], resolved_by: 'only_widget' };
+    if (widgets.length === 0) return { orgId, none: true };
+    return { error: `widget is required (id, public_key or exact name): this organisation has ${widgets.length} widgets: ${widgets.map((w) => `"${w.name}" (${w.id})`).join(', ')}` };
+  }
   let hit = widgets.find((w) => w.id === want || w.public_key === want);
   if (!hit) {
     const named = widgets.filter((w) => String(w.name || '').toLowerCase() === want.toLowerCase());
@@ -70,7 +92,36 @@ async function _resolveOwnWidget(ref, ctx) {
   return { orgId, widget: hit };
 }
 
+// A widget read with no widget named, in an organisation that has none: a true answer, not a failure.
+const NO_WIDGETS = { success: true, result: { widget_count: 0, note: 'This organisation has no QuoxChat widgets, so there is no widget to read. (QuoxChat widgets are the website chat; this says nothing about Quox chat itself.)' } };
+const _by = (r) => (r.resolved_by ? { resolved_by: r.resolved_by } : {});
+
 const WIDGET_PROP = { type: 'string', description: 'Widget id, public_key, or exact widget name (case-insensitive).' };
+
+const MAX_AVAILABILITY_FANOUT = 20;
+// Several widgets and none named: availability for each (null when there are 0 or 1, so the
+// single-widget path keeps its own answer).
+async function _availabilityForAll(ctx) {
+  const orgId = ctx && ctx.orgId ? String(ctx.orgId) : null;
+  if (!orgId) return null;
+  const { ok, data } = await _authFetch(`/api/internal/orgs/${encodeURIComponent(orgId)}/widgets`);
+  if (!ok) return null;
+  const widgets = Array.isArray(data?.widgets) ? data.widgets : [];
+  if (widgets.length < 2) return null;
+  const rows = [];
+  for (const w of widgets.slice(0, MAX_AVAILABILITY_FANOUT)) {
+    const out = await QUOXCHAT_MCP_TOOLS.quoxchat_get_availability.execute({ widget: w.id }, ctx);
+    rows.push(out && out.success ? out.result : { id: w.id, name: w.name, error: (out && out.error) || 'unavailable' });
+  }
+  return {
+    success: true,
+    result: {
+      resolved_by: 'all_widgets', widget_count: widgets.length, widgets: rows,
+      any_operator_online: rows.some((r) => r.operator_online === true),
+      ...(widgets.length > MAX_AVAILABILITY_FANOUT ? { truncated: true } : {}),
+    },
+  };
+}
 
 const QUOXCHAT_MCP_TOOLS = {
   quoxchat_list_widgets: {
@@ -104,7 +155,7 @@ const QUOXCHAT_MCP_TOOLS = {
 
   quoxchat_search_knowledge: {
     name: 'quoxchat_search_knowledge',
-    description: 'Semantic search over a widget\'s knowledge base. Returns the top chunks (text, source, section, score) without running the LLM. Useful for debugging bad RAG retrieval or exploring what the widget knows.',
+    description: 'Semantic search over a widget\'s knowledge base. Returns the top chunks (text, source, section, score) without running the LLM. Useful for debugging bad RAG retrieval or checking how the widget would answer a topic. It returns only the top matching chunks, not a full list of what the widget has been taught: to list every knowledge source run quox_cli `quoxchat knowledge <widgetId>`.',
     input_schema: {
       type: 'object',
       properties: {
@@ -120,6 +171,7 @@ const QUOXCHAT_MCP_TOOLS = {
       try {
         const r = await _resolveOwnWidget(input.widget_id, ctx);
         if (r.error) return { success: false, error: r.error };
+        if (r.none) return NO_WIDGETS;
         const { ok, status, data } = await _collectorFetch('/quoxchat/knowledge/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-service-key': _serviceKey() },
@@ -152,6 +204,7 @@ const QUOXCHAT_MCP_TOOLS = {
       try {
         const r = await _resolveOwnWidget(input?.widget, ctx);
         if (r.error) return { success: false, error: r.error };
+        if (r.none) return NO_WIDGETS;
         const n = parseInt(input?.limit, 10);
         const limit = Math.min(50, Math.max(1, Number.isFinite(n) ? n : 20));
         const qs = new URLSearchParams({ limit: String(limit) });
@@ -159,7 +212,7 @@ const QUOXCHAT_MCP_TOOLS = {
         const { ok, status, data } = await _authFetch(
           `/api/internal/orgs/${encodeURIComponent(r.orgId)}/widgets/${encodeURIComponent(r.widget.id)}/conversations?${qs}`);
         if (!ok) return { success: false, error: data?.error || `auth_${status}` };
-        return { success: true, result: { widget: { id: r.widget.id, name: r.widget.name }, total: data?.total ?? 0, conversations: data?.conversations || [] } };
+        return { success: true, result: { widget: { id: r.widget.id, name: r.widget.name }, total: data?.total ?? 0, conversations: data?.conversations || [], ..._by(r) } };
       } catch (err) {
         return { success: false, error: err?.message || 'fetch_failed' };
       }
@@ -182,10 +235,27 @@ const QUOXCHAT_MCP_TOOLS = {
       try {
         const r = await _resolveOwnWidget(input?.widget, ctx);
         if (r.error) return { success: false, error: r.error };
+        if (r.none) return NO_WIDGETS;
         const { ok, status, data } = await _authFetch(
           `/api/internal/orgs/${encodeURIComponent(r.orgId)}/widgets/${encodeURIComponent(r.widget.id)}/conversations/${encodeURIComponent(input.conversation_id)}/messages`);
         if (!ok) return { success: false, error: data?.error || `auth_${status}` };
-        return { success: true, result: { widget: { id: r.widget.id, name: r.widget.name }, conversation: data?.conversation, messages: data?.messages || [], truncated: !!data?.truncated } };
+        // The messages endpoint carries role only, no visitor identity. Label each turn like
+        // `quox quoxchat transcript` does (visitor name from the conversation list) so an answer
+        // can say who spoke. A failed list lookup falls back to the plain "Visitor".
+        let conv = data?.conversation;
+        if (!conv || (conv.visitor_id === undefined && conv.visitor_name === undefined)) {
+          try {
+            const lr = await _authFetch(`/api/internal/orgs/${encodeURIComponent(r.orgId)}/widgets/${encodeURIComponent(r.widget.id)}/conversations?limit=100`);
+            const hit = lr.ok ? (lr.data?.conversations || []).find((c) => c.id === input.conversation_id) : null;
+            if (hit) conv = { ...(conv || {}), ...hit };
+          } catch { /* label falls back to Visitor */ }
+        }
+        const visitor = _visitorLabel(conv);
+        const messages = (data?.messages || []).map((m) => ({
+          ...m,
+          from: m.role === 'user' ? visitor : m.role === 'operator' ? (m.sender_name || 'Operator') : 'AI assistant',
+        }));
+        return { success: true, result: { widget: { id: r.widget.id, name: r.widget.name }, conversation: data?.conversation, messages, truncated: !!data?.truncated, ..._by(r) } };
       } catch (err) {
         return { success: false, error: err?.message || 'fetch_failed' };
       }
@@ -204,6 +274,7 @@ const QUOXCHAT_MCP_TOOLS = {
       try {
         const r = await _resolveOwnWidget(input?.widget, ctx);
         if (r.error) return { success: false, error: r.error };
+        if (r.none) return NO_WIDGETS;
         const { ok, status, data } = await _authFetch(`/api/internal/widgets/${encodeURIComponent(r.widget.id)}/meta`);
         if (!ok) return { success: false, error: data?.error || `auth_${status}` };
         let office_hours = null;
@@ -211,7 +282,7 @@ const QUOXCHAT_MCP_TOOLS = {
           try { office_hours = JSON.parse(data.office_hours_json); } catch { office_hours = data.office_hours_json; }
         }
         // Allowlist: the meta response also carries secrets; never pass it through.
-        return { success: true, result: { id: r.widget.id, name: r.widget.name, status: data?.status ?? r.widget.status, operator_online: Boolean(data?.operator_online), office_hours } };
+        return { success: true, result: { id: r.widget.id, name: r.widget.name, status: data?.status ?? r.widget.status, operator_online: Boolean(data?.operator_online), office_hours, ..._by(r) } };
       } catch (err) {
         return { success: false, error: err?.message || 'fetch_failed' };
       }
@@ -241,6 +312,13 @@ const QUOXCHAT_MCP_TOOLS = {
       };
       const target = map[input?.view];
       if (!target) return { success: false, error: 'view must be one of widgets, conversations, transcript, availability' };
+      // QUOXON chat-health: "is a human online?" with no widget named, in an org with several widgets,
+      // answers for each widget (a cheap read, org-scoped, capped) instead of failing. The narrow
+      // quoxchat_get_availability still asks which widget; only this general entry fans out.
+      if (input?.view === 'availability' && !String(input?.widget || '').trim()) {
+        const all = await _availabilityForAll(ctx);
+        if (all) return { ...all, routed_tool: target };
+      }
       // routed_tool names the narrow executor that really ran, so the turn evidence can show it
       // (conversationToolEvents ROUTER_TOOLS -> nested_tools).
       const out = await QUOXCHAT_MCP_TOOLS[target].execute(input || {}, ctx);

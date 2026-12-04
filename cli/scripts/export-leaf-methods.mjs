@@ -25,6 +25,11 @@ process.env.NO_COLOR = '1';
 
 const MUT = /\b(?:client|c|api|http)\s*\.\s*(post|put|patch|delete|del)\s*\(/g;
 const MUT_ANY = /\.\s*(post|put|patch|delete)\s*\(\s*(?:ep\.path|[`'"]\/)/g;
+// Any route to the network or to a helper that may hold one (client, ctx, fetch, http, request, an api module). A leaf
+// whose handler and same-file helpers show none of these is LOCAL: it reads this machine (config, profiles, tips), so
+// its CLI truth and an org-scoped chat answer cannot be the same source (matrix principle 9). Conservative: a reference
+// to ctx or to a helper in another file counts as HTTP, so a leaf is only ever called local when nothing could reach out.
+const NET = /\b(?:client|ctx|auth|fetch|https?|request|axios|api\w*|collector\w*|socket|WebSocket|EventSource)\b/;
 
 try {
   const { Command } = await import('commander');
@@ -73,6 +78,25 @@ try {
   };
   const helpers = {};
   for (const [f, s] of Object.entries(fileSrc)) helpers[f] = helperIndex(s);
+  // the network scan also sees helpers declared inside a registrar (`const list = async (o) => {...}` in the closure);
+  // the mutating scan above keeps its top-level index unchanged
+  // (the body starts at the brace after the parameter list, so a default `(o = {})` is not taken for the body)
+  const deepIndex = (src) => {
+    const idx = {};
+    const re = /^[ \t]*(?:async\s+)?function\s+(\w+)\s*\(|^[ \t]*const\s+(\w+)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|\w+\s*=>)/gm;
+    let m;
+    while ((m = re.exec(src))) {
+      const open = /\)\s*\{|=>\s*\{|=>\s*[^{\s]/g; open.lastIndex = m.index;
+      const o = open.exec(src); if (!o) continue;
+      if (!o[0].endsWith('{')) { idx[m[1] || m[2]] = src.slice(m.index, src.indexOf('\n', o.index) + 1 || src.length); continue; }
+      let depth = 0, j = o.index + o[0].length - 1;
+      for (; j < src.length; j++) { if (src[j] === '{') depth++; else if (src[j] === '}' && --depth === 0) break; }
+      idx[m[1] || m[2]] = src.slice(m.index, j + 1);
+    }
+    return idx;
+  };
+  const deep = {};
+  for (const [f, s] of Object.entries(fileSrc)) deep[f] = deepIndex(s);
 
   const scan = (body, file, seen = new Set(), depth = 0) => {
     const found = new Set();
@@ -86,7 +110,20 @@ try {
     return found;
   };
 
-  const leaves = {};
+  // a wrapper (`guard(fn)` returning `async (...args) => fn(...args)`) hides the real handler from String(fn): not local
+  const WRAPPER = /\b\w+\s*\(\s*\.\.\.\w+|\.apply\s*\(|\bfn\s*\(/;
+  const net = (body, file, seen = new Set(), depth = 0) => {
+    if (NET.test(body) || (depth === 0 && WRAPPER.test(body))) return true;
+    if (depth >= 4) return false;
+    for (const [name, hb] of Object.entries(deep[file] || {})) {
+      if (seen.has(name) || hb === body) continue;
+      if (new RegExp(`\\b${name}\\s*\\(`).test(body)) { seen.add(name); if (net(hb, file, seen, depth + 1)) return true; }
+    }
+    // a call into another module (an import used as a function) may reach out: not local
+    const imported = [...(fileSrc[file] || '').matchAll(/^import\s+\{([^}]+)\}\s+from\s+['"][^'"]+['"]/gm)].flatMap((m) => m[1].split(',').map((x) => x.trim().split(/\s+as\s+/).pop()).filter(Boolean));
+    return imported.some((n) => new RegExp(`\\b${n}\\s*\\(`).test(body));
+  };
+  const leaves = {}, local = [];
   const walk = (cmd, path) => {
     for (const sub of cmd.commands) {
       if (sub.name() === 'help') continue;
@@ -96,17 +133,18 @@ try {
         const file = leafFile[k];
         const methods = file ? [...scan(String(sub.__fn || ''), file)].sort() : [];
         if (methods.length) leaves[k] = methods;
+        if (file && !net(String(sub.__fn || ''), file)) local.push(k);
       }
       walk(sub, p);
     }
   };
   walk(program, []);
   const sorted = Object.fromEntries(Object.keys(leaves).sort().map((k) => [k, leaves[k]]));
-  const body = JSON.stringify({ generated_by: 'cli/scripts/export-leaf-methods.mjs', note: 'leaves whose handler (or same-file helper it calls) issues a mutating HTTP call', mutating: sorted }, null, 1) + '\n';
+  const body = JSON.stringify({ generated_by: 'cli/scripts/export-leaf-methods.mjs', note: 'leaves whose handler (or same-file helper it calls) issues a mutating HTTP call', mutating: sorted, local_note: 'leaves whose handler and same-file helpers reach no client, ctx, fetch, http or imported helper: they read only this machine', local: local.sort() }, null, 1) + '\n';
   if (check) {
     const cur = existsSync(OUT) ? readFileSync(OUT, 'utf8') : '';
     if (cur !== body) { console.error('cli-leaf-methods.json is stale; run: node cli/scripts/export-leaf-methods.mjs'); process.exitCode = 1; }
-    else console.log(`cli-leaf-methods.json is current (${Object.keys(sorted).length} mutating leaves)`);
-  } else { writeFileSync(OUT, body); console.log(`wrote ${Object.keys(sorted).length} mutating leaves`); }
+    else console.log(`cli-leaf-methods.json is current (${Object.keys(sorted).length} mutating leaves, ${local.length} local)`);
+  } else { writeFileSync(OUT, body); console.log(`wrote ${Object.keys(sorted).length} mutating leaves, ${local.length} local`); }
 } finally { rmSync(sandboxHome, { recursive: true, force: true }); }
 process.exit(process.exitCode || 0);

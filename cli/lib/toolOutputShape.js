@@ -16,7 +16,7 @@
 import { parsePath } from './quoxon/rows.js';
 
 const BLOCKED = new Set(['__proto__', 'constructor', 'prototype']);
-const GRAMMAR = 'use a.b, a[0], list[field=value] (exact), list[field~text] (contains, any case), list[*].field (that field of every item), list[*].{a,b} (several fields of every item, one call), list[field=value].name, count(list), or several paths at once: total,count(list)';
+const GRAMMAR = 'use . (the whole result), a.b, a[0], list[field=value] (exact), list[field~text] (contains, any case), list[*].field (that field of every item), list[*].{a,b} (several fields of every item, one call), list[field=value].name, count(list), or several paths at once: total,count(list)';
 export const DEFAULT_SAMPLE = 10;
 const COUNT_KEY_RE = /^(status|state|type|kind|level|severity|health|healthy|enabled|active|category|source|platform|os|role|priority|result|outcome|connected|online)$/i;
 
@@ -36,6 +36,9 @@ function splitTopLevel(e) {
   return parts;
 }
 
+// "." is the whole result, as in jq (SEER 2026-11-07: a model wrote --select . and was refused).
+const selectSteps = (x) => (x.trim() === '.' ? [] : parsePath(x));
+
 function parseSelect(expr) {
   const e = String(expr ?? '').trim();
   // GUIDES-FIX: several paths in one call ("total,active_total"): each must be a valid path on its own.
@@ -53,10 +56,10 @@ function parseSelect(expr) {
   const fn = /^([A-Za-z_]+)\s*\(([\s\S]*)\)$/.exec(e);
   if (fn) {
     if (fn[1] !== 'count') return { error: `--select: unknown function ${fn[1]}() (only count); ${GRAMMAR}` };
-    const steps = parsePath(fn[2]);
+    const steps = selectSteps(fn[2]);
     return steps ? { fn: 'count', steps } : { error: `--select: count() needs a path; ${GRAMMAR}` };
   }
-  const steps = parsePath(e);
+  const steps = selectSteps(e);
   return steps ? { steps } : { error: `--select: bad path ${JSON.stringify(e)}; ${GRAMMAR}` };
 }
 
@@ -162,6 +165,12 @@ export function summarize(value, { limit = DEFAULT_SAMPLE } = {}) {
   if (Object.keys(counts).length) out.counts = counts;
   if (isObj(value)) {
     const scalars = Object.fromEntries(Object.entries(value).filter(([, v]) => v === null || typeof v !== 'object'));
+    // SDK-TEAM 2026-11-15 (install/chatgen-tips): a main list one level down (output.tips) keeps the scalars beside
+    // it (output.version) as "<parent>.<key>" (each within SMALL_FIELD_MAX); before, only the wrapper's own scalars survived the --summary view.
+    const parts = found.path ? found.path.split('.') : [];
+    if (parts.length === 2 && isObj(value[parts[0]])) {
+      for (const [k, v] of Object.entries(value[parts[0]])) if (k !== parts[1] && (v === null || typeof v !== 'object') && jsonLen(v) <= SMALL_FIELD_MAX) scalars[`${parts[0]}.${k}`] = v;
+    }
     if (Object.keys(scalars).length) out.fields = scalars;
   }
   out.sample = found.list.slice(0, N);
@@ -267,10 +276,136 @@ function smallTopFields(body, found) {
     out[k] = v;
     used += n;
   }
+  // SDK-TEAM 2026-11-15 (install/chatgen-tips): a main list one level down (output.tips) had its small siblings
+  // (output.version) dropped with the parent key; keep them too, as "<parent>.<key>", under the same budgets.
+  const parts = found && found.path ? found.path.split('.') : [];
+  if (parts.length === 2 && isObj(body[parts[0]])) {
+    for (const [k, v] of Object.entries(body[parts[0]])) {
+      if (k === parts[1] || BLOCKED.has(k)) continue;
+      const n = jsonLen(v);
+      if (n > SMALL_FIELD_MAX || used + n > SMALL_FIELDS_MAX) continue;
+      out[`${parts[0]}.${k}`] = v;
+      used += n;
+    }
+  }
   return Object.keys(out).length ? out : null;
 }
 
-export function capInline(value, { maxChars = INLINE_MAX_CHARS } = {}) {
+/**
+ * LUCID-INTELLIGENCE (proof lucid/chatgen-lucid-since-last, ev_mwv2zaez_c18e22): `quox lucid since-last --json` is
+ * 64-71 KB with big text fields, so every summary attempt overflowed and the last-resort view kept only
+ * {oversized, full_size_kb, top_keys}: no values, and the model honestly could not find changed_total. `scalars`
+ * keeps the top-level scalars and, for top-level objects, their own scalars one level down ("situation.changed_total"),
+ * with arrays as their length only ("count(situation.changed)", the --select form). Strings cut to SCALAR_STR_MAX,
+ * numbers/booleans/null before arrays before strings, all inside SCALARS_BUDGET chars, and it survives every
+ * fallback below. Secret-named keys are never kept (the values were already redacted upstream; this is a floor).
+ */
+export const SCALARS_BUDGET = 2048;
+const SCALAR_STR_MAX = 200;
+const SECRET_KEY_RE = /token|secret|passw|api[-_]?key|authori[sz]ation|cookie|credential|private[-_]?key/i;
+function topScalars(body) {
+  if (!isObj(body)) return null;
+  const keep = (k) => !BLOCKED.has(k) && !SECRET_KEY_RE.test(k);
+  const nums = [], counts = [], strs = [];
+  const take = (path, v) => {
+    if (Array.isArray(v)) counts.push([`count(${path})`, v.length]);
+    else if (typeof v === 'string') strs.push([path, v.length > SCALAR_STR_MAX ? `${v.slice(0, SCALAR_STR_MAX)}...` : v]);
+    else if (v === null || typeof v !== 'object') nums.push([path, v]);
+  };
+  const entries = Object.entries(body).filter(([k]) => keep(k));
+  for (const [k, v] of entries) if (!isObj(v)) take(k, v);
+  for (const [k, v] of entries) if (isObj(v)) for (const [k2, v2] of Object.entries(v)) if (keep(k2) && !isObj(v2)) take(`${k}.${k2}`, v2);
+  const out = {};
+  let used = 2;
+  for (const [path, v] of [...nums, ...counts, ...strs]) {
+    if (v === undefined || typeof v === 'function' || typeof v === 'bigint') continue;
+    const n = JSON.stringify(path).length + JSON.stringify(v).length + 2;
+    if (used + n > SCALARS_BUDGET) continue;
+    out[path] = v;
+    used += n;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+
+/**
+ * OVERSIZED-IDS: the oversized summary used to carry only a sample of whole rows, which a big row (logs, blobs)
+ * pushes out entirely, so the model lost every id/name and answered from another tool (keeper_backup_list,
+ * bob_log_tail). id_index keeps the first ID_INDEX_ROWS rows of every list (top level, or under a top key) reduced
+ * to identifier/status fields, inside ID_INDEX_BUDGET chars in total, and says how many rows were left out.
+ */
+export const ID_INDEX_ROWS = 20;
+export const ID_INDEX_BUDGET = 6000;
+const ID_FIELD_RE = /^(id|name|title|status|state|created_at|started_at|key|host|host_id|hostname|slug|label|kind|type)$|_id$/i;
+const ID_VALUE_MAX = 80;
+
+function idRow(row) {
+  if (!isObj(row)) return (row === null || typeof row === 'object') ? null : (typeof row === 'string' ? row.slice(0, ID_VALUE_MAX) : row);
+  const r = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (BLOCKED.has(k) || !ID_FIELD_RE.test(k)) continue;
+    if (v === null || typeof v === 'object') continue;
+    r[k] = typeof v === 'string' && v.length > ID_VALUE_MAX ? `${v.slice(0, ID_VALUE_MAX)}...` : v;
+  }
+  return r;
+}
+
+function idIndex(body, found) {
+  const lists = [];
+  if (Array.isArray(body)) lists.push(['(root)', body]);
+  else if (isObj(body)) {
+    for (const [k, v] of Object.entries(body)) if (!BLOCKED.has(k) && Array.isArray(v) && v.length) lists.push([k, v]);
+    if (!lists.length && found && found.path) lists.push([found.path, found.list]);
+  }
+  if (!lists.length) return null;
+  // the main list first, then the rest by size
+  const mainPath = found && found.path;
+  lists.sort((a, b) => ((b[0] === mainPath) - (a[0] === mainPath)) || b[1].length - a[1].length);
+  const out = {};
+  let used = 0;
+  for (const [path, list] of lists.slice(0, 8)) {
+    const rows = [];
+    for (const it of list.slice(0, ID_INDEX_ROWS)) {
+      const r = idRow(it);
+      if (r === null || (isObj(r) && !Object.keys(r).length)) continue;
+      const n = jsonLen(r) + 2;
+      if (used + n + 120 > ID_INDEX_BUDGET) break;
+      rows.push(r);
+      used += n;
+    }
+    if (!rows.length) continue;
+    used += 120;
+    out[path] = { total: list.length, shown: rows.length, omitted: list.length - rows.length, rows };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * LUCID-INTELLIGENCE (proof lucid/chatgen-lucid-since-last, ev_mx54wtjf_dace5f): LUCID's agent-facing rendering
+ * (`text_agent`) is written for the model; as a 200-char scalar it lost every needs_you quote after the first and chat
+ * paraphrased. Kept whole (up to AGENT_TEXT_MAX) ONLY for LUCID's own situation leaves on the quox_cli tool: the
+ * caller passes the tool name, and `command` is stamped by the collector. The stamp carries flags
+ * ('quox --json lucid since-last --json', seen live 2026-12-01), so the leaf is read from its words with every
+ * '-'-led token dropped and must match a listed leaf word for word at the start. Any other tool or leaf carrying a
+ * text_agent key keeps the 200-char scalar (VULCAN review of d6ed43dbe).
+ */
+export const AGENT_TEXT_MAX = 8000;
+export const AGENT_TEXT_TOOLS = new Set(['quox_cli']);
+export const AGENT_TEXT_LEAVES = new Set(['quox lucid since-last', 'quox lucid since', 'quox lucid sitrep', 'quox sitrep']);
+const LEAF_WORDS = [...AGENT_TEXT_LEAVES].map((l) => l.split(' '));
+function isAgentTextLeaf(command) {
+  if (typeof command !== 'string') return false;
+  const words = command.trim().split(/\s+/).filter((w) => !w.startsWith('-'));
+  return LEAF_WORDS.some((lw) => lw.every((w, i) => words[i] === w));
+}
+function agentText(data, tool) {
+  if (!AGENT_TEXT_TOOLS.has(tool) || !isObj(data) || !isAgentTextLeaf(data.command)) return null;
+  const out = innerOutput(data) ?? data.output;
+  if (isObj(out) && typeof out.text_agent === 'string' && out.text_agent.length <= AGENT_TEXT_MAX) return out.text_agent;
+  return null;
+}
+
+export function capInline(value, { maxChars = INLINE_MAX_CHARS, tool = null } = {}) {
   const size = jsonLen(value);
   if (size <= maxChars) return { value, capped: false };
   const fullKb = Math.round(size / 1024);
@@ -299,6 +434,12 @@ export function capInline(value, { maxChars = INLINE_MAX_CHARS } = {}) {
     : `--select '${lp ? `${lp}[field=value].name` : '[0]'}', --select 'count(${lp || ''})' or --select '${lp ? `${lp}[*].field` : '[*].field'}'`;
   const next = `Result is ${fullKb} KB, too large to show whole, so this is the --summary view. For the exact part you need, run the same quox tool exec again with ${example} (or --summary --limit N for a bigger sample)${via ? `; the list is inside ${via}` : ''}. Never read or post-process a saved output with a shell.`;
   const head = { oversized: true, full_size_kb: fullKb, next, top_keys: isObj(body) ? Object.keys(body).slice(0, 40) : undefined };
+  const sc = topScalars(body);
+  if (sc) head.scalars = sc;
+  const idx = idIndex(body, found);
+  if (idx) head.id_index = idx;
+  const ta = agentText(data, tool);
+  if (ta) head.text_agent = ta;
   const extra = smallTopFields(body, found);
   for (const limit of [DEFAULT_SAMPLE, 5, 3, 1, 0]) {
     const s = summarize(body, { limit });

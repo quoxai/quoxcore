@@ -3,9 +3,9 @@
  *
  * Tools for the TikTok Content Posting API + Display API: profile/video
  * reads and governed video publishing. Requires: access_token, refresh_token,
- * client_key, client_secret (see integrationTypeRegistry.js 'tiktok' entry —
- * refresh_token/client_key/client_secret are collected for a refresh flow
- * this connector does NOT perform; see the 401 branch below).
+ * client_key, client_secret (see integrationTypeRegistry.js 'tiktok' entry).
+ * The connector refreshes the access token itself (see the credential
+ * lifecycle section below) and writes the refreshed token back to the vault.
  *
  * LIVE-VERIFIED CONTRACT (developers.tiktok.com, 2026-09-18):
  *  - Direct publish: POST /post/publish/video/init/ -> { publish_id, upload_url },
@@ -17,9 +17,9 @@
  *    all content posted by an unaudited TikTok app is restricted to private
  *    (SELF_ONLY) viewing until TikTok approves the app's audit.
  *  - Token contract: access_token lives 86400s (24h); refresh_token lives
- *    365d and ROTATES on every refresh. No auto-refresh is built in this
- *    phase (the shared vault write-back machinery is a separate stream,
- *    YT-O-2) — a dead access_token 401s honestly; rotate the credential.
+ *    365d and ROTATES on every refresh. The connector refreshes proactively
+ *    (and once on a 401) and writes access_token, expires_at and any rotated
+ *    refresh_token back to the vault; a dead refresh token says so plainly.
  *
  * KNOWLEDGE-BASED, NOT LIVE-VERIFIED TONIGHT: the draft/inbox upload path
  * (POST /post/publish/inbox/video/init/) and the video/query bulk-stats
@@ -136,7 +136,8 @@ function computeChunkPlan(size) {
 /** Bearer-authed fetch against the TikTok API with status-branched errors. */
 async function tiktokFetch(pathOrUrl, credentials, options = {}) {
   const url = pathOrUrl.startsWith('http') ? pathOrUrl : `${TIKTOK_API}${pathOrUrl}`
-  const resp = await fetch(url, {
+  await refreshTokenIfNeeded(credentials)
+  const send = () => fetch(url, {
     ...options,
     headers: {
       'Authorization': `Bearer ${credentials.access_token}`,
@@ -145,6 +146,11 @@ async function tiktokFetch(pathOrUrl, credentials, options = {}) {
     },
     signal: AbortSignal.timeout(15000),
   })
+  let resp = await send()
+  if (resp.status === 401 && canRefresh(credentials)) {
+    await refreshTokenIfNeeded(credentials, { force: true })
+    resp = await send()
+  }
 
   const text = await resp.text().catch(() => '')
   let body = null
@@ -154,7 +160,7 @@ async function tiktokFetch(pathOrUrl, credentials, options = {}) {
 
   if (!resp.ok) {
     if (resp.status === 401) {
-      throw new Error('TikTok API 401: access token expired or invalid. TikTok access tokens live 24 hours; rotate the credential with a fresh access_token from the vault.')
+      throw new Error('TikTok API 401: access token expired or invalid. TikTok access tokens live 24 hours (a refresh was attempted where possible); re-authorise the TikTok app and paste a fresh credential into Vault.')
     }
     if (resp.status === 403) {
       const hint = body?.error?.message ? ` (${body.error.message})` : ''
@@ -208,6 +214,132 @@ async function uploadVideoBytes(uploadUrl, absolutePath, size, chunkPlan) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// SOCIAL-PREP: credential lifecycle (same shape as types/youtube.js YT-O-2).
+//   - expires_at absent/unparseable OR within 120s of now -> refresh.
+//   - success updates creds IN PLACE (the bridge pool holds this object) and
+//     writes access_token + expires_at (+ rotated refresh_token) back to the
+//     vault via the internal credential-fields endpoint. A failed write-back
+//     logs and continues: it never fails the user's call.
+//   - a 401 refreshes once and retries once.
+// ---------------------------------------------------------------------------
+
+const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/'
+const REFRESH_SKEW_MS = 120 * 1000
+
+let _now = () => Date.now()
+/** Test seam: inject the clock. Pass nothing to restore the real clock. */
+function __setNowForTesting(fn) { _now = typeof fn === 'function' ? fn : () => Date.now() }
+
+const _refreshInFlight = new Map()
+
+/** Non-enumerable __credentialRef = { id, orgId } attached by connectors/bridge.js. */
+function credentialRef(creds) {
+  const ref = creds && creds.__credentialRef
+  return ref && ref.id && ref.orgId ? ref : null
+}
+
+function authApiBase() {
+  return `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}/api`
+}
+
+async function writeBackCredentialFields(creds, fields) {
+  const ref = credentialRef(creds)
+  if (!ref) {
+    console.warn('[TikTok] token refreshed but no credential reference available; not persisted to vault')
+    return { written: false, reason: 'no_credential_ref' }
+  }
+  try {
+    const { buildInternalServiceHeaders } = require('../../internalServiceHeaders')
+    const url = `${authApiBase()}/setup/internal/credential-fields/${encodeURIComponent(ref.id)}?org_id=${encodeURIComponent(ref.orgId)}`
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers: buildInternalServiceHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ fields }),
+      signal: AbortSignal.timeout(15000),
+    })
+    if (resp.ok) return { written: true }
+    console.warn(`[TikTok] vault write-back of refreshed token failed (HTTP ${resp.status}); continuing with in-memory token`)
+    return { written: false, reason: `write_back_failed_${resp.status}` }
+  } catch (err) {
+    console.warn(`[TikTok] vault write-back of refreshed token failed (${err.message}); continuing with in-memory token`)
+    return { written: false, reason: 'write_back_request_failed' }
+  }
+}
+
+function canRefresh(creds) {
+  return Boolean(creds && creds.refresh_token && creds.client_key && creds.client_secret)
+}
+
+/** expires_at may be epoch ms (written back by refresh) or an ISO string (vault save-time stamp). */
+function expiryMs(v) {
+  if (v === undefined || v === null || v === '') return NaN
+  const n = Number(v)
+  return Number.isFinite(n) ? n : Date.parse(v)
+}
+
+const DEAD_REFRESH_MESSAGE =
+  'TikTok refresh token was rejected (invalid_grant): it is expired, revoked, or was already rotated. '
+  + 'Re-authorise the TikTok app and paste a fresh credential (access_token, refresh_token, client_key, client_secret) into Vault.'
+
+async function doRefresh(creds) {
+  const resp = await fetch(TIKTOK_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_key: creds.client_key,
+      client_secret: creds.client_secret,
+      refresh_token: creds.refresh_token,
+    }),
+    signal: AbortSignal.timeout(15000),
+  })
+
+  const text = await resp.text().catch(() => '')
+  let data = null
+  try { data = JSON.parse(text) } catch (_) { data = null }
+
+  // TikTok may answer a rejection with HTTP 200 or 4xx; either way the body
+  // carries { error: 'invalid_grant', ... }.
+  const errCode = data && typeof data.error === 'string' ? data.error : null
+  if (errCode === 'invalid_grant') throw new Error(DEAD_REFRESH_MESSAGE)
+  if (!resp.ok || errCode) {
+    const detail = data?.error_description || (text || '').slice(0, 300)
+    throw new Error(`TikTok token refresh failed (${resp.status}${errCode ? ` ${errCode}` : ''}): ${String(detail).slice(0, 300)}`)
+  }
+  if (!data || !data.access_token) throw new Error('TikTok token refresh returned no access_token.')
+
+  creds.access_token = data.access_token
+  creds.expires_at = _now() + (data.expires_in || 86400) * 1000
+  const fields = { access_token: creds.access_token, expires_at: creds.expires_at }
+  // TikTok ROTATES the refresh token; the old one may stop working, so the
+  // new one must be persisted or the credential dies at the next refresh.
+  if (data.refresh_token && data.refresh_token !== creds.refresh_token) {
+    creds.refresh_token = data.refresh_token
+    fields.refresh_token = data.refresh_token
+  }
+  await writeBackCredentialFields(creds, fields)
+  return creds
+}
+
+async function refreshTokenIfNeeded(creds, { force = false } = {}) {
+  const exp = expiryMs(creds.expires_at)
+  const fresh = Number.isFinite(exp) && _now() < exp - REFRESH_SKEW_MS
+  if (!force && fresh) return creds
+  // Nothing to refresh with: proceed with the token as given; the 401 path
+  // says honestly that the credential needs replacing.
+  if (!canRefresh(creds)) return creds
+  // Single-flight per refresh token: concurrent calls share one refresh.
+  const key = creds.refresh_token
+  let p = _refreshInFlight.get(key)
+  if (!p) {
+    p = doRefresh(creds).finally(() => _refreshInFlight.delete(key))
+    _refreshInFlight.set(key, p)
+  }
+  await p
+  return creds
+}
+
 const PRIVACY_LEVELS = ['SELF_ONLY', 'MUTUAL_FOLLOW_FRIENDS', 'PUBLIC_TO_EVERYONE']
 
 /** Best-effort, display-only file summary for an approval card. approvalCard
@@ -253,6 +385,8 @@ function getTools(credentials) {
 
     {
       name: 'list_videos',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: POST-shaped read, flagged because it issues a non-GET request. Durable intent at the bridge.
+      effect: true,
       description: 'List the connected account\'s recent videos.',
       input_schema: {
         type: 'object',
@@ -288,6 +422,8 @@ function getTools(credentials) {
 
     {
       name: 'get_video_stats',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: POST-shaped read, flagged because it issues a non-GET request. Durable intent at the bridge.
+      effect: true,
       description: 'Get engagement stats for specific videos by id.',
       input_schema: {
         type: 'object',
@@ -514,6 +650,7 @@ function getTools(credentials) {
 
 module.exports = {
   getTools,
+  __setNowForTesting,
   TIKTOK_API,
   CHUNK_CAP_BYTES,
   MAX_VIDEO_BYTES,

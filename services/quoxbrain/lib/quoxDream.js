@@ -19,6 +19,7 @@ import { embedTexts as embedTextsDefault } from './embeddingClient.js'
 import { getInstanceSetting, getSetting } from './configResolver.js'
 import { resolveEmbedExclusionsDetailed, excludedVaultIds } from './brainConfig.js'
 import { getDatabase } from './db.js'
+import { isSealedContent } from './sealedNote.js'
 
 // -----------------------------------------------------------------------------
 // CONFIG — env-driven module defaults, overridable per-call via `deps` (tests
@@ -1190,6 +1191,13 @@ export async function consolidateSlice(orgId, { scope, ownerUserId = null, dryRu
           continue
         }
 
+        // ENQRYPT-NOTES RT-09: a sealed note holds only ciphertext; nothing to learn, and its plaintext must not
+        // come back as a belief. Processed (the cursor moves past it), never sent for extraction.
+        if (isSealedContent(note.body)) {
+          lastDone = note
+          continue
+        }
+
         notesRead += 1
 
         let extraction
@@ -1234,7 +1242,11 @@ export async function consolidateSlice(orgId, { scope, ownerUserId = null, dryRu
         if (!dryRun) vaultStore.clearDreamNoteFailure(orgId, scope, ownerUserId, note.id)
 
         let writeFailed = null
+        // RT-09: the owner may have sealed the note (and purged its beliefs) while it was being read. Re-check the
+        // live body before writing, so a belief from the plaintext cannot land after the seal purge.
+        const sealedNow = () => { const row = getDatabase().prepare('SELECT body FROM notes WHERE id = ?').get(note.id); return Boolean(row && isSealedContent(row.body)) }
         for (const claim of extraction.claims) {
+          if (!dryRun && sealedNow()) break
           if (dryRun) {
             // dry-run: count only, no memory-service call at all (per
             // contract "(dryRun ? count only : writeBelief)") — tallied into
@@ -1288,16 +1300,12 @@ export async function consolidateSlice(orgId, { scope, ownerUserId = null, dryRu
 }
 
 /**
- * Runs consolidation for the two ownerless tenant slices of an org: its own
- * 'org'-scope notes, and the instance-wide 'shared'-scope notes (from this
- * org's own dream_cursor watermark into that stream). Per-user-slice
- * enumeration (scope:'user' for every owner_user_id that has authored a
- * note) is explicitly OUT of scope for WP2 — TODO(WP3): enumerate live
- * owner_user_ids and run a consolidateSlice({scope:'user', ownerUserId})
- * per user, mirroring the org-fan-out pattern in
- * collector/lib/memoryConsolidationScheduler.js's fetchLiveOrgIds(). Do NOT
- * build that enumeration here — it's explicitly deferred by the contract's
- * WP breakdown.
+ * Runs consolidation for an org: its own 'org'-scope notes, the instance-wide
+ * 'shared'-scope notes only when the caller passes includeShared, and one
+ * 'user' slice per person who has OPTED IN to QuoxDream for their personal
+ * notes in this org (QORTEX-VNEXT P7, migration 042 dream_user_optin, default
+ * off). A user who never opted in, or opted out, gets no slice; one user's
+ * opt-in never runs another user's.
  *
  * @param {string} orgId
  * @param {{dryRun?:boolean}} [opts]
@@ -1316,8 +1324,9 @@ export async function consolidateOrg(orgId, { dryRun = false, maxBatches, batchS
   const shared = includeShared ? await consolidateSlice(orgId, { ...slice, scope: 'shared' }, deps) : null
   // BRAIN2-W5 093: ordinary capture defaults to private (user-scope) notes, so
   // consolidating only the org slice left the front-door content out of the
-  // belief loop. One slice per owner of a user-scope note in this org; their
-  // beliefs are written under that user (private), never into the org pool.
+  // belief loop. QORTEX-VNEXT P7: one slice per owner of a user-scope note in
+  // this org WHO HAS OPTED IN (default off); their beliefs are written under
+  // that user (private), never into the org pool.
   const users = []
   for (const ownerUserId of listUserOwners(orgId, maxUsers)) {
     const r = await consolidateSlice(orgId, { scope: 'user', ownerUserId, dryRun, maxBatches, batchSize }, deps)
@@ -1329,10 +1338,14 @@ export async function consolidateOrg(orgId, { dryRun = false, maxBatches, batchS
 
 const MAX_USER_SLICES = 200
 
-/** Distinct owners of user-scope notes in this org (bounded). */
+/** Distinct owners of user-scope notes in this org who opted in to QuoxDream for their personal notes here (bounded).
+ *  QORTEX-VNEXT P7: no dream_user_optin row, or enabled = 0, means no slice. */
 function listUserOwners(orgId, limit) {
   return getDatabase()
-    .prepare("SELECT DISTINCT owner_user_id AS id FROM notes WHERE scope = 'user' AND org_id = ? AND owner_user_id IS NOT NULL AND owner_user_id != '' ORDER BY owner_user_id LIMIT ?")
+    .prepare(`SELECT DISTINCT n.owner_user_id AS id FROM notes n
+      JOIN dream_user_optin o ON o.org_id = n.org_id AND o.user_id = n.owner_user_id AND o.enabled = 1
+      WHERE n.scope = 'user' AND n.org_id = ? AND n.owner_user_id IS NOT NULL AND n.owner_user_id != ''
+      ORDER BY n.owner_user_id LIMIT ?`)
     .all(orgId, limit)
     .map((r) => r.id)
 }

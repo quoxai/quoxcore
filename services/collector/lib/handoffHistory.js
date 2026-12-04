@@ -1,6 +1,6 @@
 /**
  * QUOXON 2026-10-19 (owner live 05:15): attached to TRIAGE-Q, the owner took a handoff; CommanderQ answered
- * "hostnode01 runs 11 containers, quox-orchestrator is unhealthy". Two turns later TRIAGE-Q cited it, then "corrected"
+ * "host-01 runs 11 containers, quox-orchestrator is unhealthy". Two turns later TRIAGE-Q cited it, then "corrected"
  * itself: "there was no recon". The handed-off exchange sat in the conversation as an unlabelled exchange, so the attached
  * agent could not tell whose it was. A handed-off turn is now recorded as a LABELLED context entry: whose answer it is,
  * source=handoff, the turn id, the tools CommanderQ used; read-only, the attached agent did not run any of it.

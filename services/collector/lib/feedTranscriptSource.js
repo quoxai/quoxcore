@@ -62,6 +62,9 @@ const SHRINK_CONFIRM_TICKS = 2;
 // SHRINK_CONFIRM_TICKS ticks, tombstoned in bounded batches).
 const ROOT_MARKER = '.quoxfeed-root';
 const MAX_TOMBSTONES_PER_TICK = 200;
+const DEFAULT_TICK_BYTES = 256 * 1024 * 1024;
+const DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_FAILURES = 3;
 
 // Same caps as transcriptReader.mjs.
 const MAX_TURN_CHARS = 4000;
@@ -274,6 +277,7 @@ function listTranscriptFiles(dir, fsImpl) {
         filePath,
         sessionId: name.slice(0, -'.jsonl'.length),
         mtimeIso: stat.mtime.toISOString(),
+        size: stat.size || 0,
       };
     });
 }
@@ -361,6 +365,8 @@ async function ingestTranscripts(orgId, opts = {}, deps = {}) {
     return result;
   }
 
+  Object.assign(result, { bytesRead: 0, filesDone: 0, filesSkipped: 0, filesFailed: 0, filesRetired: 0 });
+
   const {
     fs: fsImpl = realFs,
     listFiles,
@@ -445,7 +451,6 @@ async function ingestTranscripts(orgId, opts = {}, deps = {}) {
     .sort((a, b) => feedWatermark.compareByTsId({ ts: a.mtimeIso, id: a.sessionId }, { ts: b.mtimeIso, id: b.sessionId }));
   const eligible = allEligible.slice(0, maxSessions);
   const remaining = allEligible.slice(maxSessions).map((e) => ({ ts: e.mtimeIso, id: e.sessionId }));
-  const processed = [];
 
   const sessionPaths = new Map(); // sessionId -> relPaths rendered this tick
 
@@ -589,77 +594,207 @@ async function ingestTranscripts(orgId, opts = {}, deps = {}) {
     // BRAIN2 P2c: this return was silent while the watermark sat frozen for
     // weeks — every zero-doc tick must say why (no-silent-fallback rule).
     console.log(`[FeedTranscriptSource] org=${orgId}: 0 eligible of ${entries.length} sessions (dir=${dir}, watermark=${storedWatermark || 'none'}) — nothing to push`);
+    result.filesSkipped = entries.length;
     await reconcileDeletions();
     return result;
   }
 
-  const docs = [];
-  const superseded = [];
-  let newWatermark = storedWatermark || null;
-
-  for (const entry of eligible) {
-    try {
-      const { docs: sessionDocs, supersededPaths } = await collectSessionDocuments(entry, fsImpl);
-      docs.push(...sessionDocs);
-      sessionPaths.set(entry.sessionId, sessionDocs.map((d) => d.relPath));
-      superseded.push(...supersededPaths);
-      result.sessionsRead++;
-      if (entry.mtimeIso) processed.push({ ts: entry.mtimeIso, id: entry.sessionId });
-    } catch (err) {
-      console.error(`[FeedTranscriptSource] org=${orgId}: skipping session ${entry.sessionId} — ${err.message}`);
+  // FEED converge (2026-10-24): process in bounded CHUNKS, push each chunk, and
+  // advance the durable cursor after every successful chunk, never only at the
+  // end of a whole tick. A tick is bounded by bytes (not wall clock), yields to
+  // the event loop between files, counts failures per file, and retires a file
+  // that keeps failing (durably, with a reason) so it can never wedge the feed.
+  const tickByteBudget = Number(deps.tickBytes) || DEFAULT_TICK_BYTES;
+  const chunkByteBudget = Number(deps.chunkBytes) || DEFAULT_CHUNK_BYTES;
+  const maxFailures = Number(deps.maxFailures) || DEFAULT_MAX_FAILURES;
+  const failures = await loadFailures(manifestStore, orgId);
+  let failuresDirty = false;
+  const fpOf = (e) => `${e.size ?? 0}:${e.mtimeIso}`;
+  const isRetired = (e) => failures[e.sessionId]?.retired && failures[e.sessionId].fp === fpOf(e);
+  const saveFailures = async () => {
+    if (!failuresDirty || dryRun) return;
+    failuresDirty = false;
+    await saveFailuresTo(manifestStore, orgId, failures);
+  };
+  const recordFailure = (e, reason) => {
+    const prev = failures[e.sessionId];
+    const same = prev && prev.fp === fpOf(e);
+    const n = (same ? prev.n : 0) + 1;
+    const retired = n >= maxFailures;
+    failures[e.sessionId] = { n, reason: String(reason).slice(0, 300), fp: fpOf(e), retired, at: new Date().toISOString() };
+    failuresDirty = true;
+    result.filesFailed++;
+    if (retired) {
+      result.filesRetired++;
+      console.error(`[FeedTranscriptSource] org=${orgId}: RETIRED session ${e.sessionId} after ${n} failures (${failures[e.sessionId].reason}); skipped until the file changes`);
     }
-  }
+    return retired;
+  };
 
-  newWatermark = feedWatermark.nextCursor(processed, remaining) || newWatermark;
+  let vaultId = null;
+  let infraError = false;
+  let stop = false;
+  let currentCursor = storedWatermark || null;
+  let chunk = []; // { entry, sessionDocs, supersededPaths }
+  let chunkBytes = 0;
+  let passed = []; // entries cleared (incl. retired/skipped) since last cursor advance
 
-  if (docs.length === 0) {
-    console.log(`[FeedTranscriptSource] org=${orgId}: ${eligible.length} eligible sessions yielded 0 docs (sessionsRead=${result.sessionsRead}) — watermark NOT advancing past them`);
-    await reconcileDeletions();
-    return result;
-  }
-
-  if (dryRun) {
-    console.log(`[FeedTranscriptSource] org=${orgId}: DRY RUN — ${docs.length} docs from ${result.sessionsRead} sessions, nothing pushed, watermark unchanged`);
-    await reconcileDeletions();
-    return result; // tallies sessionsRead, pushes/advances nothing
-  }
-
-  try {
-    const vaultId = await ensurePushVaultFn(orgId, VAULT_NAME, { scope: 'org', userId, fetchImpl });
-    if (!vaultId) {
-      result.error = 'ensurePushVault returned no vaultId';
-      console.error(`[FeedTranscriptSource] org=${orgId}: ${result.error} — not advancing watermark`);
-      return result;
-    }
-
-    const pushResult = await pushDocumentsFn(orgId, vaultId, docs, { userId, fetchImpl });
-    if (pushResult?.error) {
-      result.error = pushResult.error;
-      console.error(`[FeedTranscriptSource] org=${orgId}: push failed — ${pushResult.error} — not advancing watermark`);
-      return result;
-    }
-
-    result.docsPushed = docs.length;
-    if (superseded.length > 0) {
-      const del = await pushDeletionsFn(orgId, vaultId, superseded, { userId, fetchImpl });
-      if (del?.error) console.error(`[FeedTranscriptSource] org=${orgId}: superseded-note tombstone failed, ${del.error}`);
-    }
-    await reconcileDeletions(vaultId);
-    console.log(`[FeedTranscriptSource] org=${orgId}: pushed ${docs.length} docs from ${result.sessionsRead} sessions to vault ${vaultId} (watermark ${storedWatermark || 'none'} -> ${newWatermark})`);
-
-    if (newWatermark && newWatermark !== storedWatermark) {
-      try {
-        await setWatermarkFn(orgId, newWatermark);
-      } catch (err) {
+  const advance = async (entries2) => {
+    const proc = entries2.filter((e) => e.mtimeIso).map((e) => ({ ts: e.mtimeIso, id: e.sessionId }));
+    const cur = feedWatermark.nextCursor(proc, []);
+    if (cur && cur !== currentCursor) {
+      try { await setWatermarkFn(orgId, cur); currentCursor = cur; } catch (err) {
         console.error(`[FeedTranscriptSource] org=${orgId}: watermark write failed — ${err.message}`);
       }
     }
-  } catch (err) {
-    result.error = `push failed — ${err.message}`;
-    console.error(`[FeedTranscriptSource] org=${orgId}: ${result.error} — not advancing watermark`);
+  };
+
+  const pushOne = async (items) => {
+    const docs = items.flatMap((i) => i.sessionDocs);
+    const superseded = items.flatMap((i) => i.supersededPaths);
+    if (docs.length > 0) {
+      const pushResult = await pushDocumentsFn(orgId, vaultId, docs, { userId, fetchImpl });
+      if (pushResult?.error) return { ok: false, error: pushResult.error };
+      result.docsPushed += docs.length;
+      if (superseded.length > 0) {
+        const del = await pushDeletionsFn(orgId, vaultId, superseded, { userId, fetchImpl });
+        if (del?.error) console.error(`[FeedTranscriptSource] org=${orgId}: superseded-note tombstone failed, ${del.error}`);
+      }
+    }
+    for (const i of items) {
+      sessionPaths.set(i.entry.sessionId, i.sessionDocs.map((d) => d.relPath));
+      if (failures[i.entry.sessionId]) { delete failures[i.entry.sessionId]; failuresDirty = true; }
+    }
+    return { ok: true };
+  };
+
+  const flush = async () => {
+    if (chunk.length === 0 && passed.length === 0) return true;
+    const items = chunk;
+    const passedNow = passed;
+    chunk = [];
+    chunkBytes = 0;
+    passed = [];
+    if (dryRun) return true;
+    if (items.some((i) => i.sessionDocs.length > 0) && !vaultId) {
+      try { vaultId = await ensurePushVaultFn(orgId, VAULT_NAME, { scope: 'org', userId, fetchImpl }); } catch (err) {
+        result.error = `push failed — ${err.message}`;
+      }
+      if (!vaultId) {
+        result.error = result.error || 'ensurePushVault returned no vaultId';
+        console.error(`[FeedTranscriptSource] org=${orgId}: ${result.error} — not advancing watermark`);
+        infraError = true;
+        return false;
+      }
+    }
+    let r = await pushOne(items);
+    if (r.ok) {
+      result.filesDone += items.length;
+      await advance([...passedNow, ...items.map((i) => i.entry)]);
+      return true;
+    }
+    // Chunk push failed: retry file by file so the failure is attributed to the file at fault
+    // and files before it still advance the watermark.
+    const single = items.length > 1 ? items : [];
+    const doneEntries = [...passedNow];
+    for (const it of single) {
+      const rr = await pushOne([it]);
+      if (rr.ok) { result.filesDone++; doneEntries.push(it.entry); continue; }
+      r = rr;
+      await advance(doneEntries);
+      const retired = recordFailure(it.entry, `push failed: ${r.error}`);
+      result.error = `push failed — ${r.error}`;
+      console.error(`[FeedTranscriptSource] org=${orgId}: push failed for ${it.entry.sessionId} — ${r.error} (watermark kept at ${currentCursor || 'none'})`);
+      if (retired) { doneEntries.push(it.entry); await advance(doneEntries); return true; }
+      return false;
+    }
+    if (single.length > 0) { await advance(doneEntries); return true; }
+    await advance(passedNow);
+    const retired = recordFailure(items[0].entry, `push failed: ${r.error}`);
+    result.error = `push failed — ${r.error}`;
+    console.error(`[FeedTranscriptSource] org=${orgId}: push failed for ${items[0].entry.sessionId} — ${r.error} (watermark kept at ${currentCursor || 'none'})`);
+    if (retired) { await advance([items[0].entry]); return true; }
+    return false;
+  };
+
+  let handled = 0;
+  for (const entry of eligible) {
+    if (stop) break;
+    if (opts.signal?.aborted) { result.moreWork = true; break; }
+    if (result.bytesRead >= tickByteBudget && handled > 0) { break; }
+    if (isRetired(entry)) {
+      result.filesSkipped++;
+      passed.push(entry);
+      handled++;
+      continue;
+    }
+    try {
+      const { docs: sessionDocs, supersededPaths } = await collectSessionDocuments(entry, fsImpl);
+      result.bytesRead += entry.size || 0;
+      result.sessionsRead++;
+      chunk.push({ entry, sessionDocs, supersededPaths });
+      chunkBytes += entry.size || 0;
+      handled++;
+    } catch (err) {
+      result.bytesRead += entry.size || 0;
+      handled++;
+      console.error(`[FeedTranscriptSource] org=${orgId}: session ${entry.sessionId} failed — ${err.message}`);
+      if (!(await flush())) { stop = true; break; }
+      const retired = recordFailure(entry, err.message);
+      result.error = result.error || `session ${entry.sessionId} failed — ${err.message}`;
+      if (retired) { passed.push(entry); continue; }
+      stop = true;
+      break;
+    }
+    if (chunkBytes >= chunkByteBudget) {
+      if (!(await flush())) { stop = true; break; }
+    }
+    await new Promise((resolve) => setImmediate(resolve));
   }
 
+  if (!stop) {
+    if (dryRun) {
+      const nDocs = chunk.reduce((n, i) => n + i.sessionDocs.length, 0);
+      console.log(`[FeedTranscriptSource] org=${orgId}: DRY RUN, ${nDocs} docs from ${result.sessionsRead} sessions, nothing pushed, watermark unchanged`);
+      await reconcileDeletions();
+      return result;
+    }
+    await flush();
+  }
+  await saveFailures();
+
+  if (handled < eligible.length || remaining.length > 0) result.moreWork = true;
+  result.filesSkipped += entries.length - allEligible.length;
+
+  const tag = `[FeedTranscriptSource] org=${orgId}`;
+  console.log(`${tag}: tick bytesRead=${result.bytesRead} filesDone=${result.filesDone} filesSkipped=${result.filesSkipped} filesFailed=${result.filesFailed} filesRetired=${result.filesRetired} docsPushed=${result.docsPushed} moreWork=${!!result.moreWork} (watermark ${storedWatermark || 'none'} -> ${currentCursor || 'none'})`);
+
+  if (!infraError && !result.error) await reconcileDeletions(vaultId || undefined);
   return result;
+}
+
+const FAILURES_KEY = `${SOURCE_TYPE}:failures`;
+const memFailures = new Map();
+
+async function loadFailures(store, orgId) {
+  try {
+    if (!store) return memFailures.get(orgId) || {};
+    const raw = await store.get(orgId, FAILURES_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (err) {
+    console.error(`[FeedTranscriptSource] org=${orgId}: failure ledger read failed, ${err.message}`);
+    return {};
+  }
+}
+
+async function saveFailuresTo(store, orgId, failures) {
+  try {
+    if (!store) { memFailures.set(orgId, failures); return; }
+    await store.set(orgId, FAILURES_KEY, JSON.stringify(failures));
+  } catch (err) {
+    console.error(`[FeedTranscriptSource] org=${orgId}: failure ledger write failed, ${err.message}`);
+  }
 }
 
 module.exports = {

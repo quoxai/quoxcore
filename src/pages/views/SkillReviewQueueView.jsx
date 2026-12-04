@@ -7,12 +7,14 @@
  * Per design system: composes only global qx-* classes. No bespoke CSS.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useState } from 'react'
 import {
   listSkillReviewQueue,
   approveSkillReview,
   rejectSkillReview,
 } from '../../services/quoxflowClient'
+import AuthContext from '../../contexts/AuthContext'
+import { useStepUp } from '../../hooks/useStepUp.jsx'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -72,7 +74,7 @@ function rubricBarStyle(score) {
 
 // ─── Detail Panel ─────────────────────────────────────────────────────────────
 
-function DetailPanel({ item, onDecide }) {
+function DetailPanel({ item, onDecide, decideFetch }) {
   const [comment, setComment] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -100,7 +102,8 @@ function DetailPanel({ item, onDecide }) {
     setError(null)
     try {
       if (decision === 'approve') {
-        await approveSkillReview(item.id, { comment })
+        // VULCAN: approve needs the person's step-up PIN, bound to this item.
+        await approveSkillReview(item.id, { comment, decideFetch })
       } else {
         await rejectSkillReview(item.id, { comment })
       }
@@ -363,6 +366,10 @@ export default function SkillReviewQueueView() {
   const [loading, setLoading] = useState(true)
   const [fetchError, setFetchError] = useState(null)
   const [selectedId, setSelectedId] = useState(null)
+  // Read the context directly (no throw outside an AuthProvider); with no auth there is no step-up client
+  // and the approve goes out unconfirmed, which QuoxFlow refuses.
+  const authFetch = useContext(AuthContext)?.authFetch
+  const { stepUpFetch, stepUpModal } = useStepUp(authFetch)
 
   const selectedItem = items.find(i => i.id === selectedId) || null
 
@@ -494,9 +501,10 @@ export default function SkillReviewQueueView() {
 
           {/* Right: detail panel */}
           <div style={{ flex: 1, minWidth: 0 }}>
-            <DetailPanel item={selectedItem} onDecide={handleDecide} />
+            <DetailPanel item={selectedItem} onDecide={handleDecide} decideFetch={authFetch ? stepUpFetch : undefined} />
           </div>
         </div>
+        {stepUpModal}
 
       </div>
     </div>

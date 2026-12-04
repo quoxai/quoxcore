@@ -77,11 +77,15 @@ export async function analyzeLineage(
     : lesson;
 }
 
+import { collectorFetch, resolveCollectorRetry, type CollectorRetryOptions } from '../executors/lib/collector-client.js';
+
 export interface LineageAnalyzerCollectorClientConfig {
   /** Base URL of the collector service (e.g. http://collector:9848) */
   collectorUrl: string;
   /** Service-to-service API key */
   serviceKey: string;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 /**
@@ -95,10 +99,11 @@ export function createLineageAnalyzerCollectorClient(
   config: LineageAnalyzerCollectorClientConfig,
 ): LineageAnalyzerLlmClient {
   const { collectorUrl, serviceKey } = config;
+  const retry = resolveCollectorRetry(config.retry);
 
   return {
     async complete(req) {
-      const response = await fetch(`${collectorUrl}/api/internal/agents/invoke`, {
+      const response = await collectorFetch(`${collectorUrl}/api/internal/agents/invoke`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -111,7 +116,7 @@ export function createLineageAnalyzerCollectorClient(
           no_tools: true,
           ...(req.max_tokens !== undefined ? { max_tokens: req.max_tokens } : {}),
         }),
-      });
+      }, { retry });
 
       if (!response.ok) {
         const text = await response.text().catch(() => '<unreadable>');

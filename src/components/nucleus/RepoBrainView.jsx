@@ -19,6 +19,8 @@ import ManageRepos from './ManageRepos'
 import ConnectionsView from './ConnectionsView'
 import HowToUseView from './HowToUseView'
 import { RepoBrainProvider, useRepoBrainStatus } from './RepoBrainContext'
+// DEVSUITE-TERMINAL P12: live Queries strip, mirrors `quox devbox repobrain-feed` (owner only).
+import RepoBrainQueriesStrip from './RepoBrainQueriesStrip'
 import QHorn from '../ui/QHorn'
 
 const TABS = [
@@ -86,6 +88,7 @@ export default function RepoBrainView() {
     <RepoBrainProvider>
       <div className="qx-view" style={{ height: '100%', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         <CommandStrip onAddRepo={() => switchTab('repos')} />
+        <RepoBrainQueriesStrip />
 
         <div className="qx-tabs" role="tablist" aria-label="RepoBrain tabs" style={{ marginTop: 16 }}>
           {TABS.map(t => (

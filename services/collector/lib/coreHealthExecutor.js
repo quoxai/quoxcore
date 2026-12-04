@@ -11,6 +11,7 @@ const SERVICES = [
   { name: 'memory', port: 3103, path: '/health' },
   { name: 'tasks', port: 3104, path: '/health' },
   { name: 'collector', port: 9848, path: '/health' },
+  { name: 'orchestrator', port: 3100, path: '/health' },
   { name: 'quoxflow', port: 3200, path: '/health' }
 ];
 

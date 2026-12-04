@@ -96,13 +96,27 @@ function convDeskStatus(row) {
   }
   if (row?.last_message_role === 'user') return 'waiting'
   if (row?.last_message_role === 'operator') return 'answered'
+  // QUOXCHAT-BRUTALOOP W19: the latest turn is one no model answered (the
+  // collector persisted an error row), so the visitor needs a person.
+  if (aiFailed(row)) return 'waiting'
   return 'ai'
 }
 
-const STATUS_LABEL = { waiting: 'Waiting', answered: 'Answered', ai: 'AI active' }
+// The latest message carries an error_outcome and is not a visitor or
+// operator turn: nobody has answered since the AI failed.
+function aiFailed(row) {
+  return row?.status !== 'handed_off'
+    && Boolean(row?.last_message_error_outcome)
+    && row?.last_message_role !== 'user'
+    && row?.last_message_role !== 'operator'
+}
 
-function StatusBadge({ status }) {
-  return <span className={`ls-status ls-status--${status}`}>{STATUS_LABEL[status]}</span>
+const STATUS_LABEL = { waiting: 'Waiting', answered: 'Answered', ai: 'AI active', ai_failed: 'AI failed' }
+
+// ai_failed is a waiting state with its reason named; it shares the waiting style.
+function StatusBadge({ status, row }) {
+  const label = status === 'waiting' && aiFailed(row) ? STATUS_LABEL.ai_failed : STATUS_LABEL[status]
+  return <span className={`ls-status ls-status--${status}`}>{label}</span>
 }
 
 function lastActivity(row) {
@@ -303,7 +317,7 @@ export default function LiveSupportView() {
                 >
                   <div className="ls-conv-line1">
                     <span className="ls-conv-name">{visitorDisplay(c)}</span>
-                    <StatusBadge status={status} />
+                    <StatusBadge status={status} row={c} />
                   </div>
                   <div className="ls-conv-line2">
                     <span className="ls-conv-preview">
@@ -336,7 +350,7 @@ export default function LiveSupportView() {
             <>
               <div className="ls-room-header">
                 <span className="ls-room-title">{selectedName}</span>
-                <StatusBadge status={convDeskStatus(selectedConv)} />
+                <StatusBadge status={convDeskStatus(selectedConv)} row={selectedConv} />
                 {/* Matrix upgrade affordance: only rendered when this
                     deployment minted a governed room for the conversation.
                     Matrix-less installs never set matrix_room_id, so no

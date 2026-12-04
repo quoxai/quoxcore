@@ -20,6 +20,19 @@ const HISTORY_KEY = 'quox_service_history'
 const MAX_HISTORY_HOURS = 24
 const MAX_ENTRIES_PER_SERVICE = 2880 // 24 hours at 30-second intervals
 
+// A service that reports a fresh boot (uptime_seconds) was deliberately or
+// automatically restarted. Failed probes in the few minutes before that boot
+// are the restart itself (a quox-build deploy recreates the container), not
+// lost availability, so they are flagged `restart` and left out of uptime.
+// A long outage that ENDS in a restart still counts, except its last minutes.
+export const RESTART_WINDOW_MS = 3 * 60 * 1000
+
+function bootTimeFrom(service, timestamp) {
+  const u = service?.uptime
+  if (typeof u !== 'number' || !Number.isFinite(u) || u < 0) return null
+  return timestamp - u * 1000
+}
+
 /**
  * Get stored history from localStorage
  */
@@ -80,6 +93,13 @@ export function recordHealthCheck(healthResult) {
     }
 
     const serviceHistory = history[serviceKey]
+
+    // 2026-11-06: a `stale` reading is a cooldown short-circuit in
+    // checkService; nothing was probed. Recording it as `down` turned one
+    // failed probe during a collector redeploy into 30 minutes of downtime
+    // and a "Low Uptime" alert for every service. Unprobed is not a sample.
+    if (service.stale) continue
+
     const previousStatus = serviceHistory.lastStatus
     const currentStatus = service.healthy ? 'healthy' :
                          service.responding ? 'degraded' : 'down'
@@ -107,6 +127,17 @@ export function recordHealthCheck(healthResult) {
     }
 
     serviceHistory.lastStatus = currentStatus
+
+    if (currentStatus === 'healthy') {
+      const bootAt = bootTimeFrom(service, timestamp)
+      if (bootAt !== null) {
+        for (const c of serviceHistory.checks) {
+          if (!c.healthy && c.timestamp >= bootAt - RESTART_WINDOW_MS && c.timestamp <= bootAt + RESTART_WINDOW_MS) {
+            c.restart = true
+          }
+        }
+      }
+    }
   }
 
   // Prune and save
@@ -126,15 +157,31 @@ export function getServiceUptime(serviceKey, hours = 24) {
     return null
   }
 
-  const cutoff = Date.now() - (hours * 60 * 60 * 1000)
-  const relevantChecks = serviceHistory.checks.filter(c => c.timestamp > cutoff)
+  const detail = getServiceUptimeDetail(serviceKey, hours)
+  return detail ? detail.uptime : null
+}
 
-  if (relevantChecks.length === 0) {
-    return null
-  }
+/**
+ * Uptime with the sample it was computed from, so an alert can say over what
+ * window and how many probes. Checks inside a restart window are excluded.
+ */
+export function getServiceUptimeDetail(serviceKey, hours = 24) {
+  const serviceHistory = getHistory()[serviceKey]
+  if (!serviceHistory?.checks?.length) return null
+
+  const cutoff = Date.now() - (hours * 60 * 60 * 1000)
+  const inWindow = serviceHistory.checks.filter(c => c.timestamp > cutoff)
+  const relevantChecks = inWindow.filter(c => !c.restart)
+  if (relevantChecks.length === 0) return null
 
   const healthyChecks = relevantChecks.filter(c => c.healthy).length
-  return Math.round((healthyChecks / relevantChecks.length) * 1000) / 10 // One decimal
+  return {
+    uptime: Math.round((healthyChecks / relevantChecks.length) * 1000) / 10, // One decimal
+    hours,
+    probes: relevantChecks.length,
+    excludedRestartProbes: inWindow.length - relevantChecks.length,
+    since: relevantChecks[0].timestamp
+  }
 }
 
 /**
@@ -270,6 +317,7 @@ export function clearHistory() {
 export default {
   recordHealthCheck,
   getServiceUptime,
+  getServiceUptimeDetail,
   getAverageResponseTime,
   getResponseTimeTrend,
   getStatusHistory,

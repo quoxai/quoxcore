@@ -14,6 +14,8 @@ import { useNavigate } from 'react-router-dom';
 import SettingsSection from './SettingsSection';
 import SettingsCard, { SettingsGroup } from './SettingsCard';
 import TerminalEmbed from '../terminal/TerminalEmbed';
+import { buildIntegrationLoginWsUrl } from '../terminal/terminalWsUrl';
+import { terminalAccess, orgRoleOf } from '../terminal/terminalAccess';
 import CredentialPicker from '../integrations/CredentialPicker';
 import { useWorkspace } from '../../contexts/WorkspaceContext';
 import { useAuth } from '../../contexts/AuthContext';
@@ -314,6 +316,9 @@ export default function CoreIntegrations() {
     const { currentOrg } = useWorkspace() || {};
     const { authFetch } = useAuth();
     const llmRoutingPolicy = useLlmRoutingPolicy(authFetch, currentOrg?.id);
+    // The login terminal (/collector/terminal/ws) is a host shell: org owner
+    // only (owner decision 2026-11-15, mirrors the collector shell gate).
+    const canLoginTerminal = terminalAccess(orgRoleOf(currentOrg)).canIntegrationLogin;
 
     useEffect(() => { loadConfigStatus(); }, []);
 
@@ -583,36 +588,45 @@ export default function CoreIntegrations() {
                                     )}
                                 </div>
                             </div>
-                            <div style={{ marginTop: '0.75rem' }}>
-                                <button
-                                    className="core-integration-save"
-                                    onClick={() => setShowTerminal(prev => !prev)}
-                                    disabled={terminalUnavailable}
-                                    style={{ background: showTerminal ? 'rgba(255,255,255,0.1)' : undefined, color: showTerminal ? 'rgba(255,255,255,0.8)' : undefined }}
-                                >
-                                    {showTerminal ? 'Close Terminal' : 'Open Terminal'}
-                                </button>
-                                <span className="core-integration-hint" style={{ marginLeft: '0.75rem' }}>
-                                    {terminalHint}
-                                </span>
-                            </div>
-                            {terminalUnavailable && (
-                                <div className="core-integration-hint" style={{ marginTop: '0.75rem', display: 'block' }}>
-                                    {terminalCapability?.detail ? `${terminalHint} (${terminalCapability.detail})` : terminalHint}
+                            {!canLoginTerminal && (
+                                <div className="core-integration-hint" data-testid="claude-login-owner-only" style={{ marginTop: '0.75rem', display: 'block' }}>
+                                    Signing in through the web terminal is open to the org owner only.
                                 </div>
                             )}
-                            {showTerminal && (
+                            {canLoginTerminal && (
                                 <>
-                                    <div className="core-integration-hint" style={{ marginTop: '0.5rem', display: 'block', fontSize: '11px', opacity: 0.75 }}>
-                                        Claude CLI captures the mouse. To copy the login URL, <strong>hold Shift while dragging</strong> to select, then Ctrl/Cmd+C. Right-click selects a word. Paste with Ctrl+Shift+V (or Cmd+V on Mac).
+                                    <div style={{ marginTop: '0.75rem' }}>
+                                        <button
+                                            className="core-integration-save"
+                                            onClick={() => setShowTerminal(prev => !prev)}
+                                            disabled={terminalUnavailable}
+                                            style={{ background: showTerminal ? 'rgba(255,255,255,0.1)' : undefined, color: showTerminal ? 'rgba(255,255,255,0.8)' : undefined }}
+                                        >
+                                            {showTerminal ? 'Close Terminal' : 'Open Terminal'}
+                                        </button>
+                                        <span className="core-integration-hint" style={{ marginLeft: '0.75rem' }}>
+                                            {terminalHint}
+                                        </span>
                                     </div>
-                                    <div style={{ marginTop: '0.5rem', borderRadius: '6px', overflow: 'hidden', height: 350 }}>
-                                        <TerminalEmbed
-                                            wsUrl={`${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/collector/terminal/ws`}
-                                            onConnect={() => showNotif('Terminal connected, login flow starting...', 'success')}
-                                            onDisconnect={() => { setTimeout(() => loadConfigStatus(), 1000); }}
-                                        />
-                                    </div>
+                                    {terminalUnavailable && (
+                                        <div className="core-integration-hint" style={{ marginTop: '0.75rem', display: 'block' }}>
+                                            {terminalCapability?.detail ? `${terminalHint} (${terminalCapability.detail})` : terminalHint}
+                                        </div>
+                                    )}
+                                    {showTerminal && (
+                                        <>
+                                            <div className="core-integration-hint" style={{ marginTop: '0.5rem', display: 'block', fontSize: '11px', opacity: 0.75 }}>
+                                                Claude CLI captures the mouse. To copy the login URL, <strong>hold Shift while dragging</strong> to select, then Ctrl/Cmd+C. Right-click selects a word. Paste with Ctrl+Shift+V (or Cmd+V on Mac).
+                                            </div>
+                                            <div style={{ marginTop: '0.5rem', borderRadius: '6px', overflow: 'hidden', height: 350 }}>
+                                                <TerminalEmbed
+                                                    wsUrl={buildIntegrationLoginWsUrl(window.location)}
+                                                    onConnect={() => showNotif('Terminal connected, login flow starting...', 'success')}
+                                                    onDisconnect={() => { setTimeout(() => loadConfigStatus(), 1000); }}
+                                                />
+                                            </div>
+                                        </>
+                                    )}
                                 </>
                             )}
                         </div>
@@ -639,29 +653,38 @@ export default function CoreIntegrations() {
                                     )}
                                 </div>
                             </div>
-                            <div style={{ marginTop: '0.75rem' }}>
-                                <button
-                                    className="core-integration-save"
-                                    onClick={() => setShowCodexTerminal(prev => !prev)}
-                                    disabled={chatStatus?.codexCli?.installed === false}
-                                    style={{ background: showCodexTerminal ? 'rgba(255,255,255,0.1)' : undefined, color: showCodexTerminal ? 'rgba(255,255,255,0.8)' : undefined }}
-                                >
-                                    {showCodexTerminal ? 'Close Terminal' : 'Open Terminal'}
-                                </button>
-                                <span className="core-integration-hint" style={{ marginLeft: '0.75rem' }}>
-                                    {chatStatus?.codexCli?.installed === false
-                                        ? 'The codex CLI is not installed in this deployment.'
-                                        : 'Shows a URL and one-time code; open the URL on any device to sign in'}
-                                </span>
-                            </div>
-                            {showCodexTerminal && (
-                                <div style={{ marginTop: '0.5rem', borderRadius: '6px', overflow: 'hidden', height: 350 }}>
-                                    <TerminalEmbed
-                                        wsUrl={`${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/collector/terminal/ws?app=codex`}
-                                        onConnect={() => showNotif('Terminal connected, device-auth code incoming...', 'success')}
-                                        onDisconnect={() => { setTimeout(() => loadConfigStatus(), 1000); }}
-                                    />
+                            {!canLoginTerminal && (
+                                <div className="core-integration-hint" data-testid="codex-login-owner-only" style={{ marginTop: '0.75rem', display: 'block' }}>
+                                    Signing in through the web terminal is open to the org owner only.
                                 </div>
+                            )}
+                            {canLoginTerminal && (
+                                <>
+                                    <div style={{ marginTop: '0.75rem' }}>
+                                        <button
+                                            className="core-integration-save"
+                                            onClick={() => setShowCodexTerminal(prev => !prev)}
+                                            disabled={chatStatus?.codexCli?.installed === false}
+                                            style={{ background: showCodexTerminal ? 'rgba(255,255,255,0.1)' : undefined, color: showCodexTerminal ? 'rgba(255,255,255,0.8)' : undefined }}
+                                        >
+                                            {showCodexTerminal ? 'Close Terminal' : 'Open Terminal'}
+                                        </button>
+                                        <span className="core-integration-hint" style={{ marginLeft: '0.75rem' }}>
+                                            {chatStatus?.codexCli?.installed === false
+                                                ? 'The codex CLI is not installed in this deployment.'
+                                                : 'Shows a URL and one-time code; open the URL on any device to sign in'}
+                                        </span>
+                                    </div>
+                                    {showCodexTerminal && (
+                                        <div style={{ marginTop: '0.5rem', borderRadius: '6px', overflow: 'hidden', height: 350 }}>
+                                            <TerminalEmbed
+                                                wsUrl={buildIntegrationLoginWsUrl(window.location, 'codex')}
+                                                onConnect={() => showNotif('Terminal connected, device-auth code incoming...', 'success')}
+                                                onDisconnect={() => { setTimeout(() => loadConfigStatus(), 1000); }}
+                                            />
+                                        </div>
+                                    )}
+                                </>
                             )}
                         </div>
                     </SettingsGroup>

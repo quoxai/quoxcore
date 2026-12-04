@@ -28,17 +28,27 @@ const INCIDENT_TYPES = [
   // a broken WARD chain window, or a witnessed hash diverging from its
   // decrypted source envelope. corr is qtrust:<direction>:<subject>.
   'evidence_mismatch',
+  // WAZ P11: a Wazuh incident at or above the org's notify level (lib/wazuhGovernanceLink.js). corr is
+  // wazuh:<wazuh incident id>, severity from the rule level. Host security events, not agent behaviour, so
+  // agentBehaviorService's violation counts deliberately do not include it.
+  'wazuh_alert',
 ];
 
 const INCIDENT_SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 
+// WAZ P12: 'assigned' = handed to a named owner (slot, agent or person) who has not started; 'investigating' = a
+// person claimed it and is on it. The column is plain TEXT with no CHECK constraint, so existing databases need no
+// migration: rows already stored keep their status.
 const INCIDENT_STATUSES = [
   'open',
+  'assigned',
   'investigating',
   'resolved',
   'closed',
   'false_positive',
 ];
+
+const ASSIGNED_NEEDS_ASSIGNEE = 'status assigned needs an assignee: hand it to someone (assign, or claim with assigned_to "me")';
 
 const UPDATABLE_FIELDS = [
   'status',
@@ -89,14 +99,25 @@ function initGovernanceIncidents(db) {
     CREATE INDEX IF NOT EXISTS idx_incidents_created ON governance_incidents(created_at);
     CREATE INDEX IF NOT EXISTS idx_incidents_severity ON governance_incidents(severity);
   `);
+  // VULCAN 2026-11-17: who closed a row through the bulk resolve door (lib/governanceIncidentBulkResolve.js).
+  // Additive, nullable; existing rows and the single-incident doors are unchanged.
+  const cols = db.prepare('PRAGMA table_info(governance_incidents)').all();
+  if (!cols.some((c) => c.name === 'resolved_by')) {
+    db.exec('ALTER TABLE governance_incidents ADD COLUMN resolved_by TEXT');
+  }
 }
 
 // ============================================================
 // Dedup key
 // ============================================================
 
-function computeDedupKey({ corr, layer, policy_id, incident_type }) {
+// FND_01M6Y1RPCK3GD8RRQ9NJE6ZEAV (VULCAN 2026-11-08): the org is part of the key. Without it two orgs with the same
+// corr|layer|policy|type merged into ONE row: the second org overwrote the first org's fields and got its row back
+// (anomaly corrs are ANOM_<agent>_<metric>_<hour> and core agent ids are the same in every org). Rows written before
+// this keep their old key, so an incident still open at deploy time collapses into a fresh row once, never across orgs.
+function computeDedupKey({ org_id, corr, layer, policy_id, incident_type }) {
   const parts = [
+    org_id ?? '',
     corr ?? '',
     layer ?? '',
     policy_id ?? '',
@@ -133,6 +154,9 @@ function validateOnCreate(input) {
   if (input.status && !INCIDENT_STATUSES.includes(input.status)) {
     throw new Error(`status must be one of: ${INCIDENT_STATUSES.join(', ')}`);
   }
+  if (input.status === 'assigned' && !(input.assigned_to && String(input.assigned_to).trim())) {
+    throw new Error(ASSIGNED_NEEDS_ASSIGNEE);
+  }
 }
 
 function createIncident(db, input) {
@@ -141,6 +165,7 @@ function createIncident(db, input) {
   const id = generateIncidentId();
   const ts = nowIso();
   const dedup_key = computeDedupKey({
+    org_id: input.org_id,
     corr: input.corr,
     layer: input.layer ?? null,
     policy_id: input.policy_id ?? null,
@@ -154,9 +179,15 @@ function createIncident(db, input) {
   // runs synchronously on one writer so the SELECT → INSERT sequence
   // isn't racy in practice.
   const existing = db
-    .prepare('SELECT id FROM governance_incidents WHERE dedup_key = ?')
+    .prepare('SELECT id, envelope_ids FROM governance_incidents WHERE dedup_key = ?')
     .get(dedup_key);
   const inserted = !existing;
+  // WAZ-11: on an upsert, MERGE envelope_ids (existing first, then any new ids) instead of replacing them, so a
+  // re-link that carries no envelope (wazuhGovernanceLink) never erases lifecycle envelopes already linked.
+  const incomingEnvelopeIds = Array.isArray(input.envelope_ids) ? input.envelope_ids : [];
+  const envelopeIds = existing
+    ? mergeEnvelopeIds(safeJsonArray(existing.envelope_ids), incomingEnvelopeIds)
+    : incomingEnvelopeIds;
 
   const row = {
     id,
@@ -169,7 +200,7 @@ function createIncident(db, input) {
     policy_name: input.policy_name ?? null,
     framework_mapping: JSON.stringify(input.framework_mapping ?? []),
     corr: input.corr,
-    envelope_ids: JSON.stringify(input.envelope_ids ?? []),
+    envelope_ids: JSON.stringify(envelopeIds),
     agent_id: input.agent_id ?? null,
     user_id: input.user_id ?? null,
     title: input.title,
@@ -240,6 +271,33 @@ function createIncident(db, input) {
   return result;
 }
 
+const ENVELOPE_IDS_MAX = 200;
+
+function mergeEnvelopeIds(existing, incoming) {
+  const out = [];
+  for (const id of [...existing, ...incoming]) {
+    if (typeof id === 'string' && id && !out.includes(id)) out.push(id);
+  }
+  return out.slice(-ENVELOPE_IDS_MAX);
+}
+
+/**
+ * WAZ-11: link one stored AEE envelope id onto an incident, ONLY in the given org (the WHERE carries org_id, so a
+ * foreign id is never written). Idempotent. Returns true when the id is on the row afterwards, false otherwise.
+ * Does NOT touch witnessed_by_ward: that flag is set only by POST /governance/incidents/:id/witness.
+ */
+function appendIncidentEnvelopeId(db, id, orgId, envelopeId) {
+  if (!db || !id || !orgId || typeof envelopeId !== 'string' || !envelopeId) return false;
+  const row = db.prepare('SELECT envelope_ids FROM governance_incidents WHERE id = ? AND org_id = ?').get(String(id), String(orgId));
+  if (!row) return false;
+  const current = safeJsonArray(row.envelope_ids);
+  if (current.includes(envelopeId)) return true;
+  const merged = mergeEnvelopeIds(current, [envelopeId]);
+  const r = db.prepare('UPDATE governance_incidents SET envelope_ids = ?, updated_at = ? WHERE id = ? AND org_id = ?')
+    .run(JSON.stringify(merged), nowIso(), String(id), String(orgId));
+  return r.changes === 1;
+}
+
 function getIncident(db, id) {
   const row = db.prepare('SELECT * FROM governance_incidents WHERE id = ?').get(id);
   return row ? deserialize(row) : null;
@@ -303,6 +361,13 @@ function updateIncident(db, id, patch = {}) {
   if (patch.severity !== undefined && !INCIDENT_SEVERITIES.includes(patch.severity)) {
     throw new Error(`severity must be one of: ${INCIDENT_SEVERITIES.join(', ')}`);
   }
+  // WAZ P12: an incident in 'assigned' always names its owner. A write that would leave it 'assigned' with no assignee
+  // (moving to it with nobody on the row, or clearing the assignee while it stays assigned) is refused.
+  const finalStatus = patch.status !== undefined ? patch.status : existing.status;
+  const finalAssignee = patch.assigned_to !== undefined ? patch.assigned_to : existing.assigned_to;
+  if (finalStatus === 'assigned' && !(finalAssignee && String(finalAssignee).trim())) {
+    throw new Error(ASSIGNED_NEEDS_ASSIGNEE);
+  }
 
   const setClauses = [];
   const params = [];
@@ -322,6 +387,12 @@ function updateIncident(db, id, patch = {}) {
   if (patch.status !== undefined && terminal.has(patch.status) && !existing.resolved_at) {
     setClauses.push('resolved_at = ?');
     params.push(nowIso());
+  }
+  // WAZ-11 (audit batch 5, NEW-D b): moving a terminal incident back to open / investigating is a reopen; it is no
+  // longer resolved, so resolved_at is cleared (it is stamped afresh if it is resolved again).
+  if (patch.status !== undefined && !terminal.has(patch.status) && terminal.has(existing.status) && existing.resolved_at) {
+    setClauses.push('resolved_at = ?');
+    params.push(null);
   }
 
   if (setClauses.length === 0) {
@@ -504,11 +575,13 @@ module.exports = {
   INCIDENT_TYPES,
   INCIDENT_SEVERITIES,
   INCIDENT_STATUSES,
+  ASSIGNED_NEEDS_ASSIGNEE,
   initGovernanceIncidents,
   createIncident,
   getIncident,
   listIncidents,
   updateIncident,
+  appendIncidentEnvelopeId,
   computeDedupKey,
   isGovernanceRejection,
   mapEnvelopeToIncident,

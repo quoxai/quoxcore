@@ -7,6 +7,7 @@
 
 import { readFileSync, statSync, openSync, closeSync, unlinkSync } from 'node:fs';
 import { QuoxAuthError, QuoxApiError, QuoxTransientAuthError } from './errors.js';
+import { rateLimitHint, retryAfterMsFrom } from './loginGuard.js';
 import { loadResidentProfile, residentLogin, resolveResidentBaseUrl } from './residentAuth.js';
 
 // A resident agent has no refresh token: its expired-access-token seam is
@@ -159,6 +160,17 @@ async function acquireRefreshLock(file, { staleMs = 20000, waitMs = 20000 } = {}
   }
 }
 
+// H4: tag a failed bare fetch with the server and profile so the central error mapping can name the exact
+// `quox connect` command when the cause is a certificate this machine does not trust.
+async function fetchTagged(config, baseUrl, url, opts) {
+  try { return await fetch(url, opts); } catch (e) {
+    if (e && typeof e === 'object') {
+      try { e.quoxUrl = baseUrl; e.quoxProfile = config?.getActiveProfileName?.(); } catch { /* tagging is best effort */ }
+    }
+    throw e;
+  }
+}
+
 export function createAuth(config) {
   return {
     async login(baseUrl, email, password, orgId) {
@@ -170,7 +182,7 @@ export function createAuth(config) {
       const body = { email, password, client: 'cli' };
       if (orgId) body.org_id = orgId;
 
-      const res = await fetch(url, {
+      const res = await fetchTagged(config, baseUrl, url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -179,6 +191,12 @@ export function createAuth(config) {
       const data = await res.json();
 
       if (!res.ok) {
+        if (res.status === 429) {
+          const retryAfterMs = retryAfterMsFrom(res, data);
+          const err = new QuoxApiError(429, data.error, rateLimitHint({ retryAfterMs }));
+          err.retryAfterMs = retryAfterMs;
+          throw err;
+        }
         throw new QuoxApiError(res.status, data.error, data.message || 'Login failed');
       }
 
@@ -204,7 +222,7 @@ export function createAuth(config) {
 
     async verifyMfa(baseUrl, token, code) {
       const url = `${baseUrl}/api/mfa/verify`;
-      const res = await fetch(url, {
+      const res = await fetchTagged(config, baseUrl, url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

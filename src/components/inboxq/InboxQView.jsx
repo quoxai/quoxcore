@@ -47,6 +47,31 @@ const GearIcon = () => (
   </svg>
 );
 
+const LoadMoreIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 5v14" /><path d="M6 13l6 6 6-6" />
+  </svg>
+);
+
+const MESSAGE_PAGE_SIZE = 50;
+
+// When (date) filter for search (AQ-9E-10). Values map to the search route's
+// sinceTs / beforeTs (epoch ms), computed at search time. Today = since local
+// midnight; Older than 30 days = before now minus 30 days.
+const DAY_MS = 86400000;
+const WHEN_LABELS = { today: 'today', '7d': 'last 7 days', '30d': 'last 30 days', older30: 'older than 30 days' };
+function whenToRange(when, now) {
+  if (when === 'today') {
+    const midnight = new Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    return { sinceTs: midnight.getTime(), beforeTs: null };
+  }
+  if (when === '7d') return { sinceTs: now - 7 * DAY_MS, beforeTs: null };
+  if (when === '30d') return { sinceTs: now - 30 * DAY_MS, beforeTs: null };
+  if (when === 'older30') return { sinceTs: null, beforeTs: now - 30 * DAY_MS };
+  return { sinceTs: null, beforeTs: null };
+}
+
 const OverviewIcon = () => (
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <rect x="3" y="3" width="8" height="8" rx="1.5" /><rect x="13" y="3" width="8" height="8" rx="1.5" />
@@ -572,7 +597,7 @@ function MessageRow({ message, selected, onOpen, onBlock, onMove, onFileToFolder
             type="button"
             className="qx-btn qx-btn--sm qx-btn--ghost"
             onClick={stop(() => onBlock(message, 'sender'))}
-            title={`Block the sender${message.fromAddr ? ` ${message.fromAddr}` : ''}: stop their FUTURE mail. This message is already screened; use Confirm junk to move it to your Junk folder. Holds in Quox, not a mail-server rule.`}
+            title={`Block the sender${message.fromAddr ? ` ${message.fromAddr}` : ''}: stop their FUTURE mail. This message is already screened; use Confirm junk to move it to your Junk folder. Their future mail is also moved to your Junk folder on the next sync.`}
           >
             <BlockRowIcon /> Block sender
           </button>
@@ -581,7 +606,7 @@ function MessageRow({ message, selected, onOpen, onBlock, onMove, onFileToFolder
             type="button"
             className="qx-btn qx-btn--sm qx-btn--danger"
             onClick={stop(() => onBlock(message, 'sender'))}
-            title={`Block the sender${message.fromAddr ? ` ${message.fromAddr}` : ''}: screen their current mail out of view and auto-screen anything they send in future. Holds in Quox, not a mail-server rule.`}
+            title={`Block the sender${message.fromAddr ? ` ${message.fromAddr}` : ''}: screen their current mail in Quox and move their FUTURE mail to your Junk folder on the next sync, so it leaves your inbox in your other mail apps too.`}
           >
             <BlockRowIcon /> Block
           </button>
@@ -1443,6 +1468,12 @@ function InboxQContent() {
   const [messages, setMessages] = useState([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [messagesError, setMessagesError] = useState(null);
+  // Load-more paging for the zone list: the first page is 50, further pages
+  // are fetched by offset and appended. hasMore flips off when a page comes
+  // back short, so the button hides once everything is loaded.
+  const [messagesHasMore, setMessagesHasMore] = useState(false);
+  const [messagesMoreLoading, setMessagesMoreLoading] = useState(false);
+  const [syncNote, setSyncNote] = useState(null);
   // Folder-scoped browse (owner's #1 pre-onboarding blocker): a click on a
   // real IMAP folder in the nav loads that folder's stored messages via the
   // same search route the inbox_search agent tool uses, scoped to `folder`.
@@ -1451,6 +1482,24 @@ function InboxQContent() {
   const [folderMessagesLoading, setFolderMessagesLoading] = useState(false);
   const [folderMessagesError, setFolderMessagesError] = useState(null);
   const [folderTotal, setFolderTotal] = useState(0);
+  // Sort + search over the active list (owner ask 2026-10-26). sortBy drives the
+  // browse loaders AND the search query; searchText (debounced in an effect)
+  // runs the same server-side /messages/search route, scoped to the open zone or
+  // folder. searchResults === null means "browse mode" (no active search).
+  const [sortBy, setSortBy] = useState('newest');
+  const [searchText, setSearchText] = useState('');
+  // Field filters (AQ-9E-10, dashboard rung for `quox mail search`): map to the
+  // same route's from / subject / flag params. Any one set (or searchText)
+  // switches the list into search mode.
+  const [searchFrom, setSearchFrom] = useState('');
+  const [searchSubject, setSearchSubject] = useState('');
+  const [searchFlag, setSearchFlag] = useState('');
+  // When (date) filter: '', 'today', '7d', '30d', 'older30'. Mapped to the
+  // route's sinceTs / beforeTs (epoch ms) at search time from Date.now().
+  const [searchWhen, setSearchWhen] = useState('');
+  const [searchResults, setSearchResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState(null);
   const [report, setReport] = useState(null);
   const [proposals, setProposals] = useState([]);
   const [syncing, setSyncing] = useState(false);
@@ -1592,27 +1641,48 @@ function InboxQContent() {
     if (!accountId) return;
     setMessagesLoading(true);
     setMessagesError(null);
-    api.listMessages({ accountId, zone, limit: 50 }, { force: true })
+    setMessagesHasMore(false);
+    api.listMessages({ accountId, zone, limit: MESSAGE_PAGE_SIZE, sort: sortBy }, { force: true })
       .then((d) => {
-        setMessages(d?.messages || []);
+        const page = d?.messages || [];
+        setMessages(page);
+        setMessagesHasMore(page.length >= MESSAGE_PAGE_SIZE);
         if (d?.zones) setZoneCounts(d.zones);
       })
       .catch((e) => setMessagesError(e.message))
       .finally(() => setMessagesLoading(false));
-  }, [accountId, zone]);
+  }, [accountId, zone, sortBy]);
+
+  // Fetch the NEXT page by offset and append (never replace, so scroll holds).
+  const loadMoreMessages = useCallback(() => {
+    if (!accountId || messagesMoreLoading) return;
+    setMessagesMoreLoading(true);
+    api.listMessages({ accountId, zone, limit: MESSAGE_PAGE_SIZE, offset: messages.length, sort: sortBy }, { force: true })
+      .then((d) => {
+        const page = d?.messages || [];
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          return [...prev, ...page.filter((m) => !seen.has(m.id))];
+        });
+        setMessagesHasMore(page.length >= MESSAGE_PAGE_SIZE);
+        if (d?.zones) setZoneCounts(d.zones);
+      })
+      .catch((e) => setMessagesError(e.message))
+      .finally(() => setMessagesMoreLoading(false));
+  }, [accountId, zone, sortBy, messages.length, messagesMoreLoading]);
 
   const loadFolderMessages = useCallback(() => {
     if (!accountId || !folder) return;
     setFolderMessagesLoading(true);
     setFolderMessagesError(null);
-    api.listByFolder({ accountId, folder, limit: 200 }, { force: true })
+    api.listByFolder({ accountId, folder, limit: 200, sort: sortBy }, { force: true })
       .then((d) => {
         setFolderMessages(d?.messages || []);
         setFolderTotal(typeof d?.total === 'number' ? d.total : (d?.messages || []).length);
       })
       .catch((e) => setFolderMessagesError(e.message))
       .finally(() => setFolderMessagesLoading(false));
-  }, [accountId, folder]);
+  }, [accountId, folder, sortBy]);
 
   const loadReport = useCallback(() => {
     if (!accountId) return;
@@ -1635,6 +1705,55 @@ function InboxQContent() {
   useEffect(() => { if (folder) loadFolderMessages(); }, [folder, loadFolderMessages]);
   useEffect(() => { loadReport(); }, [loadReport]);
   useEffect(() => { loadProposals(); }, [loadProposals]);
+
+  // Clear any active search when the view (zone/folder/account/mainView) changes,
+  // so a stale query never masks a freshly-opened list.
+  useEffect(() => {
+    setSearchText('');
+    setSearchFrom('');
+    setSearchSubject('');
+    setSearchFlag('');
+    setSearchWhen('');
+  }, [zone, folder, accountId, mainView]);
+
+  // Debounced server-side search over the active zone or folder (same
+  // /messages/search route the inbox agent uses). Empty query => browse mode
+  // (searchResults=null), so the normal sorted list shows.
+  useEffect(() => {
+    const q = searchText.trim();
+    const fromQ = searchFrom.trim();
+    const subjectQ = searchSubject.trim();
+    const anyFilter = Boolean(q || fromQ || subjectQ || searchFlag || searchWhen);
+    if (!anyFilter || !accountId || !(mainView === 'zone' || mainView === 'folder')) {
+      setSearchResults(null);
+      setSearching(false);
+      setSearchError(null);
+      return undefined;
+    }
+    let cancelled = false;
+    setSearching(true);
+    setSearchError(null);
+    const t = setTimeout(() => {
+      const { sinceTs, beforeTs } = whenToRange(searchWhen, Date.now());
+      api.searchMessages({
+        accountId,
+        text: q || undefined,
+        from: fromQ || undefined,
+        subject: subjectQ || undefined,
+        flag: searchFlag || undefined,
+        sinceTs: sinceTs ?? undefined,
+        beforeTs: beforeTs ?? undefined,
+        zone: mainView === 'zone' ? zone : undefined,
+        folder: mainView === 'folder' ? folder : undefined,
+        sort: sortBy,
+        limit: 200,
+      }, { force: true })
+        .then((d) => { if (!cancelled) setSearchResults(d?.messages || []); })
+        .catch((e) => { if (!cancelled) { setSearchError(e.message); setSearchResults([]); } })
+        .finally(() => { if (!cancelled) setSearching(false); });
+    }, 300);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [searchText, searchFrom, searchSubject, searchFlag, searchWhen, accountId, zone, folder, mainView, sortBy]);
 
   const handleSync = useCallback(async () => {
     if (!accountId) return;
@@ -1660,8 +1779,10 @@ function InboxQContent() {
         // live count so the owner can see it working ("I feel like it did
         // nothing"). Capped so a stuck run can never spin forever.
         const startedAt = Date.now();
-        const MAX_MS = 4 * 60 * 1000;
+        const MAX_MS = 20 * 60 * 1000;
         let ticks = 0;
+        let stillSyncing = false;
+        setSyncNote(null);
         while (mountedRef.current && Date.now() - startedAt < MAX_MS) {
           await new Promise((r) => setTimeout(r, 3000));
           if (!mountedRef.current) break;
@@ -1671,10 +1792,14 @@ function InboxQContent() {
           if (st) {
             setSyncProgress({ stored: st.stored || 0, folders: st.folders || null });
             if ((++ticks % 2) === 0) reloadAll(); // refresh the views ~every 6s
+            stillSyncing = !!st.syncing;
             if (!st.syncing) { reloadAll(); break; }
           }
         }
         if (mountedRef.current) {
+          if (stillSyncing && Date.now() - startedAt >= MAX_MS) {
+            setSyncNote('Still syncing in the background, this is taking a while. New mail will appear as it arrives; press Sync again to check progress.');
+          }
           setSyncProgress(null);
           setLastSync(new Date());
         }
@@ -1744,6 +1869,26 @@ function InboxQContent() {
       pushToast({ variant: 'success', message: `Zone changed to ${zoneLabel}. Mail-server folder unchanged.` });
     } catch { /* the row stays; nothing destructive happened */ }
   }, [loadZones, loadMessages, folder, loadFolderMessages, pushToast]);
+
+  // Read/unread from the reader: optimistic local flip (list dot + open
+  // reader), then the server call (which also writes \\Seen to the mail
+  // server). Reverts the flip if the call fails.
+  const handleSeenChange = useCallback(async (message, seen) => {
+    if (!message?.id) return;
+    const apply = (value) => {
+      const patch = (m) => (m.id === message.id ? { ...m, seen: value ? 1 : 0 } : m);
+      setMessages((prev) => prev.map(patch));
+      setFolderMessages((prev) => prev.map(patch));
+      setSearchResults((prev) => (prev ? prev.map(patch) : prev));
+      setSelectedMessage((prev) => (prev && prev.id === message.id ? { ...prev, seen: value ? 1 : 0 } : prev));
+    };
+    apply(seen);
+    try {
+      await api.setSeen(message.id, seen);
+    } catch {
+      apply(!seen);
+    }
+  }, []);
 
   const handleGenerateReport = useCallback(async () => {
     if (!accountId) return;
@@ -1866,7 +2011,7 @@ function InboxQContent() {
       // Primary outcome line, in order of certainty.
       let summary = screened > 0
         ? `Screened ${screened} message${screened === 1 ? '' : 's'} from ${target} in Quox.`
-        : `Blocked ${target}. Future mail from them will be screened in Quox.`;
+        : `Blocked ${target}. Their future mail will be moved to your Junk folder on the next sync.`;
       if (junkMoved > 0) summary += ` Moved ${junkMoved} to your Junk folder.`;
       pushToast({
         variant: junkFailed ? 'error' : 'success',
@@ -1880,7 +2025,7 @@ function InboxQContent() {
       if (providerRule === 'none') {
         pushToast({
           variant: 'info',
-          message: 'This holds in Quox only. No block rule was added at your email provider yet, so your other mail apps are unaffected.',
+          message: `Future mail from ${target} will be moved to your Junk folder on the next sync, so it leaves your inbox in your other mail apps too. Quox does the move on sync; this is not a provider-side filter rule, and mail already delivered is screened or moved best-effort.`,
         });
       }
 
@@ -2136,7 +2281,12 @@ function InboxQContent() {
         setMessages((prev) => prev.filter((m) => !matches(m)));
         setFolderMessages((prev) => prev.filter((m) => !matches(m)));
         setSelectedMessage((prev) => (prev && matches(prev) ? null : prev));
-        pushToast({ variant: 'success', message: `Trusted ${label}, moved back to Focus.` });
+        // Honest about the mailbox: the server reports how many messages it
+        // really moved out of Junk (movedBack) and whether any move failed.
+        const junkNote = data.movedBackFailed
+          ? ' Some mail could not be moved out of Junk.'
+          : (data.movedBack > 0 ? ` ${data.movedBack} moved out of Junk to your inbox.` : '');
+        pushToast({ variant: data.movedBackFailed ? 'info' : 'success', message: `Trusted ${label}, moved back to Focus.${junkNote}` });
         loadZones();
       } else {
         pushToast({ variant: 'error', message: `Could not mark ${label} as trusted.` });
@@ -2159,11 +2309,27 @@ function InboxQContent() {
     loadAccounts({ force: true });
   }, [pushToast, loadAccounts]);
 
-  // The list currently backing the master-detail pane: a zone's messages or
-  // a clicked folder's stored messages, whichever main view is showing.
-  const activeMessages = mainView === 'folder' ? folderMessages : messages;
-  const activeMessagesLoading = mainView === 'folder' ? folderMessagesLoading : messagesLoading;
-  const activeMessagesError = mainView === 'folder' ? folderMessagesError : messagesError;
+  // The list currently backing the master-detail pane: search results when a
+  // search is active, otherwise a zone's messages or a clicked folder's stored
+  // messages, whichever main view is showing.
+  const isSearching = searchResults !== null;
+  const FLAG_LABELS = { needs_action: 'needs action', has_deadline: 'has deadline', review: 'review' };
+  const searchSummary = [
+    searchText.trim() && `"${searchText.trim()}"`,
+    searchFrom.trim() && `from "${searchFrom.trim()}"`,
+    searchSubject.trim() && `subject "${searchSubject.trim()}"`,
+    searchFlag && `flag ${FLAG_LABELS[searchFlag] || searchFlag}`,
+    searchWhen && (WHEN_LABELS[searchWhen] || searchWhen),
+  ].filter(Boolean).join(', ');
+  const browseMessages = mainView === 'folder' ? folderMessages : messages;
+  const activeMessages = isSearching ? searchResults : browseMessages;
+  const zoneTotal = zone
+    ? Number(zoneCounts[zone]) || 0
+    : Object.values(zoneCounts).reduce((n, v) => n + (typeof v === 'number' ? v : 0), 0);
+  const loadMoreRemaining = Math.max(0, zoneTotal - messages.length);
+  const showLoadMore = !isSearching && mainView !== 'folder' && messagesHasMore && !messagesLoading;
+  const activeMessagesLoading = isSearching ? searching : (mainView === 'folder' ? folderMessagesLoading : messagesLoading);
+  const activeMessagesError = isSearching ? searchError : (mainView === 'folder' ? folderMessagesError : messagesError);
 
   // Previous/Next inside the currently loaded list (audit B: a reliable
   // Back + Previous/Next for narrow widths where list and reader swap).
@@ -2277,6 +2443,129 @@ function InboxQContent() {
                   confirmingJunk={confirmingJunk}
                 />
               )}
+
+              {/* Search + sort over the active list (owner ask 2026-10-26).
+                  Search hits the server-side route, scoped to this zone/folder;
+                  sort re-orders the whole stored set, not just the loaded page. */}
+              <div className="qx-row qx-row--tight iq-listbar" style={{ alignItems: 'center' }}>
+                <div className="qx-row qx-row--tight iq-listbar__search" style={{ flex: '1 1 auto', alignItems: 'center', minWidth: 0 }}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, opacity: 0.8 }}>
+                    <circle cx="11" cy="11" r="8" /><path d="M21 21l-4.3-4.3" />
+                  </svg>
+                  <input
+                    type="search"
+                    className="qx-input"
+                    placeholder={`Search ${mainView === 'folder' ? (folder || 'this folder') : activeZoneLabel}...`}
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    aria-label="Search messages"
+                    data-testid="inboxq-search"
+                    style={{ flex: '1 1 auto', minWidth: 0 }}
+                  />
+                  {searchText && (
+                    <button type="button" className="qx-btn qx-btn--sm qx-btn--ghost" onClick={() => setSearchText('')} aria-label="Clear search" title="Clear search">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12" /></svg>
+                    </button>
+                  )}
+                </div>
+                <label className="qx-row qx-row--tight iq-listbar__sort" style={{ alignItems: 'center', flexShrink: 0 }} title="Sort order">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ opacity: 0.8 }}>
+                    <path d="M3 6h12M3 12h9M3 18h6M17 8V18M17 18l3-3M17 18l-3-3" />
+                  </svg>
+                  <select
+                    className="qx-select"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    aria-label="Sort messages"
+                    data-testid="inboxq-sort"
+                    style={{ width: 'auto' }}
+                  >
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                    <option value="sender">Sender A-Z</option>
+                    <option value="unread">Unread first</option>
+                  </select>
+                </label>
+              </div>
+              <div className="qx-row qx-row--tight iq-filterbar" data-testid="inboxq-search-filters">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, opacity: 0.8 }}>
+                  <path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z" />
+                </svg>
+                <input
+                  type="text"
+                  className="qx-input iq-filterbar__field"
+                  placeholder="From"
+                  value={searchFrom}
+                  onChange={(e) => setSearchFrom(e.target.value)}
+                  aria-label="Filter by sender"
+                  data-testid="inboxq-filter-from"
+                />
+                <input
+                  type="text"
+                  className="qx-input iq-filterbar__field"
+                  placeholder="Subject"
+                  value={searchSubject}
+                  onChange={(e) => setSearchSubject(e.target.value)}
+                  aria-label="Filter by subject"
+                  data-testid="inboxq-filter-subject"
+                />
+                <select
+                  className="qx-select iq-filterbar__flag"
+                  value={searchFlag}
+                  onChange={(e) => setSearchFlag(e.target.value)}
+                  aria-label="Filter by flag"
+                  data-testid="inboxq-filter-flag"
+                >
+                  <option value="">Any flag</option>
+                  <option value="needs_action">Needs action</option>
+                  <option value="has_deadline">Has deadline</option>
+                  <option value="review">Review</option>
+                </select>
+                <select
+                  className="qx-select iq-filterbar__flag"
+                  value={searchWhen}
+                  onChange={(e) => setSearchWhen(e.target.value)}
+                  aria-label="Filter by date"
+                  data-testid="inboxq-filter-when"
+                >
+                  <option value="">Any time</option>
+                  <option value="today">Today</option>
+                  <option value="7d">Last 7 days</option>
+                  <option value="30d">Last 30 days</option>
+                  <option value="older30">Older than 30 days</option>
+                </select>
+                {(searchFrom || searchSubject || searchFlag || searchWhen) && (
+                  <button
+                    type="button"
+                    className="qx-btn qx-btn--sm qx-btn--ghost iq-filterbar__clear"
+                    onClick={() => { setSearchFrom(''); setSearchSubject(''); setSearchFlag(''); setSearchWhen(''); }}
+                    aria-label="Clear filters"
+                    title="Clear filters"
+                    data-testid="inboxq-filter-clear"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12" /></svg>
+                    Clear filters
+                  </button>
+                )}
+              </div>
+              {syncNote && (
+                <div className="qx-hint qx-hint--sm" data-testid="inboxq-sync-note" style={{ paddingInline: 2 }}>
+                  {syncNote}
+                </div>
+              )}
+              {!isSearching && (
+                <div className="qx-hint qx-hint--sm" data-testid="inboxq-block-hint" style={{ paddingInline: 2 }}>
+                  Block screens a sender in Quox and moves their future mail to your Junk folder on the next sync.
+                </div>
+              )}
+              {isSearching && (
+                <div className="qx-hint qx-hint--sm" data-testid="inboxq-search-status" style={{ paddingInline: 2 }}>
+                  {searching
+                    ? 'Searching...'
+                    : `${activeMessages.length}${activeMessages.length >= 200 ? '+' : ''} result${activeMessages.length === 1 ? '' : 's'} for ${searchSummary}`}
+                </div>
+              )}
+
               <div className="qx-master-detail" data-detail-open={selectedMessage ? 'true' : 'false'}>
                 <div className="qx-master-detail__list">
                   {activeMessagesLoading ? (
@@ -2325,10 +2614,22 @@ function InboxQContent() {
                           onFileToFolder={handleFileToFolder}
                           folders={activeAccount?.folders || []}
                           onConfirmJunk={(msg) => handleConfirmJunk([msg.id])}
+                      onSeenChange={handleSeenChange}
                           bulkChecked={selectedIds.has(m.id)}
                           onToggleBulk={handleToggleBulkSelect}
                         />
                       ))}
+                      {showLoadMore && (
+                        <button
+                          type="button"
+                          className="qx-btn qx-btn--ghost"
+                          onClick={loadMoreMessages}
+                          disabled={messagesMoreLoading}
+                          data-testid="inboxq-load-more"
+                        >
+                          <LoadMoreIcon /> {messagesMoreLoading ? 'Loading...' : (loadMoreRemaining > 0 ? `Load more (${loadMoreRemaining} remaining)` : 'Load more')}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

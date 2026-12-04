@@ -57,7 +57,8 @@ const ALLOWED_WAZUH_REQUESTS = [
   { method: 'GET', pattern: /^\/manager\/stats$/ },
   { method: 'GET', pattern: /^\/manager\/logs$/ },
   { method: 'GET', pattern: new RegExp(`^/agents/${WAZUH_ID}$`) },
-  { method: 'GET', pattern: new RegExp(`^/agents/${WAZUH_ID}/key$`) },
+  // /agents/:id/key REMOVED (FND_01M62W4RTE8T95Y4DNDDGG73RW, 2026-10-29): it returns a
+  // live agent enrolment key, and any authenticated non-admin could read it here.
   { method: 'GET', pattern: new RegExp(`^/syscheck/${WAZUH_ID}$`) },
   { method: 'GET', pattern: new RegExp(`^/sca/${WAZUH_ID}$`) },
   { method: 'GET', pattern: new RegExp(`^/sca/${WAZUH_ID}/checks/${WAZUH_ID}$`) },

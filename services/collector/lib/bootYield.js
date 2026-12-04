@@ -10,12 +10,34 @@
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 /**
+ * A yield that hands the event loop real idle time between background chunks.
+ *
+ * 2026-11-06: setImmediate between prune chunks gave the loop one zero-timeout
+ * poll per 100-300 ms chunk, so a 164 s boot-armed retention prune kept it ~95%
+ * busy: connections queued unaccepted and /health timed out for 80+ s while no
+ * single LoopWatchdog block was long. Each call sleeps `ratio` times the work
+ * done since the previous call (floor minIdleMs 25, cap maxIdleMs 100: a 100 ms free window serves a /health many times over), so the job
+ * uses at most 1/(1+ratio) of the loop.
+ */
+function createPacedYield({ ratio = 2, minIdleMs = 25, maxIdleMs = 100 } = {}) {
+  let sliceStart = Date.now();
+  return async function pacedYield() {
+    const worked = Date.now() - sliceStart;
+    // 2026-11-09: never idle less than the work just done. The 100 ms cap alone let multi-second
+    // chunks run back to back (a 16.7 s loop block in the live profile).
+    const idle = Math.max(worked, Math.min(maxIdleMs, Math.max(minIdleMs, Math.ceil(worked * ratio))));
+    await new Promise((resolve) => setTimeout(resolve, idle));
+    sliceStart = Date.now();
+  };
+}
+
+/**
  * Batched, yielding version of the AEE retention prune. Same two rules and the
  * same witnessed-exempt predicate as the old one-shot DELETEs; rows present in
  * ward_entries are never selected, so they are never deleted.
  * Returns { fleetDeleted, oldDeleted, batches }.
  */
-async function pruneAeeBatched(aeeDb, { now = Date.now(), batchSize = 500, scanChunk = batchSize, yieldFn = yieldToEventLoop } = {}) {
+async function pruneAeeBatched(aeeDb, { now = Date.now(), batchSize = 500, scanChunk = batchSize, chunkTargetMs = 50, minChunk = 25, yieldFn = createPacedYield() } = {}) {
   const chatCutoff = new Date(now - 90 * 24 * 60 * 60 * 1000).toISOString();
   const fleetCutoff = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
 
@@ -46,9 +68,14 @@ async function pruneAeeBatched(aeeDb, { now = Date.now(), batchSize = 500, scanC
   // can never be deleted (241,877 on dev). oldStmt re-scanned ALL of them in one statement that cannot
   // yield (16 s loop block to delete 110 rows). Walk the backlog instead in bounded chunks on a
   // (ts, rowid) cursor and yield between chunks; each statement touches at most scanChunk rows.
+  // 2026-11-09: the old cursor `ts < ? AND (ts > ? OR (ts = ? AND rowid > ?))` planned as
+  // `idx_ts (ts<?)`, so every chunk started at the OLDEST row and filtered up to the cursor:
+  // quadratic over the witnessed backlog (68 s of 88 s CPU after a boot). The row-value cursor
+  // plans as `idx_ts (ts>? AND ts<?)` and seeks straight to it (idx_ts carries rowid).
+  // LIMIT is bound so a chunk can be sized by time (see below).
   const chunkStmt = aeeDb.prepare(`
-    SELECT rowid AS r, ts FROM envelopes WHERE ts < ? AND (ts > ? OR (ts = ? AND rowid > ?))
-    ORDER BY ts, rowid LIMIT ${Number(scanChunk) | 0}
+    SELECT rowid AS r, ts FROM envelopes WHERE (ts, rowid) > (?, ?) AND ts < ?
+    ORDER BY ts, rowid LIMIT ?
   `);
   const delChunk = aeeDb.prepare(`
     DELETE FROM envelopes WHERE rowid IN (SELECT value FROM json_each(?))
@@ -57,14 +84,22 @@ async function pruneAeeBatched(aeeDb, { now = Date.now(), batchSize = 500, scanC
   `);
   let oldDeleted = 0;
   let curTs = '', curRow = -1;
+  const maxChunk = Math.max(1, Number(scanChunk) | 0);
+  let limit = maxChunk;
   for (;;) {
-    const rows = chunkStmt.all(chatCutoff, curTs, curTs, curRow);
+    const t0 = Date.now();
+    const rows = chunkStmt.all(curTs, curRow, chatCutoff, limit);
     if (!rows.length) break;
     oldDeleted += delChunk.run(JSON.stringify(rows.map((x) => x.r))).changes;
     batches += 1;
     const last = rows[rows.length - 1];
     curTs = last.ts; curRow = last.r;
-    if (rows.length < scanChunk) break;
+    if (rows.length < limit) break;
+    // Size the next chunk by time: aim for ~chunkTargetMs of synchronous work per chunk
+    // (a cold, busy disk can make 500 rows cost seconds); grow back when chunks are cheap.
+    const took = Date.now() - t0;
+    if (took > chunkTargetMs) limit = Math.max(minChunk, Math.floor(limit * chunkTargetMs / took));
+    else if (took < chunkTargetMs / 2) limit = Math.min(maxChunk, limit * 2);
     await yieldFn();
   }
   return { fleetDeleted, oldDeleted, batches };
@@ -99,4 +134,4 @@ async function waitForQuietHost({
   return { waitedMs, quiet: true };
 }
 
-module.exports = { yieldToEventLoop, pruneAeeBatched, waitForQuietHost, hostLoadPerCore };
+module.exports = { yieldToEventLoop, createPacedYield, pruneAeeBatched, waitForQuietHost, hostLoadPerCore };

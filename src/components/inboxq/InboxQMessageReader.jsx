@@ -11,7 +11,7 @@
  * <embed> are never allowed through regardless. Links always open in a new
  * tab without leaking a referrer or window handle.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { api } from './lib/api.js';
 import { useTextSize } from '../ui/TextSizeControl';
@@ -30,6 +30,11 @@ const NoteIcon = () => (
 const BackIcon = () => (
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M19 12H5" /><path d="M12 19l-7-7 7-7" />
+  </svg>
+);
+const MailUnreadIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2" y="4" width="20" height="16" rx="2" /><path d="M22 7l-10 6L2 7" />
   </svg>
 );
 const PrevIcon = () => (
@@ -218,6 +223,7 @@ export default function InboxQMessageReader({
   onMoveToFolder,
   onTrustSender,
   onConfirmJunk,
+  onSeenChange,
 }) {
   const notesLicensed = usePluginLicensed('notesq');
   // NotesQ-look (AQ-9E): the email body reads on the obsidian .qx-slate surface,
@@ -235,6 +241,20 @@ export default function InboxQMessageReader({
   const [folderPick, setFolderPick] = useState('');
   const [moving, setMoving] = useState(false);
   const [confirmingJunk, setConfirmingJunk] = useState(false);
+  // Message id already auto-marked read by opening it, so an explicit
+  // "Mark unread" is not immediately undone by the open-effect.
+  const autoMarkedRef = useRef(null);
+
+  // Mark-on-open: once the opened message's body has loaded (not on a mere
+  // list selection), clear its unread state once per opened message.
+  useEffect(() => {
+    if (!message?.id || !onSeenChange) return;
+    if (!full || full.id !== message.id) return;
+    if (!(full.bodyHtml || full.bodyText)) return;
+    if (autoMarkedRef.current === message.id) return;
+    autoMarkedRef.current = message.id;
+    if (!message.seen) onSeenChange(message, true);
+  }, [message, full, onSeenChange]);
 
   // Auto-fetches the body once per message id: getMessage first (list rows
   // only carry a snippet), and if that returns neither bodyHtml nor bodyText
@@ -359,6 +379,18 @@ export default function InboxQMessageReader({
             <BackIcon /> Back to {backLabel}
           </button>
           <div className="qx-row qx-row--tight">
+            {onSeenChange && (
+              <button
+                type="button"
+                className="qx-btn qx-btn--sm qx-btn--ghost"
+                disabled={!message.seen}
+                onClick={() => onSeenChange(message, false)}
+                title="Mark this message as unread"
+                data-testid="inboxq-mark-unread"
+              >
+                <MailUnreadIcon /> Mark unread
+              </button>
+            )}
             <button type="button" className="qx-btn qx-btn--sm qx-btn--ghost" disabled={!hasPrev} onClick={onPrev} title="Previous message">
               <PrevIcon /> Previous
             </button>
@@ -419,7 +451,7 @@ export default function InboxQMessageReader({
               type="button"
               className="qx-btn qx-btn--danger qx-btn--lg"
               onClick={() => onBlock(message, 'sender')}
-              title={`Block ${message.fromAddr || 'this sender'}: Quox screens this sender and moves their mail out of your flow. Not a mail-server rule.`}
+              title={`Block ${message.fromAddr || 'this sender'}: Quox screens this sender and moves their future mail to your Junk folder on the next sync, so it leaves your inbox in your other mail apps too.`}
             >
               <BlockIcon /> Block
             </button>

@@ -32,6 +32,7 @@
 import { Router } from 'express';
 import { getDb } from '../db/index.js';
 import { safeCompare } from '../utils/crypto.js';
+import { readCoreLocalOrgs } from '../lib/coreLocalOrgs.js';
 import { isDisposableTestInstance, getTestApproverLeaseUntil, getQuoxperticusMode, getQuoxperticusOrgId } from '../lib/quoxperticusInstance.js';
 
 const router = Router();
@@ -67,6 +68,35 @@ router.get('/instance/disposable-test', (req, res) => {
     // of guessing an org.
     fleet_operator_org_id: (db.prepare("SELECT value FROM instance_config WHERE key = 'fleet.operator_org_id'").get() || {}).value || null,
   });
+});
+
+// NQ-KUMA P5: whether RFC1918/CGNAT integration targets are permitted on this instance (the same
+// allow_lan_integration_targets gate the vault honours). The collector's outside-in Kuma diagnosis asks
+// before probing a private address. Fail closed: absent or unreadable reads as false.
+router.get('/instance/lan-targets', (req, res) => {
+  const db = req.db || getDb();
+  let v = null;
+  try { v = (db.prepare("SELECT value FROM instance_config WHERE key = 'allow_lan_integration_targets'").get() || {}).value; } catch { v = null; }
+  return res.json({ enabled: v === 'true' || v === '1' || v === true });
+});
+
+// NQ-KUMA P6: the org's VERIFIED domains (names only), for the Kuma coverage audit. Org comes from the URL, the
+// caller is the service-key-holding collector, which takes it from the authenticated principal. Fail closed to [].
+router.get('/orgs/:orgId/domains', (req, res) => {
+  const db = req.db || getDb();
+  let rows = [];
+  try {
+    rows = db.prepare('SELECT domain, verified_at FROM verified_domains WHERE org_id = ? AND verified_at IS NOT NULL ORDER BY created_at ASC').all(String(req.params.orgId));
+  } catch { rows = []; }
+  return res.json({ domains: rows.map((r) => ({ domain: r.domain, verified_at: r.verified_at })) });
+});
+
+
+// SECURITY containment (2026-10-26): orgs allowed to run QLoop loops in-server (core-local). Tasks asks before it
+// creates/starts/spawns a loop that would fall back to core-local. Read-only; admin-editable only (admin-instance.js).
+router.get('/instance/core-local-orgs', (req, res) => {
+  const db = req.db || getDb();
+  return res.json({ orgs: readCoreLocalOrgs(db) });
 });
 
 export default router;

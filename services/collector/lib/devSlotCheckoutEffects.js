@@ -6,6 +6,8 @@
  * supervisor re-checking out its own slot every 15 s burned ~7 s of main
  * thread per 90 s here).
  */
+const { isSlotDiscordEnabled } = require('./devSlotDiscordEnabled.js');
+
 function runCheckoutSideEffects({
   result, orgId, name, actor, holder_session, holder_kind, host_id,
   storeAuditEnvelope, provisionSlotRoom, devSlots, devSlotDiscord,
@@ -44,7 +46,9 @@ function runCheckoutSideEffects({
   }
   // Item 5: heal a missing channel on checkout (same crash-window logic as
   // the room above), then rewrite the pinned status card to the new holder.
-  {
+  // QUOXIDENTITY AS-4: only while the slot's Discord is on, so this heal can
+  // never re-create a channel for a slot with Discord off (new slots default off).
+  if (isSlotDiscordEnabled(result.slot)) {
     const slotName = name;
     const ensure = result.slot.discord_channel_id
       ? Promise.resolve({ channelId: result.slot.discord_channel_id, webhookUrl: result.slot.discord_webhook_url })

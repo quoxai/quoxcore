@@ -172,13 +172,21 @@ function pickOllamaModel({ requested, defaultModel, models } = {}) {
  * credential has no secret field, so `key` is null and only credentialId comes back);
  * deps.resolveCredentialById(id, orgId) gives the fields (org-verified, audited).
  */
-async function resolveOllamaConfig(orgId, { resolveCredentials, resolveCredentialById } = {}) {
+async function resolveOllamaConfig(orgId, { resolveCredentials, resolveCredentialById } = {}, hostId = null) {
   if (typeof resolveCredentials !== 'function' || typeof resolveCredentialById !== 'function') return { ok: false, error: 'vault_unavailable' };
-  const r = await resolveCredentials(orgId, [PROVIDER_ID]);
-  if (!r) return { ok: false, error: 'vault_unavailable' };
-  const id = r.providers && r.providers[PROVIDER_ID] && r.providers[PROVIDER_ID].credentialId;
+  let id;
+  if (hostId) {
+    // QLLAMA P7 router: a host the router chose is read by id through the org-verified resolve; a credential that
+    // is not this org's, or not an Ollama host, reads as not connected.
+    id = String(hostId);
+  } else {
+    const r = await resolveCredentials(orgId, [PROVIDER_ID]);
+    if (!r) return { ok: false, error: 'vault_unavailable' };
+    id = r.providers && r.providers[PROVIDER_ID] && r.providers[PROVIDER_ID].credentialId;
+  }
   if (!id) return { ok: false, error: 'not_connected' };
   const c = await resolveCredentialById(id, orgId);
+  if (hostId && (!c || c.provider !== PROVIDER_ID)) return { ok: false, error: 'not_connected' };
   const fields = c && c.fields && typeof c.fields === 'object' ? c.fields : null;
   if (!fields) return { ok: false, error: 'vault_unavailable' };
   const parsed = parseOllamaBase(fields.base_url);
@@ -206,11 +214,12 @@ function configErrorText(error) {
 
 /**
  * Everything the stream route needs before turn.started, in one call. Never throws.
+ * hostId (QLLAMA P7 router): run on that org Ollama credential instead of the org default.
  * -> { ok:true, baseUrl, chatUrl, host, model, modelSource } | { ok:false, error, message }
  */
-async function prepareOllamaTurn({ orgId, requestedModel }, deps = {}) {
+async function prepareOllamaTurn({ orgId, requestedModel, hostId = null }, deps = {}) {
   let cfg;
-  try { cfg = await resolveOllamaConfig(orgId, deps); } catch { cfg = { ok: false, error: 'vault_unavailable' }; }
+  try { cfg = await resolveOllamaConfig(orgId, deps, hostId); } catch { cfg = { ok: false, error: 'vault_unavailable' }; }
   if (!cfg.ok) return { ok: false, error: cfg.error, message: configErrorText(cfg.error) };
   try {
     await assertOllamaEgress(cfg.baseUrl, { allowPrivateOrigin: cfg.allowPrivateOrigin, ...(deps.egress || {}) });
@@ -227,7 +236,7 @@ async function prepareOllamaTurn({ orgId, requestedModel }, deps = {}) {
   }
   // QUOXON: per-model request options (thinking, keep_alive, ...) for the model that will run.
   const modelTurn = require('./modelOptions.js').modelTurnOptions(PROVIDER_ID, pick.model, cfg.modelOptions);
-  return { ok: true, baseUrl: cfg.baseUrl, chatUrl: ollamaChatUrl(cfg.baseUrl), host: cfg.host, model: pick.model, modelSource: pick.source, modelTurn };
+  return { ok: true, baseUrl: cfg.baseUrl, chatUrl: ollamaChatUrl(cfg.baseUrl), host: cfg.host, model: pick.model, modelSource: pick.source, modelTurn, credentialId: cfg.credentialId || null };
 }
 
 /**
@@ -357,7 +366,11 @@ function createModelsHandler({ resolveOrgId, deps = {} } = {}) {
 
 /** Z2H-R4: a prepared Ollama turn as the source shape handleLocalInferenceChat takes (/chat/claude path). */
 function localSourceFromOllamaTurn(turn) {
-  return { id: `ollama ${turn.host}`, baseUrl: turn.baseUrl, backendType: 'ollama' };
+  // QLLAMA P7: carry the prepared (or router-chosen) host id, so handleLocalInferenceChat's inferenceRecord.hostId
+  // (source.credentialId) reaches admission and the turn pools under its (org, host), not a null-host pool.
+  const source = { id: `ollama ${turn.host}`, baseUrl: turn.baseUrl, backendType: 'ollama' };
+  if (turn.credentialId) source.credentialId = turn.credentialId;
+  return source;
 }
 
 module.exports = {

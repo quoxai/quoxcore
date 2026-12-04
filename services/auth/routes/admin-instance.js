@@ -19,6 +19,9 @@ import { getDb } from '../db/index.js';
 import { logAudit, AuditActions } from '../utils/audit.js';
 import { validateInstanceBasics } from './setup.js';
 import { resolveAppBaseUrl, readInstanceConfigValue } from '../lib/instanceConfigOverrides.js';
+import { humanProofStatus, enforceHumanProofNow, HUMAN_PROOF_ENFORCED_SINCE_KEY } from '../lib/humanProofEnforcement.js';
+import { isNonHumanPrincipal } from '../utils/principal.js';
+import { readCoreLocalOrgs, addCoreLocalOrg, removeCoreLocalOrg, isValidOrgId, CORE_LOCAL_ORGS_KEY } from '../lib/coreLocalOrgs.js';
 
 const FIELDS = {
     appBaseUrl: 'app_base_url',
@@ -116,6 +119,65 @@ export function createInstanceBasicsRouter(guards) {
             metadata: { key: LAN_KEY, enabled }
         });
         res.json({ success: true, enabled: lanEnabled(), key: LAN_KEY });
+    });
+
+    // VULCAN #447 slice 2 (FND_01M72ZJTRVBP4JT5FRVKR8TYAV): when the internal inbox resolve starts refusing a
+    // human decision claim with no auth-minted proof (instance_config approval_decisions.human_proof_enforced_since,
+    // lib/humanProofEnforcement.js). INSTANCE-wide like every other instance_config key, so instance admin only.
+    // enforce-now only brings it EARLIER (a person, not an agent); nothing here moves it later or turns it off.
+    router.get('/human-proof', guards.read, (req, res) => {
+        res.json(humanProofStatus(getDb()));
+    });
+
+    router.post('/human-proof/enforce-now', guards.write, (req, res) => {
+        if (isNonHumanPrincipal(req)) {
+            return res.status(403).json({ error: 'human_principal_required', message: 'Only a person can change when human-decision proof is enforced' });
+        }
+        const status = enforceHumanProofNow(getDb(), req.user.id);
+        logAudit({
+            action: AuditActions.CONFIG_UPDATE,
+            actor: { type: 'user', id: req.user.id },
+            target: { type: 'config', id: HUMAN_PROOF_ENFORCED_SINCE_KEY },
+            status: 'success',
+            request: req,
+            metadata: { key: HUMAN_PROOF_ENFORCED_SINCE_KEY, enforced_since: status.enforced_since }
+        });
+        res.json(status);
+    });
+
+    // SECURITY containment (2026-10-26): orgs allowed to run QLoop loops in-server (core-local). Instance-admin only,
+    // audited. Read by tasks via /api/internal/instance/core-local-orgs. See lib/coreLocalOrgs.js.
+    router.get('/core-local-orgs', guards.read, (req, res) => {
+        res.json({ orgs: readCoreLocalOrgs(getDb()), key: CORE_LOCAL_ORGS_KEY });
+    });
+
+    const auditCoreLocal = (req, change, orgId) => logAudit({
+        action: AuditActions.CONFIG_UPDATE,
+        actor: { type: 'user', id: req.user.id },
+        target: { type: 'config', id: CORE_LOCAL_ORGS_KEY },
+        status: 'success',
+        request: req,
+        metadata: { key: CORE_LOCAL_ORGS_KEY, change, org_id: orgId }
+    });
+
+    router.post('/core-local-orgs', guards.write, (req, res) => {
+        const orgId = req.body?.org_id;
+        if (!isValidOrgId(orgId)) {
+            return res.status(400).json({ error: 'validation_failed', message: 'org_id must be a workspace id' });
+        }
+        const orgs = addCoreLocalOrg(getDb(), orgId, req.user.id);
+        auditCoreLocal(req, 'add', orgId);
+        res.json({ success: true, orgs, key: CORE_LOCAL_ORGS_KEY });
+    });
+
+    router.delete('/core-local-orgs/:orgId', guards.write, (req, res) => {
+        const orgId = req.params.orgId;
+        if (!isValidOrgId(orgId)) {
+            return res.status(400).json({ error: 'validation_failed', message: 'org_id must be a workspace id' });
+        }
+        const orgs = removeCoreLocalOrg(getDb(), orgId, req.user.id);
+        auditCoreLocal(req, 'remove', orgId);
+        res.json({ success: true, orgs, key: CORE_LOCAL_ORGS_KEY });
     });
 
     return router;

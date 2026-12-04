@@ -16,6 +16,7 @@
 import { resolveDreamLlmAllowed } from './brainConfig.js'
 import { consolidateOrg as consolidateOrgDefault } from './quoxDream.js'
 import { getInstanceSetting } from './configResolver.js'
+import { trackActivity } from './eventLoopWatchdog.js'
 
 // quox#524: collector-reachability defaults for fetchDreamEnabledOverride()
 // below — same env-driven convention as lib/quoxDream.js's own collector
@@ -115,6 +116,52 @@ export function parseOrgIds(raw) {
 }
 
 /**
+ * QORTEX-VNEXT P7 (2026-11-15): which orgs QuoxDream runs for. A human instance admin stores the list as an instance
+ * setting (`quox brain dream orgs`, collector GET /api/internal/quoxdream/orgs, service key); env QUOXDREAM_ORGS is
+ * only the fallback when nothing is stored or the collector cannot be reached. A stored "none" means no org.
+ * deps.orgListFn (tests) replaces the lookup.
+ * @returns {Promise<string[]>}
+ */
+export async function resolveConfiguredOrgIds(deps = {}) {
+  if (typeof deps.orgListFn === 'function') return deps.orgListFn()
+  const envIds = () => parseOrgIds(process.env.QUOXDREAM_ORGS)
+  const serviceKey = deps.serviceKey !== undefined ? deps.serviceKey : SERVICE_KEY_DEFAULT
+  // No service key: this process cannot ask the collector at all (dev/test), so env is the only list.
+  if (!serviceKey) return envIds()
+  // VULCAN 5cff57cdd: env is used ONLY when the collector answered and nothing is stored. A failure (non-2xx,
+  // timeout, throw) throws, so callers keep the last list they resolved instead of silently widening to env.
+  const fetchImpl = deps.fetchImpl || fetch
+  const collectorUrl = deps.collectorUrl || COLLECTOR_URL_DEFAULT
+  const res = await fetchImpl(`${collectorUrl}/api/internal/quoxdream/orgs`, {
+    headers: { 'X-Service-Key': serviceKey },
+    signal: AbortSignal.timeout(deps.flagFetchTimeoutMs ?? FLAG_FETCH_TIMEOUT_MS_DEFAULT)
+  })
+  if (!res.ok) throw new Error(`stored QuoxDream org list unavailable (HTTP ${res.status})`)
+  const data = await res.json()
+  const stored = data && typeof data.stored === 'string' ? data.stored.trim() : ''
+  if (!stored) return envIds()
+  if (stored.toLowerCase() === 'none') return []
+  const ids = parseOrgIds(stored)
+  lastResolvedOrgIds = { ids, at: Date.now() }
+  return ids
+}
+
+// The last list the collector answered with (for `dream status`, so it does not call the collector per request).
+let lastResolvedOrgIds = null
+const STATUS_LIST_TTL_MS = 60 * 1000
+/** Org list for status reads: a fresh one at most once a minute; on failure the last good list, else env. */
+export async function orgIdsForStatus(deps = {}) {
+  if (lastResolvedOrgIds && Date.now() - lastResolvedOrgIds.at < STATUS_LIST_TTL_MS) return lastResolvedOrgIds.ids
+  try {
+    const ids = await resolveConfiguredOrgIds(deps)
+    lastResolvedOrgIds = { ids, at: Date.now() }
+    return ids
+  } catch {
+    return lastResolvedOrgIds ? lastResolvedOrgIds.ids : []
+  }
+}
+
+/**
  * Starts the QuoxDream server-side scheduler. Dark by default: no timers are
  * created unless QUOXDREAM_ENABLED === 'true' and QUOXDREAM_ORGS resolves to
  * at least one org id.
@@ -132,10 +179,21 @@ export function parseOrgIds(raw) {
  *   real timers)
  */
 export async function startDreamScheduler(deps = {}) {
-  const configuredOrgIds = parseOrgIds(process.env.QUOXDREAM_ORGS)
+  // The stored instance list (or env fallback) decides whether the scheduler arms at all; once armed it is re-read
+  // every tick, so adding or removing an org applies without a restart. If NO org is listed at boot the scheduler does
+  // not arm, so listing the first org needs a QuoxBrain restart (said in the registry and in `dream orgs`).
+  let configuredOrgIds = []
+  let bootUnresolved = false
+  try {
+    configuredOrgIds = await resolveConfiguredOrgIds(deps)
+  } catch (err) {
+    // The collector could not say which orgs are listed: arm with NO org and resolve each tick, never widen to env.
+    bootUnresolved = true
+    console.error(`[QuoxDream] org list unavailable at boot (${err.message}); no org runs until the collector answers`)
+  }
   const envEnabled = process.env.QUOXDREAM_ENABLED === 'true'
 
-  if (configuredOrgIds.length === 0) {
+  if (configuredOrgIds.length === 0 && !bootUnresolved) {
     console.log(envEnabled
       ? '[QuoxDream] scheduler enabled but no orgs configured (QUOXDREAM_ORGS is empty) — no orgs configured'
       : '[QuoxDream] scheduler disabled')
@@ -155,7 +213,16 @@ export async function startDreamScheduler(deps = {}) {
   // so the per-org Settings switch starts/stops consolidation without a restart.
   // Enrollment is still bounded by QUOXDREAM_ORGS: an org absent from that list
   // is never scheduled, whatever its stored switch says.
+  let firstResolve = true
   const resolveEnabledOrgs = async () => {
+    if (!firstResolve) {
+      try {
+        configuredOrgIds = await resolveConfiguredOrgIds(deps)
+      } catch (err) {
+        console.error(`[QuoxDream] org list unavailable this tick (${err.message}); keeping the last list`)
+      }
+    }
+    firstResolve = false
     const out = []
     for (const orgId of configuredOrgIds) {
       let on = envEnabled
@@ -245,9 +312,11 @@ export async function startDreamScheduler(deps = {}) {
       return
     }
     tickRunning = true
+    const endActivity = trackActivity('dream')
     try {
       await runTickBody()
     } finally {
+      endActivity()
       tickRunning = false
     }
   }

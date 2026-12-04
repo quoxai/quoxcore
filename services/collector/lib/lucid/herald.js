@@ -34,6 +34,8 @@ const MORNING_WINDOW_MS = 6 * HOUR;
 const RETIRE_RESOLVED_MS = 7 * DAY;
 const TICK_MS = 60 * 1000;
 const BACKOFF_CAP_MS = 15 * MIN;
+const FOCUS_BUDGET_MIN = 1; // at least one non-safety interruption a day always gets through
+const FOCUS_BUDGET_MAX = 50;
 
 const DEFAULT_SETTINGS = Object.freeze({
   enabled: true, inbox: true, slot: true, slot_name: 'lucid', call: false,
@@ -41,6 +43,17 @@ const DEFAULT_SETTINGS = Object.freeze({
   call_per_hour: 1, call_per_day: 3,
   // Plain-language summaries by the org's configured model (cloud processing: off unless the org opts in).
   synth: false,
+  // LI-2 model reasoner: plain wording + proposed goal links for insights. Off by default, and it
+  // also needs `synth` (this org's cloud-processing opt-in) before any text leaves.
+  reasoner: false,
+  // LI-4 goal-aware Value scorer: ranks the brief by the person's confirmed goals and feedback.
+  // Off by default (the brief keeps the LI-3 order). Deterministic, no model, no data leaves.
+  value_scorer: false,
+  // LI-4 Focus: a per-person daily interruption budget. Off by default (today's behaviour exactly).
+  // On, non-safety interruptions spend the budget in value order (goals + the person's own feedback);
+  // the rest are HELD for the brief, never dropped. Safety items never spend it and are never held.
+  focus_budget: false,
+  focus_daily_budget: 6,
 });
 
 function bad(message) {
@@ -51,7 +64,7 @@ function bad(message) {
 
 // ---- settings ------------------------------------------------------------------------
 
-const BOOLS = ['enabled', 'inbox', 'slot', 'call', 'synth'];
+const BOOLS = ['enabled', 'inbox', 'slot', 'call', 'synth', 'reasoner', 'value_scorer', 'focus_budget'];
 const HHMM = ['quiet_start', 'quiet_end', 'morning_at'];
 
 function validTz(tz) {
@@ -89,6 +102,10 @@ function validateSettings(partial) {
     } else if (k === 'max_items_per_hour') {
       const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v;
       if (!Number.isInteger(n) || n < 1 || n > 50) throw bad('max_items_per_hour must be a whole number from 1 to 50');
+      out[k] = n;
+    } else if (k === 'focus_daily_budget') {
+      const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v;
+      if (!Number.isInteger(n) || n < FOCUS_BUDGET_MIN || n > FOCUS_BUDGET_MAX) throw bad(`focus_daily_budget must be a whole number from ${FOCUS_BUDGET_MIN} to ${FOCUS_BUDGET_MAX}`);
       out[k] = n;
     }
   }
@@ -150,6 +167,25 @@ function budgetFor(item) {
 }
 
 const isApproval = (item) => item.kind === 'approval' || String(item.ref).startsWith('approval:');
+/**
+ * WAZ-11: an ask whose hook ALREADY filed its own inbox item names it in state.inbox_item_id (the Wazuh unowned
+ * escalation does). Like an approval it is never filed twice: the herald adopts that item as its L1 (so the later
+ * steps watch it) instead of minting "LUCID: ..." beside it. The resolution step closes an adopted item only when the
+ * source did not keep it (state.inbox_item_owned !== 'source'); a Wazuh open keeps its item, which only the incident
+ * lifecycle or a person closes.
+ */
+function adoptedItemId(item) {
+  const id = item && item.L3 && item.L3.state ? item.L3.state.inbox_item_id : null;
+  return typeof id === 'string' && id.trim() ? id.trim().slice(0, 80) : null;
+}
+/**
+ * WAZ-11: a source that hands the herald its OWN inbox item (state.inbox_item_owned === 'source', the Wazuh open item)
+ * keeps ownership of it. The herald adopts it as L1 but never closes it on resolution: its owner (the Wazuh/governance
+ * lifecycle, or a human) does. The unowned ask's adopted item carries no flag, so the herald closes it as before.
+ */
+function sourceOwned(item) {
+  return !!(item && item.L3 && item.L3.state && item.L3.state.inbox_item_owned === 'source');
+}
 const canEscalate = (item) => item.urgency === 'now' || item.urgency === 'today';
 
 function gatesOf(item) {
@@ -213,6 +249,7 @@ function bodyFor(item, sit) {
   return lines.join('\n\n');
 }
 
+const DIGEST_LIST_MAX = 10;
 const prioOf = (u) => (u === 'now' ? 'urgent' : u === 'today' ? 'high' : 'normal');
 
 function entriesOf(sitValue) {
@@ -225,6 +262,130 @@ function entriesOf(sitValue) {
   return { needs, byRef };
 }
 
+// ---- LI-4 Focus: the per-person daily interruption budget ------------------------------
+//
+// Only consulted when the org switched `focus_budget` on (anything but a real true is off, so a
+// corrupt value is today's behaviour). The budget is spent by NON-safety L1 interruptions in value
+// order; what does not fit is HELD (an open `held` escalation row plus the person's day record) for
+// the brief, never dropped. Approvals and source-filed (adopted) items are already in front of the
+// person, so they neither spend nor wait on it. State is server-side in aware_herald_meta, keyed by
+// org + person, and the day is the person's local day in the herald time zone.
+
+const focusOn = (settings) => !!settings && settings.focus_budget === true;
+// LI-4 tiers: the budget is a Pro switch. Synchronous readers use the plan snapshot (unknown or
+// stale = not entitled); the tick refreshes the plan itself (d.proEntitled) before it spends anything.
+const planGate = () => require('./planGate.js');
+const focusActive = (orgId, settings) => focusOn(settings) && planGate().isProCached(orgId);
+function focusBudgetOf(settings) {
+  const n = settings && settings.focus_daily_budget;
+  return Number.isInteger(n) && n >= FOCUS_BUDGET_MIN && n <= FOCUS_BUDGET_MAX ? n : DEFAULT_SETTINGS.focus_daily_budget;
+}
+const focusKey = (person) => `focus:${person || 'owner'}`;
+
+/** This person's record for the local day; a record from an earlier day means a fresh budget. */
+function focusDay(orgId, person, date) {
+  const m = journal.getHeraldMeta(orgId, focusKey(person));
+  if (!m || m.date !== date) return { date, spent: 0, held: [] };
+  return { date, spent: Number.isInteger(m.spent) ? m.spent : 0, held: Array.isArray(m.held) ? m.held.filter((r) => typeof r === 'string') : [] };
+}
+
+/**
+ * Safety for the budget: never held, never spends it. The herald's own urgent rule (a site item, any
+ * security item), a critical severity, or an insight on the same subject that carries the source's
+ * mandatory urgency (valueScorer.isSafetyCritical). Urgency `now` alone is NOT safety here: it is
+ * the herald's normal "soon", and treating it as safety would make the budget meaningless.
+ */
+function focusSafety(ref, item, matched) {
+  const k = kindOf(ref, item, null);
+  if (k === 'site' || k === 'security' || sevOf(item) === 'critical') return true;
+  return matched.some((i) => Value().isSafetyCritical(i));
+}
+
+const Value = () => require('./intelligence/valueScorer.js');
+const NEGATIVE = new Set(['not_useful', 'wrong']);
+
+/** Score every needs item; read failures are counted apart from empty inputs and degrade to unranked. */
+async function focusPlan(orgId, settings, needs, d, now) {
+  let person = null;
+  try { person = (await d.focusPerson(orgId)) || null; } catch { person = null; }
+  let inputs = { goals: [], insights: [], feedback: {} };
+  let degraded = false;
+  try {
+    const got = await d.focusInputs(orgId, person);
+    inputs = {
+      goals: Array.isArray(got && got.goals) ? got.goals : [],
+      insights: Array.isArray(got && got.insights) ? got.insights : [],
+      feedback: got && got.feedback && typeof got.feedback === 'object' ? got.feedback : {},
+    };
+  } catch (err) {
+    degraded = true;
+    _stats.focus_input_failures += 1;
+    _stats.focus_last_error = err && err.message ? err.message : String(err);
+    _stats.focus_last_error_at = now;
+  }
+  const info = new Map();
+  for (const item of needs) {
+    const subjects = new Set([item.ref, ...(Array.isArray(item.also) ? item.also : [])]);
+    const matched = inputs.insights.filter((i) => i && subjects.has(i.subject));
+    const safety = focusSafety(item.ref, item, matched);
+    let value = 0;
+    let demoted = false;
+    for (const i of matched) {
+      const fb = inputs.feedback[i.id];
+      value = Math.max(value, Value().scoreInsight(i, { goals: inputs.goals, feedback: fb }).score);
+      if (!safety && NEGATIVE.has(Value().verdictOf(fb))) demoted = true;
+    }
+    info.set(item.ref, { safety, value, demoted });
+  }
+  const date = localParts(now, settings.tz).date;
+  return { person, key: focusKey(person), budget: focusBudgetOf(settings), day: focusDay(orgId, person, date), info, degraded, heldNow: 0 };
+}
+
+/** Safety first (input order), then items without negative feedback, then higher value. Stable. */
+function focusOrder(needs, plan) {
+  const at = (it) => plan.info.get(it.ref) || { safety: false, value: 0, demoted: false };
+  return needs.map((it, idx) => ({ it, idx })).sort((a, b) => {
+    const x = at(a.it); const y = at(b.it);
+    if (x.safety !== y.safety) return x.safety ? -1 : 1;
+    if (!x.safety && x.demoted !== y.demoted) return x.demoted ? 1 : -1;
+    if (!x.safety && x.value !== y.value) return y.value - x.value;
+    return a.idx - b.idx;
+  }).map((e) => e.it);
+}
+
+function saveFocusDay(orgId, plan, now) {
+  journal.setHeraldMeta(orgId, plan.key, { person: plan.person, date: plan.day.date, spent: plan.day.spent, held: plan.day.held }, now);
+}
+
+/** { enabled, budget, spent_today, held_today } for one person (status surfaces). Never throws. */
+function focusStatus(orgId, { userId = null, now, deps } = {}) {
+  let settings;
+  try { settings = getSettings(orgId); } catch { return { enabled: false, budget: DEFAULT_SETTINGS.focus_daily_budget, spent_today: 0, held_today: 0 }; }
+  const t = now != null ? now : (deps && deps.now ? deps.now() : Date.now());
+  const out = { enabled: focusActive(orgId, settings), budget: focusBudgetOf(settings), spent_today: 0, held_today: 0 };
+  // LI-4 tiers: say plainly when the switch is not on this org's plan (fields only appear then).
+  const words = planGate().features(planGate().cachedVerdict(orgId)).focus_budget;
+  if (!words.available) Object.assign(out, words);
+  try {
+    const day = focusDay(orgId, userId, localParts(t, settings.tz).date);
+    out.spent_today = day.spent;
+    out.held_today = day.held.length;
+  } catch { /* storage down: report nothing spent rather than throw into a status read */ }
+  return out;
+}
+
+/** How many of this person's held items are still waiting for their brief (0 when focus is off). */
+function focusHeldForBrief(orgId, userId, { now = Date.now(), getSettings: gs } = {}) {
+  try {
+    const settings = (gs || getSettings)(orgId) || {};
+    if (!focusActive(orgId, settings)) return 0;
+    const day = focusDay(orgId, userId, localParts(now, settings.tz || DEFAULT_SETTINGS.tz).date);
+    if (!day.held.length) return 0;
+    const open = new Set(journal.listEscalations(orgId, { status: 'open' }).filter((r) => r.level === 'held').map((r) => r.ref));
+    return day.held.filter((r) => open.has(r)).length;
+  } catch { return 0; }
+}
+
 // ---- dependencies --------------------------------------------------------------------
 
 function authBase(deps) {
@@ -232,6 +393,8 @@ function authBase(deps) {
     || `http://${process.env.AUTH_HOST || 'quox-auth'}:${process.env.AUTH_PORT || '3101'}`;
 }
 function svcKey(deps) { return deps.serviceKey !== undefined ? deps.serviceKey : process.env.INTERNAL_SERVICE_KEY; }
+// VULCAN #447: the inbox resolve route is a decision route (DECISION_SERVICE_KEY when set).
+function decisionKey(deps) { return deps.serviceKey !== undefined ? deps.serviceKey : require('../internalServiceHeaders.js').scopedServiceKey('decision'); }
 
 function depsFor(deps = {}) {
   return {
@@ -239,9 +402,36 @@ function depsFor(deps = {}) {
     log: deps.log || ((m) => console.log(m)),
     situation: deps.situation || ((orgId) => require('./routes.js').situationFor(orgId, { since: 'last', viewer: 'herald', surface: 'herald', advance: false })),
     mint: deps.mint || ((fields) => mintInboxItem(fields, deps)),
+    // Is the org owner asleep, away or on do-not-disturb? Server-side presence is the source of truth.
+    ownerAway: deps.ownerAway || ((orgId) => {
+      try {
+        const st = require('../userPresence.js').getDefaultStore();
+        // The good-morning item is org-wide (no assignee): its reader is the org owner. Other users' presence never holds it; no owner row means send.
+        return !!(st && st.list({ orgId }).some((p) => p.who === 'owner' && (p.away || p.dnd)));
+      } catch { return false; }
+    }),
+    // LI-4 Focus: whose interruption budget the herald spends. The herald speaks to the org owner.
+    focusPerson: deps.focusPerson || ((orgId) => {
+      try {
+        const st = require('../userPresence.js').getDefaultStore();
+        const o = st && st.list({ orgId }).find((p) => p.who === 'owner' && p.user_id);
+        return o ? o.user_id : null;
+      } catch { return null; }
+    }),
+    // LI-4 Focus: that person's goals, insights and own feedback. Throws when the World Model is down
+    // (a failure, counted), which is different from a person with no goals (empty).
+    focusInputs: deps.focusInputs || ((orgId, userId) => {
+      const W = require('./intelligence/worldStore.js');
+      if (!W.isReady()) throw new Error('world model storage is not ready');
+      const I = require('./intelligence/insightStore.js');
+      const goals = W.list({ orgId, userId: userId || null, actorKind: 'service' }, { limit: 500 }).filter((e) => e.kind === 'goal' || e.kind === 'initiative');
+      return { goals, insights: I.listInsights({ orgId, userId: userId || null }, { limit: 500 }), feedback: I.myFeedback({ orgId, userId: userId || null }) };
+    }),
+    // LI-4 tiers: is the interruption budget on this org's plan? Never throws; a failed check is false (counted in planGate).
+    proEntitled: deps.proEntitled || (async (orgId) => (await planGate().refresh(orgId)).entitled),
     // Close = resolve the item through the auth service's internal route (service key + actor type service).
     close: deps.close || (async (orgId, itemId) => {
-      const key = svcKey(deps);
+      const key = decisionKey(deps);
       if (!key) return { ok: false, error: 'INTERNAL_SERVICE_KEY not configured' };
       try {
         const res = await (deps.fetchImpl || fetch)(`${authBase(deps)}/api/internal/orgs/${encodeURIComponent(orgId)}/inbox/${encodeURIComponent(itemId)}/resolve`, {
@@ -288,9 +478,11 @@ function step(orgId, ref, status, summary, extra, ts, kind = 'state') {
 
 // ---- stats (failures are counted apart from "nothing due") -----------------------------
 
-const _stats = { ticks: 0, ok_ticks: 0, failed_ticks: 0, nothing_due_ticks: 0, backoff_skips: 0, filed: 0, queued: 0, resolved: 0, close_failed: 0, last_error: null, last_error_at: null };
+const _stats = { ticks: 0, ok_ticks: 0, failed_ticks: 0, nothing_due_ticks: 0, backoff_skips: 0, filed: 0, queued: 0, resolved: 0, close_failed: 0, last_error: null, last_error_at: null,
+  // LI-4 Focus: goals/feedback read failures, apart from tick failures (the herald keeps running on them).
+  focus_input_failures: 0, focus_last_error: null, focus_last_error_at: null };
 const _orgState = new Map(); // org -> { fails, nextAt }
-function getStats() { return { ..._stats, orgs_backing_off: [..._orgState.entries()].filter(([, s]) => s.fails > 0).map(([o, s]) => ({ org_id: o, fails: s.fails, next_at: s.nextAt })) }; }
+function getStats() { return { ..._stats, plan: planGate().getStats(), orgs_backing_off: [..._orgState.entries()].filter(([, s]) => s.fails > 0).map(([o, s]) => ({ org_id: o, fails: s.fails, next_at: s.nextAt })) }; }
 function _resetForTests() { _orgState.clear(); for (const k of Object.keys(_stats)) _stats[k] = typeof _stats[k] === 'number' ? 0 : null; }
 
 // ---- the tick ------------------------------------------------------------------------
@@ -316,9 +508,11 @@ async function tickCore(orgId, d) {
   // 1. Resolution: an item that left needs_you is resolved; its inbox item is closed if we can.
   for (const row of journal.listEscalations(orgId, { status: 'open' })) {
     if (byRef.has(row.ref)) continue;
-    const closed = await closeFiled(orgId, row, d);
+    // A source-owned item is closed by its owner, never here (null = not attempted).
+    const owned = row.filed_by === 'source';
+    const closed = owned ? null : await closeFiled(orgId, row, d);
     journal.saveEscalation(orgId, row.ref, { status: 'resolved', level: 'resolved', resolved_at: now, closed_ok: closed }, now);
-    step(orgId, row.ref, 'resolved', `No longer needs you: ${row.l0}${closed === false ? ' (the inbox item could not be closed)' : ''}`, { closed_ok: closed }, now, 'retract');
+    step(orgId, row.ref, 'resolved', `No longer needs you: ${row.l0}${closed === false ? ' (the inbox item could not be closed)' : ''}`, { closed_ok: closed, ...(owned ? { inbox_item_owned: 'source' } : {}) }, now, 'retract');
     out.resolved += 1;
     _stats.resolved += 1;
   }
@@ -350,7 +544,10 @@ async function tickCore(orgId, d) {
   // 2. Budget check, then L1 for anything past its budget that has no escalation yet.
   const filedLastHour = () => journal.listEscalations(orgId).filter((r) => r.filed_item_id && r.l1_at && now - r.l1_at < HOUR && r.item_kind !== 'digest').length;
   let used = filedLastHour();
-  for (const item of needs) {
+  const focusEntitled = focusOn(settings) ? await Promise.resolve().then(() => d.proEntitled(orgId)).catch(() => false) : false;
+  const focus = focusEntitled ? await focusPlan(orgId, settings, needs, d, now) : null;
+  const heldToday = focus ? new Set(focus.day.held) : null;
+  for (const item of (focus ? focusOrder(needs, focus) : needs)) {
     const budget = budgetFor(item);
     if (budget == null) continue;
     const since = sinceOf(item);
@@ -359,7 +556,9 @@ async function tickCore(orgId, d) {
     if (row && row.status === 'resolved') {
       if (since > row.episode_since) { journal.deleteEscalation(orgId, item.ref); row = null; } else continue; // same episode: stays retired
     }
-    if (row && row.level !== 'queued') continue; // already escalated: updated by later steps, never re-fired
+    // A focus-held row waits for the brief while it is held today; on a new day, or with focus off, it is reconsidered.
+    const heldWaiting = row && row.level === 'held' && !!heldToday && heldToday.has(item.ref);
+    if (row && row.level !== 'queued' && (row.level !== 'held' || heldWaiting)) continue; // already escalated: updated by later steps, never re-fired
 
     const base = { episode_since: since, urgency: item.urgency, l0: String(item.L0).slice(0, 300), item_kind: item.kind, budget_ms: budget };
     if (isApproval(item)) {
@@ -368,13 +567,30 @@ async function tickCore(orgId, d) {
       out.filed += 1;
       continue;
     }
+    const adopted = adoptedItemId(item);
+    if (adopted) {
+      journal.saveEscalation(orgId, item.ref, { ...base, level: 'l1_inbox', filed_item_id: adopted, l1_at: now, ...(sourceOwned(item) ? { filed_by: 'source' } : {}) }, now);
+      step(orgId, item.ref, 'l1_inbox', `Already in your inbox: ${item.L0}`, { urgency: item.urgency, via: 'adopted', inbox_item: adopted }, now);
+      used += 1;
+      out.filed += 1;
+      continue;
+    }
     if (!settings.inbox) {
       journal.saveEscalation(orgId, item.ref, { ...base, level: 'l1_inbox', l1_at: now }, now);
       step(orgId, item.ref, 'l1_inbox', `Inbox is switched off; noted: ${item.L0}`, { urgency: item.urgency, via: 'none' }, now);
       continue;
     }
+    const fi = focus ? focus.info.get(item.ref) : null;
+    if (fi && !fi.safety && focus.day.spent >= focus.budget) {
+      if (!heldToday.has(item.ref)) { heldToday.add(item.ref); focus.day.held.push(item.ref); }
+      journal.saveEscalation(orgId, item.ref, { ...base, level: 'held' }, now);
+      saveFocusDay(orgId, focus, now);
+      step(orgId, item.ref, 'held', `Held for your brief (today's interruption budget is spent): ${item.L0}`, { urgency: item.urgency, via: 'focus_budget' }, now);
+      focus.heldNow += 1;
+      continue;
+    }
     if (used >= settings.max_items_per_hour) {
-      if (!row) {
+      if (!row || row.level === 'held') {
         journal.saveEscalation(orgId, item.ref, { ...base, level: 'queued' }, now);
         out.queued += 1;
         _stats.queued += 1;
@@ -392,7 +608,9 @@ async function tickCore(orgId, d) {
     used += 1;
     out.filed += 1;
     _stats.filed += 1;
+    if (fi && !fi.safety) { focus.day.spent += 1; saveFocusDay(orgId, focus, now); }
   }
+  if (focus) out.focus = { enabled: true, budget: focus.budget, spent: focus.day.spent, held: focus.day.held.length, held_now: focus.heldNow, degraded: focus.degraded };
 
   // 3. Digest for the ones the rate limit held back (one at a time; replaced when the count changes).
   const queued = journal.listEscalations(orgId, { status: 'open' }).filter((r) => r.level === 'queued');
@@ -401,10 +619,18 @@ async function tickCore(orgId, d) {
     if ((!dg || dg.n !== queued.length) && (!dg || now - dg.at >= DIGEST_MIN_GAP_MS)) {
       if (dg && dg.item_id) await d.close(orgId, dg.item_id).catch(() => null);
       const n = queued.length;
+      // Most urgent first, then longest waiting; the top one names the rollup so the toast says WHAT needs you.
+      const rank = { now: 0, today: 1, 'this week': 2 };
+      const sorted = queued.slice().sort((a, b) => (rank[a.urgency] ?? 3) - (rank[b.urgency] ?? 3) || (a.episode_since || 0) - (b.episode_since || 0) || String(a.ref).localeCompare(String(b.ref)));
+      const topTitle = String(sorted[0].l0 || sorted[0].ref).replace(/\s+/g, ' ').trim();
+      const title = (n === 1 ? `LUCID: ${topTitle}` : `LUCID: ${topTitle} + ${n - 1} more`).slice(0, 200);
+      const shown = sorted.slice(0, DIGEST_LIST_MAX);
+      const lines = shown.map((r) => `- ${r.l0 || r.ref} (${r.ref})`);
+      if (n > shown.length) lines.push(`and ${n - shown.length} more`);
       const minted = await d.mint({
-        orgId, title: `LUCID: ${n} more thing${n === 1 ? '' : 's'} ${n === 1 ? 'needs' : 'need'} you`,
-        bodyMd: `${queued.map((r) => `- ${r.l0}`).join('\n')}\n\nThese are held back so the inbox does not flood. They will each get their own item as room frees up.`,
-        kind: 'task', priority: 'normal', payload: { source: 'lucid-herald', digest: true, count: n },
+        orgId, title,
+        bodyMd: `${lines.join('\n')}\n\nThese are held back so the inbox does not flood. They will each get their own item as room frees up.`,
+        kind: 'task', priority: prioOf(sorted[0].urgency), payload: { source: 'lucid-herald', digest: true, count: n, refs: sorted.map((r) => r.ref) },
       });
       if (!minted || !minted.ok) fail('digest', (minted && minted.error) || 'mint failed');
       else { journal.setHeraldMeta(orgId, 'digest', { n, item_id: minted.itemId || null, at: now }, now); out.digest = true; }
@@ -418,7 +644,15 @@ async function tickCore(orgId, d) {
   const lp = localParts(now, settings.tz);
   const mAt = hhmm(settings.morning_at);
   if (lp.minutes >= mAt && journal.getHeraldMeta(orgId, 'morning_date') !== lp.date) {
-    if ((lp.minutes - mAt) * MIN > MORNING_WINDOW_MS) {
+    // A greeting waits until the owner is actually back (not on the clock). Held, it is exempt from the teatime cutoff.
+    let ownerAway = false;
+    try { ownerAway = !!(await d.ownerAway(orgId)); } catch { ownerAway = false; }
+    if (ownerAway) {
+      if (journal.getHeraldMeta(orgId, 'morning_held') !== lp.date) journal.setHeraldMeta(orgId, 'morning_held', lp.date, now);
+      return out;
+    }
+    const held = journal.getHeraldMeta(orgId, 'morning_held') === lp.date;
+    if (!held && (lp.minutes - mAt) * MIN > MORNING_WINDOW_MS) {
       journal.setHeraldMeta(orgId, 'morning_date', lp.date, now); // too late to be a morning briefing; do not send one at teatime
     } else {
       const lines = needs.slice(0, 8).map((it, i) => `${i + 1}. ${it.L0}`);
@@ -471,7 +705,7 @@ async function runTick(orgId, deps = {}) {
     return { ok: false, failures: res.failures, fails: st.fails, next_at: st.nextAt, ...res };
   }
   _orgState.delete(orgId);
-  const acted = res.filed + res.queued + res.resolved + (res.digest ? 1 : 0) + (res.morning ? 1 : 0);
+  const acted = res.filed + res.queued + res.resolved + (res.digest ? 1 : 0) + (res.morning ? 1 : 0) + (res.focus ? res.focus.held_now : 0);
   if (!acted) _stats.nothing_due_ticks += 1;
   _stats.ok_ticks += 1;
   return { ok: true, nothing_due: !acted, ...res };
@@ -647,6 +881,7 @@ function describeEscalations(orgId, deps = {}) {
     let note = null;
     const esc = ['now', 'today'].includes(r.urgency);
     if (r.level === 'queued') { next = 'l1_inbox'; note = 'waiting for room under the hourly inbox limit'; }
+    else if (r.level === 'held') { note = 'held for your brief: today\'s interruption budget is spent'; }
     else if (inboxOnly(r.ref, item, r)) { note = isRun(r.ref) ? 'run failures stay in the inbox' : 'not verified by a human yet, so inbox only'; }
     else if (r.l2_at == null && settings.slot && esc && r.l1_at != null && r.attempts_l2 < MAX_STEP_ATTEMPTS) {
       next = 'l2_slot';
@@ -682,7 +917,8 @@ function dryRun(orgId, deps = {}) {
       let would;
       if (!settings.enabled) would = 'nothing (herald is off)';
       else if (budget == null) would = 'nothing (this one can wait)';
-      else if (row && row.status === 'open' && row.level !== 'queued') would = `already told you (${row.level})`;
+      else if (row && row.status === 'open' && row.level === 'held' && focusActive(orgId, settings)) would = 'nothing now (held for your brief: today\'s interruption budget is spent)';
+      else if (row && row.status === 'open' && row.level !== 'queued' && row.level !== 'held') would = `already told you (${row.level})`;
       else if (now - sinceOf(item) < budget) would = `wait ${Math.ceil((budget - (now - sinceOf(item))) / MIN)} more min`;
       else if (isApproval(item)) would = 'note it (already in Approvals); may message or call later';
       else if (!settings.inbox) would = 'note it (inbox is off)';
@@ -696,5 +932,7 @@ function dryRun(orgId, deps = {}) {
 module.exports = {
   DEFAULT_SETTINGS, validateSettings, getSettings, updateSettings, budgetFor, inQuiet, localParts,
   runTick, startHerald, dueSteps, recordDone, describeEscalations, dryRun, getStats, _resetForTests,
+  focusStatus, focusHeldForBrief,
   TICK_MS,
+  __heraldDepsForTest: depsFor,
 };

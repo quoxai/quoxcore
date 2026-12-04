@@ -27,6 +27,13 @@ export const agentAttach = {
     path: ({ leaseId }) => `/api/agent-attach/lease/${encodeURIComponent(leaseId)}/release`,
     tags: ['live-write'],
   },
+  // Org-wide list of live attaches (org owner/admin). Feeds `quox agent attaches` and the quoxon /roster.
+  'agent-attach.list': {
+    method: 'GET',
+    service: 'auth',
+    path: () => '/api/agent-attach',
+    tags: ['live-safe'],
+  },
   'agent-attach.status': {
     method: 'GET',
     service: 'auth',

@@ -17,7 +17,7 @@
 
 'use strict';
 
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
 const { loadLens, applyLenses } = require('./lensComposer.js');
 const { enforceContract, depthProfile, budgetGuard } = require('./lensContract.js');
 
@@ -36,13 +36,102 @@ const DISPOSITION_RANK = { pass: 0, inconclusive: 1, concerns: 2, fail: 3 };
 // so every test in test/lensPanel.test.js can mock it and never shell out.
 // ───────────────────────────────────────────────────────────────────────────
 
+// QINTEL 1b / Phase 2a item 1 (2026-11-10): async. execFileSync froze the collector's event loop for a whole model
+// call (up to 5 min): /health stalled and the chat tool quoxlens_apply timed out on its own collector.
 function defaultRunModel(prompt, model) {
-  return execFileSync('claude', ['-p', '--model', model], {
-    input: prompt,
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 5 * 60 * 1000,
-  }).trim();
+  return new Promise((resolve, reject) => {
+    const child = execFile('claude', ['-p', '--model', model], {
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 5 * 60 * 1000,
+    }, (err, stdout, stderr) => {
+      if (err) {
+        const detail = String(stderr || '').trim().slice(0, 300);
+        err.message = `${err.message}${detail ? `: ${detail}` : ''}`;
+        return reject(err);
+      }
+      resolve(String(stdout).trim());
+    });
+    child.stdin.on('error', () => { /* the exit callback reports the failure */ });
+    child.stdin.end(prompt);
+  });
+}
+
+// QINTEL Phase 2a item 2 (2026-11-10): the same async call, asking the claude CLI for its JSON result envelope
+// (`--output-format json`), which carries the reply text plus the real per-call token usage. Returns
+// { text, usage } where usage is what the CLI reported, or usage: null with usage_reason when the output was
+// not that envelope (an older CLI, a wrapper). Never an estimate. An envelope with is_error rejects.
+// list_price_usd is the CLI's own total_cost_usd, priced at list rates; on a subscription login it is notional.
+function defaultRunModelWithUsage(prompt, model) {
+  return new Promise((resolve, reject) => {
+    const child = execFile('claude', ['-p', '--model', model, '--output-format', 'json'], {
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 5 * 60 * 1000,
+    }, (err, stdout, stderr) => {
+      if (err) {
+        const detail = String(stderr || '').trim().slice(0, 300);
+        err.message = `${err.message}${detail ? `: ${detail}` : ''}`;
+        return reject(err);
+      }
+      const out = String(stdout).trim();
+      let envelope = null;
+      try { envelope = JSON.parse(out); } catch { envelope = null; }
+      if (!envelope || typeof envelope !== 'object' || typeof envelope.result !== 'string') {
+        return resolve({ text: out, usage: null, usage_reason: 'the claude CLI output was not JSON with a result field, so it carried no usage' });
+      }
+      if (envelope.is_error) {
+        const status = envelope.api_error_status ? ` (API status ${envelope.api_error_status})` : '';
+        return reject(new Error(`claude CLI reported an error${status}: ${String(envelope.result).slice(0, 300)}`));
+      }
+      const u = envelope.usage;
+      const usage = u && typeof u === 'object' && typeof u.input_tokens === 'number' && typeof u.output_tokens === 'number'
+        ? {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            cache_creation_input_tokens: Number(u.cache_creation_input_tokens) || 0,
+            cache_read_input_tokens: Number(u.cache_read_input_tokens) || 0,
+            list_price_usd: typeof envelope.total_cost_usd === 'number' ? envelope.total_cost_usd : null,
+          }
+        : null;
+      const result = { text: envelope.result.trim(), usage };
+      if (!usage) result.usage_reason = 'the claude CLI JSON result carried no usage block';
+      resolve(result);
+    });
+    child.stdin.on('error', () => { /* the exit callback reports the failure */ });
+    child.stdin.end(prompt);
+  });
+}
+
+/** A runModelFn may return the reply as a plain string (no usage reported) or as { text, usage }. */
+function normalizeModelOutput(out) {
+  if (typeof out === 'string') return { text: out, usage: null };
+  if (out && typeof out === 'object' && typeof out.text === 'string') {
+    return { text: out.text, usage: out.usage && typeof out.usage === 'object' ? out.usage : null };
+  }
+  return { text: String(out == null ? '' : out), usage: null };
+}
+
+const USAGE_TOKEN_FIELDS = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+
+/**
+ * Sum real per-call usage. Null with a reason when ANY call reported none: a partial sum
+ * would read as the whole spend and understate it.
+ *
+ * @param {Array<object|null>} perCall
+ * @returns {{ usage: object|null, reason: string|null }}
+ */
+function sumModelUsage(perCall) {
+  const missing = perCall.filter((u) => !u).length;
+  if (perCall.length === 0) return { usage: null, reason: 'no model calls ran' };
+  if (missing > 0) return { usage: null, reason: `${missing} of ${perCall.length} model calls reported no usage` };
+  const total = { calls: perCall.length };
+  for (const field of USAGE_TOKEN_FIELDS) total[field] = perCall.reduce((n, u) => n + (Number(u[field]) || 0), 0);
+  const prices = perCall.map((u) => u.list_price_usd);
+  total.list_price_usd = prices.every((p) => typeof p === 'number')
+    ? Math.round(prices.reduce((n, p) => n + p, 0) * 1e6) / 1e6
+    : null;
+  return { usage: total, reason: null };
 }
 
 /** Defensive JSON parse, same contract as runEval.mjs's parseModelJson: never throws,
@@ -332,6 +421,10 @@ function mergeFindingsAndDissent(perLensResults) {
 // spend is tracked via each Lens's OWN declared depth-profile ceiling — a
 // safe upper bound for that call, never an underestimate, which is the
 // correct direction to be wrong in for a budget guard.
+// QINTEL Phase 2a item 2: a runModelFn may now also return { text, usage }
+// with the call's real token usage (defaultRunModelWithUsage does). That real
+// usage is REPORTED (model_usage), never used for the guard: the ceiling stays
+// the guard's basis so a budget decision is known before a call is made.
 // ───────────────────────────────────────────────────────────────────────────
 
 function addUsage(a, b) {
@@ -368,7 +461,7 @@ async function runPanel(options = {}) {
     budget = null,
     depth = 'standard',
     model = 'sonnet',
-    runModelFn = defaultRunModel,
+    runModelFn = defaultRunModelWithUsage,
     loadLensFn = loadLens,
     applyLensesFn = applyLenses,
     enforceContractFn = enforceContract,
@@ -386,14 +479,16 @@ async function runPanel(options = {}) {
 
   const perLensResults = [];
   let usage = { usd: 0, tokens: 0 };
+  const callUsage = []; // real per-call model usage (null where a call reported none)
   let budgetTripped = false;
   let priorContext = null;
 
   for (const lens of lenses) {
     const context = (rotation === 'relay' || rotation === 'adversarial') ? priorContext : null;
     const prompt = buildLensPanelPrompt(lens, artifact, context, rotation, applyLensesFn);
-    const raw = await runModelFn(prompt, model);
-    const parsed = parseModelJson(raw, lens.id);
+    const modelOut = normalizeModelOutput(await runModelFn(prompt, model));
+    callUsage.push(modelOut.usage);
+    const parsed = parseModelJson(modelOut.text, lens.id);
     const enforced = enforceContractFn(lens, { artifact_id: artifact.id, verdict: parsed.verdict, findings: parsed.findings }, text);
 
     const cost = depthProfile(lens, depth);
@@ -414,6 +509,7 @@ async function runPanel(options = {}) {
       },
       violations: enforced.violations,
       dropped: enforced.dropped,
+      model_usage: modelOut.usage,
     };
     perLensResults.push(result);
     priorContext = { verdict: enforced.verdict, findings: enforced.findings };
@@ -438,8 +534,9 @@ async function runPanel(options = {}) {
     } else {
       usage = projected;
       const prompt = buildSynthesisPrompt(perLensResults, dissent, artifact, applyLensesFn);
-      const raw = await runModelFn(prompt, model);
-      const parsed = parseModelJson(raw, 'synthesis');
+      const modelOut = normalizeModelOutput(await runModelFn(prompt, model));
+      callUsage.push(modelOut.usage);
+      const parsed = parseModelJson(modelOut.text, 'synthesis');
       // The synthesis pass reports, it does not judge the artifact itself —
       // enforceContract is skipped here on purpose; its findings are always
       // empty by prompt instruction, and its verdict is a narrative over the
@@ -447,6 +544,8 @@ async function runPanel(options = {}) {
       synthesis = { verdict: parsed.verdict, reported_dissent: dissent.length };
     }
   }
+
+  const modelUsage = sumModelUsage(callUsage);
 
   const disposition = budgetTripped
     ? 'inconclusive'
@@ -462,7 +561,11 @@ async function runPanel(options = {}) {
     findings,
     dissent,
     synthesis,
+    // Budget accounting: each call's declared depth-profile CEILING (see the Budget section), not real spend.
     usage,
+    // Real spend as the model calls reported it (lens calls plus any synthesis pass), or null with a reason.
+    model_usage: modelUsage.usage,
+    ...(modelUsage.usage ? {} : { model_usage_reason: modelUsage.reason }),
   };
 }
 
@@ -578,4 +681,7 @@ module.exports = {
   buildSynthesisPrompt,
   computeOverallDisposition,
   parseModelJson,
+  defaultRunModel,
+  defaultRunModelWithUsage,
+  sumModelUsage,
 };

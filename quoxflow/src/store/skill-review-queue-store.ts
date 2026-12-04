@@ -103,8 +103,10 @@ export interface SkillReviewQueueStore {
   /**
    * Update the status of a review row to approved or rejected.
    * Sets reviewer_id, comment, and decision_at.
+   * VULCAN: only a row that is still pending is decided, so two concurrent decisions cannot both win.
+   * Returns true when this call decided the row, false when it was missing or already decided.
    */
-  markDecision(input: SkillReviewDecisionInput): Promise<void>;
+  markDecision(input: SkillReviewDecisionInput): Promise<boolean>;
 
   /**
    * Fetch a row by its primary key id.
@@ -120,6 +122,13 @@ export interface SkillReviewQueueStore {
    * Used by the promotion gate to block experimental→stable.
    */
   findActiveBySkill(skillId: string): Promise<SkillReviewQueueRow | null>;
+
+  /**
+   * VULCAN (FND_01M7H1F25H0279KZ74D74PPS44): append findings to a row that is STILL pending (used to
+   * record every requester of an in-place edit, so none of them can approve it).
+   * Returns true when appended, false when the row is missing or already decided.
+   */
+  appendFindingsIfPending(id: string, findings: unknown[]): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,13 +198,27 @@ export function createInMemorySkillReviewQueueStore(): SkillReviewQueueStore {
         .sort((a, b) => a.queued_at.localeCompare(b.queued_at));
     },
 
-    async markDecision(input: SkillReviewDecisionInput): Promise<void> {
+    async appendFindingsIfPending(id: string, findings: unknown[]): Promise<boolean> {
+      const row = rows.find(r => r.id === id);
+      if (!row || row.status !== 'pending') return false;
+      row.findings = [...(Array.isArray(row.findings) ? row.findings : []), ...findings] as typeof row.findings;
+      return true;
+    },
+
+    async markDecision(input: SkillReviewDecisionInput): Promise<boolean> {
       const row = rows.find(r => r.id === input.id);
-      if (!row) return;
+      if (!row || row.status !== 'pending') return false;
+      // VULCAN (FND_01M7H1F25H0279KZ74D74PPS44): re-check at write time that the approver is not one of the
+      // row's requesters (an in-place edit may have added them after the route's gate read the row).
+      if (input.status === 'approved' && input.reviewer_id && (Array.isArray(row.findings) ? row.findings : []).some(f => {
+        const rb = (f as { requested_by?: unknown } | null)?.requested_by;
+        return Array.isArray(rb) && rb.includes(input.reviewer_id);
+      })) return false;
       row.status = input.status;
       row.reviewer_id = input.reviewer_id ?? null;
       row.comment = input.comment ?? null;
       row.decision_at = new Date().toISOString();
+      return true;
     },
 
     async getById(id: string, scope: SkillReviewQueueOrgScope): Promise<SkillReviewQueueRow | null> {
@@ -339,14 +362,29 @@ export function createPostgresSkillReviewQueueStore(pool: pg.Pool): SkillReviewQ
       return result.rows.map(rowToRecord);
     },
 
-    async markDecision(input: SkillReviewDecisionInput): Promise<void> {
-      await pool.query(
+    async appendFindingsIfPending(id: string, findings: unknown[]): Promise<boolean> {
+      const result = await pool.query(
+        `UPDATE skill_review_queue
+           SET findings = COALESCE(findings, '[]'::jsonb) || $1::jsonb
+         WHERE id = $2 AND status = 'pending'`,
+        [JSON.stringify(findings), id]
+      );
+      return (result.rowCount ?? 0) > 0;
+    },
+
+    async markDecision(input: SkillReviewDecisionInput): Promise<boolean> {
+      const result = await pool.query(
         `UPDATE skill_review_queue
            SET status = $1, reviewer_id = $2, comment = $3,
                decision_at = NOW()
-         WHERE id = $4`,
+         WHERE id = $4 AND status = 'pending'
+           AND ($1 <> 'approved' OR NOT EXISTS (
+             SELECT 1 FROM jsonb_array_elements(COALESCE(findings, '[]'::jsonb)) AS f
+              WHERE jsonb_typeof(f->'requested_by') = 'array' AND f->'requested_by' ? $2
+           ))`,
         [input.status, input.reviewer_id ?? null, input.comment ?? null, input.id]
       );
+      return (result.rowCount ?? 0) > 0;
     },
 
     async getById(id: string, scope: SkillReviewQueueOrgScope): Promise<SkillReviewQueueRow | null> {

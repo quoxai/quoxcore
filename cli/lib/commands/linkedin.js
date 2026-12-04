@@ -4,6 +4,7 @@
  * quox linkedin post "<text>" --as <author_urn> [--visibility PUBLIC|CONNECTIONS] [--link <url>] [--image-url <https url>]
  * quox linkedin comment <post_urn> "<text>" --as <actor_urn>
  * quox linkedin posts <author_urn> [--count <n>]
+ * quox linkedin whoami
  * quox linkedin org <org_id>
  *
  * Both write verbs execute the linkedin connector tools through the governed
@@ -152,6 +153,24 @@ export function registerLinkedInCommands(program, ctx) {
         console.log(`${p.id}  ${p.created_at || ''}  ${p.lifecycle_state || ''}`);
         console.log(`  ${String(p.text || '').replace(/\n/g, '\n  ')}`);
       }
+    });
+
+  // ── linkedin me (read) ───────────────────────────────────────────────────
+
+  linkedin
+    .command('whoami')
+    .description('Show the connected member identity and the member URN to use with --as on posts (read-only). Needs the openid and profile scopes on the token.')
+    .action(async () => {
+      const data = await executeLinkedInTool({ client, auth, program }, 'linkedin_get_me', {});
+
+      if (program.opts().output === 'json') {
+        formatDetail(data, { format: 'json' });
+        return;
+      }
+      const me = data.result || {};
+      printSuccess(`${me.name || 'Unknown'} (${me.member_urn || 'no member URN returned'})`);
+      if (me.email) printInfo(`Email: ${me.email}`);
+      if (me.member_urn) printInfo(`Use as author: --as ${me.member_urn}`);
     });
 
   // ── linkedin org (read) ──────────────────────────────────────────────────

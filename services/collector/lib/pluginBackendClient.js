@@ -7,6 +7,8 @@
  * third-party plugin's HTTP backend container from its manifest.backend.
  */
 
+const { powersHostHeaders } = require('./powersHostHeaders.js');
+
 const DEFAULT_TIMEOUT_MS = 70_000; // powers-host waits up to 60s for health
 
 function getPowersHostUrl() {
@@ -17,7 +19,7 @@ async function startPluginBackend(pluginId, { image, port, healthPath, env, offi
   const url = `${getPowersHostUrl()}/internal/plugin-backend/${encodeURIComponent(pluginId)}/start`;
   const resp = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: powersHostHeaders({ json: true }),
     body: JSON.stringify({ image, port, healthPath, env, official: official === true, community: community === true }),
     signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
   });
@@ -30,7 +32,7 @@ async function stopPluginBackend(pluginId, { removeData = false } = {}) {
   const url = `${getPowersHostUrl()}/internal/plugin-backend/${encodeURIComponent(pluginId)}/stop`;
   const resp = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: powersHostHeaders({ json: true }),
     body: JSON.stringify({ removeData }),
     signal: AbortSignal.timeout(15_000),
   });

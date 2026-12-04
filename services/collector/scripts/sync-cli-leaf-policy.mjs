@@ -31,8 +31,10 @@ const CLASSES = new Set(['read', 'write', 'never']);
 const bad = src.rows.filter((r) => !r || typeof r.path !== 'string' || !CLASSES.has(r.class));
 if (bad.length) throw new Error(`source policy has ${bad.length} malformed rows (first: ${JSON.stringify(bad[0])})`);
 const rows = [...src.rows].sort((a, b) => a.path.localeCompare(b.path)).map((r) => ({ path: r.path, class: r.class, reason: String(r.reason || '') }));
+const groupActions = (src.groupActions || []).map((r) => ({ path: r.path, class: r.class, reason: String(r.reason || '') }));
+if (groupActions.some((r) => !CLASSES.has(r.class))) throw new Error('source policy has a malformed groupActions entry');
 const header = { vendored_from: 'docs/matrix/sources/cli-leaf-policy.json', cli: src.cli || null, built_at: src.built_at || null, counts: src.counts || null };
-const body = `${JSON.stringify(header).slice(0, -1)}, "rows": [\n${rows.map((r) => `  ${JSON.stringify(r)}`).join(',\n')}\n]}\n`;
+const body = `${JSON.stringify(header).slice(0, -1)}, "rows": [\n${rows.map((r) => `  ${JSON.stringify(r)}`).join(',\n')}\n], "groupActions": ${JSON.stringify(groupActions)}}\n`;
 // The TUI's slash-to-CLI table (cli/lib/quoxon/slash/cliLeaves.json, path -> class) is a second
 // vendored copy; sync it in the same pass so the two can never drift apart (2026-10-14: it fell 4 leaves behind).
 const CLI_OUT = join(here, '..', '..', '..', 'cli', 'lib', 'quoxon', 'slash', 'cliLeaves.json');

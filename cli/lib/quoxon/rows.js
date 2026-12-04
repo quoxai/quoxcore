@@ -21,8 +21,12 @@ import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { cellWidth } from './cells.js';
+import { isWebPty, SHELL_REFUSED } from './webPty.js';
 
 export const MAX_ROWS = 3;
+/** Lines drawn above the status bar (a row can bring several with `lines`); the stored-row cap stays MAX_ROWS. */
+export const MAX_LINES = 4;
 export const FETCH_TIMEOUT_MS = 5000;
 /** url rows fetch from busy boxes (the proof board is ~400 KB): 15 s. cmd rows keep FETCH_TIMEOUT_MS. */
 export const URL_TIMEOUT_MS = 15000;
@@ -220,11 +224,63 @@ const trendText = (t) => {
   return '';
 };
 
+/* ---- cells (contract v1.1, TUI-QPE 2026-10-19) --------------------------------------------------
+ * A row may carry `cells`: [{ parts: [{ text, tone?, bold?, keep?, group?, width?, align? }], keep? }]. Each part has its own colour
+ * (a tone), so one row can say "70%" in amber and "▼12 broke" in red. `keep` says what goes first when the window is
+ * narrow: the lowest keep is dropped whole (a part, the parts sharing its group, or a cell; never half a word); no keep
+ * = never dropped. Rows with the same `grid` share one keep order and line their cells up in columns; `min_cols` hides
+ * a row in a narrower window.
+ */
+export const CELL_LIMITS = { cells: 6, parts: 12, text: 80 };
+const keepOf = (k) => (typeof k === 'number' && Number.isFinite(k) ? Math.max(0, Math.min(99, k)) : null);
+
+function parseCells(list, warnings) {
+  if (!Array.isArray(list)) { warnings.push('"cells" is a list of {parts: [{text, tone}]}; ignored.'); return []; }
+  const out = [];
+  for (const c of list.slice(0, CELL_LIMITS.cells)) {
+    const raw = Array.isArray(c?.parts) ? c.parts : typeof c?.text === 'string' ? [c] : null;
+    if (!raw) { warnings.push('A cell needs "parts" (or "text"); skipped.'); continue; }
+    const parts = [];
+    for (const p of raw.slice(0, CELL_LIMITS.parts)) {
+      // Keep edge spaces (a part's own joiner, " · reach 214/266"): clean the middle, not the ends.
+      const t = typeof p?.text === 'string' ? p.text : typeof p?.text === 'number' ? fmtNum(p.text) : '';
+      const lead = /^\s/.test(t) ? ' ' : ''; const trail = /\s$/.test(t) ? ' ' : '';
+      const body = cleanText(t, CELL_LIMITS.text);
+      if (!body) continue;
+      const part = { text: lead + body + trail };
+      // QPE-SCOREBOARD 2026-11-11: `width` pads a part to that many columns (after cleaning, so inner spaces stay
+      // collapsed); `align: "right"` pads on the left. Numbers in a column of cells then line up ("  9/41" under "577/688").
+      if (p.width !== undefined && p.width !== null) {
+        if (Number.isInteger(p.width) && p.width >= 1 && p.width <= 40) {
+          const pad = Math.max(0, p.width - cellWidth(part.text));
+          if (pad) part.text = p.align === 'right' ? ' '.repeat(pad) + part.text : part.text + ' '.repeat(pad);
+        } else warnings.push('a part\'s "width" is a whole number from 1 to 40; ignored.');
+      }
+      if (p.tone !== undefined && p.tone !== null) {
+        if (STATUS_ROW_TONES.includes(p.tone)) { if (p.tone !== 'neutral') part.tone = p.tone; }
+        else warnings.push(`a part's "tone" is one of ${STATUS_ROW_TONES.join(', ')}; "${cleanText(p.tone, 16)}" shows as neutral.`);
+      }
+      if (p.bold === true) part.bold = true;
+      const k = keepOf(p.keep); if (k !== null) part.keep = k;
+      if (typeof p.group === 'string' && /^[A-Za-z0-9_-]{1,16}$/.test(p.group)) part.group = p.group; // parts that drop together
+      parts.push(part);
+    }
+    if (!parts.length) continue;
+    const cell = { parts };
+    const k = keepOf(c.keep); if (k !== null) cell.keep = k;
+    out.push(cell);
+  }
+  return out;
+}
+
+/** cells -> one plain line (screen context, /row list, a narrow fallback). */
+export const cellsText = (cells) => (cells || []).map((c) => c.parts.map((p) => p.text).join('').trim()).join(' │ ');
+
 /**
  * Parsed data -> { seg, warnings } | { error }. Lenient on read (an unknown tone shows neutral and is named
  * in warnings, so `quox rows test` can say so); strict on what it prints (everything passes cleanText).
  */
-export function parseStatusRow(d) {
+export function parseStatusRow(d, depth = 0) {
   if (!d || typeof d !== 'object' || Array.isArray(d)) return { error: 'A status row is a JSON object: {"text": "..."}.' };
   const warnings = [];
   const seg = {};
@@ -233,7 +289,25 @@ export function parseStatusRow(d) {
   if (typeof d.value === 'number' && Number.isFinite(d.value)) seg.value = fmtNum(d.value);
   else if (typeof d.value === 'string' && cleanText(d.value, 24)) seg.value = cleanText(d.value, 24);
   else if (d.value !== undefined && d.value !== null) warnings.push('"value" is a number or a short string; ignored.');
+  if (depth === 0 && d.lines !== undefined && d.lines !== null) { // TUI-QPE 2026-10-20: one source, several lines (v1.1)
+    if (!Array.isArray(d.lines)) warnings.push('"lines" is a list of status rows; ignored.');
+    else {
+      const lines = [];
+      for (const x of d.lines.slice(0, MAX_LINES)) { const q = parseStatusRow(x, 1); if (q.error) warnings.push(`a line: ${q.error}`); else { lines.push(q.seg); warnings.push(...q.warnings); } }
+      if (lines.length) { seg.lines = lines; if (!seg.text) seg.text = lines.map((l) => l.text).join(' / ').slice(0, 160); }
+    }
+  }
+  if (d.cells !== undefined && d.cells !== null) { // TUI-QPE: coloured, responsive cells (v1.1)
+    const cells = parseCells(d.cells, warnings);
+    if (cells.length) { seg.cells = cells; if (!seg.text) seg.text = cellsText(cells); }
+  }
   if (!seg.text && !seg.value) return { error: 'Not a status row: it needs "text" (see quox rows contract).' };
+  if (d.grid !== undefined && d.grid !== null) {
+    if (typeof d.grid === 'string' && /^[A-Za-z0-9_-]{1,16}$/.test(d.grid)) seg.grid = d.grid; else warnings.push('"grid" is a short name (letters, digits, - and _); ignored.');
+  }
+  if (d.min_cols !== undefined && d.min_cols !== null) {
+    if (Number.isInteger(d.min_cols) && d.min_cols >= 20 && d.min_cols <= 400) seg.minCols = d.min_cols; else warnings.push('"min_cols" is a whole number from 20 to 400; ignored.');
+  }
   if (d.tone !== undefined && d.tone !== null) {
     if (STATUS_ROW_TONES.includes(d.tone)) { if (d.tone !== 'neutral') seg.tone = d.tone; }
     else warnings.push(`"tone" is one of ${STATUS_ROW_TONES.join(', ')}; "${cleanText(d.tone, 16)}" shows as neutral.`);
@@ -501,8 +575,9 @@ export async function plainFetch(url, { timeoutMs = URL_TIMEOUT_MS, fetchImpl = 
 }
 
 /** Run a shell command via the user's shell: timeout, output cap. -> stdout. Throws a short reason. */
-export function runShell(cmd, { timeoutMs = FETCH_TIMEOUT_MS, shell = process.env.SHELL || '/bin/sh', exec = execFile } = {}) {
+export function runShell(cmd, { timeoutMs = FETCH_TIMEOUT_MS, shell = process.env.SHELL || '/bin/sh', exec = execFile, env = process.env } = {}) {
   return new Promise((resolve, reject) => {
+    if (isWebPty(env)) return reject(new Error(SHELL_REFUSED)); // QUOXON web PTY: command rows never run on the server
     exec(shell, ['-c', cmd], { timeout: timeoutMs, maxBuffer: OUTPUT_CAP, killSignal: 'SIGKILL', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }, (err, stdout) => {
       if (!err) return resolve(String(stdout ?? ''));
       if (err.killed || err.signal === 'SIGKILL') return reject(new Error(`timed out after ${Math.round(timeoutMs / 1000)}s`));
@@ -620,6 +695,12 @@ export function rowParts(st, { now = Date.now(), labelW = 0 } = {}) {
   const live = st.status === 'ok' || (st.status === 'error' && d.role !== 'error');
   if (!live || st.status === 'loading') return [[d.text, d.role]];
   const label = row.label || seg?.label || '';
+  if (seg?.cells?.length) { // TUI-QPE: one cells row on its own (quox rows test); RowsBar uses layoutRows
+    const out = label ? [[label + ' ', 'brand', true]] : [];
+    seg.cells.forEach((c, i) => { if (i) out.push([CELL_SEP, 'label']); for (const p of c.parts) out.push(partSeg(p)); });
+    if (st.status === 'error') out.push([` · ${ageMark(now - st.at)} old`, 'warn']);
+    return out;
+  }
   const toneR = seg?.tone ? toneRole(seg.tone) : null;
   if (!label && !seg?.tone && !seg?.value && !seg?.trend) return [[d.text, d.role]];
   const out = [];
@@ -651,9 +732,187 @@ export function clipParts(parts, width) {
   return out;
 }
 
+/* ---- cells layout (TUI-QPE) ---------------------------------------------------------------- */
+
+export const CELL_SEP = ' │ ';
+const W = (t) => cellWidth(String(t));
+const cellW = (c) => c.parts.reduce((a, p) => a + W(p.text), 0);
+const cellsW = (cs) => cs.reduce((a, c, i) => a + cellW(c) + (i ? W(CELL_SEP) : 0), 0);
+
+/**
+ * cells -> the cells that fit in `room` columns. Whole items go, lowest `keep` first (a tie drops the rightmost); an
+ * item with no keep stays. If even the kept items do not fit, the line ends at a word boundary with … (never mid-word).
+ */
+/** Drop the one lowest-keep item (a tie drops the rightmost; a part takes its group with it). -> new cells, or null. */
+export function dropLowest(cells) {
+  let best = null;
+  cells.forEach((c, i) => {
+    const cand = (keep, pos, j) => { if (keep == null) return; if (!best || keep < best.keep || (keep === best.keep && pos > best.pos)) best = { keep, pos, i, j }; };
+    cand(c.keep, i * 1000 + 999, -1);
+    c.parts.forEach((p, j) => cand(p.keep, i * 1000 + j, j));
+  });
+  if (!best) return null;
+  const cs = cells.map((c) => ({ ...c, parts: [...c.parts] }));
+  if (best.j < 0) cs.splice(best.i, 1);
+  else {
+    const c = cs[best.i]; const g = c.parts[best.j].group;
+    c.parts = lead(g ? c.parts.filter((p) => p.group !== g) : c.parts.filter((_, j) => j !== best.j));
+    if (!c.parts.length) cs.splice(best.i, 1);
+  }
+  return cs;
+}
+
+export function fitCells(cells, room) {
+  let cs = (cells || []).map((c) => ({ ...c, parts: c.parts.map((p) => ({ ...p })) }));
+  while (cellsW(cs) > room) { const next = dropLowest(cs); if (!next) break; cs = next; }
+  if (cellsW(cs) <= room) return { cells: cs, clipped: false };
+  // Still too wide with only the must-keep items: cut at the last word that fits.
+  const out = []; let used = 0; const max = Math.max(1, room - 1);
+  for (let i = 0; i < cs.length; i++) {
+    const parts = [];
+    if (i) { if (used + W(CELL_SEP) > max) break; used += W(CELL_SEP); }
+    let full = true;
+    for (const p of cs[i].parts) {
+      const w = W(p.text);
+      if (used + w <= max) { parts.push(p); used += w; continue; }
+      const words = p.text.split(/(\s+)/); let t = '';
+      for (const wd of words) { if (used + W(t + wd) > max) break; t += wd; }
+      t = t.replace(/\s+$/, '');
+      if (t.trim()) { parts.push({ ...p, text: t }); used += W(t); } // whole words only, so this is a word boundary
+      full = false; break;
+    }
+    if (parts.length) out.push({ ...cs[i], parts });
+    if (!full) break;
+  }
+  if (!out.length) out.push({ parts: [{ text: '' }] });
+  const last = out[out.length - 1].parts; last[last.length - 1] = { ...last[last.length - 1], text: last[last.length - 1].text.replace(/\s+$/, '') };
+  last.push({ text: '…' });
+  return { cells: out, clipped: true };
+}
+
+/** A cell whose first item was dropped must not start with its joiner (" · CLI 578/958"): trim a leading " · ". */
+const lead = (parts) => (parts.length && /^\s*·\s*/.test(parts[0].text) ? [{ ...parts[0], text: parts[0].text.replace(/^\s*·\s*/, '') }, ...parts.slice(1)] : parts);
+
+/** One part -> a [text, role, bold] segment (the RowsBar shape). Tones are palette roles, never grey. */
+const partSeg = (p) => [p.text, p.tone ? toneRole(p.tone) : 'prose', Boolean(p.bold)];
+
+/** States whose seg has cells and something to show. */
+const hasCells = (st) => Boolean(st?.seg?.cells?.length) && (st.status === 'ok' || (st.status === 'error' && st.text));
+
+/**
+ * The rows RowsBar draws at `cols`, in order -> [{ st, parts }]: rows below their min_cols are left out; cells rows
+ * are fitted, and rows sharing a `grid` share a lead (label) column and pad their cells so the separators line up.
+ * Other rows keep the classic rowParts + clipParts path, unchanged.
+ */
+/**
+ * Rows -> one state per drawn line: a row whose seg has `lines` becomes one state per line (ids `<id>.<n>`, the row's
+ * label on the first only, the row's grid unless a line names its own). Other rows pass through unchanged.
+ */
+export function expandLines(states) {
+  const out = [];
+  for (const st of states || []) {
+    const ls = st?.seg?.lines;
+    if (!ls?.length || !(st.status === 'ok' || (st.status === 'error' && st.text))) { out.push(st); continue; }
+    ls.forEach((seg, i) => out.push({ ...st, row: { ...st.row, id: `${st.row.id}.${i + 1}`, label: i === 0 ? st.row.label : '' },
+      text: seg.text, seg: { ...seg, grid: seg.grid || st.seg.grid || `#${st.row.id}`, ...(i === 0 ? {} : { label: undefined }) } }));
+  }
+  return out;
+}
+
+export function layoutRows(states, cols, { now = Date.now() } = {}) {
+  const shown = expandLines(states).filter((st) => !(st?.seg?.minCols && cols < st.seg.minCols)).slice(0, MAX_LINES);
+  const room = Math.max(1, cols - 2);
+  const labelW = labelWidth(shown.filter((st) => !hasCells(st)));
+  const groups = new Map();
+  for (const st of shown) if (hasCells(st)) { const g = st.seg.grid || `#${st.row.id}`; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(st); }
+  const done = new Map();
+  for (const list of groups.values()) {
+    const leadOf = (st) => String(st.row.label || st.seg.label || '');
+    const leadW = Math.min(16, Math.max(0, ...list.map((st) => W(leadOf(st)))));
+    const leadCols = leadW ? leadW + 1 : 0;
+    const roomL = room - leadCols;
+    const base = list.map((st) => {
+      const cells = st.seg.cells.map((c) => ({ ...c, parts: [...c.parts] }));
+      return cells;
+    });
+    // `keep` is ONE priority across the grid. The layout drops the shortest prefix of the grid-wide order (lowest keep
+    // first; a tie drops the rightmost, then the lower row) that lets every row fit with its columns lined up. A wider
+    // window can only shorten that prefix, so it never shows less (2026-10-20: a greedy per-row pass did, at 68/69 cols).
+    const units = [];
+    base.forEach((cells, r) => cells.forEach((c, i) => {
+      if (c.keep != null) units.push({ r, i, j: -1, keep: c.keep, pos: i * 1000 + 999 });
+      const seenG = new Set();
+      c.parts.forEach((p, j) => {
+        if (p.keep == null) return;
+        if (p.group) { if (seenG.has(p.group)) return; seenG.add(p.group); }
+        units.push({ r, i, j, group: p.group, keep: p.keep, pos: i * 1000 + j });
+      });
+    }));
+    units.sort((x, y) => x.keep - y.keep || y.pos - x.pos || y.r - x.r);
+    const build = (k) => {
+      const gone = units.slice(0, k);
+      return base.map((cells, r) => cells.map((c, i) => {
+        if (gone.some((u) => u.r === r && u.i === i && u.j < 0)) return null;
+        const parts = c.parts.filter((p, j) => !gone.some((u) => u.r === r && u.i === i && u.j >= 0 && (u.group ? p.group === u.group : u.j === j)));
+        return parts.length ? { ...c, parts: lead(parts) } : null;
+      }).filter(Boolean));
+    };
+    const colWidths = (rows) => { const w = []; for (const cs of rows) cs.forEach((c, i) => { if (i < cs.length - 1) w[i] = Math.max(w[i] || 0, cellW(c)); }); return w; };
+    const alignedW = (cs, w) => cs.reduce((a, c, i) => a + (i < cs.length - 1 ? Math.max(w[i] || 0, cellW(c)) : cellW(c)) + (i ? W(CELL_SEP) : 0), 0);
+    let rows = null;
+    for (let k = 0; k <= units.length; k++) {
+      const cand = build(k);
+      // A row whose must-keep items alone are too wide is cut at a word below and left out of the column widths.
+      const over = cand.map((cs) => cellsW(cs) > roomL);
+      const w = colWidths(cand.filter((_, r) => !over[r]));
+      if (cand.every((cs, r) => over[r] ? !units.slice(k).some((u) => u.r === r) : alignedW(cs, w) <= roomL)) { rows = cand; break; }
+    }
+    rows ??= build(units.length);
+    const over = rows.map((cs) => cellsW(cs) > roomL);
+    const colW = colWidths(rows.filter((_, r) => !over[r]));
+    list.forEach((st, r) => {
+      const f = over[r] ? fitCells(rows[r], roomL) : { cells: rows[r], clipped: false };
+      const pads = f.cells.map((c, i) => (!f.clipped && i < f.cells.length - 1 ? Math.max(0, (colW[i] || 0) - cellW(c)) : 0));
+      const out = [];
+      if (leadCols) out.push([leadOf(st) + ' '.repeat(Math.max(0, leadW - W(leadOf(st)))) + ' ', 'brand', true]);
+      f.cells.forEach((c, i) => {
+        if (i) out.push([CELL_SEP, 'label']);
+        for (const p of c.parts) out.push(partSeg(p));
+        if (pads[i]) out.push([' '.repeat(pads[i]), 'prose']);
+      });
+      done.set(st, out);
+    });
+    // The age of a stale value is said ONCE per grid and only in space the fit left over, never in the fit budget:
+    // appended per line it pushed whole items out every minute as the data aged (coordinator 2026-10-20 03:39Z).
+    // It goes on the first stale line that has room, else the line with the most room; with no room it is left out.
+    const stale = list.filter((st) => st.status === 'error' && st.at != null);
+    if (stale.length) {
+      const age = ` · ${ageMark(now - Math.min(...stale.map((st) => st.at)))} old`;
+      const used = (st) => done.get(st).reduce((a, [t]) => a + W(t), 0);
+      const roomOf = (st) => room - used(st);
+      const pick = stale.find((st) => roomOf(st) >= W(age)) || [...list].sort((a, b) => roomOf(b) - roomOf(a))[0];
+      if (pick && roomOf(pick) >= W(age)) done.get(pick).push([age, 'warn']);
+    }
+  }
+  return shown.map((st) => ({ st, parts: done.get(st) || clipParts(rowParts(st, { now, labelW }), room) }));
+}
+
+/** /qpe rows N: keep the first n rows of a grid (0 hides the grid). Rows not in the grid are untouched. */
+export function limitGrid(states, grid, n) {
+  if (n == null || !Number.isInteger(n) || n < 0) return states;
+  let seen = 0;
+  return (states || []).filter((st) => st?.seg?.grid !== grid || ++seen <= n);
+}
+
 /* ---- local-only store for cmd rows -------------------------------------------------------- */
 
 export const localRowsFile = () => join(homedir(), '.config', 'quox', 'quoxon-rows.local.json');
+// SDK-TEAM (FND_01M7DDA7F0DJYQTQFS84E93E84): one file per profile, so one identity never lists another's local rows.
+const PROFILE_FILE_SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** The local cmd-row file of one profile, or null when the name is not a plain word (never a path). */
+export const profileLocalRowsFile = (profile) =>
+  (typeof profile === 'string' && PROFILE_FILE_SAFE.test(profile) && !profile.includes('..')
+    ? join(homedir(), '.config', 'quox', `quoxon-rows.local.${profile}.json`) : null);
 
 /** The local cmd rows. Never throws. */
 export function loadLocalCmdRows(file = localRowsFile()) {

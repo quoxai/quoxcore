@@ -22,10 +22,32 @@ const COLLECTOR_URL_DEFAULT = process.env.COLLECTOR_URL
   || `http://${process.env.COLLECTOR_HOST || 'collector'}:${process.env.COLLECTOR_PORT || '9848'}`
 const PROVIDER_CACHE_TTL_MS = 60_000
 
-let providerCache = null // { value, expiresAt }
+// QORTEX-VNEXT P1: keyed per org. The collector resolves the provider per org
+// (QUOXCHAT_EMBED_PROVIDER can be ollama for one org, openai for another), so
+// one shared answer was wrong for every org but the instance default.
+const providerCache = new Map() // orgKey -> { value, expiresAt }
 
 export function _resetProviderCache() {
-  providerCache = null
+  providerCache.clear()
+}
+
+// QORTEX-VNEXT P1: the collector answers 503 embedding_paused when the hosted
+// key has no credits. embeddingClient records it here per org so /brain/status
+// can say so; a successful embed for that org clears it.
+const pauses = new Map() // orgId -> { reason, retryAfterS, since }
+
+export function noteEmbeddingPaused(orgId, { reason, retryAfterS } = {}) {
+  if (!orgId) return
+  const prev = pauses.get(orgId)
+  pauses.set(orgId, { reason: reason || 'embedding is paused', retryAfterS: Number(retryAfterS) || null, since: prev?.since || new Date().toISOString(), lastSeenAt: new Date().toISOString() })
+}
+
+export function noteEmbeddingOk(orgId) {
+  if (orgId) pauses.delete(orgId)
+}
+
+export function getEmbeddingPause(orgId) {
+  return (orgId && pauses.get(orgId)) || null
 }
 
 /**
@@ -35,7 +57,9 @@ export function _resetProviderCache() {
  */
 export async function getEmbeddingProviderCached(deps = {}) {
   const ttlMs = Number.isFinite(deps.ttlMs) ? deps.ttlMs : PROVIDER_CACHE_TTL_MS
-  if (providerCache && providerCache.expiresAt > Date.now()) return providerCache.value
+  const orgKey = deps.orgId || '__instance__'
+  const hit = providerCache.get(orgKey)
+  if (hit && hit.expiresAt > Date.now()) return hit.value
 
   const fetchImpl = deps.fetchImpl || fetch
   const collectorUrl = deps.collectorUrl || COLLECTOR_URL_DEFAULT
@@ -43,13 +67,13 @@ export async function getEmbeddingProviderCached(deps = {}) {
 
   try {
     const res = await fetchImpl(`${collectorUrl}/internal/embed/provider`, {
-      headers: { 'X-Service-Key': serviceKey },
+      headers: { 'X-Service-Key': serviceKey, ...(deps.orgId ? { 'X-Org-Id': deps.orgId } : {}) },
       signal: AbortSignal.timeout(Number.isFinite(deps.timeoutMs) ? deps.timeoutMs : 3000),
     })
     if (!res.ok) return null
     const data = await res.json()
     const value = { provider: data?.provider ?? null, model: data?.model ?? null }
-    providerCache = { value, expiresAt: Date.now() + ttlMs }
+    providerCache.set(orgKey, { value, expiresAt: Date.now() + ttlMs })
     return value
   } catch {
     // Failures are NOT cached — the next status call retries, so a collector
@@ -62,8 +86,8 @@ export async function getEmbeddingProviderCached(deps = {}) {
  * @param {{total:number, embedded:number, missing:number, percent:number, byModel?:Array<{model:string,count:number}>}} coverage
  * @param {{provider:string|null, model:string|null}|null} providerInfo
  */
-export function composeEmbeddingsStatus(coverage, providerInfo, annPending = 0) {
-  const base = { ...coverage, provider: providerInfo?.provider ?? null, model: providerInfo?.model ?? null }
+export function composeEmbeddingsStatus(coverage, providerInfo, annPending = 0, paused = null) {
+  const base = { ...coverage, provider: providerInfo?.provider ?? null, model: providerInfo?.model ?? null, ...(paused ? { paused: { reason: paused.reason, retryAfterS: paused.retryAfterS, since: paused.since } } : {}) }
 
   if (providerInfo === null || providerInfo === undefined) {
     return { ...base, state: 'unknown', pending: coverage.missing || 0 }
@@ -108,4 +132,4 @@ export function _resetCoverageCache() {
   coverageCache.clear()
 }
 
-export default { getEmbeddingProviderCached, composeEmbeddingsStatus, _resetProviderCache, getEmbeddingCoverageCached, _resetCoverageCache }
+export default { getEmbeddingProviderCached, composeEmbeddingsStatus, _resetProviderCache, noteEmbeddingPaused, noteEmbeddingOk, getEmbeddingPause, getEmbeddingCoverageCached, _resetCoverageCache }

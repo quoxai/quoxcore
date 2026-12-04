@@ -141,6 +141,16 @@ export function sayMissText(input, rows, cap = 8) {
   ].filter(Boolean).join('\n');
 }
 
+/** SAY-LAST-TARGET: a word that is a URL, a path or an address (has / : or .) is never a slot or session name. */
+export const looksLikeAddress = (w) => /[/:.]/.test(String(w || ''));
+
+/** SAY-LAST-TARGET: "/say" with no usable target and nothing recent to offer: who to, and who is reachable. */
+export function sayWhoText(rows, cap = 8) {
+  const held = (Array.isArray(rows) ? rows : []).filter(r => r?.name && r.holder_session && r.state !== 'free');
+  const reach = held.slice(0, cap).map(r => `${r.name} (${r.holder_session})`).join(', ');
+  return ['Who to? /say <slot> <message>', reach ? `Reachable now: ${reach}${held.length > cap ? `, +${held.length - cap} more (/slots)` : ''}` : null].filter(Boolean).join('\n');
+}
+
 const idOf = (a) => String(a?.agent_id ?? a?.id ?? a?.name ?? '');
 const nameOf = (a) => String(a?.name ?? a?.agent_id ?? a?.id ?? '');
 
@@ -168,6 +178,27 @@ export function matchAgent(input, agents) {
  * "/attach" argument -> { kind: 'slot'|'agent'|null, name, rest }. The FIRST token is the name; anything after it
  * is a message for the target. `slot:x` / `agent:x` force the kind.
  */
+/**
+ * The /detach notice (owner 2026-11-11: "Back to CommanderQ." while the status line said "agent: none"). `agent` is the
+ * window's agent after the detach, the same value the status line draws, so the two cannot disagree.
+ */
+/** The orchestrator plain chat goes to when nothing is attached (the stream's default agent id and its display name). */
+export const CHAT_AGENT = { id: 'quox', name: 'CommanderQ' };
+
+export function detachNotice(left, agent) {
+  const to = agent ? `${agent} (agent: ${agent})` : `Quox chat (agent: ${CHAT_AGENT.name})`;
+  return left ? `Detached from ${left}: plain text goes to ${to}.` : `Not attached: plain text goes to ${to}.`;
+}
+
+/**
+ * Who the status line names (owner 2026-11-13, third ask: "CommanderQ = NONE! fix this please."). The attached agent
+ * wins; otherwise CommanderQ, because plain chat with nothing attached always goes to the orchestrator, before the first
+ * turn as much as after it. The line never says none.
+ */
+export function statusAgent({ attached = null } = {}) {
+  return attached || CHAT_AGENT.name;
+}
+
 export function parseTarget(input) {
   const m = String(input || '').trim().match(/^(\S+)\s*([\s\S]*)$/);
   if (!m) return { kind: null, name: '', rest: '' };

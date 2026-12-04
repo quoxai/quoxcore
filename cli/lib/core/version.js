@@ -18,17 +18,30 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
-export const BASE_VERSION = '0.3.1';
+export const BASE_VERSION = '0.7.0';
 
 // The CLI source root (…/cli). version.js lives at cli/lib/core/, so two
 // levels up is the tree whose HEAD identifies the running build.
 const CLI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-function git(args) {
+function rawGit(args) {
   return execFileSync('git', ['-C', CLI_ROOT, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   }).trim();
+}
+
+// An npm install can sit inside SOMEONE ELSE'S git repo (~/.nvm is a git
+// clone), and `git -C` happily walks up to it. Git facts only count when the
+// enclosing repo actually tracks this CLI's own files; otherwise behave as a
+// plain-package install.
+let ownRepo;
+function git(args) {
+  if (ownRepo === undefined) {
+    try { rawGit(['ls-files', '--error-unmatch', 'lib/core/version.js']); ownRepo = true; } catch { ownRepo = false; }
+  }
+  if (!ownRepo) throw new Error('not a quox git worktree');
+  return rawGit(args);
 }
 
 /**

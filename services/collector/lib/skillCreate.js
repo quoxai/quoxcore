@@ -40,6 +40,11 @@ async function createPendingSkill(ctx, input) {
   if (i.requireHumanReview === true) {
     payload.requireHumanReview = true;
     payload.reviewSource = i.reviewSource || 'chat';
+    // VULCAN (FND_01M7H1F25H0279KZ74D74PPS44): the people behind this skill (the acting user and the
+    // human holding an attach lease). quoxflow records them on the review row and refuses each of them
+    // as its approver. Sent over the service key, the only caller quoxflow trusts to name requesters.
+    const requestedBy = [...new Set([ctx.userId, ctx.holderUserId].filter((x) => typeof x === 'string' && x))];
+    if (requestedBy.length) payload.requestedBy = requestedBy;
   }
 
   const explicitLicense = typeof i.license === 'string' ? i.license.trim() : '';

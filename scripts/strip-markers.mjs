@@ -337,20 +337,6 @@ export const STRIP_MARKERS = {
             'Bot token and chat ID required',
         ],
     },
-    'web-terminal': {
-        sentinel: 'QX_P1_web-terminal',
-        // Vim-mode + observer/snapshot microcopy and a localStorage key prefix,
-        // all exclusive to the stripped TerminalView.jsx workspace. Deliberately
-        // NOT the marketing lines from the static manifest src/config/plugins/
-        // web-terminal.json, which stays in the free build, and NOT anything from
-        // TerminalPromo/SnapshotViewer, which stay in core (/terminal/about and
-        // /terminal/share).
-        markers: [
-            'Enter INSERT mode (type in shell)',
-            'Observer link copied to clipboard',
-            'quox-terminal-vim-',
-        ],
-    },
     'action-tracker': {
         sentinel: 'QX_P1_action-tracker',
         // User-facing microcopy exclusive to the stripped ActionsView.jsx Kanban

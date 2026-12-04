@@ -6,6 +6,7 @@
 import { readFileSync, appendFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { redactSecrets } from './secretShape.js';
 
 export const HISTORY_CAP = 500;
 export const defaultHistoryPath = (home = homedir()) => join(home, '.quox', 'history.jsonl');
@@ -22,7 +23,8 @@ export function fileHistory(path = defaultHistoryPath(), { cap = HISTORY_CAP } =
       return out.slice(-cap);
     } catch { return []; }
   };
-  const add = (text) => {
+  const add = (text0) => {
+    const text = redactSecrets(text0); // SECRET-GUARD: a value never reaches the file
     try {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       appendFileSync(path, JSON.stringify({ t: text }) + '\n', { mode: 0o600 });

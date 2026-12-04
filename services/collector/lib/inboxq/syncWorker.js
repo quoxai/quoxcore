@@ -26,18 +26,82 @@
  * org-scoped Settings toggle is the GA surface — see SURFACED note below).
  */
 
-const { moveMessages, indexOlder: indexOlderImpl, INDEX_BATCH, listFoldersDetailed: listFoldersDetailedImpl, fetchFolderState: fetchFolderStateImpl } = require('./imap');
+const { moveMessages, indexOlder: indexOlderImpl, INDEX_BATCH, listFoldersDetailed: listFoldersDetailedImpl, fetchFolderState: fetchFolderStateImpl, describeImapError, isFixtureCapability, fixtureSeedDates } = require('./providers'); // AQ-9H LADON-P1B: imap.js or the gated fixture provider
 
 // INBOXQ full-import backfill (owner 2026-10-05): bounded batches per scheduler
 // tick so a large mailbox is indexed over time without ever running a tight
 // loop (the CPU-incident lesson). The scheduler paces ticks; this just caps how
 // much one tick does.
 const BACKFILL_BATCHES_PER_TICK = 3;
+// AQ-9E P9 (multi-folder sync, Branch 1): backfill is bounded to the last 30 days
+// per folder. On first enable a folder is indexed back this far and no further;
+// the forward sync then keeps it incremental. Dated messages older than the window
+// are never imported, and a folder is marked backfill_done the moment a batch
+// reaches below the window (it does NOT keep walking to UID 1 as it did before).
+const BACKFILL_WINDOW_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// AQ-9E P9 special-use name fallbacks (case-insensitive, first alias match wins),
+// consulted ONLY when a folder carries no RFC6154 special-use flag.
+const SPECIAL_NAME_FALLBACKS = Object.freeze({
+  sent: ['Sent', 'Sent Items', 'Sent Mail'],
+  archive: ['Archive', 'All Mail'],
+});
+const SPECIAL_USE_FLAGS = Object.freeze({ sent: '\\sent', archive: '\\archive' });
+
+/**
+ * AQ-9E P9 (multi-folder sync, Branch 1): PURE resolver from a server's detailed
+ * folder list to the real IMAP paths of its Sent and Archive mailboxes.
+ *
+ * Rule: pick by RFC6154 special-use flag first ('\\Sent' -> sent, '\\Archive' ->
+ * archive, case-insensitive on the flag). If no flagged folder matches a role,
+ * fall back to a case-insensitive NAME match (first alias in SPECIAL_NAME_FALLBACKS
+ * wins). \\Noselect (unselectable container) folders are ignored for both passes.
+ * Returns { sent: <path|null>, archive: <path|null> } — null when nothing matches.
+ *
+ * @param {Array<{path:string, specialUse?:string, flags?:string[]}>} serverFoldersDetailed
+ * @returns {{sent: (string|null), archive: (string|null)}}
+ */
+function resolveSpecialFolders(serverFoldersDetailed) {
+  const list = Array.isArray(serverFoldersDetailed) ? serverFoldersDetailed : [];
+  const selectable = list.filter((f) =>
+    f && typeof f.path === 'string' && f.path.length > 0 &&
+    !(Array.isArray(f.flags) && f.flags.some((fl) => String(fl).toLowerCase() === '\\noselect')));
+
+  const out = { sent: null, archive: null };
+  for (const role of ['sent', 'archive']) {
+    // Pass 1: special-use flag (case-insensitive on the flag).
+    const byFlag = selectable.find((f) =>
+      typeof f.specialUse === 'string' && f.specialUse.toLowerCase() === SPECIAL_USE_FLAGS[role]);
+    if (byFlag) { out[role] = byFlag.path; continue; }
+    // Pass 2: name fallback (case-insensitive), first alias match wins.
+    for (const alias of SPECIAL_NAME_FALLBACKS[role]) {
+      const byName = selectable.find((f) => f.path.toLowerCase() === alias.toLowerCase());
+      if (byName) { out[role] = byName.path; break; }
+    }
+  }
+  return out;
+}
+
+/** AQ-9E P9: is a backfilled message older than the 30-day window? A null/unparseable
+ * date cannot be judged, so it is treated as WITHIN the window (imported, never
+ * silently dropped). Accepts epoch-ms numbers and ISO strings (indexOlder emits ISO). */
+function isOlderThanWindow(dateTs, windowFloorMs) {
+  if (dateTs == null) return false;
+  const ms = typeof dateTs === 'number' ? dateTs : Date.parse(dateTs);
+  if (!Number.isFinite(ms)) return false;
+  return ms < windowFloorMs;
+}
 // INBOXQ reverse-reflection: cap FETCH-FLAGS reconciles per account per tick, and
 // don't re-reconcile a folder more often than this (reflection latency, not real-
 // time — a tidy in Apple Mail shows in InboxQ within ~a tick or two).
 const RECONCILE_FOLDERS_PER_TICK = 3;
 const RECONCILE_INTERVAL_MS = 10 * 60 * 1000;
+// WATCHQ external-channel wiring: the watch notify channels that need a
+// per-user DESTINATION resolved before dispatch. HITL + LUCID are intentionally
+// absent (they need no recipient); 'call' is absent because no per-user call
+// destination is stored yet, so it stays honestly 'unconfigured'.
+const EXTERNAL_WATCH_CHANNELS = ['telegram', 'discord', 'sms'];
 // Loop-triad (2026-08-30 CPU incident): the per-message classify loop can run a
 // long stretch fully synchronously (reputation/rule fast-paths take no await and
 // better-sqlite3 inserts block), so a big mailbox would hold the shared event
@@ -94,6 +158,30 @@ function deterministicRandom(seed) {
  * @param {number}   [deps.now]        injectable clock (ms) for tests
  * @returns {Promise<{accountId, folders: Array, llmCalls:number}>}
  */
+// Block-on-sync (INBOXQ-POLISH): same Junk/Spam name test api.js
+// resolveJunkFolder uses, so sync and the Block button agree on the folder.
+const JUNK_NAME_RE = /\b(spam|junk|bulk)\b/i;
+
+/** Matcher over the account's EXPLICIT blocks only (never merely 'screened'
+ * mail): a 'sender' block is an exact lowercased from_addr match, a 'domain'
+ * block matches `@<domain>` suffix, mirroring runSenderBlock/runDomainBlock. */
+function buildBlockedMatcher(blocked) {
+  const senders = new Set();
+  const suffixes = [];
+  for (const b of blocked || []) {
+    const t = (b.target || '').toString().trim().toLowerCase();
+    if (!t) continue;
+    if (b.type === 'domain') suffixes.push('@' + t.replace(/^@/, ''));
+    else senders.add(t);
+  }
+  if (!senders.size && !suffixes.length) return null;
+  return (fromAddr) => {
+    const a = (fromAddr || '').toString().trim().toLowerCase();
+    if (!a) return false;
+    return senders.has(a) || suffixes.some((sfx) => a.endsWith(sfx));
+  };
+}
+
 async function syncAccount(deps) {
   const {
     store, account, resolveCredential, fetchSince, classify,
@@ -109,8 +197,50 @@ async function syncAccount(deps) {
   // sync path (hSync passed no onWatchHit). Load the account's active watches
   // once and match each newly-ingested message against them here, so a watch is
   // functional out of the box. onWatchHit stays as an optional extra sink.
+  // AQ-1C (LADON Phase 1c): an alert carries mail content, so it reaches only people who can
+  // read THIS mailbox (owner + listed readers; an unclaimed mailbox has nobody). A watch made
+  // by someone who cannot read this mailbox (e.g. an org-wide watch catching another
+  // person's mail) does not fire here at all; a watch with no creator alerts the mailbox's
+  // owner and readers. watchAudience maps watch.id -> the user ids its alert is assigned to.
+  const { canRead, ownerOf, readersOf } = require('../connectionOwnership.js');
+  const mailboxPeople = [...new Set([ownerOf(account), ...readersOf(account)].filter(Boolean))];
+  const watchAudience = new Map();
   const activeWatches = store.listWatches(orgId, { activeOnly: true })
-    .filter((w) => !w.accountId || w.accountId === account.id);
+    .filter((w) => !w.accountId || w.accountId === account.id)
+    .filter((w) => {
+      const audience = w.createdBy ? (canRead(account, w.createdBy) ? [w.createdBy] : []) : mailboxPeople;
+      if (!audience.length) return false;
+      watchAudience.set(w.id, audience);
+      return true;
+    });
+
+  // WATCHQ external-channel wiring: an external-channel alert (telegram /
+  // discord / sms) needs the watch owner's saved DESTINATION (the chat id /
+  // webhook / number they set in Settings notification-channels), passed to
+  // dispatchWatchAlert as deps.recipients. The per-ORG bot CREDENTIAL resolves
+  // inside notificationService already; only the per-USER destination was
+  // missing, so these channels always reported 'unconfigured'. Resolve it ONCE
+  // per sync, memoized by owner (HITL + LUCID need no destination and are
+  // skipped here). Fail-soft: a failed lookup leaves recipients empty and that
+  // channel reports 'unconfigured' exactly as before, never breaking sync.
+  const watchRecipients = new Map(); // watch.id -> { telegram?, discord?, sms? }
+  if (activeWatches.length) {
+    const resolveWatchDestinations = deps.resolveWatchDestinations
+      || require('../notificationService.js').resolveDestinationsForUser;
+    const byOwner = new Map(); // ownerId -> resolved recipients (memoized)
+    for (const w of activeWatches) {
+      const ext = (Array.isArray(w.notify) ? w.notify : [])
+        .filter((c) => EXTERNAL_WATCH_CHANNELS.includes(c));
+      if (!ext.length || !w.createdBy) continue;
+      let dest = byOwner.get(w.createdBy);
+      if (dest === undefined) {
+        try { dest = await resolveWatchDestinations(w.createdBy, orgId, EXTERNAL_WATCH_CHANNELS); }
+        catch { dest = {}; }
+        byOwner.set(w.createdBy, dest || {});
+      }
+      watchRecipients.set(w.id, dest || {});
+    }
+  }
 
   // P3 rules engine: the account's enabled auto-sort rules, evaluated
   // highest-priority-first (store.listRules' order) against every freshly
@@ -123,6 +253,12 @@ async function syncAccount(deps) {
   // syncEnabled/classifierModel). Loaded once per account; when disabled,
   // sync behaviour is completely unchanged (no moves are ever queued).
   const filingEnabled = Boolean(store.getSettings(orgId).physicalFilingEnabled);
+
+  // INBOXQ-POLISH: explicit blocks, loaded once per account. Independent of
+  // physicalFilingEnabled; best-effort (a store error means no block moves).
+  let isBlocked = null;
+  try { isBlocked = buildBlockedMatcher(store.listBlocked(orgId, account.id)); } catch { isBlocked = null; }
+  let junkPathCache; // undefined = not resolved yet, null = none, string = path
 
   // codex F09: determine which folders are eligible (not retired, not inside a
   // backoff window) BEFORE decrypting the credential. If none can run, skip the
@@ -144,17 +280,34 @@ async function syncAccount(deps) {
     return { accountId: account.id, folders: results, llmCalls: 0 };
   }
 
+  const resolveJunkPath = async () => {
+    if (junkPathCache !== undefined) return junkPathCache;
+    junkPathCache = null;
+    try {
+      const synced = Array.isArray(account.folders) ? account.folders : [];
+      const already = synced.find((f) => JUNK_NAME_RE.test(f));
+      if (already) { junkPathCache = already; return junkPathCache; }
+      if (cred && cred.imap_host && cred.username && cred.password) {
+        const detailed = await (deps.listFoldersDetailed || listFoldersDetailedImpl)({ host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, tlsPin: cred.tls_pin_sha256 });
+        const found = (detailed || []).find((f) => f && f.path && (f.specialUse === '\\Junk' || JUNK_NAME_RE.test(f.path)));
+        if (found) junkPathCache = found.path;
+      }
+    } catch { /* no Junk folder resolvable: skip block moves silently */ }
+    return junkPathCache;
+  };
+
   // Resolve the credential ONCE per account. A resolve failure fails every
   // folder this pass (all get a backoff bump) rather than hammering auth.
   let cred = null;
   let credError = null;
   try {
-    cred = await resolveCredential(account);
+    cred = withAccountPin(await resolveCredential(account), account);
     if (!cred || !cred.imap_host || !cred.username || !cred.password) {
       credError = 'credential_incomplete';
     }
   } catch (e) {
-    credError = 'credential_resolve_failed';
+    // AQ-9H LADON-P1B: a refused fixture gate keeps its own code so the account shows WHY, never a generic failure.
+    credError = e && e.code === 'fixture_provider_refused' ? 'fixture_provider_refused' : 'credential_resolve_failed';
   }
 
   for (const folder of folders) {
@@ -179,7 +332,7 @@ async function syncAccount(deps) {
         host: cred.imap_host,
         port: cred.imap_port,
         user: cred.username,
-        pass: cred.password,
+        pass: cred.password, tlsPin: cred.tls_pin_sha256,
         folder,
         sinceUid: state.last_seen_uid || 0,
         expectedUidvalidity: state.uidvalidity || null,
@@ -274,6 +427,9 @@ async function syncAccount(deps) {
           labels: m.labels,     // Gmail X-GM-LABELS (null on non-Gmail)
           gmailId: m.gmailId,   // Gmail X-GM-MSGID (null on non-Gmail)
           seen: m.seen,         // \Seen read-state captured at sync time
+          toAddrs: m.toAddrs,   // AQ-9E-12 threading: envelope To
+          inReplyTo: m.inReplyTo,
+          references: m.references,
           zone: cls.zone,
           flags: cls.flags,
           classifiedBy: cls.by,
@@ -335,6 +491,26 @@ async function syncAccount(deps) {
             } catch { /* non-fatal */ }
           }
         }
+        // INBOXQ-POLISH block-on-sync: a NEWLY-ingested message from an
+        // explicitly blocked sender/domain is moved to the real Junk folder,
+        // regardless of physical filing. A trusted sender (repVerdict focus)
+        // is exempt (trust beats a domain block). One move per message id: a
+        // pending 'rule' move (explicit human rule) wins and is left alone; a
+        // pending 'filing' move is replaced, since filing a blocked sender
+        // into an InboxQ folder would defeat the block.
+        if (ok && isBlocked && repVerdict.verdict !== 'focus' && isBlocked(m.fromAddr)) {
+          try {
+            const existingIdx = pendingMoves.findIndex((pm) => pm.id === msgId);
+            const existing = existingIdx >= 0 ? pendingMoves[existingIdx] : null;
+            if (!existing || existing.kind === 'filing') {
+              const junkPath = await resolveJunkPath();
+              if (junkPath && junkPath !== folder) {
+                if (existing) pendingMoves.splice(existingIdx, 1);
+                pendingMoves.push({ id: msgId, uid: m.uid, targetPath: junkPath, kind: 'block' });
+              }
+            }
+          } catch { /* non-fatal */ }
+        }
         // Watches fire on ingest (dedup: only a newly-inserted message fires).
         let watchedHit = false;
         if (ok && activeWatches.length) {
@@ -342,11 +518,16 @@ async function syncAccount(deps) {
             if (watchMatches(w.match, { ...m, zone: cls.zone })) {
               watchedHit = true;
               try { store.recordWatchHit(orgId, w.id); } catch { /* non-fatal */ }
+              // Route the alert to the watch's channels; fire-and-forget, never blocks or breaks sync.
+              try {
+                require('./watchNotify.js').dispatchWatchAlert(orgId, w, { ...m, id: msgId, zone: cls.zone }, { recipients: watchRecipients.get(w.id) || {}, audience: watchAudience.get(w.id) })
+                  .catch((e) => console.error('[inboxq] watch alert failed:', e && e.message));
+              } catch (e) { console.error('[inboxq] watch alert failed:', e && e.message); }
             }
           }
         }
         if (ok) {
-          try { require('../lucid/emit.js').emailEvent(orgId, { id: msgId, folder, m, cls, watched: watchedHit }); } catch { /* LUCID must never break ingestion */ }
+          try { require('../lucid/emit.js').emailEvent(orgId, { id: msgId, folder, m, cls, watched: watchedHit, account }); } catch { /* LUCID must never break ingestion */ }
         }
         if (ok && onWatchHit) {
           try { await onWatchHit(account, { ...m, zone: cls.zone, flags: cls.flags }); } catch { /* watch failure never breaks sync */ }
@@ -374,6 +555,7 @@ async function syncAccount(deps) {
       // without one silently inflating the other's metric.
       let ruleMoved = 0;
       let filingMoved = 0;
+      let blockMoved = 0;
       if (pendingMoves.length && cred) {
         const doMove = deps.moveMessages || moveMessages;
         const byTarget = new Map();
@@ -385,7 +567,7 @@ async function syncAccount(deps) {
           try {
             const uids = items.map((i) => i.uid);
             const moveRes = await doMove({
-              host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password,
+              host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, tlsPin: cred.tls_pin_sha256,
               folder, uids, targetPath,
             });
             for (const item of items) {
@@ -396,7 +578,7 @@ async function syncAccount(deps) {
               const destUid = moveRes && moveRes.uidMap ? moveRes.uidMap[String(item.uid)] : undefined;
               const resolvedUid = Number.isFinite(Number(destUid)) ? Number(destUid) : null;
               store.updateMessageFolder(orgId, item.id, { folder: targetPath, uid: resolvedUid, uidvalidity: (moveRes && moveRes.destUidValidity) || null });
-              if (item.kind === 'filing') filingMoved += 1; else ruleMoved += 1;
+              if (item.kind === 'filing') filingMoved += 1; else if (item.kind === 'block') blockMoved += 1; else ruleMoved += 1;
             }
           } catch { /* this target's move failed — isolated, other targets still tried */ }
         }
@@ -412,22 +594,105 @@ async function syncAccount(deps) {
         backoff_stage: 0,
         last_error: null,
       });
-      results.push({ folder, new: inserted, reset: Boolean(res.reset), ruleMoved, filingMoved });
+      results.push({ folder, new: inserted, reset: Boolean(res.reset), ruleMoved, filingMoved, blockMoved });
     } catch (e) {
-      recordFailure(store, orgId, account.id, folder, state, 'fetch_failed', now);
-      results.push({ folder, failed: true, error: 'fetch_failed' });
+      // quox#1504: keep the REAL cause (TLS / auth / network) in a fixed,
+      // credential-free vocabulary; an unclassifiable error keeps the code.
+      const why = describeImapError(e, 'fetch_failed');
+      recordFailure(store, orgId, account.id, folder, state, why, now);
+      results.push({ folder, failed: true, error: why });
     }
   }
 
+  // AQ-9E (SEER proof fail ev_mwpkxeki_f67f52): FIXTURE accounts only. Seed mail has a relative age
+  // (minutesAgo), so on every sync re-anchor each stored seed message to now - minutesAgo; otherwise
+  // the date froze at the first sync and "today / this week" proof cases decayed. Recognised by the
+  // resolved credential's password being a fixture capability (the same unforgeable test the provider
+  // dispatcher routes on); a real account's password is a string, so its dates are never touched.
+  // Only date_ts changes. A failure is reported in the result, never swallowed, and never fails sync.
+  let fixtureDates = null;
+  if (!credError && cred && isFixtureCapability(cred.password)) {
+    try {
+      const rows = await fixtureSeedDates({ host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, now });
+      fixtureDates = { updated: store.refreshFixtureDates(orgId, account.id, rows || []) };
+    } catch (e) {
+      fixtureDates = { error: (e && e.code) || 'fixture_redate_failed' };
+    }
+  }
+
+  // quox#1504: the ACCOUNT carries the outcome too, so a mailbox that cannot
+  // connect is shown as failing (with why), never as merely empty. Any folder
+  // that synced (including 0 new) clears it; all-failed records the first cause.
+  recordAccountOutcome(store, orgId, account.id, results, now);
+  // AQ-9E phase 12: waiting-on-reply watches, over the watches already scoped to this mailbox above.
+  // The pass is counted (watches, fired, failed) and kept on the account, so a failing pass shows in sync-status.
+  const waitingStats = { watches: 0, fired: 0, failed: 0, retired: 0 };
+  try {
+    await evaluateWaitingWatches({ store, orgId, account, watches: activeWatches, audience: watchAudience, recipients: watchRecipients, now, stats: waitingStats });
+  } catch (e) {
+    waitingStats.failed += 1; waitingStats.error = 'waiting_alerts_failed';
+    console.error('[inboxq] waiting-on-reply alerts failed:', e && e.message);
+  }
+  if ((waitingStats.watches || waitingStats.failed) && typeof store.setAccountWaitingAlerts === 'function') {
+    try { store.setAccountWaitingAlerts(orgId, account.id, { ...waitingStats, at: new Date(now).toISOString() }); } catch { /* status write is best-effort */ }
+  }
+
   const llmCalls = budget ? Math.max(0, startingBudget - budget.remaining) : 0;
-  return { accountId: account.id, folders: results, llmCalls };
+  return fixtureDates
+    ? { accountId: account.id, folders: results, llmCalls, fixtureDates }
+    : { accountId: account.id, folders: results, llmCalls };
 }
 
 /**
  * Match a message against a watch's match spec. Supported keys (all optional,
- * ANDed, case-insensitive substring): from, subject, zone (exact). An empty
+ * ANDed, case-insensitive substring): from, subject, text (subject+snippet+sender), zone (exact). An empty
  * spec never matches (avoids a watch that fires on everything by accident).
  */
+/**
+ * AQ-9E phase 12: waiting-on-reply alerts. A watch whose match carries noReplyDays (optionally `to`) alerts once
+ * per sent message that has had no reply after that many days, read with the same store.waitingOnReply the
+ * proven `quox mail waiting` read uses. Only the watches the sync already scoped to this mailbox (its creator can
+ * read it) are passed in, and a watch with no audience here alerts nobody. Each message alerts once per watch
+ * (store.markWaitingAlerted). Returns the number of alerts sent. Never throws past its caller's try.
+ */
+async function evaluateWaitingWatches({ store, orgId, account, watches, audience, recipients, now = Date.now(), dispatch, stats = {} }) {
+  const waiting = (watches || []).filter((w) => w && w.match && Number.isInteger(w.match.noReplyDays) && w.match.noReplyDays > 0);
+  stats.watches = waiting.length; stats.fired = stats.fired || 0; stats.failed = stats.failed || 0; stats.retired = stats.retired || 0;
+  if (!waiting.length) return 0;
+  const send = dispatch || require('./watchNotify.js').dispatchWatchAlert;
+  let sentCount = 0;
+  for (const w of waiting) {
+    const who = audience && audience.get(w.id);
+    if (!Array.isArray(who) || !who.length) continue;
+    const res = store.waitingOnReply(orgId, { accountIds: [account.id], olderThanTs: now - w.match.noReplyDays * 86400000, limit: 200, now });
+    const to = w.match.to ? String(w.match.to).toLowerCase() : null;
+    for (const m of (res && res.messages) || []) {
+      if (to && !(m.toAddrs || []).some((a) => String(a).toLowerCase().includes(to))) continue;
+      // Claim the message first (so two passes never both alert), and give it back if the alert does not go out,
+      // so a failed delivery is retried on the next sync instead of being silently dropped.
+      if (!store.markWaitingAlerted(orgId, w.id, m.id)) continue;
+      const msg = { kind: 'waiting', id: m.id, fromAddr: m.fromAddr, subject: m.subject, toText: (m.toAddrs || []).join(', '), daysWaiting: m.daysWaiting };
+      try {
+        const results = await send(orgId, w, msg, { recipients: (recipients && recipients.get(w.id)) || {}, audience: who });
+        // dispatchWatchAlert reports a refused or folded delivery as { ok: false } and does not throw: a channel
+        // that failed is counted, and an alert no channel delivered is a failure (retried), never a send.
+        const bad = Array.isArray(results) ? results.filter((r) => r && r.ok === false) : [];
+        if (bad.length) { stats.failed += 1; stats.error = `waiting_alert_channel_failed: ${bad.map((r) => `${r.channel}:${r.reason}`).join(', ')}`; }
+        if (bad.length && bad.length === results.length) throw Object.assign(new Error(stats.error), { counted: true });
+        sentCount += 1; stats.fired += 1;
+        try { store.markWaitingSent(orgId, w.id, m.id); } catch { /* non-fatal: still claimed, so never repeated */ }
+        try { store.recordWatchHit(orgId, w.id); } catch { /* non-fatal */ }
+      } catch (e) {
+        if (!(e && e.counted)) { stats.failed += 1; stats.error = 'waiting_alert_dispatch_failed'; }
+        // Retried on the next passes, at most 5 attempts in all; then given up for good (counted as retired).
+        try { if (store.releaseWaitingAlert(orgId, w.id, m.id) === 'failed') stats.retired += 1; } catch { /* left claimed: never retried */ }
+        console.error('[inboxq] waiting alert failed:', e && e.message);
+      }
+    }
+  }
+  return sentCount;
+}
+
 function watchMatches(match, msg) {
   if (!match || typeof match !== 'object') return false;
   const keys = Object.keys(match).filter((k) => match[k] != null && match[k] !== '');
@@ -437,10 +702,31 @@ function watchMatches(match, msg) {
     const want = lc(match[k]);
     if (k === 'from') { if (!lc(msg.fromAddr).includes(want) && !lc(msg.fromName).includes(want)) return false; }
     else if (k === 'subject') { if (!lc(msg.subject).includes(want)) return false; }
+    else if (k === 'text') {
+      const hay = lc(`${msg.subject || ''} ${msg.snippet || ''} ${msg.fromName || ''} ${msg.fromAddr || ''}`);
+      if (!hay.includes(want)) return false;
+    }
     else if (k === 'zone') { if (lc(msg.zone) !== want) return false; }
     else return false; // unknown key => do not match (fail closed)
   }
   return true;
+}
+
+/** quox#1504: the account's own pin rides on the resolved credential so every
+ * IMAP call this account makes verifies against it (and only it). */
+function withAccountPin(cred, account) {
+  if (!cred || typeof cred !== 'object') return cred;
+  return { ...cred, tls_pin_sha256: (account && account.tlsPinSha256) || null };
+}
+
+function recordAccountOutcome(store, orgId, accountId, results, now) {
+  if (typeof store.setAccountError !== 'function') return;
+  const ok = results.some((r) => !r.failed && !r.skipped);
+  const firstFail = results.find((r) => r.failed);
+  try {
+    if (ok) store.setAccountError(orgId, accountId, null);
+    else if (firstFail) store.setAccountError(orgId, accountId, firstFail.error || 'fetch_failed', new Date(now).toISOString());
+  } catch { /* status write is best-effort; the folder state already holds the cause */ }
 }
 
 function recordFailure(store, orgId, accountId, folder, state, errorCode, now) {
@@ -513,13 +799,17 @@ async function backfillAccount(deps) {
     indexOlder = indexOlderImpl,
     batchesPerTick = BACKFILL_BATCHES_PER_TICK,
     batchSize = INDEX_BATCH,
+    now = Date.now(),
   } = deps;
   const orgId = account.orgId;
+  // AQ-9E P9: the 30-day backfill floor. Messages dated before this are never
+  // imported, and the first batch to reach below it ends the folder's backfill.
+  const windowFloorMs = now - BACKFILL_WINDOW_DAYS * DAY_MS;
   const folders = Array.isArray(account.folders) && account.folders.length ? account.folders : ['INBOX'];
 
   let cred;
   try {
-    cred = await resolveCredential(account);
+    cred = withAccountPin(await resolveCredential(account), account);
   } catch {
     return { accountId: account.id, indexed: 0, error: 'credential_resolve_failed', folders: [] };
   }
@@ -538,7 +828,11 @@ async function backfillAccount(deps) {
   let budget = batchesPerTick;
   for (const folder of folders) {
     if (budget <= 0) { perFolder.push({ folder, skipped: 'tick_budget_spent' }); continue; }
-    const state = store.getFolderState(orgId, account.id, folder) || {};
+    let state = store.getFolderState(orgId, account.id, folder) || {};
+    // AQ-9E-12: a folder indexed before the threading columns is re-walked once to fill To / In-Reply-To.
+    if (typeof store.rearmThreadingBackfill === 'function' && store.rearmThreadingBackfill(orgId, account.id, folder)) {
+      state = store.getFolderState(orgId, account.id, folder) || {};
+    }
     if (state.backfill_done) { perFolder.push({ folder, done: true }); continue; }
     if (state.retired) { perFolder.push({ folder, skipped: 'retired' }); continue; }
 
@@ -548,6 +842,11 @@ async function backfillAccount(deps) {
     let floor = (state.backfill_floor_uid != null && Number(state.backfill_floor_uid) > 0)
       ? Number(state.backfill_floor_uid)
       : store.lowestIndexedUid(orgId, account.id, folder);
+    // A folder the forward sync has completed that has never held a uid and stores nothing is fully imported:
+    // there is nothing below it to index (else an empty Archive reads Imported no forever, ev_mwtixumo_53a059).
+    if (floor == null && state.last_sync_at && Number(state.last_seen_uid || 0) === 0) {
+      store.setBackfillDone(orgId, account.id, folder); perFolder.push({ folder, done: true, empty: true }); continue;
+    }
     if (floor == null) { perFolder.push({ folder, skipped: 'awaiting_forward_seed' }); continue; }
     if (floor <= 1) { store.setBackfillDone(orgId, account.id, folder); perFolder.push({ folder, done: true }); continue; }
 
@@ -558,18 +857,26 @@ async function backfillAccount(deps) {
       let res;
       try {
         res = await indexOlder({
-          host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password,
+          host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, tlsPin: cred.tls_pin_sha256,
           folder, belowUid: floor, limit: batchSize,
         });
       } catch (e) {
         // Surface, do NOT mark done. Leave the cursor; the next tick retries.
         // One failed batch ends THIS folder's backfill for THIS tick — the
         // scheduler's cadence is the backoff, so there is no tight retry loop.
-        outcome = { folder, failed: true, error: e && e.message ? e.message : String(e), floor };
+        outcome = { folder, failed: true, error: describeImapError(e, e && e.message ? e.message : String(e)), floor };
         break;
       }
       let sinceYield = 0;
+      // AQ-9E P9: a message older than the 30-day window ends this folder's
+      // backfill after the current batch's in-window messages are imported.
+      let reachedWindowBottom = false;
       for (const m of res.messages || []) {
+        if (isOlderThanWindow(m.dateTs, windowFloorMs)) {
+          // Older than the window: do NOT import, and stop descending after this batch.
+          reachedWindowBottom = true;
+          continue;
+        }
         const inserted = store.insertMessage({
           orgId, accountId: account.id, folder,
           uid: m.uid, messageId: m.messageId,
@@ -577,6 +884,8 @@ async function backfillAccount(deps) {
           dateTs: m.dateTs, snippet: null,
           labels: m.labels,     // Gmail X-GM-LABELS captured during envelope index
           gmailId: m.gmailId,   // Gmail X-GM-MSGID
+          toAddrs: m.toAddrs,   // AQ-9E-12 threading (envelope only: no References)
+          inReplyTo: m.inReplyTo,
           zone: null, // IMPORTED, not processed — classification is a separate bounded pass
         });
         if (inserted) { indexedThisFolder++; totalIndexed++; }
@@ -592,6 +901,14 @@ async function backfillAccount(deps) {
       if (res.reachedBottom) {
         store.setBackfillDone(orgId, account.id, folder);
         outcome = { folder, done: true, indexed: indexedThisFolder };
+        break;
+      }
+      if (reachedWindowBottom) {
+        // Hit the 30-day floor: the folder is "done" for backfill purposes (the
+        // last 30 days are indexed). We deliberately do NOT keep walking toward
+        // UID 1, unlike the pre-P9 all-history behaviour.
+        store.setBackfillDone(orgId, account.id, folder);
+        outcome = { folder, done: true, windowBounded: true, indexed: indexedThisFolder };
         break;
       }
       outcome = { folder, done: false, indexed: indexedThisFolder, floor };
@@ -616,15 +933,20 @@ async function reconcileAccountFolders(deps) {
   const { store, account, resolveCredential, listFoldersDetailed = listFoldersDetailedImpl } = deps;
   const orgId = account.orgId;
   let cred;
-  try { cred = await resolveCredential(account); } catch { return { error: 'credential_resolve_failed' }; }
+  try { cred = withAccountPin(await resolveCredential(account), account); } catch { return { error: 'credential_resolve_failed' }; }
   if (!cred || !cred.imap_host || !cred.username || !cred.password) return { error: 'credential_incomplete' };
 
   let serverFolders;
   try {
-    serverFolders = await listFoldersDetailed({ host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password });
+    serverFolders = await listFoldersDetailed({ host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, tlsPin: cred.tls_pin_sha256 });
   } catch (e) {
-    return { error: e && e.message ? e.message : String(e) };
+    return { error: describeImapError(e, e && e.message ? e.message : String(e)) };
   }
+  // AQ-9E P9 (multi-folder sync, Branch 1): resolve + persist the special-use
+  // mapping BEFORE any path-specific branching, so both the Gmail-collapse path
+  // and the normal selectable-union path record Sent/Archive for later branches.
+  const special = resolveSpecialFolders(serverFolders);
+  try { store.setSpecialFolders(orgId, account.id, special); } catch { /* non-fatal: next tick retries */ }
   // GMAIL MODEL (owner 2026-10-05): Gmail has labels, not folders. Every message
   // lives once in [Gmail]/All Mail (specialUse "\All") and appears under its labels
   // as redundant IMAP "folders". Syncing those label-views re-reads the same mail
@@ -652,6 +974,14 @@ async function reconcileAccountFolders(deps) {
   let added = 0;
   for (const p of selectable) {
     if (!merged.includes(p)) { merged.push(p); added += 1; }
+  }
+  // AQ-9E P9: guarantee the resolved Sent + Archive paths are synced. They are
+  // selectable (resolveSpecialFolders already excludes \\Noselect), so they are
+  // normally already in `selectable`; this is an explicit belt-and-suspenders so
+  // a later branch can trust they are covered.
+  for (const role of ['sent', 'archive']) {
+    const p = special[role];
+    if (p && !merged.includes(p)) { merged.push(p); added += 1; }
   }
   if (!merged.includes('INBOX')) merged.unshift('INBOX');
   if (added > 0) {
@@ -686,7 +1016,7 @@ async function reconcileAccountPresence(deps) {
   const folders = Array.isArray(account.folders) && account.folders.length ? account.folders : ['INBOX'];
 
   let cred;
-  try { cred = await resolveCredential(account); } catch { return { accountId: account.id, removed: 0, seenChanged: 0, error: 'credential_resolve_failed', folders: [] }; }
+  try { cred = withAccountPin(await resolveCredential(account), account); } catch { return { accountId: account.id, removed: 0, seenChanged: 0, error: 'credential_resolve_failed', folders: [] }; }
   if (!cred || !cred.imap_host || !cred.username || !cred.password) return { accountId: account.id, removed: 0, seenChanged: 0, error: 'credential_incomplete', folders: [] };
 
   let budget = foldersPerTick;
@@ -704,9 +1034,9 @@ async function reconcileAccountPresence(deps) {
     budget -= 1;
     let serverState;
     try {
-      serverState = await fetchFolderState({ host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, folder });
+      serverState = await fetchFolderState({ host: cred.imap_host, port: cred.imap_port, user: cred.username, pass: cred.password, tlsPin: cred.tls_pin_sha256, folder });
     } catch (e) {
-      perFolder.push({ folder, failed: true, error: e && e.message ? e.message : String(e) });
+      perFolder.push({ folder, failed: true, error: describeImapError(e, e && e.message ? e.message : String(e)) });
       continue;
     }
     // UIDVALIDITY changed => a different UID generation; the forward sync owns the
@@ -739,11 +1069,14 @@ module.exports = {
   backfillAccount,
   reconcileAccountFolders,
   reconcileAccountPresence,
+  resolveSpecialFolders,
   runSyncTick,
   computeBackoffMinutes,
   watchMatches,
+  evaluateWaitingWatches,
   BACKOFF_MINUTES,
   BACKFILL_BATCHES_PER_TICK,
+  BACKFILL_WINDOW_DAYS,
   RETIRE_AFTER,
   _deterministicRandom: deterministicRandom,
 };

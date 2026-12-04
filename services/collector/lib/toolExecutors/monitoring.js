@@ -26,7 +26,17 @@ function getPrometheusUrl() {
 
 // quox#1061: the Alertmanager URL is a platform setting resolved per call
 // (org setting > instance setting > env > legacy monitoring-config.json).
-const { resolveAlertmanagerTarget } = require('../alertmanagerConfig.js');
+// FND_01M6M9GA5AF135ZPF1R5THSX43: the instance layers and the instance
+// Prometheus serve only the operator org (alertmanagerConfig.js is the boundary).
+const { resolveAlertmanagerTarget, resolvePrometheusTarget } = require('../alertmanagerConfig.js');
+
+const PROMETHEUS_NOT_CONFIGURED = 'Prometheus not configured. Set PROMETHEUS_URL environment variable.';
+
+/** The Prometheus base URL this caller's org may read ('' = none), plus the reason. */
+async function prometheusFor(ctx) {
+  const r = await resolvePrometheusTarget(ctx && ctx.orgId, { readUrl: getPrometheusUrl });
+  return { url: r.url || '', error: r.error || PROMETHEUS_NOT_CONFIGURED };
+}
 
 const METRIC_QUERIES = {
   summary: [
@@ -54,19 +64,21 @@ const METRIC_QUERIES = {
 /**
  * metrics_query — query Prometheus for system metrics
  */
-async function metricsQuery(input) {
+async function metricsQuery(input, ctx = {}) {
   const queryType = input.type || 'summary';
   const host = input.host || null;
   const range = input.range || '5m';
   const customQuery = input.custom_query || null;
 
-  if (!getPrometheusUrl()) {
-    return { success: false, error: 'Prometheus not configured. Set PROMETHEUS_URL environment variable.' };
+  const prom = await prometheusFor(ctx);
+  if (!prom.url) {
+    return { success: false, error: prom.error };
   }
+  const promUrl = prom.url;
 
   // Custom PromQL query — execute directly
   if (customQuery) {
-    return executePromQL(customQuery, { range, isRange: !!input.range_query, step: input.step });
+    return executePromQL(customQuery, { range, isRange: !!input.range_query, step: input.step, baseUrl: promUrl });
   }
 
   const queries = METRIC_QUERIES[queryType];
@@ -89,7 +101,7 @@ async function metricsQuery(input) {
     }
 
     try {
-      const resp = await fetch(`${getPrometheusUrl()}/api/v1/query`, {
+      const resp = await fetch(`${promUrl}/api/v1/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: `query=${encodeURIComponent(query)}`,
@@ -137,12 +149,21 @@ async function metricsQuery(input) {
 
 /**
  * Execute an arbitrary PromQL query (instant or range).
+ * opts.baseUrl: an already org-scoped Prometheus URL; otherwise it is resolved
+ * here from opts.ctx (no ctx: no org, so no instance Prometheus).
  */
 async function executePromQL(query, opts = {}) {
   const { range, isRange = false, step = '1m' } = opts
 
-  if (!getPrometheusUrl()) {
-    return { success: false, error: 'Prometheus not configured. Set PROMETHEUS_URL environment variable.' }
+  let promUrl = opts.baseUrl
+  let notConfigured = PROMETHEUS_NOT_CONFIGURED
+  if (!promUrl) {
+    const prom = await prometheusFor(opts.ctx)
+    promUrl = prom.url
+    notConfigured = prom.error
+  }
+  if (!promUrl) {
+    return { success: false, error: notConfigured }
   }
 
   try {
@@ -151,10 +172,10 @@ async function executePromQL(query, opts = {}) {
       // Parse range string (e.g., "1h", "6h", "1d") to start/end timestamps
       const now = Math.floor(Date.now() / 1000)
       const seconds = parseRangeDuration(range)
-      url = `${getPrometheusUrl()}/api/v1/query_range`
+      url = `${promUrl}/api/v1/query_range`
       body = `query=${encodeURIComponent(query)}&start=${now - seconds}&end=${now}&step=${encodeURIComponent(step)}`
     } else {
-      url = `${getPrometheusUrl()}/api/v1/query`
+      url = `${promUrl}/api/v1/query`
       body = `query=${encodeURIComponent(query)}`
     }
 
@@ -222,14 +243,21 @@ async function alertsManage(input, ctx = {}) {
   // quox#1061: an org-set URL refused by the egress policy is reported as is,
   // never papered over by the Prometheus fallback below.
   if (am.refused) return { success: false, error: am.error };
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: the instance Prometheus is the operator's too,
+  // resolved only when this operation needs it.
+  const needsProm = !amUrl || operation === 'history';
+  const prom = needsProm ? await prometheusFor(ctx) : { url: '', error: PROMETHEUS_NOT_CONFIGURED };
+  // An org without its own Alertmanager that is not the operator gets the honest
+  // per-org message, never the operator's monitoring (and no Prometheus hint).
+  if (!amUrl && am.notConfiguredForOrg) return { success: false, error: am.error };
 
   if (!amUrl) {
     // #889-adjacent: Prometheus evaluates the alerting rules and serves firing alerts at /api/v1/alerts,
     // so "are any alerts firing?" is answerable without Alertmanager. Fall back to it for a read of active
     // alerts; Alertmanager is only REQUIRED for silence create/delete and its own history.
-    if (operation === 'active' && getPrometheusUrl()) return getActiveAlertsFromPrometheus();
+    if (operation === 'active' && prom.url) return getActiveAlertsFromPrometheus(prom.url);
     if (operation === 'history') {
-      if (!getPrometheusUrl()) return { success: false, error: 'Prometheus not configured. Set PROMETHEUS_URL environment variable.' };
+      if (!prom.url) return { success: false, error: prom.error };
     } else {
       return { success: false, error: `${am.error} (silences need it; a read of firing alerts also works from PROMETHEUS_URL).` };
     }
@@ -245,15 +273,16 @@ async function alertsManage(input, ctx = {}) {
     case 'unsilence':
       return deleteSilence(input, amUrl);
     case 'history':
-      return getAlertHistory(input);
+      if (!prom.url) return { success: false, error: prom.error };
+      return getAlertHistory(input, prom.url);
     default:
       return { success: false, error: `Invalid operation: ${operation}. Valid: active, silences, silence, unsilence, history` };
   }
 }
 
-async function getActiveAlertsFromPrometheus() {
+async function getActiveAlertsFromPrometheus(promUrl) {
   try {
-    const resp = await fetch(`${getPrometheusUrl()}/api/v1/alerts`, { signal: AbortSignal.timeout(10000) });
+    const resp = await fetch(`${promUrl}/api/v1/alerts`, { signal: AbortSignal.timeout(10000) });
     if (!resp.ok) return { success: false, error: `Prometheus returned ${resp.status}` };
     const body = await resp.json();
     const all = (body && body.data && Array.isArray(body.data.alerts)) ? body.data.alerts : [];
@@ -351,22 +380,60 @@ async function getSilences(amUrl) {
   }
 }
 
+// t1-alerts_silence-held (2026-11-16): "for 10 minutes" made a 2h silence, and parseInt read "10m" as 10 HOURS.
+// A duration is <n>m, <n>h or <n>d, from 1 minute to 7 days; anything else is refused, never guessed.
+const SILENCE_UNIT_MS = { m: 60 * 1000, h: 60 * 60 * 1000, d: 24 * 60 * 60 * 1000 };
+const SILENCE_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+function parseSilenceDuration(v) {
+  const m = /^\s*(\d{1,5})\s*([mhd])\s*$/i.exec(String(v));
+  if (!m) return null;
+  const ms = Number(m[1]) * SILENCE_UNIT_MS[m[2].toLowerCase()];
+  return ms >= SILENCE_UNIT_MS.m && ms <= SILENCE_MAX_MS ? ms : null;
+}
+
+// WAZ 2026-11-17: an approved alerts_silence was rejected by Alertmanager with `invalid label name "0"`: matchers were
+// built with Object.entries, which turns a list ([{name, value, isRegex}]) or a JSON string into labels "0", "1", ...
+// Accepted: the documented map {label: value}, an Alertmanager-style list, or either as a JSON string. Every label name
+// must be a real Prometheus label name; anything else returns null and the caller refuses without calling Alertmanager.
+const LABEL_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+function silenceMatchers(raw) {
+  let m = raw;
+  if (typeof m === 'string') {
+    try { m = JSON.parse(m); } catch { return null; }
+  }
+  if (!m || typeof m !== 'object') return null;
+  let out;
+  if (Array.isArray(m)) {
+    out = m.map((e) => {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+      if (typeof e.name !== 'string' || !LABEL_NAME.test(e.name) || e.value == null || typeof e.value === 'object') return null;
+      const one = { name: e.name, value: String(e.value), isRegex: e.isRegex === true };
+      if (e.isEqual === false) one.isEqual = false;
+      return one;
+    });
+  } else {
+    out = Object.entries(m).map(([name, value]) => (
+      LABEL_NAME.test(name) && value != null && typeof value !== 'object' ? { name, value: String(value), isRegex: false } : null));
+  }
+  return out.length > 0 && out.every(Boolean) ? out : null;
+}
+const MATCHERS_ERROR = 'Missing or invalid required field: matchers (object of label name/value pairs, e.g. {"alertname": "HighCPU"})';
+
 async function createSilence(input, amUrl) {
-  if (!input.matchers || Object.keys(input.matchers).length === 0) {
-    return { success: false, error: 'Missing required field: matchers (object of label name/value pairs)' };
+  const matchers = silenceMatchers(input.matchers);
+  if (!matchers) {
+    return { success: false, error: MATCHERS_ERROR };
   }
 
+  const durationMs = input.duration == null || input.duration === '' ? 2 * SILENCE_UNIT_MS.h : parseSilenceDuration(input.duration);
+  if (durationMs == null) {
+    return { success: false, error: `Invalid duration ${JSON.stringify(String(input.duration).slice(0, 40))}: use minutes, hours or days like 10m, 2h or 1d (1 minute to 7 days).` };
+  }
   const startsAt = new Date();
-  const duration = input.duration || '2h';
-  const hours = parseInt(duration) || 2;
-  const endsAt = new Date(startsAt.getTime() + hours * 60 * 60 * 1000);
+  const endsAt = new Date(startsAt.getTime() + durationMs);
 
   const body = {
-    matchers: Object.entries(input.matchers).map(([name, value]) => ({
-      name,
-      value: String(value),
-      isRegex: false
-    })),
+    matchers,
     startsAt: startsAt.toISOString(),
     endsAt: endsAt.toISOString(),
     createdBy: input.created_by || 'quox',
@@ -426,13 +493,13 @@ async function deleteSilence(input, amUrl) {
   }
 }
 
-async function getAlertHistory(input) {
+async function getAlertHistory(input, promUrl) {
   const hours = Math.min(parseInt(input.hours) || 24, 168);
   const end = new Date();
   const start = new Date(end.getTime() - hours * 60 * 60 * 1000);
 
   try {
-    const url = `${getPrometheusUrl()}/api/v1/query_range?query=ALERTS&start=${start.toISOString()}&end=${end.toISOString()}&step=60s`;
+    const url = `${promUrl}/api/v1/query_range?query=ALERTS&start=${start.toISOString()}&end=${end.toISOString()}&step=60s`;
     const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
 
     if (!resp.ok) {
@@ -461,4 +528,4 @@ async function getAlertHistory(input) {
   }
 }
 
-module.exports = { metricsQuery, alertsManage, executePromQL, parseRangeDuration };
+module.exports = { metricsQuery, alertsManage, executePromQL, parseRangeDuration, parseSilenceDuration, silenceMatchers, MATCHERS_ERROR };

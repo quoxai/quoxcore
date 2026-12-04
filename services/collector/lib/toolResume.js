@@ -26,14 +26,18 @@
  * accepted); the resume itself runs async after responding.
  */
 
+const { describeExecFailure, commandRan, connectFailureKind } = require('./execFailureText.js');
 const toolApprovalStore = require('./toolApprovalStore.js');
 const { mintInboxItem } = require('./inboxMint.js');
-const { APPROVAL_MAX_AGE_MS } = require('./approvalTtl.js');
+const { approvalMaxAgeFor } = require('./approvalTtl.js');
 const { emitToolEvidence } = require('./toolEvidence.js');
 
 // Tools whose approved execution must run in the requesting user's own session (their
 // bearer), so the async resume records the approval and leaves the grant for that session.
 const { CALLER_SESSION_RESUME_TOOLS } = toolApprovalStore;
+// Tools whose approved execution is local and fast (in-process SQLite): the resume endpoint waits for the
+// outcome and returns it, instead of the blind 202, so the approver sees a failure.
+const INLINE_RESULT_TOOLS = new Set(['commitments_request_transition']);
 
 /**
  * Build the in-process resume executor.
@@ -41,7 +45,7 @@ const { CALLER_SESSION_RESUME_TOOLS } = toolApprovalStore;
  * @param {object} deps
  * @param {Function} deps.executeTool          - agentTools.js executeTool(toolName, input, ctx)
  * @param {Function} [deps.storeAuditEnvelope]  - server.js storeAuditEnvelope (P2 evidence)
- * @returns {Function} async runResume({ approvalId, action, approver, approverRole, org_id, reason, comment, inboxItemId })
+ * @returns {Function} async runResume({ approvalId, action, approver, approverRole, org_id, reason, comment, inboxItemId, decision })
  */
 function createResumeHandler(deps = {}) {
   const { executeTool, storeAuditEnvelope, resolveHatForTurn, hatAllowsToolName } = deps;
@@ -66,6 +70,34 @@ function createResumeHandler(deps = {}) {
       return { ok: false, reason: 'resume_not_configured' };
     }
 
+    // 0a) G1 CROSS-TENANT RESUME GUARD (OWASP ASI03; historical finding #591
+    //     item 1). The approval row carries the org it belongs to
+    //     (row.org_id). The resume request carries the org the approver acted
+    //     in (params.org_id, set SERVER-SIDE by the auth inbox respond handler
+    //     = the URL org the approve click came from, never model/input writable).
+    //     An org-A member who learns org-B's approvalId (a ULID) must NOT be
+    //     able to trigger org-B's stored gated action (proxmox_vm_action,
+    //     docker_fleet_container_action, quox_cli_write) by approving a forged
+    //     org-A inbox item that references it. The credential-lease variant is
+    //     already org-bound; the native path had no equivalent.
+    //     PEEK (do not claim / do not finalize): a cross-org attempt is refused
+    //     WITHOUT consuming the victim's approval, so it stays `pending` for its
+    //     rightful org — denying unauthorized execution AND avoiding a
+    //     cross-tenant denial-of-service. Runs before the caller-session lane
+    //     and the idempotency claim so it also protects quox_cli_write.
+    //     Only bites when both orgs are known and differ; an absent
+    //     params.org_id (legacy same-process callers) is unchanged.
+    {
+      const approverOrg = typeof params.org_id === 'string' ? params.org_id : '';
+      if (approverOrg) {
+        const peek = toolApprovalStore.getByApprovalId(approvalId);
+        if (peek && peek.org_id && peek.org_id !== approverOrg) {
+          console.warn(`[toolResume] CROSS-ORG resume refused (G1/ASI03): approval ${approvalId} belongs to org ${peek.org_id}, approver acted in org ${approverOrg} — denied, victim approval left pending`);
+          return { ok: true, status: 'denied', reason: 'cross_org_denied' };
+        }
+      }
+    }
+
     // 0) QUOXON-ASK lane J: a caller-session tool runs AS the person who asked (their own
     //    bearer, which only their live turn carries). This async resume has no bearer, so an
     //    approve must NOT claim the grant (claiming with no identity would burn it): it is
@@ -78,11 +110,14 @@ function createResumeHandler(deps = {}) {
       if (peek && CALLER_SESSION_RESUME_TOOLS.has(peek.tool_name) && peek.status === 'pending'
         && APPROVE.has(String(params.action || '').toLowerCase())) {
         const ageMs = peek.created_at ? (Date.now() - Number(peek.created_at)) : 0;
-        if (ageMs > APPROVAL_MAX_AGE_MS) {
-          toolApprovalStore.finalize(approvalId, 'expired', JSON.stringify({ reason: 'approval_expired', ageMs, maxAgeMs: APPROVAL_MAX_AGE_MS }));
-          return { ok: true, status: 'expired', ageMs, maxAgeMs: APPROVAL_MAX_AGE_MS };
+        const maxAgeMs = approvalMaxAgeFor(peek.tool_name);
+        if (ageMs > maxAgeMs) {
+          toolApprovalStore.finalize(approvalId, 'expired', JSON.stringify({ reason: 'approval_expired', ageMs, maxAgeMs }));
+          return { ok: true, status: 'expired', ageMs, maxAgeMs };
         }
-        toolApprovalStore.markCallerApproved(approvalId, params.approver || null);
+        // quox#1748: carry the auth-verified decision facts (is_human, step-up) onto the row; never tool input.
+        toolApprovalStore.markCallerApproved(approvalId, params.approver || null,
+          params.decision && typeof params.decision === 'object' ? params.decision : null);
         return { ok: true, status: 'awaiting_caller', tool: peek.tool_name };
       }
     }
@@ -115,6 +150,17 @@ function createResumeHandler(deps = {}) {
     };
     const action = String(params.action || '').toLowerCase();
 
+    // DS-009: persist WHO decided (auth sends it; only auth knows the authenticated decider) so
+    // `quox approvals result` can show the approver. Recorded only AFTER the claim above moved the row off
+    // pending (a decision can never be pre-seeded), only for a real approve/deny, and only in the row's own org
+    // (enforced in the UPDATE). A failure here must never change the outcome.
+    if (params.decision && typeof params.decision === 'object'
+      && ['approve', 'approved', 'accept', 'accepted', 'confirm', 'confirmed', 'deny', 'denied', 'dismissed', 'reject', 'rejected'].includes(action)
+      && typeof params.org_id === 'string' && params.org_id && params.org_id === row.org_id) {
+      try { toolApprovalStore.recordDecision(approvalId, params.decision, { orgId: params.org_id }); }
+      catch (err) { console.error('[toolResume] DS-009 could not record decision (non-fatal, outcome unchanged):', err && err.message); }
+    }
+
     // 2) FAIL CLOSED on the action string (LI-OVERHAUL P10, codex finding).
     //    The old shape was a deny-LIST: anything not in it — including the
     //    inbox UI's very real 'request_changes' button — fell through to the
@@ -123,6 +169,11 @@ function createResumeHandler(deps = {}) {
     //    other/unknown action (request_changes, typos, future buttons)
     //    finalizes denied WITHOUT executing, recording what was clicked.
     const APPROVE_ACTIONS = new Set(['approve', 'approved', 'accept', 'accepted', 'confirm', 'confirmed']);
+    if (action === 'withdraw') {
+      // The requester took its own hold back (QUOXON 2026-10-29): nothing runs, and it is not a denial (nobody decided).
+      toolApprovalStore.finalize(approvalId, 'withdrawn', JSON.stringify({ reason: (typeof params.reason === 'string' && params.reason) || 'withdrawn_by_requester', action, approver: params.approver || null }));
+      return { ok: true, status: 'withdrawn', action };
+    }
     if (!APPROVE_ACTIONS.has(action)) {
       const isExplicitDeny = ['deny', 'denied', 'dismissed', 'reject', 'rejected'].includes(action);
       const reason = (typeof params.reason === 'string' && params.reason)
@@ -140,9 +191,10 @@ function createResumeHandler(deps = {}) {
     //     system HITL timeout (approvalGate.js timeout_ms default, 1h) — a hardcoded security default,
     //     not an env-only knob (per-org configurability would need a real Settings surface).
     const ageMs = row.created_at ? (Date.now() - Number(row.created_at)) : 0;
-    if (ageMs > APPROVAL_MAX_AGE_MS) {
-      toolApprovalStore.finalize(approvalId, 'expired', JSON.stringify({ reason: 'approval_expired', ageMs, maxAgeMs: APPROVAL_MAX_AGE_MS }));
-      return { ok: true, status: 'expired', ageMs, maxAgeMs: APPROVAL_MAX_AGE_MS };
+    const maxAgeMs = approvalMaxAgeFor(row.tool_name);
+    if (ageMs > maxAgeMs) {
+      toolApprovalStore.finalize(approvalId, 'expired', JSON.stringify({ reason: 'approval_expired', ageMs, maxAgeMs }));
+      return { ok: true, status: 'expired', ageMs, maxAgeMs };
     }
 
     // 2c) QUOXHAT P2 (study §9 approval resumes): recheck the CURRENT hat
@@ -254,7 +306,7 @@ function createResumeHandler(deps = {}) {
       if (ctx) ctx._callerEmitsToolEvidence = true;
       result = await executeTool(row.tool_name, input, ctx);
       success = result?.success !== false;
-      errorMsg = result?.error;
+      errorMsg = result?.error || (success ? undefined : describeExecFailure(result) || undefined);
     } catch (err) {
       success = false;
       errorMsg = err && err.message ? err.message : String(err);
@@ -263,7 +315,16 @@ function createResumeHandler(deps = {}) {
     const durationMs = Date.now() - startedAt;
 
     try {
-      emitToolEvidence({
+      // BROWSERQ-P2 S7: an approved browser write's receipt carries the same browser block as tools/execute
+      // (trace, write, definition_hash, approval + approver from the server-set ctx._claimedApproval).
+      const _receipts = require('./toolRouteReceipts.js');
+      let _def = null;
+      // only browser_* tools carry _returnsReceiptId (agentTools sets it by name), so no other resume loads the registry here
+      if (String(row.tool_name).startsWith('browser_')) {
+        try { _def = require('./agentTools.js').TOOL_DEFS[row.tool_name] || null; } catch { _def = null; }
+      }
+      const browser = _receipts.browserReceiptBlock({ tool_name: row.tool_name, toolDef: _def, input, result, ctx });
+      const ev = emitToolEvidence({
         toolName: row.tool_name,
         input, // QUOXTRUST T1/D1: bind the effective action; _approvalId/_resumeToken excluded (lifecycle-stable)
         ctx,
@@ -273,7 +334,10 @@ function createResumeHandler(deps = {}) {
         error: errorMsg,
         source: 'hitl_resume',
         storeAuditEnvelope,
+        ...(browser ? { browser } : {}),
       });
+      // D2-4: the receipt id goes back on the result for a browser_* tool only
+      if (browser && ev && ev.envelopeId) result = _receipts.withReceiptId(_def, result, { stored: true, id: ev.envelopeId });
     } catch {
       // Evidence is best-effort — never break the resume.
     }
@@ -282,8 +346,18 @@ function createResumeHandler(deps = {}) {
     // failed used to finalize 'approved' anyway — the card resolved, nothing
     // published, nobody was told. Finalize honestly and tell a human.
     if (!success) {
+      // MCP-14: a timed-out wait does not mean the action failed; it may have run. Record that as
+      // outcome unknown so `quox approvals result` never claims a failure it cannot know.
+      const timedOut = !!(result && result.client_timeout) || /\btimed out\b|\btimeout\b/i.test(String(errorMsg || ''));
+      const unconfirmed = unconfirmedOutcome(result);
+      if (timedOut || unconfirmed) {
+        const stored = { ...(result && typeof result === 'object' ? result : { result }), reason: unconfirmed ? 'unconfirmed_outcome_unknown' : 'timeout_outcome_unknown', outcome_unknown: true };
+        toolApprovalStore.finalize(approvalId, 'error', JSON.stringify(stored));
+        notifyResumeFailure(row, errorMsg, result).catch(() => {});
+        return { ok: true, status: 'error', outcome_unknown: true, result };
+      }
       toolApprovalStore.finalize(approvalId, 'error', JSON.stringify(result));
-      notifyResumeFailure(row, errorMsg).catch(() => {});
+      notifyResumeFailure(row, errorMsg, result).catch(() => {});
       return { ok: true, status: 'error', result };
     }
 
@@ -298,13 +372,80 @@ function createResumeHandler(deps = {}) {
  * the approver's mental model is "I approved it, it happened" while nothing
  * did. Uses the same auth internal inbox mint the approval card came from.
  */
-async function notifyResumeFailure(row, errorMsg) {
+// QUOXON transcript review fp 3f496839a6f3 (2026-11-24): a held workflow run approved after its workflow was deleted.
+// QuoxFlow answers 404 WORKFLOW_NOT_FOUND; the notice names the workflow and the way back instead of a bare FAILED.
+function staleWorkflowId(errorMsg) {
+  const raw = String(errorMsg || '');
+  if (!/WORKFLOW_NOT_FOUND/.test(raw)) return null;
+  const m = raw.match(/Workflow (\S+) not found/) || raw.match(/\b(wf-[A-Za-z0-9-]+)/);
+  return m ? m[1] : 'the workflow';
+}
+
+// QUOXON transcript review fp 9154b4d77606 (2026-11-24): a tool that could not confirm its outcome (brain_save on a
+// knowledge_brain_unavailable timeout) said so, but the notice said FAILED. Read the tool's own word for it.
+// Only the tool's own structured flag counts: output text can carry outside or model-written words (VULCAN 2026-11-24).
+function unconfirmedOutcome(result) {
+  return !!(result && typeof result === 'object' && result.unconfirmed === true);
+}
+
+function describeResumeFailure(toolName, errorMsg) {
+  const raw = String(errorMsg || 'unknown error');
+  const staleWf = staleWorkflowId(raw);
+  if (staleWf) return `The workflow it was to act on (${staleWf}) no longer exists: it was deleted after this approval was requested, so approving it could not run anything.`;
+  if (/^Timed out after \d+s waiting for the result/.test(raw)) return raw; // client-side wait expired; already plain
+  if (/\b404\b|NOT_FOUND/i.test(raw)) return 'The thing it targeted no longer exists (it was probably already removed or changed after the request was made).';
+  if (/\b40[13]\b|forbidden|unauthori[sz]ed|permission/i.test(raw)) return 'The target service refused it: it is not permitted for this org or caller.';
+  if (/timeout|timed out|aborted|ETIMEDOUT/i.test(raw)) return 'The target service timed out before answering. It may or may not have run; check before retrying.';
+  if (/ECONNREFUSED|ENOTFOUND|fetch failed|\b50[234]\b/i.test(raw)) return 'The target service was unreachable or errored.';
+  return raw.slice(0, 300);
+}
+
+function buildResumeFailureBody(toolName, errorMsg, result, approvalId) {
+  const ran = commandRan(result);
+  const clientTimeout = !!(result && result.client_timeout);
+  const kind = clientTimeout ? null : (/ssh|exec/i.test(String(toolName)) && !ran) ? connectFailureKind(result) : null;
+  const host = (result && (result.host || result.hostname)) || 'the host';
+  const tail = clientTimeout
+    ? `The command may still be running on ${host}. Check the host before re-running; do not re-run blindly.`
+    : kind
+    ? `Could not connect to ${host} (${kind}); nothing ran on the host. ${kind === 'SSH key refused' ? `The bastion's key needs to be authorised on ${host}.` : `Check ${host} is reachable from the bastion, then re-run the original action.`}`
+    : ran
+    ? `The command ran on the host and exited ${result.exit_code}. Check the host state before re-running.`
+    : unconfirmedOutcome(result)
+    ? 'The tool could not confirm the outcome: it may or may not have been applied. Check before retrying; do not re-run blindly.'
+    : staleWorkflowId(errorMsg)
+    ? 'Nothing ran. To go ahead, pick a workflow that still exists (`quox workflow list`) and ask again; that files a fresh approval for it.'
+    : 'Nothing was published/executed. Re-run the original action to file a fresh approval.';
+  return `You (or another approver) approved **${toolName}**, but executing it failed.\n\nApproval id: ${approvalId} (\`quox inbox show ${approvalId}\`)\n\n**Why:** ${unconfirmedOutcome(result) ? String(result.output).slice(0, 600) : describeResumeFailure(toolName, errorMsg)}\n\nTechnical detail:\n> ${String(errorMsg || 'unknown error').slice(0, 1800)}\n\n${tail}`;
+}
+
+// Did-not-run keeps the old wording; a command that ran and exited non-zero says so (live 2026-10-29).
+function buildResumeFailureTitle(row, result) {
+  if (commandRan(result) && !(result && result.client_timeout)) {
+    const host = result.host || result.hostname;
+    return `Approved action ran, exit ${result.exit_code}: ${row.tool_name}${host ? ` on ${host}` : ''} · ${row.approval_id}`;
+  }
+  if (result && result.client_timeout) {
+    // The bridge stopped waiting; the command may still have run (kuma02, 2026-10-30).
+    const host = result.host || result.hostname;
+    return `Approved action: no result in time (it may still have run): ${row.tool_name}${host ? ` on ${host}` : ''} · ${row.approval_id}`;
+  }
+  if (unconfirmedOutcome(result)) {
+    return `Approved action UNCONFIRMED (check before retrying): ${row.tool_name} · ${row.approval_id}`;
+  }
+  if (staleWorkflowId(result && result.error)) {
+    return `Approved action did not run, its workflow no longer exists: ${row.tool_name} · ${row.approval_id}`;
+  }
+  return `Approved action FAILED to execute: ${row.tool_name} · ${row.approval_id}`;
+}
+
+async function notifyResumeFailure(row, errorMsg, result) {
   const authUrl = process.env.AUTH_SERVICE_URL || `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
   // quox#562: mechanics live in lib/inboxMint.js (never throws).
   const r = await mintInboxItem({
     orgId: row.org_id,
-    title: `Approved action FAILED to execute: ${row.tool_name} · ${String(row.approval_id).slice(-6)}`,
-    bodyMd: `You (or another approver) approved **${row.tool_name}**, but executing it failed:\n\n> ${String(errorMsg || 'unknown error').slice(0, 500)}\n\nNothing was published/executed. Re-run the original action to file a fresh approval.`,
+    title: buildResumeFailureTitle(row, result),
+    bodyMd: buildResumeFailureBody(row.tool_name, errorMsg, result, row.approval_id),
     kind: 'incident',
     priority: 'high',
     payload: { type: 'tool_resume_failure', toolName: row.tool_name, approvalId: row.approval_id },
@@ -330,18 +471,18 @@ function createResumeEndpoint(deps = {}) {
   const { serviceKey = process.env.INTERNAL_SERVICE_KEY || '' } = deps;
   const runResume = createResumeHandler(deps);
   return function resumeEndpoint(req, res) {
-    if (serviceKey) {
-      const provided = req.headers['x-service-key'] || '';
-      if (provided !== serviceKey) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
+    // FAIL CLOSED: with no INTERNAL_SERVICE_KEY configured this endpoint used to be open to anyone who could reach it.
+    if (!serviceKey) return res.status(503).json({ error: 'resume_unavailable', message: 'INTERNAL_SERVICE_KEY is not configured' });
+    const provided = req.headers['x-service-key'] || '';
+    if (provided !== serviceKey) {
+      return res.status(401).json({ error: 'Unauthorized' });
     }
     const body = req.body || {};
     // TRUST-PROOF slice 4: inbox_item_id is already sent by the auth
     // service's inbox respond handler (routes/inbox.js) alongside
     // approvalId — this endpoint previously dropped it. Threaded through to
     // runResume() as inboxItemId, which lands on ctx.hitlApprovedItemId.
-    const { approvalId, action, approver, org_id, reason, comment, inbox_item_id: inboxItemId, approver_role: approverRole } = body;
+    const { approvalId, action, approver, org_id, reason, comment, inbox_item_id: inboxItemId, approver_role: approverRole, decision } = body;
     if (!approvalId || typeof approvalId !== 'string') {
       return res.status(400).json({ error: 'approvalId_required' });
     }
@@ -350,13 +491,17 @@ function createResumeEndpoint(deps = {}) {
     // not mark the card approved off a blind 202 (live 2026-10-10).
     const row = toolApprovalStore.getByApprovalId(approvalId);
     const isApprove = ['approve', 'approved', 'accept', 'accepted', 'confirm', 'confirmed'].includes(String(action || '').toLowerCase());
-    if (isApprove && row && row.status === 'pending' && row.created_at && Date.now() - Number(row.created_at) > APPROVAL_MAX_AGE_MS) {
-      return Promise.resolve(runResume({ approvalId, action, approver, approverRole, org_id, reason, comment, inboxItemId }))
+    const stale = isApprove && row && row.status === 'pending' && row.created_at && Date.now() - Number(row.created_at) > approvalMaxAgeFor(row.tool_name);
+    // AQ-9H LADON (2026-11-30): a fast local tool answers INLINE too, so auth can tell the approver when the
+    // approved action failed (live: every commitment row failed not_principal and the card said nothing).
+    const inline = isApprove && row && row.status === 'pending' && INLINE_RESULT_TOOLS.has(row.tool_name);
+    if (stale || inline) {
+      return Promise.resolve(runResume({ approvalId, action, approver, approverRole, org_id, reason, comment, inboxItemId, decision }))
         .then((out) => res.status(200).json({ approvalId, ...out }))
         .catch((err) => res.status(500).json({ error: 'resume_failed', message: err && err.message }));
     }
     Promise.resolve()
-      .then(() => runResume({ approvalId, action, approver, approverRole, org_id, reason, comment, inboxItemId }))
+      .then(() => runResume({ approvalId, action, approver, approverRole, org_id, reason, comment, inboxItemId, decision }))
       .catch((err) => console.warn('[toolResume] failed (non-fatal):', err && err.message));
     return res.status(202).json({ accepted: true, approvalId });
   };
@@ -364,6 +509,9 @@ function createResumeEndpoint(deps = {}) {
 
 module.exports = {
   CALLER_SESSION_RESUME_TOOLS,
+  INLINE_RESULT_TOOLS,
   createResumeHandler,
   createResumeEndpoint,
+  describeResumeFailure,
+  buildResumeFailureBody,
 };

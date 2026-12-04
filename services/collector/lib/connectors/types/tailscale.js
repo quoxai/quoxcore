@@ -326,6 +326,8 @@ function getTools(credentials) {
 
     {
       name: 'authorize_device',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: authorizes or disconnects a tailnet device (POST). Durable intent at the bridge.
+      effect: true,
       description: 'Authorize or deauthorize a Tailscale device. Deauthorizing disconnects it from the tailnet.',
       input_schema: {
         type: 'object',
@@ -353,6 +355,8 @@ function getTools(credentials) {
 
     {
       name: 'set_device_tags',
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: replaces the ACL tags on a device (POST). Durable intent at the bridge.
+      effect: true,
       description: 'Set tags on a Tailscale device. Replaces all existing tags.',
       input_schema: {
         type: 'object',

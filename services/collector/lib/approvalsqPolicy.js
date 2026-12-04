@@ -21,6 +21,8 @@ const DEFAULT_POLICY = Object.freeze({
   destination_number: null,
   min_tier: 'tier1',
   voicemail_policy: 'leave',
+  // QUOX-VOICE-OUTBOUND P6: also ring about open `quox ask --call` decision cards ("cards from sessions"). Off by default.
+  questions: false,
 });
 
 const MIN_TIERS = ['tier1', 'tier2'];
@@ -86,6 +88,7 @@ function normalizePolicy(raw) {
     voicemail_policy: VOICEMAIL_POLICIES.includes(r.voicemail_policy)
       ? r.voicemail_policy
       : DEFAULT_POLICY.voicemail_policy,
+    questions: r.questions === true,
   };
 }
 
@@ -139,9 +142,24 @@ function parseCreatedAt(s) {
   return Date.parse(iso);
 }
 
+/**
+ * QUOX-VOICE-OUTBOUND P6: an open `quox ask` decision card (kind 'question', payload.type 'decision') whose asker
+ * passed --call (payload.call_me === true, exactly). A high-risk card is never a phone card (auth refuses it too).
+ * It carries no risk tier: the asker opting in is what makes it callable; every other policy rule still applies.
+ */
+function isCallMeQuestion(item) {
+  if (!item || item.kind !== 'question') return false;
+  const payload = readPayload(item);
+  return Boolean(payload && payload.type === 'decision' && payload.call_me === true && payload.high_risk !== true);
+}
+
 function isDue(item, policy, escalationRow, nowDate) {
   if (!policy || policy.enabled !== true) return { due: false, reason: 'policy_disabled' };
-  if (!item || item.kind !== 'approval') return { due: false, reason: 'not_approval' };
+  const callMeQuestion = isCallMeQuestion(item);
+  if (!item || (item.kind !== 'approval' && !callMeQuestion)) {
+    return { due: false, reason: item && item.kind === 'question' ? 'question_not_call_me' : 'not_approval' };
+  }
+  if (callMeQuestion && policy.questions !== true) return { due: false, reason: 'questions_off' };
   if (!PENDING_STATUSES.has(item.status)) return { due: false, reason: 'not_pending' };
   if (escalationRow && BLOCKING_ROW_STATES.has(escalationRow.state)) {
     return { due: false, reason: `escalation_${escalationRow.state}` };
@@ -150,9 +168,9 @@ function isDue(item, policy, escalationRow, nowDate) {
   if (!Number.isFinite(created)) return { due: false, reason: 'bad_created_at' };
   const ageMin = (nowDate.getTime() - created) / 60000;
   if (ageMin < policy.age_threshold_minutes) return { due: false, reason: 'too_young' };
-  if (!itemTierOk(item, policy.min_tier)) return { due: false, reason: 'below_min_tier' };
+  if (!callMeQuestion && !itemTierOk(item, policy.min_tier)) return { due: false, reason: 'below_min_tier' };
   if (isInQuietHours(nowDate, policy.quiet_hours)) return { due: false, reason: 'quiet_hours' };
   return { due: true, reason: 'due' };
 }
 
-module.exports = { DEFAULT_POLICY, normalizePolicy, isInQuietHours, itemTierOk, isDue };
+module.exports = { DEFAULT_POLICY, normalizePolicy, isInQuietHours, itemTierOk, isCallMeQuestion, isDue };

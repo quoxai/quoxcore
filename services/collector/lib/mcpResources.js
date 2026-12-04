@@ -11,6 +11,10 @@
 
 const fs = require('fs');
 const path = require('path');
+// FND_01M6PFVXYQ10C0M167N409C1Q9: caller org = authenticated identity's org
+// (service-key callers may name one), same rule as GET /aee/query.
+const { resolveCallerOrgId } = require('./callerOrgScope.js');
+const { resolveFleetOperatorOrgId } = require('./fleetOperatorOrg.js');
 
 // ============================================================================
 // Per-resource caches  { data: string, expires: number }
@@ -18,7 +22,7 @@ const path = require('path');
 
 const _alertsCache = new Map();      // keyed by promUrl
 const _pluginStatusCache = new Map(); // keyed by 'plugin-status'
-const _auditHistoryCache = new Map(); // keyed by 'audit-history'
+const _auditHistoryCache = new Map(); // keyed by 'audit-history:<org_id>' (never shared across orgs)
 
 // ============================================================================
 // Resource content generators
@@ -26,8 +30,12 @@ const _auditHistoryCache = new Map(); // keyed by 'audit-history'
 
 /**
  * System identity — static context about Quox architecture and capabilities.
+ * The BASTION_HOST address is the instance operator's infrastructure, so it
+ * is shown only to the operator org; everyone else gets the placeholder.
+ * @param {{isOperator?: boolean}} [scope]
  */
-function generateSystemIdentity() {
+function generateSystemIdentity(scope = {}) {
+  const bastionHost = (scope && scope.isOperator === true && process.env.BASTION_HOST) || 'your-bastion';
   return `## Quox System Context
 
 You are operating within **Quox** (Multi-Agent Executive System for Tactical Resource Orchestration).
@@ -58,9 +66,9 @@ Quox is an AI-powered infrastructure command center that manages a homelab envir
 - File management with AI-powered search
 
 ### Infrastructure
-- Bastion: gw-01 (${process.env.BASTION_HOST || 'your-bastion'})
-- Proxmox cluster: hyp-01-03
-- Docker hosts: docker01-04
+- Bastion: gw-01 (${bastionHost})
+- Proxmox cluster: hyp-01 to hyp-03
+- Docker hosts: edge-01 to edge-04
 - Collector API: port 9848
 - QuoxAgent: port 9847 per host`;
 }
@@ -270,17 +278,20 @@ function generatePluginStatus() {
 }
 
 /**
- * Audit history — last 20 AEE envelopes from the SQLite envelopes table.
- * Cached 30 seconds.
+ * Audit history — last 20 AEE envelopes of the CALLER'S ORG from the SQLite
+ * envelopes table. Cached 30 seconds per org.
+ *
+ * FND_01M6PFVXYQ10C0M167N409C1Q9: this used to read the newest 20 envelopes
+ * of every org under one shared cache key. It now filters org_id = caller
+ * (the AEE-ORG-1 row tag GET /aee/query filters on), returns nothing without
+ * an org, and drops federated envelopes whose org.<id> from/to address names
+ * a different org, exactly as /aee/query does.
  * @param {object|null} aeeDb  better-sqlite3 database instance
+ * @param {string|null} orgId  caller org (resolveResourceScope)
  * @returns {string} JSON string
  */
-function generateAuditHistory(aeeDb) {
+function generateAuditHistory(aeeDb, orgId) {
   const now = Date.now();
-  const cached = _auditHistoryCache.get('audit-history');
-  if (cached && now < cached.expires) {
-    return cached.data;
-  }
 
   if (!aeeDb) {
     const data = JSON.stringify({ envelopes: [], error: 'db_unavailable' }, null, 2);
@@ -288,13 +299,28 @@ function generateAuditHistory(aeeDb) {
     return data;
   }
 
+  if (typeof orgId !== 'string' || !orgId) {
+    return JSON.stringify({ envelopes: [], error: 'org_required' }, null, 2);
+  }
+
+  const cacheKey = `audit-history:${orgId}`;
+  const cached = _auditHistoryCache.get(cacheKey);
+  if (cached && now < cached.expires) {
+    return cached.data;
+  }
+
   try {
+    const orgOf = (addr) => (typeof addr === 'string' && addr.startsWith('org.')) ? addr.slice(4) : null;
     const rows = aeeDb.prepare(
-      `SELECT id, ts, type, intent, "from", "to", corr FROM envelopes ORDER BY ts DESC LIMIT 20`
-    ).all();
+      `SELECT id, ts, type, intent, "from", "to", corr FROM envelopes WHERE org_id = ? ORDER BY ts DESC LIMIT 20`
+    ).all(orgId).filter((row) => {
+      const fromOrg = orgOf(row.from);
+      const toOrg = orgOf(row.to);
+      return !(fromOrg && fromOrg !== orgId) && !(toOrg && toOrg !== orgId);
+    });
 
     const data = JSON.stringify({ envelopes: rows }, null, 2);
-    _auditHistoryCache.set('audit-history', { data, expires: now + 30000 });
+    _auditHistoryCache.set(cacheKey, { data, expires: now + 30000 });
     return data;
   } catch (_err) {
     const data = JSON.stringify({ envelopes: [], error: 'db_unavailable' }, null, 2);
@@ -307,12 +333,41 @@ function generateAuditHistory(aeeDb) {
 // ============================================================================
 
 /**
+ * Resolve who is reading the resources: the caller org (callerOrgScope's
+ * resolveCallerOrgId, the /aee/query rule) and whether that org is the
+ * instance operator (fleetOperatorOrg's resolveFleetOperatorOrgId). Fails
+ * closed: no org, an unset operator, an auth outage (undefined) or a throw
+ * all mean "not operator".
+ * @param {object} req express request (req.user / req.service set by the auth gate)
+ * @param {{resolveOperatorOrg?: Function}} [deps]
+ * @returns {Promise<{orgId: string|null, isOperator: boolean}>}
+ */
+async function resolveResourceScope(req, deps = {}) {
+  const orgId = resolveCallerOrgId(req) || null;
+  if (!orgId) return { orgId: null, isOperator: false };
+  let op;
+  try {
+    op = await (deps.resolveOperatorOrg || resolveFleetOperatorOrgId)();
+  } catch (_e) {
+    op = undefined;
+  }
+  return { orgId, isOperator: typeof op === 'string' && op !== '' && op === orgId };
+}
+
+/**
  * Build the list of MCP resource definitions.
- * @param {object} deps - { AGENT_TOOLS, agentsMap, aeeDb }
+ * @param {object} deps - { AGENT_TOOLS, agentsMap, aeeDb, orgId, isOperator }
+ *   orgId/isOperator come from resolveResourceScope(req). Without them every
+ *   tenant or instance resource is empty (fail closed).
  * @returns {Array} Resource definitions for the API response
  */
 function buildResourceDefs(deps = {}) {
-  const promUrl = process.env.PROMETHEUS_URL || 'http://prometheus:9090';
+  const orgId = typeof deps.orgId === 'string' && deps.orgId ? deps.orgId : null;
+  const isOperator = deps.isOperator === true && !!orgId;
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: the caller passes a Prometheus URL already
+  // scoped to its org (alertmanagerConfig.resolvePrometheusTarget: operator only).
+  // No scoped URL means no alerts here, never an env or default fallback.
+  const promUrl = typeof deps.prometheusUrl === 'string' ? deps.prometheusUrl : '';
 
   const resources = [
     {
@@ -321,7 +376,7 @@ function buildResourceDefs(deps = {}) {
       title: 'Quox System Identity',
       description: 'System architecture, agent hierarchy, and capability overview',
       mimeType: 'text/markdown',
-      content: generateSystemIdentity(),
+      content: generateSystemIdentity({ isOperator }),
       live: false
     },
     {
@@ -357,7 +412,10 @@ function buildResourceDefs(deps = {}) {
       title: 'Fleet Topology',
       description: 'Live host inventory with health, resources, and connectivity status',
       mimeType: 'application/json',
-      content: generateFleetTopology(deps.agentsMap),
+      // The agent registry is the instance's whole fleet: operator org only.
+      content: isOperator
+        ? generateFleetTopology(deps.agentsMap)
+        : JSON.stringify({ hosts: [], total: 0, error: 'not_available_for_org' }, null, 2),
       live: true  // Content refreshed on each read
     },
     {
@@ -369,6 +427,7 @@ function buildResourceDefs(deps = {}) {
       // generatePrometheusAlerts is async; callers that need fresh data should await it.
       // For synchronous API responses, serve cached data or empty fallback.
       get content() {
+        if (!promUrl) return JSON.stringify({ critical: [], warning: [], info: [], total: 0, error: 'not_configured_for_org' }, null, 2);
         const cached = _alertsCache.get(promUrl);
         if (cached) return cached.data;
         // Trigger async refresh without blocking; return empty skeleton for this call
@@ -392,7 +451,7 @@ function buildResourceDefs(deps = {}) {
       title: 'Audit History',
       description: 'Last 20 AEE envelopes from the audit trail (id, ts, type, intent, from, to, corr)',
       mimeType: 'application/json',
-      content: generateAuditHistory(deps.aeeDb || null),
+      content: generateAuditHistory(deps.aeeDb || null, orgId),
       live: true
     }
   ];
@@ -415,7 +474,7 @@ function buildPromptDefs() {
       title: 'Fleet Health Check',
       description: 'Check infrastructure health across all or specific hosts. Returns fleet status, resource usage, and alerts.',
       arguments: [
-        { name: 'hosts', description: 'Comma-separated host filter (e.g., "docker01,docker02"). Leave empty for all hosts.', required: false }
+        { name: 'hosts', description: 'Comma-separated host filter (e.g., "hyp-01,edge-02"). Leave empty for all hosts.', required: false }
       ],
       messages: [
         {
@@ -443,7 +502,7 @@ function buildPromptDefs() {
       title: 'Deployment Health Check',
       description: 'Check container and service status on a specific host. Identifies stopped services and recent errors.',
       arguments: [
-        { name: 'host', description: 'Target host to check (e.g., "docker01")', required: true },
+        { name: 'host', description: 'Target host to check (e.g., "edge-02")', required: true },
         { name: 'service', description: 'Specific service/container to focus on (optional)', required: false }
       ],
       messages: [
@@ -472,7 +531,7 @@ function buildPromptDefs() {
       title: 'Incident Triage',
       description: 'Given an alert or outage description, diagnose the incident by correlating alerts, metrics, logs, and recent changes; then suggest remediation steps.',
       arguments: [
-        { name: 'description', description: 'Description of the alert or outage (e.g., "high CPU on docker01, response times spiking")', required: true },
+        { name: 'description', description: 'Description of the alert or outage (e.g., "high CPU on edge-02, response times spiking")', required: true },
         { name: 'host', description: 'Primary affected host or service (optional — narrows scope)', required: false }
       ],
       messages: [
@@ -487,7 +546,7 @@ function buildPromptDefs() {
       title: 'Configuration Audit',
       description: 'Verify configuration consistency across matching hosts; flag drift, outdated packages, and insecure defaults.',
       arguments: [
-        { name: 'host_pattern', description: 'Host name prefix or glob to match (e.g., "docker", "pve", "all")', required: true },
+        { name: 'host_pattern', description: 'Host name prefix or glob to match (e.g., "edge", "hyp", "all")', required: true },
         { name: 'categories', description: 'Comma-separated audit categories: "security", "packages", "disks", "services". Leave empty for all.', required: false }
       ],
       messages: [
@@ -507,7 +566,7 @@ function buildPromptDefs() {
       messages: [
         {
           role: 'user',
-          text: 'Run a backup verification sweep. Scope: {{scope|all}}.\n\n1. **Proxmox snapshots{{#scope}} (skip if scope is "docker"){{/scope}}.**\n   Call `proxmox_backup_list` to retrieve all VM and container backups across hyp-01-hyp-07. For each node:\n   - List backups by VMID with `volid`, `ctime`, `size`, and `format`\n   - Identify VMs/CTs with no backup in the last 24 hours\n   - Identify VMs/CTs with no backup at all (compare against active VM list)\n   - Flag any backup older than 48 hours as a gap\n   - Check whether offsite/PBS copies exist (storage name contains "pbs" or "remote")\n\n2. **Docker volumes{{#scope}} (skip if scope is "proxmox"){{/scope}}.**\n   Call `docker_volume_list` on each Docker host (docker01-04) to enumerate named volumes and their associated containers. Then use `ssh_exec` to check:\n   - Which volumes are bind-mounted vs. managed volumes\n   - Whether any backup agent (restic, borgbackup, velero) is present: `which restic borg 2>/dev/null`\n   - Last backup timestamp if a `.backup_last_run` sentinel file exists in `/var/lib/docker-backup/`\n   Flag any stateful volume with no backup mechanism.\n\n3. **Restic repository integrity{{#scope}} (if scope is "all" or restic is found){{/scope}}.**\n   Call `restic_check` on each configured repository to run `restic check --read-data-subset=1%`. A non-zero exit code means repository corruption. Report:\n   - Repository path\n   - Last snapshot timestamp\n   - Check result (healthy / corrupted / unreachable)\n\n4. **Restore testability assessment.**\n   For the 3 most critical VMs (quox-core-dev, auth service host, database host), confirm:\n   - Latest backup exists and is <24h old\n   - Backup file size is non-zero\n   - Estimated restore time (size / typical restore rate of ~100 MB/s)\n\n5. **Coverage report.**\n   Produce a final table: Host/VMID | Last Backup | Age | Offsite | Restore Tested. Summarize coverage percentage and list all gaps with recommended actions to close them.'
+          text: 'Run a backup verification sweep. Scope: {{scope|all}}.\n\n1. **Proxmox snapshots{{#scope}} (skip if scope is "docker"){{/scope}}.**\n   Call `proxmox_backup_list` to retrieve all VM and container backups across every Proxmox node. For each node:\n   - List backups by VMID with `volid`, `ctime`, `size`, and `format`\n   - Identify VMs/CTs with no backup in the last 24 hours\n   - Identify VMs/CTs with no backup at all (compare against active VM list)\n   - Flag any backup older than 48 hours as a gap\n   - Check whether offsite/PBS copies exist (storage name contains "pbs" or "remote")\n\n2. **Docker volumes{{#scope}} (skip if scope is "proxmox"){{/scope}}.**\n   Call `docker_volume_list` on each Docker host to enumerate named volumes and their associated containers. Then use `ssh_exec` to check:\n   - Which volumes are bind-mounted vs. managed volumes\n   - Whether any backup agent (restic, borgbackup, velero) is present: `which restic borg 2>/dev/null`\n   - Last backup timestamp if a `.backup_last_run` sentinel file exists in `/var/lib/docker-backup/`\n   Flag any stateful volume with no backup mechanism.\n\n3. **Restic repository integrity{{#scope}} (if scope is "all" or restic is found){{/scope}}.**\n   Call `restic_check` on each configured repository to run `restic check --read-data-subset=1%`. A non-zero exit code means repository corruption. Report:\n   - Repository path\n   - Last snapshot timestamp\n   - Check result (healthy / corrupted / unreachable)\n\n4. **Restore testability assessment.**\n   For the 3 most critical VMs (primary application host, auth service host, database host), confirm:\n   - Latest backup exists and is <24h old\n   - Backup file size is non-zero\n   - Estimated restore time (size / typical restore rate of ~100 MB/s)\n\n5. **Coverage report.**\n   Produce a final table: Host/VMID | Last Backup | Age | Offsite | Restore Tested. Summarize coverage percentage and list all gaps with recommended actions to close them.'
         }
       ]
     }
@@ -532,5 +591,6 @@ module.exports = {
   generatePrometheusAlerts,
   generatePluginStatus,
   generateAuditHistory,
+  resolveResourceScope,
   __clearResourceCaches
 };

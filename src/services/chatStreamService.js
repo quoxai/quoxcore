@@ -135,15 +135,28 @@ export function createChatStream({
 
     let finished = false;
 
+    const open = () => fetch(streamUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        credentials: 'include',
+        body: JSON.stringify(body),
+        signal: abortController.signal
+    });
+
     const run = async () => {
         abortController = new AbortController();
-        const response = await fetch(streamUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-            credentials: 'include',
-            body: JSON.stringify(body),
-            signal: abortController.signal
-        });
+        let response = await open();
+        // SDK-TEAM quox#1770: the collector refuses a turn whose access token would expire before it could finish
+        // (401 invalid_token, before any SSE frame). Refresh the session cookie once, as AuthContext does, and resend.
+        if (response.status === 401) {
+            let refusal = null;
+            try { refusal = await response.clone().json(); } catch (_) { /* not json */ }
+            if (refusal?.error === 'invalid_token') {
+                let refreshed = false;
+                try { refreshed = (await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' })).ok; } catch (_) { /* refresh unavailable */ }
+                if (refreshed) response = await open();
+            }
+        }
         if (!response.ok) {
             let detail = '';
             try { detail = (await response.json())?.message || ''; } catch (_) { /* not json */ }

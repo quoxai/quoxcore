@@ -2,6 +2,7 @@
  * QUOXON server calls. Thin wrapper over the CLI client so the app can be
  * driven by a fake (demo + tests). All routes per docs/QUOXON_EVENTS_v1.md.
  */
+import { otherOrgsWaiting } from '../core/crossOrgApprovals.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { rememberEmail } from '../core/auth.js';
 import { isSessionDead } from './sessionDead.js'; // not signin.js: that loads React + Ink (QUOXON-LATENCY)
@@ -9,28 +10,37 @@ import { buildStreamQuery } from '../commands/chat.js';
 import { loadBundledAssistantsRoster } from '../core/agentAlias.js';
 import { bundledIdentities } from './objects/fetch.js';
 import { recordHeldSlot } from '../commands/slot.js';
-import { askGripe, settleGripe } from '../commands/gripe.js';
+import { askGripe, settleGripe, fileDeterministically } from '../commands/gripe.js';
+import { gripeQueue, fileOrQueue, makeRetryFiler } from './gripeQueue.js';
 import { sendFeedback } from './feedback.js';
 import { fromObjective, fromExecution, fromApproval, sortRows } from './roster.js';
 import { normChoice } from './model.js';
 import { normPrefs as normModelPrefs } from './modelPrefs.js';
 import { createRowsStore } from './rowsStore.js';
 import { createObjectsApi } from './objects/fetch.js';
+import { createDragonReads } from './dragonReads.js';
 import { createKillerApi } from './slash/killerApi.js';
 import { createUndoOps } from './slash/undoApi.js';
 import { resolveDashboardBase, resolveCollectorBase, detectLanIp } from './hostUrls.js';
 import { grantBody } from './consent.js';
+import { runCallMe } from '../core/callMe.js';
+import { makeSessionWitness } from '../core/sessionWitness.js';
 import { loadJourney } from './onboarding/journey.js';
 import { joinServiceUrl } from '../core/config.js';
 import { runVmCommand } from '../core/vmTui.js';
 import { fetchActivity, heldLines } from '../core/hyperion.js';
 import { createPeekFetchers, peekId } from '../core/peek.js';
 import { askAside } from '../core/aside.js';
+import { exportConversationBundle } from '../evidence/bundleExport.js';
+import { addActionItem, listBoard, moveActionItem } from '../core/actionItems.js';
 
 const missing = (e) => e?.status === 404 || e?.status === 405 || e?.status === 501;
 /** Server steer refusal label -> client reason. Unknown labels are 'ambiguous', never "finished". */
 const steerReason = (label) => label === 'turn_finished' ? 'turn_finished' : (label === 'steer_unsupported' || label === 'unsupported') ? 'unsupported' : 'ambiguous';
 const eventsPath = (c, t) => `/api/v1/conversations/${encodeURIComponent(c)}/turns/${encodeURIComponent(t)}/events`;
+// COLLECTOR-RES-P7: the Claude sign-in status, start and poll calls wait this long (the server caps its own reads at
+// 5 s and its start wait at 8 s, so 12 s is the server's answer plus slack, not the client's default 30 s).
+export const CLAUDE_CALL_TIMEOUT_MS = 12000;
 /** Reconnect backoff (ms) for a dropped durable turn; ~1 min in all, then the user is told /resume reattaches. */
 export const REATTACH_BACKOFF_MS = [250, 500, 1000, 2000, 4000, 8000, 15000, 30000];
 
@@ -68,16 +78,50 @@ export const SLOTS_UNLICENSED = 'Slots need a licence. This Quox does not have o
 // Z2H run-6: every slot write (checkout, /say, /broadcast) names the licence reason the same way.
 /** #1288: a refused vault write, keeping the server's "confirm this private address" hint. */
 const vaultFailure = (e) => ({ ok: false, status: e?.status, message: e?.message || 'failed', ...(e?.body?.confirmable === true ? { confirmable: true, origin: typeof e.body.origin === 'string' ? e.body.origin : null } : {}) });
+// QUOXON RUN-REQUEST: a 404 that carries no code is a server without the run-request routes (older collector); a 404
+// with run_request_not_found, and every other refusal, is the server saying no.
+const runRequestFail = (e) => {
+  const code = e?.body?.code || (e?.body?.error === 'step_up_required' ? 'step_up_required' : null); // VULCAN: a run needs the PIN
+  if (e?.status === 404 && !code) return { ok: false, legacy: true };
+  return { ok: false, status: e?.status || null, code, state: typeof e?.body?.status === 'string' ? e.body.status : null, message: e?.body?.error || e?.message || 'failed' };
+};
 const slotsUnlicensed = (e) => e?.status === 403 && /not licen[cs]ed/i.test(`${e?.code || ''} ${e?.body?.error || ''} ${e?.message || ''}`);
 
 /** PRESENCE: only a person at a real terminal is "back". --print, pipes, proof runs and agents are not. */
+const NOTES_OFF = 'NotesQ is not available for this org. Ask an org admin to enable the NotesQ plugin (dashboard, Plugins), or check `quox notes ls` in a terminal.';
+export function noteParts(text) {
+  const t = String(text || '').trim();
+  const first = t.split('\n')[0].trim();
+  const title = first.length > 60 ? `${first.slice(0, 60).trimEnd()}…` : first;
+  return { title, markdown: `# ${title}\n\n${t}\n` };
+}
+async function createNoteFrom(client, text) {
+  const { title, markdown } = noteParts(text);
+  try {
+    const ep = resolveEndpoint('notesq.notes.create');
+    const d = await client.post(ep.path, { service: ep.service, retries: 0, body: { scope: 'org', markdown, properties: {} } });
+    const n = d?.note || {};
+    if (!n.id) return { ok: false, message: 'NotesQ answered without a note id, so nothing is confirmed saved. Check quox notes ls.' };
+    return { ok: true, id: n.id, title: n.title || title };
+  } catch (e) {
+    if (e?.status === 402) return { ok: false, message: 'NotesQ is not licensed for this org. ' + NOTES_OFF };
+    if (e?.status === 403 || e?.status === 404 || e?.status === 503) return { ok: false, message: NOTES_OFF };
+    if (!e?.status && /timed out|timeout|ECONNRESET|socket hang up|network|fetch failed|ETIMEDOUT/i.test(e?.message || '')) return { ok: false, maybeSaved: true, message: 'The save may still have gone through (the server was slow). /notes shows your recent notes; I won\'t retry automatically so you don\'t get a duplicate.' }; // request was sent: the outcome is unknown, not a failure
+    return { ok: false, message: `Could not save the note: ${e?.message || 'request failed'}${e?.status ? ` (HTTP ${e.status})` : ''}.` };
+  }
+}
 export function isInteractiveHuman({ stdin = process.stdin, stdout = process.stdout, env = process.env } = {}) {
   return Boolean(stdin?.isTTY && stdout?.isTTY) && !env.CI;
 }
 
-export function createApi({ client, config, auth, windowOrg = null, reattachBackoff = REATTACH_BACKOFF_MS }) {
+/** A one-line title within the tasks service's 200 character cap. */
+const clipTitle = (g) => { const t = String(g ?? '').replace(/\s+/g, ' ').trim(); return t.length > 200 ? `${t.slice(0, 199)}…` : t; };
+
+export function createApi({ client, config, auth, windowOrg = null, clientForOrg = null, reattachBackoff = REATTACH_BACKOFF_MS, gripeQueuePath = undefined, listSessions = null, awayRetryMs = 3000 }) {
+  const witnessOf = makeSessionWitness(client); // AS-6 (evidence)
   let holderSessionFn = null;
   const orgId = () => { try { return auth.getOrgId(); } catch { return null; } };
+  const gripeStore = gripeQueue(gripeQueuePath);
   const rowsStore = createRowsStore({ client, config, orgId });
   let credsSeen = null; // credentials-file mtime last seen (credentialsChanged)
   const userId = () => { try { return config.getAuth?.()?.user_id || null; } catch { return null; } };
@@ -134,12 +178,13 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
     err.code = 'reattach_failed';
     throw err;
   }
+const HUMAN_TUI = { 'X-Quox-Human-Action': 'tui' }; // DND contract: only a human action in the TUI sends this, never a restart or internal path
   /** PRESENCE auto-clear: the human's own first real action. -> { ok, cleared, welcome } (welcome once: { away_text, via }). Never throws. */
   async function noteActivity(action, { quiet = false, interactive = isInteractiveHuman() } = {}) {
     if (!interactive) return { ok: false, cleared: false, welcome: null, skipped: 'not interactive' };
     try {
       const ep = resolveEndpoint('presence.activity');
-      const d = await client.post(ep.path, { service: ep.service, retries: 0, timeout: 6000, body: { action, org_id: orgId(), ...(quiet ? { quiet: true } : {}) } });
+      const d = await client.post(ep.path, { service: ep.service, retries: 0, timeout: 6000, headers: HUMAN_TUI, body: { action, org_id: orgId(), ...(quiet ? { quiet: true } : {}) } });
       return { ok: true, cleared: d?.cleared === true, welcome: d?.welcome || null };
     } catch (e) { return { ok: false, cleared: false, welcome: null, status: e?.status || null }; }
   }
@@ -147,9 +192,13 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
     ...createKillerApi({ client }),
     orgId,
     undoOps: createUndoOps({ client, orgId }), // /undo
+    /** /note: same call as `quox notes new` (org scope). -> { ok, id, title } | { ok:false, message } */
+    createNote: (text) => createNoteFrom(client, text),
     userId,
     /** /peek <id>: the same lookup as `quox peek`, in this window's org. -> peekId result */
     peek: (id) => peekId(id, createPeekFetchers({ client, orgId })),
+    /** /evidence, /ward: the signed bundle of one conversation, written to ~/quox-evidence (same export as `quox evidence bundle`). */
+    evidenceExport: (corr) => exportConversationBundle({ client, corr }),
     /** /aside: a no-tools, no-conversation question (core/aside.js). turns = recent exchanges, read-only context. */
     aside: (question, turns = []) => askAside(client, { question, turns }),
     /** @mention hosts: the Bastion inventory (same read as `quox fleet hosts`). -> [{ id, group, health }] */
@@ -157,6 +206,25 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       const ep = resolveEndpoint('v1.fleet.hosts.list');
       const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: 8000 });
       return (listOf(d, 'hosts') || []).map(h => ({ id: h.id, group: h.group || '', health: h.status?.health || '' }));
+    },
+    /** QUOXON objective offer: `quox objective create <goal> --checkpoint` + `start` (same endpoints). -> { id, status } */
+    async startObjective(goal, loop = null) {
+      const c = resolveEndpoint('objectives.create');
+      // QLOOP: a loop offer creates a LOOP (server-derived scope + goal), never a plan under the loop's name.
+      const body = loop ? { title: String(goal).slice(0, 200), description: String(goal), execution_mode: 'loop', capability_scope: loop.capability_scope, goal_condition: loop.goal_condition,
+        ...(loop.until ? { until: loop.until } : {}), ...(loop.every_seconds ? { every_seconds: loop.every_seconds } : {}), ...(loop.max_iterations ? { max_iterations: loop.max_iterations } : {}), ...(loop.max_duration_seconds ? { max_duration_ms: loop.max_duration_seconds * 1000 } : {}), ...(Array.isArray(loop.done_check) && loop.done_check.length ? { done_check: loop.done_check } : {}) }
+        : { title: clipTitle(goal), description: String(goal), checkpoint_after_each_task: true }; // the tasks service caps a title at 200; the whole ask rides in the description
+      const made = await client.post(c.path, { service: c.service, body });
+      if (!made?.id) throw new Error('the server answered without an objective id');
+      const st = resolveEndpoint('objectives.start', { id: made.id });
+      const started = await client.post(st.path, { service: st.service, body: {} });
+      return { id: made.id, status: started?.status || 'started' };
+    },
+    /** An objective with its tasks (the same read as `quox objective get`), for the chat's report-back. */
+    async objectiveGet(id) {
+      const ep = resolveEndpoint('objectives.get', { id: encodeURIComponent(id) });
+      const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: 8000 });
+      return d?.objective || d;
     },
     /** @mention tasks: the newest objectives (one read, cached by the composer for the session). -> [{ id, title, status }] */
     async mentionTasks() {
@@ -203,6 +271,7 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
     },
     /** Inline object views (objects/): skill, workflow, crystal, agent, memory, rules, proof, reconcile. */
     objects: createObjectsApi({ client, orgId, profile: config?._effectiveProfile || null }),
+    dragonReads: createDragonReads({ client }), // the companion dragons' jobs: bounded read-only reads (dragonReads.js)
     /** /model choice persisted on the active profile ({ provider, model? } only, never a key); null = auto. */
     modelChoice() { try { return normChoice(config.getActiveProfile?.()?.chat_model); } catch { return null; } },
     setModelChoice(choice) {
@@ -383,11 +452,50 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       if (!rows) throw new Error('unexpected response');
       return rows;
     },
+    /** AS-6 (evidence): the one witnessed AEE envelope for a /sessions attach|kill (bounded 3s, never throws). */
+    witnessSession(info) { return witnessOf(info); },
+    /** AS-18: one host's durable restore record (GET /api/v1/live-sessions/restore-points?host=); an error body throws. */
+    async restorePoints(host) {
+      const d = await client.get('/api/v1/live-sessions/restore-points', { service: 'collector', retries: 0, query: { host } });
+      if (!d || !Array.isArray(d.points)) throw new Error((d && d.error) || 'unexpected response');
+      return d.points;
+    },
     /** -> the org-wide live index (GET /api/v1/sessions, QUOXON J1): { rows, groups, counts, sources }. */
     async sessionsIndex() {
       const d = await client.get('/api/v1/sessions', { service: 'collector', retries: 0 });
       if (!d || !Array.isArray(d.groups)) throw new Error('unexpected response');
       return d;
+    },
+    /** AS-20: the org's live-session register rows (GET /api/v1/live-sessions), each with its own self_status. */
+    async liveSessions() {
+      const ep = resolveEndpoint('v1.liveSessions.list');
+      const d = await client.get(ep.path, { service: ep.service, retries: 0 });
+      if (!d || !Array.isArray(d.sessions)) throw new Error('unexpected response');
+      return d.sessions;
+    },
+    /** AS-22: the QuoxPlan stream ids of this org's roadmaps (at most 3), for the /sessions stream type. */
+    async planStreamIds() {
+      const rl = resolveEndpoint('quoxplan.roadmaps.list');
+      const rms = ((await client.get(rl.path, { service: rl.service, retries: 0 })) || {}).roadmaps || [];
+      const ids = [];
+      for (const rm of rms.slice(0, 3)) {
+        const ep = resolveEndpoint('quoxplan.roadmap.streams.list', { roadmapId: encodeURIComponent(rm.id) });
+        const d = await client.get(ep.path, { service: ep.service, retries: 0, query: { lens: 'all' } });
+        for (const x of (d && d.streams) || []) if (x && x.id) ids.push(x.id);
+      }
+      return ids;
+    },
+    /** QINTEL /proposals new: this org's QuoxPlan roadmaps ({ id, name }), the `quox plan roadmaps` read. Throws on failure. */
+    async planRoadmaps() {
+      const rl = resolveEndpoint('quoxplan.roadmaps.list');
+      const d = await client.get(rl.path, { service: rl.service, retries: 0 });
+      if (!d || !Array.isArray(d.roadmaps)) throw new Error('unexpected response');
+      return d.roadmaps.filter((r) => r && typeof r.id === 'string').map((r) => ({ id: r.id, name: typeof r.name === 'string' ? r.name : '' }));
+    },
+    /** AS-20: one QuoxPlan stream's detail (its phases), for the 'x of y stages' a session's status names. */
+    async planStream(id) {
+      const ep = resolveEndpoint('quoxplan.stream.get', { id: encodeURIComponent(String(id)) });
+      return client.get(ep.path, { service: ep.service, retries: 0 });
     },
     /** GET /api/consent: this user's AI data sharing record ({ ai_data_sharing_consent, provider_consent }). */
     async consentStatus() {
@@ -401,6 +509,10 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       const ep = resolveEndpoint('consent.create');
       await client.post(ep.path, { service: ep.service, body: grantBody(cur, provider), retries: 0 });
       return true;
+    },
+    /** Record a contact opt-in as THIS person (POST /api/v1/commanderq/contactability/policy/grant; human-only, needs a lawful basis). */
+    async grantContactability(body) {
+      return client.post('/api/v1/commanderq/contactability/policy/grant', { service: 'collector', body, retries: 0 });
     },
     /** The dashboard address to print (never localhost when a better one is known). */
     async dashboardBase() {
@@ -455,11 +567,36 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       try { const r = await fetch(`${String(base).replace(/\/+$/, '')}/install`, { method: 'GET', signal: ctl.signal }); try { await r.body?.cancel?.(); } catch { /* drained */ } return { ok: r.ok, status: r.status }; }
       catch { return null; } finally { clearTimeout(t); }
     },
+    /** TUI-STATUS: the registered server this quox runs on -> { name, role, remote } | null (unregistered or any failure). */
+    async serverChip() {
+      const { resolveServerChip } = await import('./serverChip.js');
+      const { loadRegistry } = await import('../server/devServers.js');
+      let registry = { servers: {} };
+      try { registry = { servers: (await loadRegistry({ client })).servers }; } catch { /* unreadable registry: no purpose shown */ }
+      return resolveServerChip({
+        registry,
+        url: config.getActiveProfile?.()?.url || config.getBaseUrl?.() || null,
+        listHosts: async () => { const ep = resolveEndpoint('v1.fleet.hosts.list'); const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: 5000 }); return d?.hosts || d; }
+      });
+    },
+    /** DEVFLEET: the registered dev servers (same rows as `quox server list`) -> rows[]; throws on a Bastion read failure. */
+    async devServers() {
+      const [{ loadRegistry, buildRows, hereIdentity }] = [await import('../server/devServers.js')];
+      const ep = resolveEndpoint('v1.fleet.hosts.list');
+      const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: 5000 });
+      const hosts = d?.hosts || d;
+      if (!Array.isArray(hosts)) throw new Error('unexpected response');
+      { const reg = await loadRegistry({ client }); return buildRows(hosts, { servers: reg.servers, defaults: reg.defaults }, hereIdentity()); }
+    },
     serverUrl() { try { return new URL(config.getServiceUrl('collector')).origin; } catch { return null; } },
     /** /config settings on the active profile. */
     settings() { try { const q = config.getActiveProfile?.()?.quoxon; return q && typeof q === 'object' ? { ...q } : {}; } catch { return {}; } },
     saveSetting(id, value) {
       try { const prof = config.getActiveProfile?.(); if (!prof) return false; prof.quoxon = { ...(prof.quoxon || {}), [id]: value }; config.save?.(); return true; } catch { return false; }
+    },
+    /** Slash command run counts (slash/useCounts.js) on the active profile, beside the /config settings; the palette ranks with them. */
+    saveUseCounts(map) {
+      try { const prof = config.getActiveProfile?.(); if (!prof) return false; prof.quoxon = { ...(prof.quoxon || {}), slashUse: map }; config.save?.(); return true; } catch { return false; }
     },
     /** -> [{ id, title, updated_at, turn_count }] ; GET /api/v1/conversations (title is server-derived, no rename route). */
     async conversations(limit = 20) {
@@ -478,16 +615,23 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
      * file when the agent did not). The client asks the user first, so the agent is told to file without asking.
      * -> { ok:true, response, url, superseded, notes } | { ok:false, message }.
      */
-    async gripe(text, { yes = true } = {}) {
-      try {
-        const options = { yes };
-        const data = await askGripe({ client, complaint: text, yes, orgId: orgId() });
-        const r = await settleGripe({ client, data, complaint: text, options, orgId: orgId() });
-        return { ok: true, response: r.response, url: r.url, superseded: r.superseded, notes: r.notes };
-      } catch (e) {
-        return { ok: false, message: e?.status ? `HTTP ${e.status}: ${e.message}` : (e?.message || 'failed') };
-      }
+    async gripe(text, { yes = true, repo = null } = {}) {
+      return fileOrQueue({
+        text, repo, queue: gripeStore,
+        run: async (key) => {
+          const options = { yes, idempotencyKey: key, queueRetryable: true, ...(repo ? { repo } : {}) };
+          const data = await askGripe({ client, complaint: text, yes, orgId: orgId() });
+          const r = await settleGripe({ client, data, complaint: text, options, orgId: orgId() });
+          return { response: r.response, url: r.url, superseded: r.superseded, notes: r.notes };
+        },
+      });
     },
+    /** GRIPE-QUEUE: file what is queued (at most once per 2 minutes). -> { ran, filed:[{text,url}], expired:[{text}], pending }. */
+    async gripeRetry({ force = false } = {}) {
+      return gripeStore.retry(makeRetryFiler({ fileDeterministically, client, orgId: orgId() }), { force });
+    },
+    /** GRIPE-QUEUE: queued plus recently filed gripes, oldest first. */
+    gripes() { return gripeStore.list(); },
     /**
      * /feedback: POST the previewed payload to the public quox.ai feedback API (not the org's server, not GitHub).
      * Anonymous by design: no token, cookie, org or profile goes with it. -> { ok:true, id, url } | { ok:false, message }.
@@ -503,6 +647,31 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       if (!rows) throw new Error('unexpected response');
       return rows.filter(r => r.is_enabled !== false && r.is_enabled !== 0).map(r => r.plugin_id).filter(Boolean);
     },
+    /** /todo: add an Action Tracker item as the logged-in user (the same core as `quox actions add`). Throws on failure. -> the item. */
+    async todoAdd(text) { return addActionItem(client, { title: text }); },
+    /** /todos: the whole board { backlog, doing, done }, every page. Throws on failure so it never reads as "none". */
+    async todoList() { return listBoard(client); },
+    /** /todo move: move one item (real id) to todo, doing or done. -> the item. */
+    async todoMove(id, status) { return moveActionItem(client, id, status); },
+    /** /callmeforapprovals: { action, after, quiet } -> { data, changed } (same core as `quox approvals call-me`). Throws on failure. */
+    async callMe(args) { return runCallMe(client, args); },
+    /** -> [{ plugin_id, version, is_enabled, ... }] every plugin installed for the org (GET plugins.list, as `quox plugin list`). Throws on failure. */
+    async pluginList() {
+      const id = orgId();
+      if (!id) throw new Error('no org');
+      const ep = resolveEndpoint('plugins.list', { orgId: id });
+      const rows = listOf(await client.get(ep.path, { service: ep.service, retries: 0 }), 'plugins', 'data', 'items');
+      if (!rows) throw new Error('unexpected response');
+      return rows;
+    },
+    /** One installed plugin's record (GET plugins.get, as `quox plugin get`), or null when unknown (404). */
+    async pluginGet(pluginId) {
+      const id = orgId();
+      if (!id) throw new Error('no org');
+      const ep = resolveEndpoint('plugins.get', { orgId: id, pluginId });
+      try { const d = await client.get(ep.path, { service: ep.service, retries: 0 }); return d?.plugin || d; }
+      catch (e) { if (e?.status === 404) return null; throw e; }
+    },
     /** Fleet hosts already connected (tips skip the QuoxAgent tip when > 0). GET agents list; throws on failure so a failure never reads as "no hosts". */
     async hostCount() {
       const ep = resolveEndpoint('v1.agents.list');
@@ -511,6 +680,41 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       return rows.length;
     },
     /** -> [{ name, host_name, assigned_to, ... }] ; GET /api/v1/slots (throws on failure, never reads as empty). */
+    /** AS-13 OCULUS lane (oculusLane.js): the rows-only feed, no model. Throws the HTTP error (status kept). */
+    async oculusFeed({ since = null, limit = null } = {}) {
+      const ep = resolveEndpoint('oculus.feed');
+      const query = {}; if (since) query.since = String(since); if (limit) query.limit = Number(limit);
+      return client.get(ep.path, { service: ep.service, query, retries: 0 });
+    },
+    /** AS-13 /oculus watch: who holds OCULUS (its attach lease). Throws the HTTP error (status kept). */
+    async oculusAttachStatus() {
+      const ep = resolveEndpoint('agent-attach.status', { agentId: 'oculus' });
+      return client.get(ep.path, { service: ep.service, retries: 0 });
+    },
+    /** AS-13 /oculus watch: the signed-in user (GET /api/auth/me), so the watcher is only turned on by OCULUS's holder. */
+    async whoAmI() {
+      const ep = resolveEndpoint('auth.me.list');
+      return client.get(ep.path, { service: ep.service, retries: 0 });
+    },
+    /** AS-13: the slot this window's session holds, else route owner-decider. */
+    async oculusHeldSlot({ session = null } = {}) {
+      const ep = resolveEndpoint('oculus.held-slot');
+      return client.get(ep.path, { service: ep.service, query: session ? { session: String(session) } : {}, retries: 0 });
+    },
+    /**
+     * AS-13: one OCULUS lane turn. The same governed chat path as `quox oculus ask` (agent oculus, the lane's own
+     * conversation id as the continuation); nothing from the main lane (context, held slot, history) rides along.
+     */
+    async *oculusAsk({ turnId, message, conversationId = null, auto = false }, signal) {
+      const body = buildStreamQuery({ queryId: turnId, message, agent: 'oculus', sessionId: conversationId || undefined });
+      body.turn_id = turnId;
+      if (auto === true) body.auto = true; // VULCAN review 1: the server records this turn as tainted (not the person's say-so)
+      if (conversationId) body.conversation_id = conversationId;
+      const ep = resolveEndpoint('chat.stream');
+      const cur = { lastSeq: 0, finished: false, conversationId: conversationId || null };
+      const drop = yield* readTurn((sig) => client.stream(ep.path, { service: ep.service, body, signal: sig, untilClose: true }), cur, signal);
+      if (drop?.error) throw drop.error; // a dropped lane turn is said, never silently retried
+    },
     async slots() {
       const ep = resolveEndpoint('v1.slots.list');
       const rows = listOf(await client.get(ep.path, { service: ep.service, retries: 0 }), 'slots');
@@ -522,24 +726,160 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
      * ("quox1 (Adam)"); `fast` answers once the line is in the slot, without waiting on the chat-app bridges.
      * -> { ok:true, message } | { ok:false, message, status }.
      */
+    /**
+     * Does this slot name exist in one of the user's OWN orgs? Reads only, never sends. Same rules as slotSay: name@org
+     * targets one membership; two other orgs holding the name is { found:true, ambiguous:true } (the send path then asks).
+     * -> { found:boolean, ambiguous?:true }. Throws when the membership list itself cannot be read.
+     */
+    async slotLocate(name) {
+      const slug = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+      const clientFor = async (oid) => (oid === orgId() ? client : clientForOrg(oid));
+      const listed = async (oid, nm) => {
+        const ep = resolveEndpoint('v1.slots.list');
+        const rows = listOf(await (await clientFor(oid)).get(ep.path, { service: ep.service, retries: 0 }), 'slots') || [];
+        return rows.some(r => String(r?.name || '').toLowerCase() === String(nm).toLowerCase());
+      };
+      const oe = resolveEndpoint('orgs.list'); const d = await client.get(oe.path, { service: oe.service });
+      const orgs = (Array.isArray(d) ? d : (d?.organizations || d?.orgs || d?.data || [])).filter(o => o?.id).map(o => ({ id: o.id, name: o.name || o.id }));
+      const at = String(name).indexOf('@');
+      if (at > 0) {
+        const raw = String(name).slice(at + 1); const frag = slug(raw);
+        const hit = frag ? orgs.filter(o => o.id === raw || slug(o.name) === frag) : [];
+        const pick = hit.length ? hit : orgs.filter(o => frag && slug(o.name).startsWith(frag));
+        if (pick.length !== 1 || !clientForOrg) return { found: false };
+        return { found: await listed(pick[0].id, String(name).slice(0, at)) };
+      }
+      if (await listed(orgId(), name)) return { found: true };
+      if (!clientForOrg) return { found: false };
+      const hits = [];
+      for (const o of orgs) { if (o.id === orgId()) continue; try { if (await listed(o.id, name)) hits.push(o); } catch { /* an org that cannot be listed is not a candidate */ } }
+      return hits.length > 1 ? { found: true, ambiguous: true } : { found: hits.length === 1 };
+    },
+    /**
+     * QUOXON RUN-REQUEST: record the human's decision on a slot run request BEFORE anything runs (the server is the
+     * gate: human only, never the sender's own identity, once, before expiry). body { decision: 'run'|'decline', cmd?, from? }.
+     * -> { ok: true, runRequest } | { ok: false, legacy: true } (a server without run-request records: 404 with no code)
+     *  | { ok: false, status, code, message }.
+     */
+    async slotRunDecide(name, id, body, { stepUp = null } = {}) { // VULCAN: a run carries the step-up token (x-step-up-token)
+      const ep = resolveEndpoint('v1.slots.run.decide', { name, id });
+      try { const d = await client.post(ep.path, { service: ep.service, retries: 0, headers: stepUp || {}, body: { ...body, org_id: orgId() } }); return { ok: true, runRequest: d?.run_request || null }; }
+      catch (e) { return runRequestFail(e); }
+    },
+    /**
+     * QUOXIDENTITY AS-10(e): the run requests waiting for an org OWNER in this org (sent to a slot no person holds). Same
+     * call as `quox run-request pending`. -> { ok: true, rows } | { ok: false, legacy?, status, code, message }.
+     */
+    async ownerRunPending() {
+      const ep = resolveEndpoint('v1.runRequests.pending');
+      try { const d = await client.get(ep.path, { service: ep.service, retries: 0, query: { org_id: orgId() } }); return { ok: true, rows: Array.isArray(d?.run_requests) ? d.run_requests : [] }; }
+      catch (e) { return runRequestFail(e); }
+    },
+    /**
+     * QUOXIDENTITY AS-10(e): an owner claims one (same call as `quox run-request decide`). body { decision: 'y'|'n', window }.
+     * y carries a step-up token bound to run_request:<id>. -> { ok: true, runRequest, command, command_hash } (the command
+     * the window may run, y only) | { ok: false, status, code, message }.
+     */
+    async ownerRunDecide(id, body, { stepUp = null } = {}) {
+      const ep = resolveEndpoint('v1.runRequests.decide', { id });
+      try {
+        const d = await client.post(ep.path, { service: ep.service, retries: 0, headers: stepUp || {}, body: { ...body, org_id: orgId() } });
+        return { ok: true, runRequest: d?.run_request || null, command: typeof d?.command === 'string' ? d.command : null, command_hash: typeof d?.command_hash === 'string' ? d.command_hash : null };
+      } catch (e) { return runRequestFail(e); }
+    },
+    /** The result of a run the human approved here: exit code, signal, duration, redacted bounded output. */
+    async slotRunResult(name, id, body) {
+      const ep = resolveEndpoint('v1.slots.run.result', { name, id });
+      try { const d = await client.post(ep.path, { service: ep.service, retries: 0, body: { ...body, org_id: orgId() } }); return { ok: true, runRequest: d?.run_request || null }; }
+      catch (e) { return runRequestFail(e); }
+    },
     /** SLOTS-REPLY2: the window registers how to name its checkout session; slotSay then sends it as holder_session. */
     bindHolderSession(fn) { holderSessionFn = typeof fn === 'function' ? fn : null; },
-    async slotSay(name, text, { from = null, fast = false, roomSession = null, fromSlot = null, holderSession = holderSessionFn ? holderSessionFn() : null } = {}) {
-      const ep = resolveEndpoint('v1.slots.say', { name });
-      try {
+    async slotSay(name, text, { from = null, fast = false, roomSession = null, fromSlot = null, holderSession = holderSessionFn ? holderSessionFn() : null, anyOrg = true } = {}) {
+      const send = async (cl, oid) => {
+        const ep = resolveEndpoint('v1.slots.say', { name });
         // SLOTS-REPLY: fromSlot is this window's held slot, its reply address (the server verifies the hold).
-        const d = await client.post(ep.path, { service: ep.service, retries: 0, body: { text, org_id: orgId(), ...(roomSession ? { room_session: roomSession } : from ? { from } : {}), ...(!roomSession && fromSlot ? { from_slot: fromSlot } : {}), ...(!roomSession && holderSession ? { holder_session: holderSession } : {}), ...(fast ? { bridge_report: false } : {}) } });
+        const d = await cl.post(ep.path, { service: ep.service, retries: 0, body: { text, org_id: oid, ...(roomSession ? { room_session: roomSession } : from ? { from } : {}), ...(!roomSession && fromSlot ? { from_slot: fromSlot } : {}), ...(!roomSession && holderSession ? { holder_session: holderSession } : {}), ...(fast ? { bridge_report: false } : {}) } });
         return { ok: true, message: d?.message || null, roomPending: d?.room_pending === true, presence: d?.presence || null, humanPresence: d?.human_presence || null };
-      } catch (e) {
+      };
+      const fail = (e) => {
         if (slotsUnlicensed(e)) return { ok: false, unlicensed: true, status: 403, message: SLOTS_UNLICENSED };
         return { ok: false, message: e?.status === 404 ? `no slot named ${name}` : (e?.message || 'failed'), status: e?.status || null };
+      };
+      // The user's own memberships (orgs.list is scoped to the caller); nothing outside this list is ever tried.
+      const memberOrgs = async () => {
+        try {
+          const oe = resolveEndpoint('orgs.list'); const d = await client.get(oe.path, { service: oe.service });
+          return (Array.isArray(d) ? d : (d?.organizations || d?.orgs || d?.data || [])).filter(o => o?.id).map(o => ({ id: o.id, name: o.name || o.id }));
+        } catch { return []; }
+      };
+      const slug = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+      const clientFor = async (oid) => (oid === orgId() ? client : clientForOrg(oid));
+      const at = String(name).indexOf('@');
+      if (at > 0) { // name@org: exactly that membership, never the others
+        const base = String(name).slice(0, at); const frag = slug(String(name).slice(at + 1));
+        const orgs = anyOrg && clientForOrg ? await memberOrgs() : [];
+        const hit = frag ? orgs.filter(o => o.id === String(name).slice(at + 1) || slug(o.name) === frag) : [];
+        const pick = hit.length ? hit : orgs.filter(o => frag && slug(o.name).startsWith(frag));
+        if (pick.length !== 1) return { ok: false, status: 404, message: pick.length ? `"${name}" matches several of your orgs: ${pick.map(o => `${base}@${slug(o.name)}`).join(', ')}` : `no slot named ${name}` };
+        try { const r = await send(await clientFor(pick[0].id), pick[0].id); return { ...r, viaOrgId: pick[0].id, viaOrgName: pick[0].name }; } catch (e) { return { ...fail(e), viaOrgId: pick[0].id, viaOrgName: pick[0].name }; }
+      }
+      let first;
+      try { return await send(client, orgId()); } catch (e) { first = fail(e); }
+      // HITL-INBOX-BAR: a window in another org cannot see a slot that lives in the profile's home org. Same user, same
+      // sessions (not a cross-tenant leak): look in the user's other orgs only, each on a token for THAT org.
+      if (!anyOrg || first.status !== 404 || !clientForOrg) return first;
+      const tried = new Set([orgId()]);
+      const orgs = await memberOrgs();
+      const nameOf = (oid) => orgs.find(o => o.id === oid)?.name || null;
+      // 1. Find it without sending: list slots per other org. Two orgs hold the name: ask, never pick.
+      const hits = [];
+      for (const o of orgs) {
+        if (tried.has(o.id)) continue;
+        try {
+          const ep = resolveEndpoint('v1.slots.list');
+          const rows = listOf(await (await clientFor(o.id)).get(ep.path, { service: ep.service, retries: 0 }), 'slots') || [];
+          if (rows.some(r => String(r?.name || '').toLowerCase() === String(name).toLowerCase())) hits.push(o);
+        } catch { /* an org that cannot be listed is not a candidate here; the probe below still covers it */ }
+      }
+      if (hits.length > 1) {
+        const choices = hits.map(o => ({ orgId: o.id, orgName: o.name, ref: `${name}@${slug(o.name)}` }));
+        return { ok: false, ambiguous: true, choices, status: null, message: `"${name}" exists in more than one of your orgs: ${choices.map(c => `${c.ref} (${c.orgName})`).join(', ')}. Say which, e.g. /say ${choices[0].ref} ...` };
+      }
+      const order = hits.map(o => o.id);
+      if (!order.length) { // nothing listed it: fall back to trying the home org, then each membership
+        try { const home = config.getAuth?.()?.org_id; if (home) order.push(home); } catch { /* no home org known */ }
+        for (const o of orgs) order.push(o.id);
+      }
+      for (const oid of order) {
+        if (tried.has(oid)) continue; tried.add(oid);
+        try {
+          const cl = await clientFor(oid);
+          const r = await send(cl, oid);
+          return { ...r, viaOrgId: oid, viaOrgName: nameOf(oid) };
+        } catch (e) { const f = fail(e); if (f.status !== 404) return { ...f, viaOrgId: oid, viaOrgName: nameOf(oid) }; } // the slot is there but refused: that is the real answer
+      }
+      return first;
+    },
+    /**
+     * QUOXIDENTITY AS-21: file a say for later (`/slot say <slot> --at <time>`); the collector sends it once at sendAt
+     * through the normal say. This org only. -> { ok: true, scheduled } | { ok: false, message, status }.
+     */
+    async slotSchedule(name, text, sendAt, { from = null, fromSlot = null, holderSession = holderSessionFn ? holderSessionFn() : null } = {}) {
+      const ep = resolveEndpoint('v1.slots.schedule', { name });
+      try {
+        const d = await client.post(ep.path, { service: ep.service, retries: 0, body: { text, send_at: sendAt, org_id: orgId(), ...(from ? { from } : {}), ...(fromSlot ? { from_slot: fromSlot } : {}), ...(holderSession ? { holder_session: holderSession } : {}) } });
+        return { ok: true, scheduled: d?.scheduled || null };
+      } catch (e) {
+        if (slotsUnlicensed(e)) return { ok: false, unlicensed: true, status: 403, message: SLOTS_UNLICENSED };
+        return { ok: false, status: e?.status || null, message: e?.status === 404 ? `no slot named ${name}` : (e?.body?.error || e?.code || e?.message || 'failed') };
       }
     },
     /** QUOXON-BROADCAST: fan a message out to the org's held slots. -> { ok:true, data } | { ok:false, message, status }. */
-    async slotBroadcast({ text, slots = null, priority = 'normal', ack = false, from = null } = {}) {
+    async slotBroadcast({ text, slots = null, priority = 'normal', ack = false, active = false, dryRun = false, from = null } = {}) {
       const ep = resolveEndpoint('v1.slots.broadcast');
       try {
-        const data = await client.post(ep.path, { service: ep.service, retries: 0, body: { text, priority, ack, org_id: orgId(), ...(slots ? { slots } : {}), ...(from ? { from } : {}) } });
+        const data = await client.post(ep.path, { service: ep.service, retries: 0, body: { text, priority, ack, ...(active ? { active: true } : {}), ...(dryRun ? { dry_run: true } : {}), org_id: orgId(), ...(slots ? { slots } : {}), ...(from ? { from } : {}) } });
         return { ok: true, data };
       } catch (e) {
         if (slotsUnlicensed(e)) return { ok: false, unlicensed: true, status: 403, message: SLOTS_UNLICENSED };
@@ -563,6 +903,18 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       const ep = resolveEndpoint('v1.slots.broadcast.ack', { id });
       try { return { ok: true, data: await client.post(ep.path, { service: ep.service, retries: 0, body: { slot, org_id: orgId() } }) }; } catch (e) { return { ok: false, message: e?.message || 'failed', status: e?.status || null }; }
     },
+    /** QLOOP-LIVE: the org's loops, newest first (GET /api/v1/loops) -> { loops:[{ objective_id, title, state, created_at }] }. */
+    async loopList() {
+      return client.get('/api/v1/loops', { service: 'collector', retries: 0, timeout: 8000, query: { limit: 20 } });
+    },
+    /** QLOOP-LIVE: one loop's snapshot (GET /api/v1/loops/:id). Throws on failure (the card decides what a failure means). */
+    async loopSnapshot(id) {
+      return client.get(`/api/v1/loops/${encodeURIComponent(id)}`, { service: 'collector', retries: 0, timeout: 8000 });
+    },
+    /** QLOOP-LIVE: one loop's events (SSE; ?since resumes). Yields { event_seq, type, ... }; ends after loop.finished or a drop. */
+    async *loopEvents(id, { since = null } = {}, signal) {
+      yield* client.stream(`/api/v1/loops/${encodeURIComponent(id)}/events`, { service: 'collector', query: { since }, signal, untilClose: true });
+    },
     /** QUOXON-MESH: the slot's live messages (SSE). Yields { type: 'connected' | 'slot.message' | 'reconnect' }. */
     async *slotStream(name, { since = null, excludeFrom = null, session = null } = {}, signal) {
       const ep = resolveEndpoint('v1.slots.stream', { name });
@@ -585,6 +937,13 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       const d = await client.get(ep.path, { service: ep.service, retries: 0, query: { session, org_id: orgId() } });
       return Array.isArray(d?.rooms) ? d.rooms : [];
     },
+    /** QUOXON 2026-11-13: this org's run-request records (same call as `quox run-request list`), so a restored window re-arms only ones still pending. */
+    async runRequests({ slot = null, status = null, limit = 50 } = {}) {
+      const ep = resolveEndpoint('v1.runRequests.list');
+      const d = await client.get(ep.path, { service: ep.service, retries: 0, query: { org_id: orgId(), limit, ...(slot ? { slot } : {}), ...(status ? { status } : {}) } });
+      if (!Array.isArray(d?.run_requests)) throw new Error('unexpected response');
+      return d.run_requests;
+    },
     /** Long-poll fallback for a server without the stream route (same call as `quox slot wait`). */
     async slotWait(name, { since = null, excludeFrom = null } = {}) {
       const ep = resolveEndpoint('v1.slots.wait', { name });
@@ -596,6 +955,10 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       const rows = listOf(await client.get(ep.path, { service: ep.service, retries: 0, query: { org_id: orgId(), limit } }), 'messages');
       if (!rows) throw new Error('unexpected response');
       return rows;
+    },
+    /** AS-24: the identities the server names this signed-in human by (deriveCallerIdentity: email, else user:<id>), to match a run request's decider. */
+    myIdentities() {
+      try { const a = config.getAuth?.() || {}; return [a.email || null, a.user_id ? `user:${a.user_id}` : null].filter(Boolean); } catch { return []; }
     },
     /** The signed-in human's display name for slot lines (display_name, else the email's local part). */
     displayName() {
@@ -678,6 +1041,20 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       if (!windowOrg) { const e = new Error('Org switching is not available in this mode.'); e.code = 'no_window_org'; throw e; }
       return windowOrg.switchTo(targetId);
     },
+    /**
+     * "also make default" from the /org picker: the same profile-wide change as `quox org switch <org>` in a shell
+     * (moves the shared session and rewrites the profile's stored org + token). This window's own org is untouched.
+     */
+    async makeOrgDefault(targetId) {
+      const ep = resolveEndpoint('auth.switch-org');
+      const data = await client.post(ep.path, { service: ep.service, body: { org_id: targetId } });
+      if (!data?.org?.id) { const e = new Error('The server did not confirm the switch.'); e.code = 'switch_failed'; throw e; }
+      const a = config.getAuth() || {};
+      a.org_id = data.org.id; a.org_name = data.org.name; a.org_slug = data.org.slug; a.org_role = data.role;
+      if (data.access_token) a.access_token = data.access_token;
+      config.setAuth(a);
+      return { id: data.org.id, name: data.org.name };
+    },
     /** The window's own org id when it differs from the profile's (carried across /restart), else null. */
     windowOrgId: () => windowOrg?.current()?.id || null,
     /** -> [{ id, name, description, edition, version, decayState }] ; the org's QSKL procedural skills (read-only list; Crystals are a separate store). */
@@ -716,8 +1093,31 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
           return l.map(e => fromExecution(e, now, { userId: userId() })).filter(Boolean);
         })
       ]);
+      // Attached agents (org list, owner/admin) and this box's live `claude --resume` processes. Neither is a work row:
+      // they ride on the source as `items` and /roster prints them (rosterSessions.js).
+      const itemsSrc = (id, label, fn) => fn().then(
+        (items) => ({ id, label, state: 'connected', rows: [], items, count: items.length }),
+        (e) => ({ id, label, rows: [], items: [], count: 0, state: missing(e) ? 'unavailable' : 'error', note: missing(e) ? 'no list endpoint on this server' : (e?.message || 'failed') }));
+      const extra = await Promise.all([
+        itemsSrc('agents', 'attached agents', async () => {
+          const ep = resolveEndpoint('agent-attach.list');
+          const d = await client.get(ep.path, { service: ep.service, retries: 0 });
+          const l = listOf(d, 'attaches'); if (!l) throw new Error('unexpected response');
+          return l;
+        }),
+        itemsSrc('boxsessions', "this box's sessions", async () => {
+          if (listSessions) return await listSessions();
+          const [{ listLiveSessions }, { spawnSync }, { lastActiveFor }] = await Promise.all([import('../core/governedSession.js'), import('node:child_process'), import('../core/sessionLastActive.js')]);
+          const procs = listLiveSessions({ spawnSync, pid: process.pid });
+          // AS-13: when each one last did real work (its transcript's last real tool call); a failed read is the list alone.
+          try {
+            const last = lastActiveFor(procs.map((p) => ({ name: p.name })));
+            return procs.map((p) => ({ ...p, last_active_at: last.get(String(p.name).toLowerCase()) ?? null }));
+          } catch { return procs; }
+        })
+      ]);
       const unlisted = [
-        { id: 'agents', label: 'attached agents', state: 'unavailable', count: 0, note: 'no org-wide list endpoint' },
+        ...extra.map(({ rows, ...rest }) => rest),
         { id: 'devsessions', label: 'dev sessions', state: 'unavailable', count: 0, note: 'listed per host only (quox dev sessions <host>)' }
       ];
       return { rows: sortRows(parts.flatMap(p => p.rows)), sources: [...parts.map(({ rows, ...rest }) => rest), ...unlisted] };
@@ -753,18 +1153,31 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       return { situation, approvals };
     },
     /** PRESENCE: PUT /api/v1/presence (/afk, /sleep, /back, a typed turn). -> { ok:true, presence, notice } | { ok:false, message, status }. */
-    async setPresence(state, { note, slots } = {}) {
+    async setPresence(state, { note, slots, dnd = false, human = false } = {}) {
       const ep = resolveEndpoint('presence.set');
       try {
-        const d = await client.put(ep.path, { service: ep.service, retries: 0, timeout: 8000, body: { state, org_id: orgId(), ...(note ? { note } : {}), ...(Array.isArray(slots) && slots.length ? { slots } : {}) } });
+        const d = await client.put(ep.path, { service: ep.service, retries: 0, timeout: 8000, ...(human ? { headers: HUMAN_TUI } : {}), body: { state, org_id: orgId(), ...(dnd ? { dnd: true } : {}), ...(note ? { note } : {}), ...(Array.isArray(slots) && slots.length ? { slots } : {}) } });
         return { ok: true, presence: d?.presence || null, notice: d?.notice || null };
+      } catch (e) { return { ok: false, message: e?.message || 'failed', status: e?.status || null }; }
+    },
+    /** AFK-SURVIVES-RESTART: read-only GET /api/v1/presence/me. -> { ok:true, presence } | { ok:false, status }. Never throws, never writes. */
+    async getPresence() {
+      try {
+        const ep = resolveEndpoint('presence.get', { who: 'me' });
+        const d = await client.get(ep.path, { service: ep.service, query: { org_id: orgId() }, retries: 0, timeout: 6000 });
+        return { ok: true, presence: d?.presence || null };
       } catch (e) { return { ok: false, message: e?.message || 'failed', status: e?.status || null }; }
     },
     noteActivity,
     /** E5 /away: GET /api/v1/away?since=<iso> -> { since, until, items, activity, blind }. Throws on non-2xx. */
     async away(since) {
       const ep = resolveEndpoint('away.digest');
-      return client.get(ep.path, { service: ep.service, query: { since }, retries: 0, timeout: 15000 });
+      const read = () => client.get(ep.path, { service: ep.service, query: { since }, retries: 0, timeout: 15000 });
+      const first = await read();
+      // AWAY-RETRY: the first calls after a fresh sign-in can time out; try those sources once more before saying "Can't see".
+      if (!(first?.blind || []).some((b) => /timed? ?out|timeout/i.test(String(b?.reason || '')))) return first;
+      await new Promise((r) => setTimeout(r, awayRetryMs));
+      try { return (await read()) || first; } catch { return first; } // the retry also failing leaves the honest first answer
     },
     /** Facts for /observers, each part on its own: { lucid, learning:[{ id, label, state, text }] }. */
     async observers() {
@@ -823,6 +1236,71 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       }
     },
     /** /connect status: the org vault list (the only source a user can read). -> { ok:true, rows } | { ok:false, error }. */
+    /** LAZY-AI-CLI: which vendor CLIs (claude-code, codex) this server has. Never throws. */
+    async providerCliStatus() {
+      const ep = resolveEndpoint('v1.providers.cli.status');
+      try {
+        const d = await client.get(ep.path, { service: ep.service, retries: 0 });
+        return Array.isArray(d?.tools) ? { ok: true, tools: d.tools } : { ok: false, error: 'unexpected response' };
+      } catch (e) { return { ok: false, status: e?.status, missing: missing(e), error: e?.status ? `HTTP ${e.status} ${e.message || ''}`.trim() : (e?.message || 'failed') }; }
+    },
+    /** The install plan: source, exact package + version, download size. Instance admin only (403 otherwise). Never throws. */
+    async providerCliPlan(tool) {
+      const ep = resolveEndpoint('v1.providers.cli.plan', { tool });
+      try { const d = await client.get(ep.path, { service: ep.service, retries: 0 }); return d?.ok ? d : { ok: false, error: d?.message || 'unexpected response' }; }
+      catch (e) { return { ok: false, status: e?.status, missing: missing(e), error: e?.body?.message || e?.message || 'failed' }; }
+    },
+    /** Start an install job (the server audits it). Never throws. */
+    async providerCliInstall(tool, { approvalId = null } = {}) {
+      const ep = resolveEndpoint('v1.providers.cli.install', { tool });
+      try { return await client.post(ep.path, { service: ep.service, body: approvalId ? { approval_id: approvalId } : {}, retries: 0 }); }
+      catch (e) { return { ok: false, status: e?.status, error: e?.body?.message || e?.message || 'failed' }; }
+    },
+    /**
+     * QUOXON terminal login: the server's own Claude sign-in (human instance admin; an agent gets 403). Never throws.
+     * COLLECTOR-RES-P7: status, start and poll carry their own CLAUDE_CALL_TIMEOUT_MS, so a busy server is said to be
+     * busy in 12 s rather than after the client's default 30 s.
+     */
+    async claudeStatus() {
+      const ep = resolveEndpoint('v1.providers.claude.status');
+      try { const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: CLAUDE_CALL_TIMEOUT_MS }); return d && typeof d === 'object' ? { ...d, ok: d.ok !== false } : { ok: false, error: 'unexpected response' }; }
+      catch (e) { return { ok: false, status: e?.status, missing: missing(e), error: e?.body?.message || e?.message || 'failed' }; }
+    },
+    async claudeLoginStart() {
+      const ep = resolveEndpoint('v1.providers.claude.login');
+      try {
+        const d = await client.post(ep.path, { service: ep.service, body: {}, retries: 0, timeout: CLAUDE_CALL_TIMEOUT_MS });
+        if (d?.ok && d.pending && d.login_id) return d; // 202: the server is still starting it; claudeLoginPoll follows it
+        return d?.ok && d.url ? d : { ok: false, error: d?.message || 'the server gave no sign-in link' };
+      } catch (e) { return { ok: false, status: e?.status, missing: missing(e), error: e?.body?.message || e?.message || 'failed' }; }
+    },
+    /** How a pending start is going: { ok, state: starting|url|waiting_code|failed, url?, message? }. Never throws. */
+    async claudeLoginPoll(id) {
+      const ep = resolveEndpoint('v1.providers.claude.login.poll', { id });
+      try { const d = await client.get(ep.path, { service: ep.service, retries: 0, timeout: CLAUDE_CALL_TIMEOUT_MS }); return d && typeof d === 'object' ? d : { ok: false, error: 'unexpected response' }; }
+      catch (e) { return { ok: false, status: e?.status, error: e?.body?.message || e?.message || 'failed' }; }
+    },
+    /** The pasted code goes in the body once, to the server only; it is never returned or kept here. */
+    async claudeLoginCode(id, code) {
+      const ep = resolveEndpoint('v1.providers.claude.login.code', { id });
+      try { const d = await client.post(ep.path, { service: ep.service, body: { code: String(code || '') }, retries: 0 }); return d && typeof d === 'object' ? d : { ok: false, error: 'unexpected response' }; }
+      catch (e) { return { ok: false, status: e?.status, error: e?.body?.error || e?.body?.message || e?.message || 'failed' }; }
+    },
+    async claudeLoginCancel(id) {
+      const ep = resolveEndpoint('v1.providers.claude.login.cancel', { id });
+      try { return await client.delete(ep.path, { service: ep.service, retries: 0 }); }
+      catch (e) { return { ok: false, status: e?.status, error: e?.message || 'failed' }; }
+    },
+    async claudeLogout() {
+      const ep = resolveEndpoint('v1.providers.claude.logout');
+      try { return await client.post(ep.path, { service: ep.service, body: { confirm: true }, retries: 0 }); }
+      catch (e) { return { ok: false, status: e?.status, missing: missing(e), error: e?.body?.message || e?.message || 'failed' }; }
+    },
+    async providerCliJob(id) {
+      const ep = resolveEndpoint('v1.providers.cli.job', { id });
+      try { return await client.get(ep.path, { service: ep.service, retries: 0 }); }
+      catch (e) { return { state: 'unknown', error: e?.message || 'failed', status: e?.status }; }
+    },
     async connections() {
       try {
         const ep = resolveEndpoint('vault.list', { orgId: orgId() });
@@ -905,11 +1383,128 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
     /** /hyperion: held VMs and who holds them, one line each (read only, GET /api/v1/proxmox/activity). */
     async hyperion() { const data = await fetchActivity(client); return { lines: heldLines(data), tone: data.nodes_error || data.pool_error ? 'warn' : undefined }; },
     approvals: listApprovals,
+    /** HITL-INBOX-BAR: the owner's latest inbox items (any kind, active), newest first. Throws on failure, never reads as empty. */
+    async inboxItems({ limit = 30, page = 1 } = {}) {
+      const ep = resolveEndpoint('inbox.list', { orgId: orgId() });
+      const data = await client.get(ep.path, { service: ep.service, query: page > 1 ? { limit, page } : { limit } });
+      const items = data?.items || data?.data || data || [];
+      return Array.isArray(items) ? items : [];
+    },
+    /** INBOX-PAGING: one page of the inbox, newest first, with the server's total. -> { items, total: number|null, hasMore: boolean|null }. Throws on failure. */
+    async inboxPage({ limit = 10, page = 1 } = {}) {
+      const ep = resolveEndpoint('inbox.list', { orgId: orgId() });
+      const data = await client.get(ep.path, { service: ep.service, query: { limit, page } });
+      const items = data?.items || data?.data || (Array.isArray(data) ? data : []);
+      const pg = data?.pagination || {};
+      return { items: Array.isArray(items) ? items : [], total: Number.isFinite(pg.total) ? pg.total : null, hasMore: typeof pg.has_more === 'boolean' ? pg.has_more : null };
+    },
+    /** TUI-MAIL: connected InboxQ mailboxes (GET /api/v1/inboxq/accounts, the `quox mail accounts` read). Throws on failure, never reads as none. */
+    async mailAccounts() {
+      const ep = resolveEndpoint('inboxq.accounts.list');
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return Array.isArray(data?.accounts) ? data.accounts : [];
+    },
+    /** QINTEL /proposals (owner 2026-11-27): every proposal in the org, all pages, the same read as `quox proposals list`.
+     *  Throws on failure, never reads as none. -> { rows, total, last } */
+    async proposalsList() {
+      const { fetchProposalList } = await import('../commands/proposals.js'); // lazy: not on the TUI's startup path
+      const { rows, total, last } = await fetchProposalList(client);
+      return { rows, total, last };
+    },
+    /** QINTEL /proposals <n> (owner 2026-11-27): one proposal in full (GET /api/v1/proposals/:id, the `quox proposals show`
+     *  read). Throws on failure. */
+    async proposalGet(id) {
+      const ep = resolveEndpoint('proposals.get', { id });
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return (data && data.proposal) || null;
+    },
+    /** QINTEL R5 /proposals report: generate a proposals-summary report, the same POST as
+     *  `quox reports generate --kind proposals-summary`. Throws on failure, never reads as an empty report. -> { report } */
+    async proposalsReport() {
+      const { generateReport } = await import('../commands/reports.js'); // lazy: not on the TUI's startup path
+      return generateReport(client, { kind: 'proposals-summary' });
+    },
+    /** TUI-MAIL: triaged messages (GET /api/v1/inboxq/messages, the `quox mail list` read). Throws on failure. */
+    async mailMessages({ limit = 10, zone } = {}) {
+      const ep = resolveEndpoint('inboxq.messages.list');
+      const data = await client.get(ep.path, { service: ep.service, retries: 0, query: { limit, offset: 0, ...(zone ? { zone } : {}) } });
+      return Array.isArray(data?.messages) ? data.messages : [];
+    },
+    /** QUOXON incidents-tui: open + assigned + investigating governance incidents (three GET /governance/incidents reads, the
+     *  `quox monitoring incidents list --status` read). Throws on failure, never reads as none. */
+    async incidentsOpen() {
+      const ep = resolveEndpoint('governance.incidents.list');
+      const read = async (status) => {
+        const data = await client.get(ep.path, { service: ep.service, retries: 0, query: { status, limit: 100 } });
+        const rows = data?.data || data?.incidents || data;
+        if (!Array.isArray(rows)) throw new Error(`GET ${ep.path} returned no incident list`);
+        return rows;
+      };
+      const [open, asg, inv] = await Promise.all([read('open'), read('assigned'), read('investigating')]);
+      return [...open, ...asg, ...inv];
+    },
+    /** QUOXON incidents-tui: one incident with its suggestion (GET /governance/incidents/:id). */
+    async incident(id) {
+      const ep = resolveEndpoint('governance.incidents.get', { id });
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return data?.incident || null;
+    },
+    /** QUOXON incidents-tui: claim / resolve / false-positive (POST /governance/incidents/:id/transition, witnessed). */
+    async incidentTransition(id, body) {
+      const ep = resolveEndpoint('governance.incidents.transition', { id });
+      const data = await client.post(ep.path, { service: ep.service, body, retries: 0 });
+      if (!data || data.error || !data.incident) throw new Error((data && (data.error || data.message)) || 'response had no incident');
+      return data;
+    },
+    /** QUOXON incidents-tui: hand an incident to a slot or agent (POST /governance/incidents/:id/assign, witnessed). */
+    async incidentAssign(id, agent) {
+      const ep = resolveEndpoint('governance.incidents.assign', { id });
+      const data = await client.post(ep.path, { service: ep.service, body: { agent }, retries: 0 });
+      if (!data || data.error || !data.incident) throw new Error((data && (data.error || data.message)) || 'response had no incident');
+      return data;
+    },
+    /** TUI-MAIL: one message with its stored body (GET /api/v1/inboxq/messages/:id, read only: no body fetch from the mailbox). */
+    async mailMessage(id) {
+      const ep = resolveEndpoint('inboxq.messages.get', { id });
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return data?.message || null;
+    },
+    /** Every inbox item, paged (100 per page, capped at maxPages). Throws on failure, never returns a partial list as the whole. */
+    async inboxAllItems({ pageSize = 100, maxPages = 20 } = {}) {
+      const ep = resolveEndpoint('inbox.list', { orgId: orgId() });
+      const all = [];
+      for (let page = 1; page <= maxPages; page++) {
+        const data = await client.get(ep.path, { service: ep.service, query: { limit: pageSize, page } });
+        const items = data?.items || data?.data || (Array.isArray(data) ? data : []);
+        all.push(...items);
+        if (!(data?.pagination?.has_more) || !items.length) break;
+      }
+      return all;
+    },
+    /** One inbox item in full (the server marks it read for this user as a side effect). */
+    async inboxItem(itemId) {
+      const ep = resolveEndpoint('inbox.get', { orgId: orgId(), itemId: encodeURIComponent(itemId) });
+      const data = await client.get(ep.path, { service: ep.service });
+      return data?.item || data;
+    },
+    /** Mark one inbox item read (PATCH .../inbox/:id/read). */
+    async inboxMarkRead(itemId, isRead = true) {
+      const ep = resolveEndpoint('inbox.get', { orgId: orgId(), itemId: encodeURIComponent(itemId) });
+      return client.patch(`${ep.path}/read`, { service: ep.service, body: { is_read: Boolean(isRead) } });
+    },
     /** Org-wide approvals awaiting a human (the dashboard header's server-side count, inbox stats awaiting_human). */
     async approvalStats() {
       const ep = resolveEndpoint('inbox.stats.list', { orgId: orgId() });
       const d = await client.get(ep.path, { service: ep.service });
       return { pending: Number(d?.pending_approvals ?? 0), awaiting: Number(d?.awaiting_human ?? 0) };
+    },
+    /** Approvals waiting in the user's OTHER orgs: counts only, per-org stats on that org's own token (core/crossOrgApprovals). */
+    async otherOrgApprovals() { return otherOrgsWaiting({ client, currentOrgId: orgId() }); },
+    /** APPROVALS-AUTO: another org's open approvals, read with the caller's OWN token (auth checks membership of the URL org, not the token's org claim). */
+    async approvalsInOrg(org) {
+      const ep = resolveEndpoint('inbox.approvals.open', { orgId: org });
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return Array.isArray(data?.approvals) ? data.approvals.map((a) => a.item).filter(Boolean) : [];
     },
     /** GET /api/v1/approvals/:id/result -> { status, result, executed_at } ; null when unknown (404) */
     async approvalResult(approvalId) {
@@ -918,30 +1513,45 @@ export function createApi({ client, config, auth, windowOrg = null, reattachBack
       catch (e) { if (e?.status === 404) return null; throw e; }
     },
     /** quox ask: answer a decision with one of its option keys (and an optional note). */
-    async answerDecision(itemId, option, { note = null, stepUp = null, bulk = false } = {}) {
-      const ep = resolveEndpoint('inbox.respond', { orgId: orgId(), itemId });
+    async answerDecision(itemId, option, { note = null, stepUp = null, bulk = false, org = null } = {}) {
+      const ep = resolveEndpoint('inbox.respond', { orgId: org || orgId(), itemId }); // org: APPROVALS-AUTO answers another org's card by its URL org (the server checks membership of THAT org)
       const r = await client.post(ep.path, { service: ep.service, headers: stepUp || {}, body: { action: 'answer', option, ...(bulk ? { bulk: true } : {}), ...(note ? { comment: String(note).slice(0, 4000) } : {}) } });
       if (stepUp && Object.keys(stepUp).length) noteActivity('answer', { quiet: true }); // PRESENCE: answering is the owner being back
       return r;
     },
-    async respond(itemId, action, { via = null, stepUp = null, reason = null, bulk = false } = {}) {
-      const ep = resolveEndpoint('inbox.respond', { orgId: orgId(), itemId });
+    async respond(itemId, action, { via = null, stepUp = null, reason = null, bulk = false, org = null } = {}) {
+      const ep = resolveEndpoint('inbox.respond', { orgId: org || orgId(), itemId });
       const tag = via ? `via quoxon ${via}` : 'via quoxon';
       const why = reason ? String(reason).trim().slice(0, 4000) : '';
       const r = await client.post(ep.path, { service: ep.service, headers: stepUp || {}, body: { action, ...(bulk ? { bulk: true } : {}), comment: why ? `${why} (${tag})` : tag, ...(why ? { reason: why } : {}) } });
       if (stepUp && Object.keys(stepUp).length) noteActivity('approval', { quiet: true }); // PRESENCE
       return r;
     },
+    /** READ-COLD: hand a card a session or agent filed back as unclear, with a 1-500 character note. A person only (the server refuses an agent 403). */
+    async returnUnclear(itemId, note, { org = null } = {}) {
+      const ep = resolveEndpoint('inbox.respond', { orgId: org || orgId(), itemId });
+      return client.post(ep.path, { service: ep.service, body: { action: 'unclear', comment: String(note ?? '').trim() } });
+    },
+    /** QUOXON (owner 2026-11-16): take back an approval YOU raised (the server checks you are the requester). Same endpoint as `quox approvals withdraw`. */
+    async withdraw(itemId, { reason = null, org = null } = {}) {
+      const ep = resolveEndpoint('inbox.withdraw', { orgId: org || orgId(), itemId });
+      return client.post(ep.path, { service: ep.service, body: { ...(reason ? { reason: String(reason).slice(0, 500) } : {}) } });
+    },
     /** QUOXON-STEPUP: PIN -> short-lived step-up token. The PIN goes straight into the request body; never logged, never stored. */
-    async stepUpVerify(pin, { orgId: org = null, scopes = ['approve'] } = {}) {
+    async stepUpVerify(pin, { orgId: org = null, scopes = ['approve'], subject = null } = {}) { // subject: an item binding ('run_request:<id>') signed into the token
       const ep = resolveEndpoint('stepup.verify');
-      const r = await client.post(ep.path, { service: ep.service, body: { pin, org_id: org || orgId() || undefined, scopes } });
+      const r = await client.post(ep.path, { service: ep.service, body: { pin, org_id: org || orgId() || undefined, scopes, ...(subject ? { subject: String(subject) } : {}) } });
       noteActivity('pin-step-up', { quiet: true }); // PRESENCE: a PIN step-up is a live human
       return r;
     },
     async stepUpStatus() {
       const ep = resolveEndpoint('stepup.status');
       return client.get(ep.path, { service: ep.service });
+    },
+    /** /verify-email: the SAME endpoint `quox admin users verify-email` calls. The server's checks are the only gate; the caller supplies a fresh one-shot step-up token. */
+    async verifyEmail({ email, reason, userId = null, stepUp = {} }) {
+      const ep = resolveEndpoint('admin.users.verify_email');
+      return client.post(ep.path, { service: ep.service, headers: stepUp, body: { email, reason, ...(userId ? { user_id: userId } : {}) } });
     },
     /** QUOXON-STEPUP part B: override ONE blocked action. Needs a live override-scoped step-up token. */
     async override({ blockId, blockType, reason, agentId = null, action = null, stepUp = {} }) {

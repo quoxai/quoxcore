@@ -169,6 +169,8 @@ function decide(input) {
   } else if (purpose === 'service' || purpose === 'transactional') {
     if (eff.status === 'none' || eff.status === 'unknown') add('assumed_legitimate_interest');
   }
+  // 'personal': the owner's own message to someone they know. No consent record is needed (nothing is being
+  // marketed or researched); withdrawn/objected, suppressions, flags and quiet hours above still apply.
 
   // quiet hours: an AGENT reaching a person by voice/sms; a human may still choose to
   if (isAgent && isMessaging) {

@@ -14,13 +14,15 @@ import { initDatabase, closeDatabase, getDatabase } from './lib/db.js'
 import { authenticate, assertServiceKeyConfiguredForProduction } from './middleware/auth.js'
 import * as store from './lib/vaultStore.js'
 import { indexVault, ingestDocuments } from './lib/ingest.js'
+import { runIngest, ingestWorkerStats, shutdownIngestWorker } from './lib/ingestPool.js'
+import { readBrain, shutdownReadPool, invalidateBrainReadCaches } from './lib/readPool.js'
 import * as notesq from './lib/notesq.js'
 import * as notesqInsights from './lib/notesqInsights.js'
 import * as notesqSchedules from './lib/notesqSchedules.js'
 import { resolveSafeVaultPath } from './lib/vaultRoot.js'
 import { ensureLegHeads, LEG_HEAD_N, buildNoteExcerpt, prefetchQueryEmbedding, assembleContext, tryHybridFusion, isHybridEnabled, dedupeByNote, resolveOrgRetrievalConfig, searchChunksWithQuota, applySparseKindPriors, formatSlowContext } from './lib/contextAssembler.js'
 import { computeRelevance, rerankVetoHolds } from './lib/relevance.js'
-import { getEmbeddingProviderCached, composeEmbeddingsStatus, getEmbeddingCoverageCached } from './lib/embeddingStatus.js'
+import { getEmbeddingProviderCached, composeEmbeddingsStatus, getEmbeddingCoverageCached, getEmbeddingPause } from './lib/embeddingStatus.js'
 import { describeEffectiveConfig } from './lib/effectiveConfig.js'
 import { resolveDreamLlmAllowed, resolveEmbedExclusions, describeEgress, resolveRelevanceThresholds, resolveQueryEmbedTimeout, resolveRerankEnabledDetailed, resolveExpandEnabledDetailed } from './lib/brainConfig.js'
 import { groundingForTop, modeEntities, normalizeGroundingMode, DEFAULT_GROUNDING_MODE, rankByEntityMention, aliasExpandQuery, questionEntities } from './lib/entityGrounding.js'
@@ -33,13 +35,20 @@ import { registerCaptureRoutes } from './lib/capture.js'
 import { registerCaptureDraftRoutes } from './lib/captureDrafts.js'
 import { registerSubscriptionRoutes } from './lib/topicSubscriptions.js'
 import { registerBriefRoutes } from './lib/brief.js'
+import { registerContradictionRoutes } from './lib/brainContradictions.js'
 import { streamExport } from './lib/exportNotes.js'
-import { startDreamScheduler } from './lib/dreamScheduler.js'
+import { startDreamScheduler, orgIdsForStatus } from './lib/dreamScheduler.js'
 import { startAnnBackfillScheduler } from './lib/annBackfillScheduler.js'
 import { startRetractionScheduler } from './lib/retractionOutbox.js'
 import { orgBudgetMiddleware } from './lib/tenantBudget.js'
 import { denseBackendStatus, annSyncPending } from './lib/annIndex.js'
 import { startEmbeddingBackfillScheduler } from './lib/embeddingBackfillScheduler.js'
+import { runEdgeJobForOrg, requestEdgeRebuild, getEdgeJobState, startNoteEdgesScheduler } from './lib/noteEdgesJob.js'
+import { orgScopeKey } from './lib/noteEdges.js'
+import { resolveSimilarEdgeFloor, SIMILAR_EDGE_FLOOR_KEY } from './lib/brainConfig.js'
+import { runLayoutJobForOrg, requestLayoutRebuild, getLayoutJobState, startNoteLayoutScheduler } from './lib/noteLayoutJob.js'
+import { getView, putView, MAX_HIGHLIGHT } from './lib/brainView.js'
+import { create as createLoopWatchdog, trackActivity } from './lib/eventLoopWatchdog.js'
 
 // Version resolution: QUOXCORE_VERSION build arg → canonical /app/VERSION file
 // → '0.0.0'. Prevents silently reporting the placeholder when the build arg is
@@ -87,6 +96,11 @@ assertServiceKeyConfiguredForProduction()
 // =============================================================================
 // MIDDLEWARE
 // =============================================================================
+
+// QORTEX 2026-12-01: names the in-flight requests and active jobs when the main thread
+// is blocked (see lib/eventLoopWatchdog.js). Middleware first so every request is tracked.
+const loopWatchdog = createLoopWatchdog()
+app.use(loopWatchdog.middleware)
 
 app.use(helmet({ contentSecurityPolicy: false }))
 app.use(express.json({ limit: '10mb' }))
@@ -382,10 +396,40 @@ app.post('/vaults/:id/documents', authenticate, async (req, res) => {
       return res.status(400).json({ error: `documents exceeds the ${MAX_DOCUMENTS_PER_CALL}-per-call limit` })
     }
 
-    const result = await ingestDocuments(vault, documents, { deleteAbsent: Boolean(deleteAbsent), deletions: hasDeletions ? deletions : null })
+    // QORTEX-VNEXT P3 (VULCAN review): only the trusted service caller (the collector's importer, X-Service-Key) may
+    // say who spoke and when; a person or agent token's segments are ignored, so "first said by a person" cannot be forged.
+    const result = await runIngest(vault, documents, { deleteAbsent: Boolean(deleteAbsent), deletions: hasDeletions ? deletions : null, trustSpeakers: req.service === true })
+    // QORTEX-VNEXT P2: a renamed feed vault (auto layer) becomes systems once
+    // systems documents (repobrain/git/quoxplan) arrive. Admin choices stand.
+    store.applyIngestLayerEvidence(vault.id, documents)
     res.json(result)
   } catch (error) {
     console.error('[Brain] Document ingest error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P2: move a vault between the knowledge and systems layers.
+// Same write authority as reindex/delete (org admin/owner for an org vault,
+// the owner for a user vault, instance authority for a shared vault). The
+// choice is recorded as layer_source 'admin' and never overridden by ingest.
+app.put('/vaults/:id/layer', authenticate, (req, res) => {
+  try {
+    const vault = store.getVault(req.org_id, req.user_id, req.params.id)
+    if (!vault) return res.status(404).json({ error: 'Vault not found' })
+    const layer = req.body?.layer
+    if (!store.VAULT_LAYERS.includes(layer)) {
+      return res.status(400).json({ error: `layer must be one of: ${store.VAULT_LAYERS.join(', ')}` })
+    }
+    if (!canWriteVaultRoute(req, vault)) {
+      return res.status(403).json({ error: 'Org admin or owner required to move a vault between layers' })
+    }
+    const updated = store.setVaultLayer(vault.id, layer)
+    // The graph caches key on the notes version, which a layer move does not change.
+    invalidateBrainReadCaches()
+    res.json({ id: updated.id, name: updated.name, layer: updated.layer, layer_source: updated.layer_source, previous: vault.layer || 'knowledge' })
+  } catch (error) {
+    console.error('[Brain] Set vault layer error:', error)
     res.status(500).json({ error: error.message })
   }
 })
@@ -514,7 +558,10 @@ app.delete('/notesq/notes/:id', authenticate, notesqGate, notesqHandler(async (r
 app.get('/notesq/notes/:id/revisions', authenticate, notesqGate, notesqHandler((req, res) => {
   const revisions = notesq.listRevisions({ ...nid(req), id: req.params.id })
   if (!revisions) return res.status(404).json({ error: 'not_found' })
-  res.json({ revisions })
+  // writable: the server's own answer to "may this caller restore it as themselves" (chat refuses before a card).
+  // note.scope: the server's own scope for the note (from its vault), so chat restores a user-scope note without a
+  // live-note read. Only reached after listRevisions found the note visible to this caller (else the 404 above).
+  res.json({ revisions, writable: notesq.canRestoreAsSelf({ ...nid(req), id: req.params.id }) === true, note: { id: req.params.id, scope: notesq.revisionScope({ ...nid(req), id: req.params.id }) } })
 }))
 
 app.get('/notesq/notes/:id/revisions/:rev', authenticate, notesqGate, notesqHandler((req, res) => {
@@ -525,6 +572,12 @@ app.get('/notesq/notes/:id/revisions/:rev', authenticate, notesqGate, notesqHand
 
 app.post('/notesq/notes/:id/restore', authenticate, notesqGate, notesqHandler(async (req, res) => {
   const out = await notesq.restoreRevision({ ...nid(req), isAdmin: req.notesqAdmin, id: req.params.id, rev: req.body?.rev, authorKind: req.body?.author_kind, expectedHash: expectedHashOf(req) })
+  res.json(out)
+}))
+
+// ENQRYPT-NOTES seal purge: human only (X-Author-Kind is set by the collector from the authenticated actor).
+app.post('/notesq/notes/:id/seal-purge', authenticate, notesqGate, notesqHandler(async (req, res) => {
+  const out = await notesq.sealPurge({ ...nid(req), isAdmin: req.notesqAdmin, id: req.params.id, authorKind: req.headers['x-author-kind'], expectedHash: expectedHashOf(req) })
   res.json(out)
 }))
 
@@ -673,6 +726,10 @@ app.get('/notes/:id', authenticate, (req, res) => {
       outlinks: note.outlinks,
       occurredAt: note.occurred_at,
       updatedAt: note.updated_at,
+      // QORTEX-VNEXT P3: when the note arrived, when its content last changed, and where it came from.
+      ingested_at: note.ingested_at ?? null,
+      revised_at: note.revised_at ?? null,
+      source_url: note.source_url ?? null,
       // W10 B: revision token (whole-note content hash) so an agent edit can
       // prove which version it read. A hash, not content; org_id/mtime stay private.
       revision: note.content_hash
@@ -1034,6 +1091,8 @@ registerCaptureRoutes(app, { authenticate })
 registerCaptureDraftRoutes(app, { authenticate })
 registerSubscriptionRoutes(app, { authenticate })
 registerBriefRoutes(app, authenticate)
+// QORTEX-VNEXT P7: the contradiction lens (QuoxDream's retired beliefs, read back from memory).
+registerContradictionRoutes(app, authenticate)
 
 app.post('/brain/context', authenticate, orgBudgetMiddleware, async (req, res) => {
   try {
@@ -1051,7 +1110,7 @@ app.post('/brain/context', authenticate, orgBudgetMiddleware, async (req, res) =
     // quox#1108: per-phase timings ride on the response and slow calls log them.
     const tStart = Date.now()
     const timingsSink = {}
-    const result = await assembleContext(req.org_id, req.user_id, { query, tokenBudget: Number(tokenBudget) || 800, vaultIds, kinds, minScore: Number(minScore) || 0, sources, scopes, languages, ...dateWindow.filters, queryEmbedTimeoutMs: embedTimeoutOf(req), rerank: rerankOverride, groundingMode: isInstanceAuthority(req) ? req.body?.groundingMode : undefined }, isInstanceAuthority(req) && req.body?.kindPriors && typeof req.body.kindPriors === 'object' ? { kindPriors: req.body.kindPriors, timingsSink } : { timingsSink })
+    const result = await assembleContext(req.org_id, req.user_id, { query, tokenBudget: Number(tokenBudget) || 800, vaultIds, kinds, minScore: Number(minScore) || 0, sources, scopes, languages, ...dateWindow.filters, queryEmbedTimeoutMs: embedTimeoutOf(req), rerank: rerankOverride, groundingMode: isInstanceAuthority(req) ? req.body?.groundingMode : undefined, deadlineMs: req.body?.deadlineMs }, isInstanceAuthority(req) && req.body?.kindPriors && typeof req.body.kindPriors === 'object' ? { kindPriors: req.body.kindPriors, timingsSink } : { timingsSink })
     const tPost = Date.now()
     store.recordUsageEvent({ org_id: req.org_id, user_id: req.user_id || null, surface: 'context', source: usageSource(req) })
     if (result.retrieval === 'hybrid' && store.denseWindowTruncated(req.org_id)) result.denseWindowTruncated = true
@@ -1092,15 +1151,20 @@ function parseCsvParam(raw) {
   return String(raw).split(',').map((s) => s.trim()).filter(Boolean)
 }
 
-app.get('/brain/graph', authenticate, (req, res) => {
+app.get('/brain/graph', authenticate, async (req, res) => {
   try {
     const sources = parseCsvParam(req.query.sources)
     const scopes = parseCsvParam(req.query.scopes)
     const languages = parseCsvParam(req.query.languages)
+    // QORTEX-VNEXT P2: knowledge only unless the caller opts in to systems.
+    const layers = parseCsvParam(req.query.layers) || store.DEFAULT_GRAPH_LAYERS
+    const badLayer = layers.find((l) => !store.VAULT_LAYERS.includes(l))
+    if (badLayer) return res.status(400).json({ error: `layers must be a comma-separated list of: ${store.VAULT_LAYERS.join(', ')}` })
     const limit = Math.min(Math.max(Number(req.query.limit) || BRAIN_GRAPH_NODE_CAP_DEFAULT, 1), BRAIN_GRAPH_NODE_CAP_MAX)
     const offset = Math.max(Number(req.query.offset) || 0, 0)
 
-    const graph = store.getBrainGraph(req.org_id, req.user_id, { sources, scopes, languages, limit, offset })
+    // Off the main thread (QORTEX-VNEXT read pool): a slow disk read here used to stall every request.
+    const graph = await readBrain('graph', { org_id: req.org_id, user_id: req.user_id, sources, scopes, languages, layers, limit, offset })
 
     // The node page and the edge cap used to be applied INDEPENDENTLY, which
     // shipped edges pointing at ids that were not in `nodes` (a 1,200-note org
@@ -1121,16 +1185,286 @@ app.get('/brain/graph', authenticate, (req, res) => {
     res.json({ nodes: graph.nodes, edges, truncated, total: graph.total, edgesInPage: pageEdges.length, edgesTotal: graph.edgesTotal })
   } catch (error) {
     console.error('[Brain] Get brain graph error:', error)
+    res.status(error.readTimeout || error.readBusy || error.readShutdown ? 503 : 500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P2: typed edges for one note. `similar` edges are inferred
+// (centroid cosine kNN, labelled inferred: true); `link` edges are the
+// explicit links. Both endpoints of every edge pass the caller's scope; the
+// similar edges come only from the caller org's own layout key.
+const EDGE_QUERY_TYPES = new Set(store.EDGE_TYPES)
+// QORTEX-VNEXT P2 (migration 041): which notes mention an entity, by id or exact name. The caller's own entities and
+// the org-wide ones only, in the caller's org, on notes the caller can see (store.getEntityMentions).
+app.get('/brain/mentions', authenticate, (req, res) => {
+  try {
+    const entity = typeof req.query.entity === 'string' ? req.query.entity.trim().slice(0, 200) : ''
+    if (!entity) return res.status(400).json({ error: 'entity is required (an entity name or id)' })
+    const mentions = store.getEntityMentions(req.org_id, req.user_id, entity, { limit: req.query.limit })
+    res.json({ entity, mentions, count: mentions.length })
+  } catch (error) {
+    console.error('[Brain] mentions error:', error)
     res.status(500).json({ error: error.message })
   }
 })
 
-app.get('/brain/sources', authenticate, (req, res) => {
+app.get('/brain/edges', authenticate, (req, res) => {
   try {
-    res.json(store.getBrainSources(req.org_id, req.user_id))
+    const noteId = typeof req.query.note === 'string' ? req.query.note : ''
+    if (!noteId) return res.status(400).json({ error: 'note is required (a note id)' })
+    const types = parseCsvParam(req.query.type) || store.EDGE_TYPES
+    const bad = types.find((t) => !EDGE_QUERY_TYPES.has(t))
+    if (bad) return res.status(400).json({ error: `type must be one of: ${store.EDGE_TYPES.join(', ')}` })
+    const out = store.getNoteEdges(req.org_id, req.user_id, noteId, { types, limit: req.query.limit })
+    if (!out) return res.status(404).json({ error: 'Note not found' })
+    res.json(out)
+  } catch (error) {
+    console.error('[Brain] Get edges error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// FND_01M851JT322QSGR4JH6T0KZGK1: what the admin reads say when the floor lookup failed. The value is the floor the
+// edge job keeps (note_edge_state.floor), or null when none has been applied yet.
+function similarFloorLookupFailed(state) {
+  const last = state && state.floor !== null && state.floor !== undefined ? Number(state.floor) : null
+  return {
+    value: last, source: 'lookup_failed', lookupFailed: true, lastAppliedFloor: last,
+    message: last === null
+      ? 'The similarity floor lookup failed (collector settings unreachable) and no floor has been applied yet; the stored value is unknown right now.'
+      : `The similarity floor lookup failed (collector settings unreachable); the stored value is unknown right now. The edge job keeps the last applied floor ${last} and does not rebuild.`
+  }
+}
+
+// Edge job status for the caller's org: scope-joined counts (the same rows
+// /brain/edges reads), the floor in force and where it came from, and the
+// job's triad state (last run, failures, busy hits, backoff, retirement).
+app.get('/brain/edges/status', authenticate, async (req, res) => {
+  try {
+    const counts = store.getEdgeCounts(req.org_id, req.user_id)
+    const resolved = await resolveSimilarEdgeFloor(req.org_id)
+    const st = getEdgeJobState(req.org_id)
+    // FND_01M851JT322QSGR4JH6T0KZGK1: on a failed lookup say so plainly and report the floor the job keeps (the last
+    // applied one), never a fake 0.6 default.
+    const floor = resolved.lookupFailed ? similarFloorLookupFailed(st) : resolved
+    const pct = floor.value === null ? null : Math.round(floor.value * 100)
+    res.json({
+      scopeKey: orgScopeKey(req.org_id),
+      floor: { key: SIMILAR_EDGE_FLOOR_KEY, ...floor, percent: pct },
+      // QORTEX (proof chatgen16-brain-edges): chat reads this JSON, so say plainly what the floor means and where
+      // similar edges come from.
+      method: floor.value === null
+        ? `Similar edges are computed from note embeddings, but the similarity floor lookup failed and no floor has been applied yet, so no similar edges are built until the lookup succeeds.`
+        : `Similar edges are computed from note embeddings: two notes are linked when the cosine similarity of their embeddings is at or above the floor ${floor.value} (${pct}% similarity).${resolved.lookupFailed ? ' The floor lookup failed just now, so this is the last applied floor.' : ''} Notes that are not embedded yet get no similar edges.`,
+      counts,
+      job: st ? {
+        lastRunAt: st.last_run_at, lastStatus: st.last_status, lastError: st.last_error, lastFullAt: st.last_full_at,
+        model: st.model, floorUsed: st.floor, consecutiveFailures: st.consecutive_failures, failuresTotal: st.failures_total,
+        busyTotal: st.busy_total, nextAttemptAt: st.next_attempt_at, retiredAt: st.retired_at, rebuildRequestedAt: st.rebuild_requested_at,
+        lastStats: st.stats
+      } : null
+    })
+  } catch (error) {
+    console.error('[Brain] Get edge status error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// Org admin: full rebuild of the org's similar edges (also clears a retired
+// job). Runs in the background worker; poll /brain/edges/status.
+app.post('/brain/edges/rebuild', authenticate, (req, res) => {
+  try {
+    if (!isAdminCaller(req)) return res.status(403).json({ error: 'Org admin required' })
+    const state = requestEdgeRebuild(req.org_id)
+    runEdgeJobForOrg(req.org_id, { force: true, full: true }).catch((err) => console.error(`[Brain] edge rebuild for org ${req.org_id} failed: ${err.message}`))
+    res.status(202).json({ requested: true, state })
+  } catch (error) {
+    console.error('[Brain] Edge rebuild error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// The similar-edge floor in force for the caller's org. Changing it is an org
+// setting (BRAIN_SIMILAR_EDGE_FLOOR, Settings > Qortex Controls, or
+// `quox brain edges threshold <value>`); a change triggers a full rebuild on
+// the next job run.
+app.get('/brain/edges/threshold', authenticate, async (req, res) => {
+  try {
+    const resolved = await resolveSimilarEdgeFloor(req.org_id)
+    if (resolved.lookupFailed) {
+      const kept = similarFloorLookupFailed(getEdgeJobState(req.org_id))
+      return res.json({ key: SIMILAR_EDGE_FLOOR_KEY, value: null, source: 'lookup_failed', lookupFailed: true,
+        lastAppliedFloor: kept.lastAppliedFloor, message: kept.message })
+    }
+    res.json({ key: SIMILAR_EDGE_FLOOR_KEY, ...resolved })
+  } catch (error) {
+    console.error('[Brain] Get edge threshold error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P2 step 3: the org's semantic layout. Counts are joined to
+// the caller's scope (the same rows /brain/map reads); job is the triad
+// state (last run, failures, busy hits, backoff, retirement).
+app.get('/brain/layout/status', authenticate, (req, res) => {
+  try {
+    const cur = store.currentLayoutVersion(req.org_id)
+    const st = getLayoutJobState(req.org_id)
+    res.json({
+      scopeKey: orgScopeKey(req.org_id),
+      version: cur ? cur.version : null,
+      builtAt: cur ? cur.builtAt : null,
+      method: cur ? cur.method : null,
+      counts: store.getLayoutCounts(req.org_id, req.user_id),
+      job: st ? {
+        lastRunAt: st.last_run_at, lastStatus: st.last_status, lastError: st.last_error, consecutiveFailures: st.consecutive_failures,
+        failuresTotal: st.failures_total, busyTotal: st.busy_total, nextAttemptAt: st.next_attempt_at, retiredAt: st.retired_at,
+        rebuildRequestedAt: st.rebuild_requested_at, lastStats: st.stats
+      } : null
+    })
+  } catch (error) {
+    console.error('[Brain] Get layout status error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// Org admin: full re-layout in the background worker (also clears a retired
+// job). The current layout stays in force until the new one is complete.
+app.post('/brain/layout/rebuild', authenticate, (req, res) => {
+  try {
+    if (!isAdminCaller(req)) return res.status(403).json({ error: 'Org admin required' })
+    const state = requestLayoutRebuild(req.org_id)
+    runLayoutJobForOrg(req.org_id, { force: true, full: true }).catch((err) => console.error(`[Brain] layout rebuild for org ${req.org_id} failed: ${err.message}`))
+    res.status(202).json({ requested: true, state })
+  } catch (error) {
+    console.error('[Brain] Layout rebuild error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P2 step 4: the brain map, level of detail over the org's
+// semantic layout, with honest scope-joined counters (vaultStore.getBrainMap).
+app.get('/brain/map', authenticate, (req, res) => {
+  try {
+    const lod = typeof req.query.lod === 'string' && req.query.lod ? req.query.lod : 'clusters'
+    if (!store.MAP_LODS.includes(lod)) return res.status(400).json({ error: `lod must be one of: ${store.MAP_LODS.join(', ')}` })
+    const layers = parseCsvParam(req.query.layers) || store.DEFAULT_GRAPH_LAYERS
+    const badLayer = layers.find((l) => !store.VAULT_LAYERS.includes(l))
+    if (badLayer) return res.status(400).json({ error: `layers must be a comma-separated list of: ${store.VAULT_LAYERS.join(', ')}` })
+    let cluster = null
+    if (req.query.cluster !== undefined && req.query.cluster !== '') {
+      if (!/^\d+$/.test(String(req.query.cluster))) return res.status(400).json({ error: 'cluster must be a cluster id (a whole number from lod=clusters)' })
+      cluster = Number(req.query.cluster)
+    }
+    const out = store.getBrainMap(req.org_id, req.user_id, { lod, cluster, limit: req.query.limit, layers })
+    if (cluster !== null && out.available === 0) {
+      const known = out.layout && getDatabase().prepare('SELECT 1 FROM layout_clusters WHERE scope_key = ? AND layout_version = ? AND cluster_id = ?').get(orgScopeKey(req.org_id), out.layout.version, cluster)
+      if (!known) return res.status(404).json({ error: 'Cluster not found in the current layout' })
+    }
+    res.json(out)
+  } catch (error) {
+    console.error('[Brain] Get brain map error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P2 step 5: when the brain's notes happened (occurred_at) and
+// when they arrived (ingested_at), per day | week | month, by source and
+// kind; notes with no usable time are counted apart (vaultStore.getBrainTimeline).
+app.get('/brain/timeline', authenticate, (req, res) => {
+  try {
+    const bucket = typeof req.query.bucket === 'string' && req.query.bucket ? req.query.bucket : 'month'
+    if (!store.TIMELINE_BUCKETS.includes(bucket)) return res.status(400).json({ error: `bucket must be one of: ${store.TIMELINE_BUCKETS.join(', ')}` })
+    const layers = parseCsvParam(req.query.layers) || store.DEFAULT_GRAPH_LAYERS
+    const badLayer = layers.find((l) => !store.VAULT_LAYERS.includes(l))
+    if (badLayer) return res.status(400).json({ error: `layers must be a comma-separated list of: ${store.VAULT_LAYERS.join(', ')}` })
+    res.json(store.getBrainTimeline(req.org_id, req.user_id, { bucket, layers }))
+  } catch (error) {
+    console.error('[Brain] Get brain timeline error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P3: "when did I first propose X" (quox brain first). Human-said, dated passages only, earliest
+// first; abstains when the matches have no known speaker. Off the main thread like the other heavy reads.
+app.get('/brain/first', authenticate, async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 300) : ''
+    if (!q) return res.status(400).json({ error: 'q is required: the idea to look for' })
+    const byMe = req.query.by === 'me'
+    res.json(await readBrain('firstMentions', { org_id: req.org_id, user_id: req.user_id, first: { query: q, byMe, limit: req.query.limit } }))
+  } catch (error) {
+    console.error('[Brain] first mention error:', error)
+    res.status(error.readTimeout || error.readBusy || error.readShutdown ? 503 : 500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P5: the caller's brain view state (display only; nothing here
+// changes a note). Org and user are the verified caller's; note ids are kept
+// only when visible to that caller (lib/brainView.js).
+const VIEW_SOURCES = ['agent', 'cli', 'dashboard']
+const viewBy = (req) => {
+  const s = String(req.get('X-Quox-Source') || '').toLowerCase()
+  return VIEW_SOURCES.includes(s) ? s : 'person'
+}
+// A view belongs to a person: a caller with no user id is unauthenticated here.
+const viewUser = (req, res) => {
+  if (req.user_id) return true
+  res.status(401).json({ error: 'A user identity is required for a brain view' })
+  return false
+}
+app.get('/brain/view', authenticate, (req, res) => {
+  try {
+    if (!viewUser(req, res)) return
+    res.json(getView(req.org_id, req.user_id, req.query.session))
+  } catch (error) {
+    if (error.viewError) return res.status(400).json({ error: error.message })
+    console.error('[Brain] Get view error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// Body { session?, state?, replace?, highlightQuery? }. highlightQuery finds the
+// caller's matching notes (keyword search, off the main thread) and highlights them.
+app.put('/brain/view', authenticate, async (req, res) => {
+  try {
+    if (!viewUser(req, res)) return
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    for (const k of Object.keys(body)) if (!['session', 'state', 'replace', 'highlightQuery'].includes(k)) return res.status(400).json({ error: `unknown field: ${k}` })
+    const patch = body.state === undefined ? {} : body.state
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return res.status(400).json({ error: 'state must be an object' })
+    let matched = null
+    if (body.highlightQuery !== undefined) {
+      const q = typeof body.highlightQuery === 'string' ? body.highlightQuery.trim() : ''
+      if (!q || q.length > 300) return res.status(400).json({ error: 'highlightQuery must be text of 1-300 characters' })
+      let rows
+      try {
+        const r = await readBrain('searchChunks', { org_id: req.org_id, user_id: req.user_id, search: { query: q, limit: 50, maxLimit: 50, deferSnippets: true } }, { _timeoutMs: 4000 })
+        rows = (r && r.rows) || []
+      } catch (e) {
+        if (e.readTimeout || e.readBusy || e.readShutdown) return res.status(503).json({ error: 'The brain is busy; the search for notes to highlight did not finish. Try again shortly.' })
+        throw e
+      }
+      const ids = [...new Set(rows.map((x) => x.noteId).filter(Boolean))].slice(0, MAX_HIGHLIGHT)
+      matched = ids.length
+      patch.highlight = ids
+      if (patch.query === undefined) patch.query = q
+    }
+    const out = putView(req.org_id, req.user_id, body.session, patch, { replace: body.replace === true, by: viewBy(req) })
+    res.json(matched === null ? out : { ...out, matched })
+  } catch (error) {
+    if (error.viewError) return res.status(400).json({ error: error.message })
+    console.error('[Brain] Put view error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+app.get('/brain/sources', authenticate, async (req, res) => {
+  try {
+    res.json(await readBrain('sources', { org_id: req.org_id, user_id: req.user_id }))
   } catch (error) {
     console.error('[Brain] Get brain sources error:', error)
-    res.status(500).json({ error: error.message })
+    res.status(error.readTimeout || error.readBusy || error.readShutdown ? 503 : 500).json({ error: error.message })
   }
 })
 
@@ -1151,6 +1485,7 @@ app.get('/brain/status', authenticate, async (req, res) => {
   try {
     const status = store.getBrainStatus(req.org_id, { ownerUserId: req.user_id })
     Object.assign(status, denseBackendStatus())
+    status.ingestWorker = ingestWorkerStats()
     // ?embeddings=none — BRAIN2 P2a: the collector's /api/brain/overview fans
     // out one status call per org the caller belongs to, in parallel; the
     // cross-org embeddings coverage below is the expensive part (hundreds of
@@ -1161,12 +1496,12 @@ app.get('/brain/status', authenticate, async (req, res) => {
       // BRAIN2-SEMANTIC: coverage is composed with the collector's zero-spend
       // provider probe into an honest state (ready | indexing | no_provider |
       // unknown) — see lib/embeddingStatus.js. Probe cached 60s in-process.
-      const providerInfo = await getEmbeddingProviderCached()
+      const providerInfo = await getEmbeddingProviderCached(req.service ? {} : { orgId: req.org_id })
       // quox#557: coverage cached 60s per key — the all-orgs scan was 5-6s
       // of every poll while only moving at backfill speed.
       status.embeddings = req.service
         ? { byOrg: getEmbeddingCoverageCached('all-orgs', () => store.getEmbeddingCoverageAllOrgs()), provider: providerInfo?.provider ?? null, model: providerInfo?.model ?? null }
-        : composeEmbeddingsStatus(getEmbeddingCoverageCached(`org:${req.org_id}`, () => store.getEmbeddingCoverage(req.org_id)), providerInfo, annSyncPending(getDatabase()))
+        : composeEmbeddingsStatus(getEmbeddingCoverageCached(`org:${req.org_id}`, () => store.getEmbeddingCoverage(req.org_id)), providerInfo, annSyncPending(getDatabase()), getEmbeddingPause(req.org_id))
     }
     res.json(status)
   } catch (error) {
@@ -1201,11 +1536,46 @@ app.get('/brain/usage', authenticate, (req, res) => {
 //
 // Org scope comes from req.org_id (resolved by authenticate) — never a query
 // param, same as /brain/usage.
-app.get('/brain/dream/status', authenticate, (req, res) => {
+app.get('/brain/dream/status', authenticate, async (req, res) => {
   try {
-    res.json(store.getDreamCoverage(req.org_id))
+    // QORTEX-VNEXT P7: whether THIS org is on the operator's QUOXDREAM_ORGS list (the scheduler only ever runs for listed
+    // orgs; unset or empty means none). Only this org's yes/no is returned, never the list or another org's id.
+    // 2026-11-15: the same resolved list the scheduler uses (stored instance setting, env fallback).
+    const listed = (await orgIdsForStatus()).includes(String(req.org_id))
+    // QORTEX-VNEXT P7: whether THIS caller's personal notes are in QuoxDream (their own opt-in only, never another user's).
+    const personal = store.getDreamUserOptIn(req.org_id, req.user_id).enabled
+    res.json({ ...store.getDreamCoverage(req.org_id), listed_for_this_org: listed, personal_opt_in: personal })
   } catch (error) {
     console.error('[Brain] Get dream coverage error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// QORTEX-VNEXT P7: QuoxDream for personal notes is opt-in per user, default off (migration 042). Both routes act only
+// on the caller's own user and org from the verified credential (req.user_id / req.org_id from authenticate); a
+// user_id or org_id in the body or query is ignored. Anyone authenticated may read their own state; only a verified
+// person (req.actor_type 'human', a JWT with no agent marker) may set it. An agent token or a service-key caller
+// (including the collector acting for someone) is refused: the choice to have private notes consolidated is the
+// person's own.
+app.get('/brain/dream/personal', authenticate, (req, res) => {
+  try {
+    res.json(store.getDreamUserOptIn(req.org_id, req.user_id))
+  } catch (error) {
+    console.error('[Brain] Get dream personal opt-in error:', error)
+    res.status(500).json({ error: error.message })
+  }
+})
+
+app.put('/brain/dream/personal', authenticate, (req, res) => {
+  if (req.actor_type !== 'human') {
+    return res.status(403).json({ error: 'Only the person themselves can change their personal QuoxDream opt-in' })
+  }
+  const enabled = req.body?.enabled
+  if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' })
+  try {
+    res.json(store.setDreamUserOptIn(req.org_id, req.user_id, enabled))
+  } catch (error) {
+    console.error('[Brain] Set dream personal opt-in error:', error)
     res.status(500).json({ error: error.message })
   }
 })
@@ -1431,6 +1801,7 @@ app.post('/internal/erase-user', authenticate, (req, res) => {
   if (!userId) return res.status(400).json({ error: 'userId required' })
   try {
     const out = store.eraseUser(userId, { conversations: req.body?.conversations })
+    invalidateBrainReadCaches() // read-pool workers hold their own graph caches
     console.log(`[Brain] erase-user ${userId}: ${JSON.stringify(out)}`)
     res.json({ erased: true, ...out })
   } catch (error) {
@@ -1559,16 +1930,25 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     console.log(`[Brain Service] Environment: ${process.env.NODE_ENV || 'development'}`)
   })
 
+  loopWatchdog.start()
+
   startDreamScheduler()
   startEmbeddingBackfillScheduler()
   startAnnBackfillScheduler()
   startRetractionScheduler()
+  startNoteEdgesScheduler()
+  startNoteLayoutScheduler()
 
   // Best-effort dense cache warm so the first search after boot is not a cold
-  // load. Non-blocking; failures are logged, never fatal.
+  // load. Non-blocking; failures are logged, never fatal. DEVFLEET CX-1: only orgs that searched in the last 7 days
+  // (warming every org at boot pegged a core); every other org loads its vectors on its first search.
   setTimeout(async () => {
+    const endActivity = trackActivity('boot-dense-warm')
     try {
-      for (const orgId of store.listEmbeddedOrgIds()) {
+      const embedded = store.listEmbeddedOrgIds()
+      const warm = store.orgsToWarmAtBoot({ embeddedOrgIds: embedded })
+      console.log(`[Brain Service] boot warm: ${warm.length} of ${embedded.length} embedded org(s) searched in the last 7 days; the rest load on first search`)
+      for (const orgId of warm) {
         const t0 = Date.now()
         try {
           const n = await store.warmDenseCache(orgId)
@@ -1579,11 +1959,15 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       }
     } catch (err) {
       console.error(`[Brain Service] dense cache warm skipped (org listing failed): ${err.message}`)
+    } finally {
+      endActivity()
     }
   }, 1000)
 
   const shutdown = (sig) => {
     console.log(`[Brain Service] ${sig} received, shutting down...`)
+    shutdownIngestWorker()
+    shutdownReadPool()
     server.close(() => {
       closeDatabase()
       process.exit(0)

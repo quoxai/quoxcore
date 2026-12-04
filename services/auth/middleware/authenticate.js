@@ -8,6 +8,7 @@ import { enforceSessionPolicy, enforceIpAllowlist, enforceMfaGate } from '../uti
 import { pickAgentClaims } from '../utils/principal.js';
 import { MFA_MODES } from '../utils/mfaPolicy.js';
 import { pendingInviteForOrg } from '../utils/myInvites.js';
+import { audienceAllowsRequest } from '../lib/turnAudienceRoutes.js';
 
 // ET-ENFORCE #322 — paths exempt from the per-request MFA gate. These must be
 // reachable by a token that has NOT yet cleared the gate, otherwise the gate
@@ -90,6 +91,17 @@ export function authenticate(options = {}) {
             // Verify token
             const payload = verifyToken(token);
             if (!payload) {
+                return res.status(401).json({
+                    error: 'invalid_token',
+                    message: 'Token is invalid or expired'
+                });
+            }
+
+            // VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: an audience-bearing token (the
+            // collector's per-turn tools token, aud 'quox:tools-execute') is not a
+            // user login. It authenticates only the agent-tool routes listed in
+            // lib/turnAudienceRoutes.js; any other aud is refused everywhere.
+            if (!audienceAllowsRequest(payload, req.method, fullRequestPath(req))) {
                 return res.status(401).json({
                     error: 'invalid_token',
                     message: 'Token is invalid or expired'

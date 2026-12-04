@@ -72,7 +72,7 @@ function resolveDeps(deps = {}, orgId) {
       },
     }
   }
-  return { embedDetailedFn: (texts) => embedTextsDetailed(texts, { orgId }) }
+  return { embedDetailedFn: (texts) => embedTextsDetailed(texts, { orgId, caller: 'backfill' }) }
 }
 
 function now() {
@@ -85,21 +85,59 @@ function now() {
  * chunk_embeddings row yet, joined to notes per the task's read shape.
  * Bounded by `limit`.
  */
+// QORTEX 2026-12-01: on a fully embedded org these selections used to read every note_chunks row (text inline) and
+// probe chunk_embeddings rows (vector inline) only to find nothing, blocking the main thread for seconds per tick on a
+// slow disk. The candidate rowids are now chosen from index pages alone (migration 043, named with INDEXED BY because
+// the planner otherwise prefers idx_chunks_org for its free rowid order and the chunk_embeddings primary key for its
+// uniqueness, both of which read table rows), then only the selected rows are fetched for their text. Same rows, same
+// ORDER BY nc.rowid. Exported so test/backfillQueryPlans.test.js can assert the plans.
+export function missingEmbeddingsSql(excludedCount = 0) {
+  return `
+    SELECT nc.id AS chunkId, nc.org_id AS orgId, nc.note_id AS noteId, nc.text AS text, nc.vault_id AS vaultId
+    FROM note_chunks nc
+    WHERE nc.rowid IN (
+      SELECT c.rowid
+      FROM note_chunks c INDEXED BY idx_note_chunks_org_backfill
+      JOIN notes n ON n.id = c.note_id
+      WHERE c.org_id = ?
+        AND NOT EXISTS (SELECT 1 FROM chunk_embeddings ce INDEXED BY idx_chunk_embeddings_chunk_model WHERE ce.chunk_id = c.id)
+        ${excludedCount > 0 ? `AND c.vault_id NOT IN (${Array.from({ length: excludedCount }, () => '?').join(',')})` : ''}
+      ORDER BY c.rowid
+      LIMIT ?
+    )
+    ORDER BY nc.rowid
+  `
+}
+
+export const HAS_HEALABLE_EMBEDDINGS_SQL = `
+  SELECT 1
+  FROM note_chunks nc INDEXED BY idx_note_chunks_org_backfill
+  JOIN chunk_embeddings ce INDEXED BY idx_chunk_embeddings_chunk_model ON ce.chunk_id = nc.id
+  WHERE nc.org_id = ? AND ce.model NOT IN (?, ?)
+  LIMIT 1
+`
+
+export const MISMATCHED_EMBEDDINGS_SQL = `
+  SELECT nc.id AS chunkId, nc.org_id AS orgId, nc.note_id AS noteId, nc.text AS text, nc.vault_id AS vaultId
+  FROM note_chunks nc
+  WHERE nc.rowid IN (
+    SELECT c.rowid
+    FROM note_chunks c INDEXED BY idx_note_chunks_org_backfill
+    JOIN chunk_embeddings ce INDEXED BY idx_chunk_embeddings_chunk_model ON ce.chunk_id = c.id
+    WHERE c.org_id = ? AND ce.model != ? AND ce.model NOT IN (?, ?)
+      AND (c.vault_id IS NULL OR c.vault_id NOT IN (SELECT value FROM json_each(?)))
+    ORDER BY c.rowid
+    LIMIT ?
+  )
+  ORDER BY nc.rowid
+`
+
 function getChunksMissingEmbeddings(orgId, limit, excluded = new Set()) {
   const db = getDatabase()
   // BRAIN2-V3 B4: chunks in vaults the org excluded from embedding are never
   // selected, so their text never reaches the embed client. (Vault ids are a
   // bounded per-org set, well inside SQLite's variable limit.)
-  const rows = db.prepare(`
-    SELECT nc.id AS chunkId, nc.org_id AS orgId, nc.note_id AS noteId, nc.text AS text, nc.vault_id AS vaultId
-    FROM note_chunks nc
-    JOIN notes n ON n.id = nc.note_id
-    LEFT JOIN chunk_embeddings ce ON ce.chunk_id = nc.id
-    WHERE nc.org_id = ? AND ce.chunk_id IS NULL
-      ${excluded.size > 0 ? `AND nc.vault_id NOT IN (${[...excluded].map(() => '?').join(',')})` : ''}
-    ORDER BY nc.rowid
-    LIMIT ?
-  `).all(orgId, ...excluded, limit)
+  const rows = db.prepare(missingEmbeddingsSql(excluded.size)).all(orgId, ...excluded, limit)
   return rows
 }
 
@@ -328,13 +366,25 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
       rows.push({ chunkId: sendable[i].chunkId, orgId: sendable[i].orgId, vector, model: models?.[i] || EMBED_MODEL })
     }
 
+    // QUOXCHAT-BRUTALOOP 2026-10-20: EVERY text of a multi-text batch null (no timeout, no budget/endpoint flag) is the
+    // provider not answering (out of credits: the collector nulls each text on a quota 429), not a run of declines.
+    // Counting them as skipped hid a 510-call 429 storm every tick ("0 failed") and kept the per-org failure backoff
+    // from ever engaging. They are failed, and the caller skips the rest of this org's tick.
+    let providerDown = false
+    if (rows.length === 0 && sendable.length >= 2 && skippedHere === sendable.length) {
+      failedHere += skippedHere
+      skippedHere = 0
+      providerDown = true
+      console.warn(`[EmbedBackfill] org=${sendable[0].orgId}: every one of ${sendable.length} texts came back empty: provider not answering, counted as failed`)
+    }
+
     if (!dryRun && rows.length > 0) {
       upsertRows(db, rows)
       // ANN live sync (no-op unless QUOXBRAIN_ANN=qdrant); never throws, a
       // failure rewinds the ANN backfill cursor so the job re-syncs the rows.
       await syncChunks(db, rows.map((r) => r.chunkId))
     }
-    return { written: rows.length, skippedHere, failedHere, retiredOversizeHere, retiredPoisonHere, currentModel: rows.find((r) => r.model)?.model || null }
+    return { written: rows.length, skippedHere, failedHere, retiredOversizeHere, retiredPoisonHere, providerDown, currentModel: rows.find((r) => r.model)?.model || null }
   }
 
   try {
@@ -357,6 +407,8 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
       retiredPoison += r.retiredPoisonHere
       currentModel = r.currentModel
       budget -= missing.length
+      // provider not answering: no healing probe or healing batch for this org this tick
+      if (r.providerDown || (r.written === 0 && r.failedHere > 0 && r.failedHere === missing.length)) budget = 0
     }
 
     // SPACE HEALING (BRAIN2-SEMANTIC): rows embedded under a different model
@@ -370,9 +422,7 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
       // exclusion every tick would waste a probe embed call forever trying
       // to learn a "current model" for space healing that will never find
       // anything to re-embed.
-      const hasEmbeddings = db.prepare(
-        'SELECT 1 FROM chunk_embeddings ce JOIN note_chunks nc ON nc.id = ce.chunk_id WHERE nc.org_id = ? AND ce.model NOT IN (?, ?) LIMIT 1'
-      ).get(orgId, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL)
+      const hasEmbeddings = db.prepare(HAS_HEALABLE_EMBEDDINGS_SQL).get(orgId, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL)
       if (!currentModel && hasEmbeddings) {
         // Nothing was missing, so this run never learned which provider
         // resolves right now — probe with one tiny embed. Skipped entirely
@@ -387,15 +437,7 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
         // retired chunk is never re-selected for healing and re-attempted.
         // 083: excluded vaults are filtered IN SQL, before LIMIT, so excluded
         // mismatched rows cannot occupy the whole batch and starve eligible ones.
-        const mismatched = db.prepare(`
-          SELECT nc.id AS chunkId, nc.org_id AS orgId, nc.note_id AS noteId, nc.text AS text, nc.vault_id AS vaultId
-          FROM note_chunks nc
-          JOIN chunk_embeddings ce ON ce.chunk_id = nc.id
-          WHERE nc.org_id = ? AND ce.model != ? AND ce.model NOT IN (?, ?)
-            AND (nc.vault_id IS NULL OR nc.vault_id NOT IN (SELECT value FROM json_each(?)))
-          ORDER BY nc.rowid
-          LIMIT ?
-        `).all(orgId, currentModel, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL, JSON.stringify([...excluded]), budget)
+        const mismatched = db.prepare(MISMATCHED_EMBEDDINGS_SQL).all(orgId, currentModel, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL, JSON.stringify([...excluded]), budget)
         if (mismatched.length > 0) {
           const r = await embedAndWrite(db, mismatched)
           healed = r.written

@@ -1,9 +1,9 @@
 {
   "name": "tiktok",
-  "version": "1.0.0",
+  "version": "0.2.0",
   "displayName": "TikTok",
   "tagline": "Publish and Monitor TikTok from QuoxCORE",
-  "description": "Governed TikTok video publishing and draft uploads on your own dedicated TikTok credential: direct video publish from the org media library, draft uploads to the account's TikTok inbox, profile and recent-video reads, per-video stats, and publish-status lookups. Two hard external truths shape this plugin honestly: an unaudited TikTok app is restricted to private (SELF_ONLY) viewing until TikTok approves the app audit, and access tokens live exactly 24 hours with no automatic refresh built yet.",
+  "description": "Governed TikTok video publishing and draft uploads on your own dedicated TikTok credential: direct video publish from the org media library, draft uploads to the account's TikTok inbox, profile and recent-video reads, per-video stats, and publish-status lookups. Two hard external truths shape this plugin honestly: an unaudited TikTok app is restricted to private (SELF_ONLY) viewing until TikTok approves the app audit, and access tokens live exactly 24 hours (refreshed automatically and written back to the vault).",
   "shortDescription": "TikTok video publishing and draft uploads on your own dedicated TikTok credential.",
   "author": "QUOX",
   "license": "commercial",
@@ -52,7 +52,7 @@
     },
     "tokenHealth": {
       "name": "24h Token Health",
-      "description": "An honest hours-remaining countdown on the Health tab for the access token's 24-hour lifetime, since there is no automatic refresh built yet.",
+      "description": "An honest hours-remaining countdown on the Health tab for the access token's 24-hour lifetime, which the connector refreshes and writes back automatically.",
       "icon": "activity",
       "highlight": true
     }
@@ -143,7 +143,6 @@
     }
   },
   "futureFeatures": [
-    "Automatic token refresh (separate stream, YT-O-2 shared machinery)",
     "Public (non-SELF_ONLY) publishing at scale once the app audit clears",
     "Comment reads and replies",
     "Post scheduling via Herald supervisor",

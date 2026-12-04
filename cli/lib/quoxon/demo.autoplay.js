@@ -4,7 +4,7 @@
  */
 export const AUTOPLAY_LABEL = 'DEMO: demo data, nothing real runs.';
 export const AUTOPLAY_REQUEST = 'Show me what you can do (demo)';
-export const AUTOPLAY_PROOF = '/proof';
+export const AUTOPLAY_PROOF = '/proof 1'; // bare /proof lists envelope ids (d73f04ab4); 1 is the newest chain, which the journey shows
 export const AUTOPLAY = Object.freeze({ seed: 20261013, startMs: 900, typeMinMs: 38, typeMaxMs: 78, afterTypeMs: 450, approvalHoldMs: 2500, afterKeyMs: 400, afterTurnMs: 900, finalHoldMs: 600 });
 
 /** Small seeded PRNG (mulberry32): deterministic across runs and platforms. */

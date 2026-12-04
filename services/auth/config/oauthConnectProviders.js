@@ -13,6 +13,15 @@
  * `status: 'available'`, never `'live'` — see feedScheduler.js's matching
  * env-gated registration.
  *
+ * VAULT-OAUTH P6: Google client id/secret are no longer env-only. An entry with `app: 'google'` takes
+ * its client from the org's OAuth app setting (lib/oauthApps.js, `quox vault oauth-app set google`);
+ * only the two Brain2 feed providers keep their env pair as a legacy fallback (resolveProviderClient).
+ * google_mail and google_calendar are connect-link providers (flow: 'connect_ticket'): they start only
+ * from a one-time connect ticket (POST /api/auth/connect/oauth/start) and share ONE redirect URI,
+ * <app address>/api/connect/google/callback (callbackId 'google'). Every Google entry uses PKCE (S256)
+ * and a form-encoded token exchange (tokenAuthStyle 'form', client_secret_post), which is what
+ * Google's token endpoint expects.
+ *
  * Adding another provider is one more entry here, plus whatever
  * provider-specific token-response shape it needs — the routes in
  * oauth-connect.js are written against this registry generically, never
@@ -62,6 +71,10 @@ export const OAUTH_CONNECT_PROVIDERS = {
         // page-grant-based at consent time (the user picks which
         // pages/workspaces to share). owner=user is mandatory.
         extraAuthzParams: { owner: 'user' },
+        callbackId: 'notion',
+        flow: 'brain2_feed',
+        // Notion documents no PKCE support on its public-integration token endpoint.
+        pkce: false,
         clientIdEnv: 'NOTION_OAUTH_CLIENT_ID',
         clientSecretEnv: 'NOTION_OAUTH_CLIENT_SECRET',
         supportsRefresh: false,
@@ -100,12 +113,16 @@ export const OAUTH_CONNECT_PROVIDERS = {
         label: 'Google Drive (Brain2 OAuth)',
         authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
         tokenUrl: 'https://oauth2.googleapis.com/token',
-        tokenAuthStyle: 'basic',
+        tokenAuthStyle: 'form',
         extraAuthzParams: {
             scope: 'https://www.googleapis.com/auth/drive.readonly',
             access_type: 'offline',
             prompt: 'consent',
         },
+        app: 'google',
+        callbackId: 'gdrive',
+        flow: 'brain2_feed',
+        pkce: true,
         clientIdEnv: 'GOOGLE_OAUTH_CLIENT_ID',
         clientSecretEnv: 'GOOGLE_OAUTH_CLIENT_SECRET',
         supportsRefresh: false,
@@ -130,16 +147,89 @@ export const OAUTH_CONNECT_PROVIDERS = {
             };
         },
     },
+    // VAULT-OAUTH P6: "connect my Gmail" by Google consent. The credential is the person's own `gmail`
+    // email_account (oauth_provider + oauth_refresh_token, the shape credentialKinds reserves); InboxQ
+    // signs in to IMAP with XOAUTH2 using an access token from the broker below, never a password.
+    // https://mail.google.com/ is the only Google scope IMAP accepts (a RESTRICTED scope).
+    google_mail: {
+        id: 'google_mail',
+        app: 'google',
+        callbackId: 'google',
+        flow: 'connect_ticket',
+        family: 'mail',
+        integrationType: 'gmail',
+        label: 'Gmail',
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        tokenAuthStyle: 'form',
+        pkce: true,
+        extraAuthzParams: {
+            scope: 'openid email https://mail.google.com/',
+            access_type: 'offline',
+            prompt: 'consent',
+        },
+        imap: { host: 'imap.gmail.com', port: 993 },
+        smtp: { host: 'smtp.gmail.com', port: 465, secure: true },
+        supportsRefresh: true,
+    },
+    // VAULT-OAUTH P6: "connect my Google Calendar". The person's own `google_calendar` credential holds
+    // oauth_provider + oauth_refresh_token; Calendar-Q gets access tokens from the broker. Read-only
+    // until LADON writes events (calendar.events is a later scope).
+    google_calendar: {
+        id: 'google_calendar',
+        app: 'google',
+        callbackId: 'google',
+        flow: 'connect_ticket',
+        family: 'calendar',
+        integrationType: 'google_calendar',
+        label: 'Google Calendar',
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        tokenAuthStyle: 'form',
+        pkce: true,
+        extraAuthzParams: {
+            scope: 'openid email https://www.googleapis.com/auth/calendar.readonly',
+            access_type: 'offline',
+            prompt: 'consent',
+        },
+        supportsRefresh: true,
+    },
 };
 
 export function getProvider(providerId) {
-    return OAUTH_CONNECT_PROVIDERS[providerId] || null;
+    if (typeof providerId !== 'string') return null;
+    return Object.prototype.hasOwnProperty.call(OAUTH_CONNECT_PROVIDERS, providerId) ? OAUTH_CONNECT_PROVIDERS[providerId] : null;
+}
+
+/** Every provider a callback path may finish (/api/connect/<callbackId>/callback). */
+export function providersForCallback(callbackId) {
+    return Object.values(OAUTH_CONNECT_PROVIDERS).filter((p) => p.callbackId === callbackId);
+}
+
+/**
+ * The OAuth client for this provider in this org: the org's OAuth app setting first
+ * (readApp(orgId, app) -> { clientId, clientSecret } | null); the env pair only for an entry that
+ * declares one (the Brain2 feed providers, kept so an existing deployment does not go dark).
+ * -> { clientId, clientSecret, source: 'setting' | 'env' } | null
+ */
+export function resolveProviderClient(provider, orgId, { readApp = null } = {}) {
+    if (!provider) return null;
+    if (provider.app && typeof readApp === 'function' && orgId) {
+        const app = readApp(orgId, provider.app);
+        if (app && app.clientId && app.clientSecret) return { clientId: app.clientId, clientSecret: app.clientSecret, source: 'setting' };
+    }
+    if (provider.clientIdEnv && provider.clientSecretEnv) {
+        const clientId = process.env[provider.clientIdEnv] || '';
+        const clientSecret = process.env[provider.clientSecretEnv] || '';
+        if (clientId && clientSecret) return { clientId, clientSecret, source: 'env' };
+    }
+    return null;
 }
 
 /** Public-safe list: provider id + configured flag only, never secrets. */
-export function listProviders() {
+export function listProviders({ orgId = null, readApp = null } = {}) {
     return Object.values(OAUTH_CONNECT_PROVIDERS).map((p) => ({
         provider: p.id,
-        configured: !!p.configured,
+        configured: Boolean(resolveProviderClient(p, orgId, { readApp })),
     }));
 }

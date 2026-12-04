@@ -35,6 +35,12 @@ export const DEFERRAL = 'I can answer that properly once your Quox is running.';
 export const OFFER = "To do that I need a QuoxCORE, the engine your agents run in. It runs here in Docker, it's free for your own use, and the first install builds from source, so it takes a while.";
 export const OFFER_ASK = askText('Set it up now?', { keys: '(Y/n)', who: 'Quox', action: 'connect an AI and install the Quox server, step by step' });
 export const ALREADY = 'Already have one? /connect server <url>';
+// ONBOARD-P1: the owner's one plain first-run choice (plan section 13). a is the default and runs `quox server install`.
+export const CHOICES = 'a install Quox here (recommended) · b use a Quox already on this machine · c connect to another server';
+export const LOCAL_CHECKING = 'Looking for a Quox on this machine (localhost only)...';
+export const localFound = (url) => `Found a Quox at ${url}.`;
+export const LOCAL_NONE = 'No Quox answered on this machine (looked at https://localhost:3000 and http://localhost:3000). Type a to install one here, or c to connect to another server.';
+export const CONNECT_ELSEWHERE = 'To use a Quox on another machine, give me its address: /connect server <url>   (the same as: quox connect <url>)';
 export const DECLINED = 'No problem. Run quox any time and we will pick up here.';
 export const DECLINED_HINT = 'Type yes to set up now, /connect server <url> to use one you have, or /exit.';
 

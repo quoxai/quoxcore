@@ -16,6 +16,6 @@ export default defineConfig({
     globals: false,
     // VAULT-INTEG P18: must run first, before any test module, so no real
     // credential exists in process.env when an assertion diff could echo it.
-    setupFiles: ['../shared/testEnvScrub.cjs', './test/setup/harnessEnv.cjs']
+    setupFiles: ['../shared/testEnvScrub.cjs', './test/setup/harnessEnv.cjs', './test/setup/warmTurnSelector.mjs']
   }
 });

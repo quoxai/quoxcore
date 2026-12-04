@@ -16,13 +16,30 @@ export function age(iso, now = Date.now()) {
   return `${Math.round(s / 86400)}d ago`;
 }
 
+// Box-drawing, block, geometric, braille and halfwidth-kana characters are what the TUI itself paints (dividers, busy strip,
+// dragon art, scrambled labels). A title containing them was derived from rendered UI, never typed by anyone.
+const RENDERED = /[\u2500-\u259F\u25A0-\u25FF\u2800-\u28FF\uFF61-\uFF9F]/g;
+/** A conversation title safe to show, or null when it is made of rendered UI (3+ painted characters) or empty. */
+export function cleanTitle(t) {
+  const s = String(t ?? '');
+  if ((s.match(RENDERED) || []).length >= 3) return null;
+  const c = s.replace(RENDERED, ' ').replace(/\s+/g, ' ').trim();
+  return c || null;
+}
+/** The first user message of stored turns as a title (<= 60 chars), or null. */
+export function titleFromTurns(turns = []) {
+  const u = (turns || []).find(t => t.role === 'user' && String(t.content || '').trim());
+  const c = u ? cleanTitle(String(u.content).split('\n')[0]) : null;
+  return c ? (c.length > 60 ? `${c.slice(0, 60).trimEnd()}…` : c) : null;
+}
+
 /** -> [{ id, title, agent, updated_at, turns }] newest first. */
 export function resumeRows(conversations = [], index = null, names = {}) {
   const agentOf = new Map();
   for (const r of index?.rows || []) if (r.kind === 'conversation' && r.id) agentOf.set(r.id, r.agent || null);
   return conversations.map(c => ({
     id: c.id,
-    title: names[c.id]?.name || c.title || '(untitled)',
+    title: cleanTitle(names[c.id]?.name) || cleanTitle(c.title) || '(untitled)',
     agent: agentOf.get(c.id) ?? null,
     updated_at: c.updated_at || null,
     turns: c.turn_count ?? null

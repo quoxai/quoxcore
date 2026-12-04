@@ -2,14 +2,25 @@
   "kind": "security", "prefixes": ["security:", "finding:", "ward:"], "area": "security", "derive": "security",
   "ok_statuses": ["resolved", "closed", "fixed", "ok"],
   "variants": [
+    { "id": "fix_pending",
+      "when": { "fix_state": ["landed", "deployed"] },
+      "urgency": [
+        { "when": { "severity": "critical" }, "is": "today" },
+        { "is": "this week" }
+      ],
+      "short": "{fix_title} ({fix_words}, awaiting verification)",
+      "L0": "{severity} finding, {fix_words}, awaiting verification: {fix_title}",
+      "L1": { "who": "{who|\"Security monitoring\"}", "what": "{fix_title}", "why": "A fix ({fix_short}) is in and the finding stays open until someone verifies it: {verified_words}, {issue_words}." },
+      "how": "Verify the fix, then resolve it: quox engagement verify-finding / resolve-finding.",
+      "measures": ["investigate", "ask_agent_why"] },
     { "id": "finding",
       "urgency": [
         { "when": { "severity": ["critical", "high"] }, "is": "now" },
         { "when": { "severity": "medium" }, "is": "today" },
         { "is": "this week" }
       ],
-      "short": "{headline}",
-      "L0": "{headline}",
+      "short": "{headline} {open_since_note}",
+      "L0": "{headline} {open_since_note}",
       "L1": { "who": "{who|\"Security monitoring\"}", "what": "{summary|headline}", "why": "{why|category_why|\"It was flagged as a security risk.\"}" },
       "how": "Ask me to look into it.",
       "measures": ["investigate", "ask_agent_why"] }

@@ -123,6 +123,13 @@ export default function InstagramSetupWizard({ onSave }) {
               <div className="igs-product">
                 <CheckIcon />
                 <div>
+                  <strong>instagram_manage_comments, instagram_manage_insights</strong>
+                  <span>Read and reply to comments, and read account and media insights (without these, comments, replies and insights fail)</span>
+                </div>
+              </div>
+              <div className="igs-product">
+                <CheckIcon />
+                <div>
                   <strong>pages_show_list, pages_read_engagement</strong>
                   <span>Resolve the Instagram account linked to your Page</span>
                 </div>

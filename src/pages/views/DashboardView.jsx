@@ -16,7 +16,9 @@ import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } fro
 import { Link, useNavigate } from 'react-router-dom';
 import { ServiceDetailModal } from '../../components/core/monitoring';
 import { recordHealthCheck, getServiceUptime, getAverageResponseTime } from '../../services/serviceHistory';
-import { evaluateAlerts } from '../../services/alertService';
+import { evaluateAlerts, confirmAndDeliverAlerts } from '../../services/alertService';
+import { fetchDeployMarkers } from '../../services/deployMarkers';
+import { checkService } from '../../services/healthCheck';
 import { bridgeAlertsToInbox, bridgeResolutionsToInbox } from '../../services/serviceAlertBridge';
 import { useAuth } from '../../contexts/AuthContext';
 import { useHealth } from '../../contexts/HealthContext';
@@ -932,10 +934,22 @@ function DashboardView() {
                 console.log('Service status changes:', changes);
             }
 
-            const alerts = evaluateAlerts(healthData);
-            if (alerts.length > 0) {
-                console.log('Alerts triggered:', alerts);
-                bridgeAlertsToInbox(alerts, { authFetch, orgId: currentOrg?.id });
+            // Candidates are re-probed at send time (bypassing the health
+            // cooldown) and only alerts whose condition still holds are
+            // stored, notified and bridged to the inbox (2026-11-06).
+            const candidates = evaluateAlerts(healthData);
+            if (candidates.length > 0) {
+                confirmAndDeliverAlerts(candidates, {
+                    recheck: (key) => checkService(key, { force: true }),
+                    // Planned-deploy windows from the build daemon (served by auth,
+                    // which stays up while the collector restarts). QUOXON 2026-11-08.
+                    deployMarkers: authFetch ? () => fetchDeployMarkers(authFetch) : undefined,
+                }).then((alerts) => {
+                    if (alerts.length > 0) {
+                        console.log('Alerts triggered:', alerts);
+                        bridgeAlertsToInbox(alerts, { authFetch, orgId: currentOrg?.id });
+                    }
+                }).catch((err) => console.warn('[Alert] confirm/deliver failed:', err));
             }
 
             if (healthData.services && currentOrg?.id) {

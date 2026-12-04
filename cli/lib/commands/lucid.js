@@ -5,16 +5,19 @@
  *   quox lucid | since-last   what needs you / changed since you last looked (advances the cursor)
  *   quox lucid since <w|seq>  same view from a window or seq, never advances
  *   quox lucid subjects|feeds|journal|ack
+ *   quox lucid event --session <name> --activity <a>   one Claude Code session event (the session hook)
  *   quox lucid why <ref> [--evidence] | do <ref> <measure_id> | area <name>
  *   quox lucid teach <target> <field>=<value> | lessons | forget <id>
  *   quox lucid herald [set key=value... | test]   when LUCID speaks first, and what it has said
  *   quox lucid blind          sources live/silent/failing/never heard, and what doesn't add up
+ *   quox lucid goals ...      your goals and decisions, so LUCID ranks against them (see lucidGoals.js)
  */
 import { formatOutput, printSuccess } from '../core/output.js';
 import { line as glyphLine, printEvent } from '../core/quoxglyph.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { confirmDestructive } from '../core/confirm.js';
 import { resolveOrgId } from './helpers.js';
+import { registerLucidGoalsCommands, registerLucidInsightsCommands, registerLucidBriefCommand } from './lucidGoals.js';
 
 const SURFACE = 'cli';
 
@@ -31,6 +34,38 @@ function age(ms) {
 
 function ts(ms) {
   return ms == null ? '' : new Date(ms).toISOString();
+}
+
+export const SESSION_ACTIVITIES = ['working', 'waiting', 'turn_done', 'ended'];
+const SESSION_SOURCE = Object.freeze({ surface: 'claude-code', feed: 'session-hooks', writer: 'hook' });
+
+/**
+ * The session hook's event, built here so the hook carries no logic but the name. Returns { event } or { error }.
+ * Shape matches what ~/.claude/hooks/lucid-session-activity.sh posted to the internal route before AS-10(a).
+ */
+export function buildSessionEvent({ session, activity, ask, sessionId } = {}, now = Date.now()) {
+  const name = typeof session === 'string' ? session.trim() : '';
+  if (!name || /[\r\n]/.test(name)) return { error: 'a session name is required (one line)' };
+  if (name.length > 80) return { error: 'the session name is longer than 80 characters' };
+  if (!SESSION_ACTIVITIES.includes(activity)) return { error: `activity must be one of ${SESSION_ACTIVITIES.join('|')}, got "${activity}"` };
+  const subject = `session:${name}`;
+  const source = { ...SESSION_SOURCE };
+  if (activity === 'ended') {
+    return { event: { ledger: 'operational', subject, kind: 'retract', state: { status: 'ended', activity: 'ended', activity_at: now }, source, ts: now } };
+  }
+  const sid = sessionId == null ? '' : String(sessionId).slice(0, 120);
+  const waiting = activity === 'waiting';
+  const text = waiting ? String(ask == null || ask === '' ? 'needs your attention' : ask).slice(0, 200) : '';
+  return {
+    event: {
+      ledger: 'operational', subject, kind: 'state',
+      // No status: the collector fills 'running' on a row this person creates, and a person may only merge
+      // activity, ask, activity_at and session_id onto a service-written row (VULCAN, AS-10(a)).
+      state: { activity, ask: text, activity_at: now, session_id: sid },
+      salience: waiting ? { needs: 'owner', gates: [subject] } : { needs: 'none' },
+      ttl_s: 21600, source, ts: now,
+    },
+  };
 }
 
 export function registerLucidCommands(program, ctx) {
@@ -105,6 +140,7 @@ export function registerLucidCommands(program, ctx) {
     if (o.markdown) { const { renderSitrepMarkdown } = await import('../lucid/markdown.js'); console.log(renderSitrepMarkdown(data)); return; }
     const { renderSitrep } = await import('../lucid/sitrep.js');
     const tty = Boolean(process.stdout.isTTY);
+    if (tty) process.stderr.write('Tip: for a shorter form use --spoken (sentences), --agent (compact) or --markdown (one chat message).\n');
     process.stdout.write(renderSitrep(data, {
       width: process.stdout.columns || 100,
       color: tty && !process.env.NO_COLOR && process.env.QUOX_COLOR !== '0',
@@ -159,14 +195,14 @@ export function registerLucidCommands(program, ctx) {
 
   lu
     .command('since-last')
-    .description('Situation since you last looked (advances the cursor unless --no-advance)')
+    .description('Situation since you last looked (advances the cursor unless --no-advance). Each item\'s summary is already in plain words: quote it as written')
     .option('--json', 'print the full JSON response')
     .option('--no-advance', 'do not move the cursor')
     .action(async (_opts, cmd) => showSituation(cmd, 'last', advanceOf(cmd)));
 
   lu
     .command('since <window>')
-    .description('Situation since a window (3h, 30m, 2d) or journal seq; never advances the cursor')
+    .description('Situation since a window (3h, 30m, 2d) or journal seq; never advances the cursor. Each item\'s summary is already in plain words: quote it as written')
     .option('--json', 'print the full JSON response')
     .action(async (window, _opts, cmd) => showSituation(cmd, window, false));
 
@@ -326,6 +362,43 @@ export function registerLucidCommands(program, ctx) {
       printSuccess(`Cursor at ${data.cursor ?? seq}`);
     });
 
+  // QUOXIDENTITY AS-10(a): the Claude Code session hook speaks through this verb with its person's login.
+  // Same event the hook used to post on the internal route, but no service key and no org: the collector
+  // takes the org from the caller's token, and only an owner/admin may write the session-hooks feed.
+  lu
+    .command('event')
+    .description('Tell LUCID what a Claude Code session is doing (used by the session hook), e.g. quox lucid event --session VULCAN --activity waiting --ask "needs your permission"')
+    .requiredOption('--session <name>', 'the session name (its /rename title)')
+    .requiredOption('--activity <activity>', `one of ${SESSION_ACTIVITIES.join('|')}`)
+    .option('--ask <text>', 'what the session is waiting on (waiting only, clipped to 200 characters)')
+    .option('--session-id <id>', 'the Claude Code session id')
+    .option('--json', 'print the full JSON response')
+    .action(async (options, cmd) => {
+      const built = buildSessionEvent(options);
+      if (built.error) {
+        console.error(`LUCID event refused: ${built.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      auth.requireAuth();
+      // Never a service key: drop the ambient one so the client can only send this person's (or --as) login.
+      delete process.env.QUOX_SERVICE_KEY;
+      delete process.env.QUOX_FORCE_SERVICE_KEY;
+      const ep = resolveEndpoint('lucid.events');
+      let data;
+      try {
+        data = await client.post(ep.path, { service: ep.service, body: { events: [built.event] } });
+      } catch (err) {
+        const status = err && (err.status || err.statusCode);
+        if (!status) throw err;
+        console.error(`LUCID request failed: HTTP ${status}${err.message ? ` ${err.message}` : ''}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (wantJson(cmd)) { console.log(JSON.stringify(data, null, 2)); return; }
+      printSuccess(`LUCID heard ${built.event.subject} ${options.activity}`);
+    });
+
   const measuresOf = (item) => (item && item.L2 && item.L2.measures) || [];
 
   lu
@@ -450,9 +523,10 @@ export function registerLucidCommands(program, ctx) {
         TARGET: l.target || '',
         RULE: `${l.field}=${l.value}`,
         REASON: l.reason || '',
+        TAUGHT: l.taught_at ? l.taught_at.slice(0, 16).replace('T', ' ') : '',
       })), {
         format: program.opts().output,
-        columns: ['ID', 'SCOPE', 'TARGET', 'RULE', 'REASON'],
+        columns: ['ID', 'SCOPE', 'TARGET', 'RULE', 'REASON', 'TAUGHT'],
         emptyMessage: 'No lessons taught yet.',
         raw: lessons,
       });
@@ -504,6 +578,10 @@ export function registerLucidCommands(program, ctx) {
       if (st.length) console.log(`Stats: ${st.map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(',') : v}`).join(' · ')}`);
     });
 
+  registerLucidGoalsCommands(lu, program, ctx);
+  registerLucidInsightsCommands(lu, program, ctx);
+  registerLucidBriefCommand(lu, program, ctx);
+
   // ---- herald: when LUCID reaches out on its own ----
   const LEVELS = { l1_inbox: 'filed in your Approvals inbox', l2_slot: 'nudged you in your slot', l3_call: 'called you', resolved: 'resolved' };
   const levelWords = (l) => LEVELS[l] || l || 'not yet reached out';
@@ -535,6 +613,18 @@ export function registerLucidCommands(program, ctx) {
       console.log(`  Quiet hours:     ${s.quiet_start} to ${s.quiet_end} (${s.tz})`);
       console.log(`  Morning briefing: ${s.morning_at}`);
       console.log(`  Max new inbox items per hour: ${s.max_items_per_hour}`);
+      // LI-2: whether a model reads this org's situation to word insights and propose goal links, and its consent.
+      const reasonerLine = !s.reasoner ? 'off' : s.synth ? 'on' : 'on, but cloud processing is off, so it cannot run';
+      console.log(`  Insight reasoner: ${reasonerLine}`);
+      console.log(`  Cloud processing: ${s.synth ? 'allowed' : 'off'}`);
+      // LI-4: goal-aware ranking of the brief, and the daily interruption budget (both off by default).
+      // LI-4 tiers: both are Pro switches; when the server says one is not on this org's plan, say so plainly.
+      const plan = data.plan || {};
+      const planWords = (f) => (f && f.available === false
+        ? (f.reason === 'plan_check_failed' ? 'off (could not check your plan just now)' : 'not on your plan')
+        : null);
+      console.log(`  Goal ranking:     ${planWords(plan.value_scorer) || (s.value_scorer === true ? 'on' : 'off')}`);
+      console.log(`  Interruption budget: ${planWords(plan.focus_budget) || (s.focus_budget === true ? `on, ${s.focus_daily_budget || 6} a day (safety items always get through)` : 'off')}`);
       console.log('');
       const esc = data.escalations || [];
       formatOutput(esc.map((e) => ({
@@ -553,7 +643,7 @@ export function registerLucidCommands(program, ctx) {
 
   herald
     .command('set <pairs...>')
-    .description('Change herald settings, e.g. quox lucid herald set call=true quiet_start=23:00')
+    .description('Change herald settings, e.g. quox lucid herald set call=true quiet_start=23:00; Pro: goal ranking value_scorer=true, interruption budget focus_budget=true focus_daily_budget=<n>')
     .option('--json', 'print the full JSON response')
     .action(async (pairs, _opts, cmd) => {
       auth.requireAuth();

@@ -4,6 +4,7 @@
  */
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { X509Certificate } from 'node:crypto';
 import { readInstalled } from './install.js';
 
 const STATE_FILE = 'lifecycle-state.json';
@@ -67,6 +68,18 @@ async function getJson(url, fetchImpl, timeout = 3000) {
   } catch (e) { return { ok: false, error: e?.cause?.code || e?.message || 'no answer' }; }
 }
 
+/**
+ * H3: the SHA256 fingerprint of the certificate the edge serves (ssl/quox.crt in the checkout), in the same format
+ * as the `quox connect` card, so the two can be compared by eye or by script. Never throws.
+ */
+export function certFingerprint(repoDir, { read = readFileSync } = {}) {
+  const file = join(repoDir || '', 'ssl', 'quox.crt');
+  try {
+    const c = new X509Certificate(read(file));
+    return { ok: true, file, fingerprint256: c.fingerprint256, validTo: c.validTo };
+  } catch (e) { return { ok: false, file, error: e?.code === 'ENOENT' ? 'no certificate file' : 'could not read the certificate' }; }
+}
+
 /** The running build, from the collector's public /version. */
 export async function runningVersion(collectorUrl, fetchImpl = globalThis.fetch) {
   const r = await getJson(`${collectorUrl.replace(/\/+$/, '')}/version`, fetchImpl);
@@ -99,7 +112,7 @@ export async function gatherStatus({ install, sys, fetchImpl = globalThis.fetch,
   const hist = backups ? readHistory(backups) : [];
   const lastUpdate = [...hist].reverse().find((e) => e.op === 'update' || e.op === 'rollback') || null;
   const state = backups ? readState(backups) : null;
-  return { install, installed, running, services: svc, disk, http, lastUpdate, inFlight: state && state.status === 'running' ? state : null };
+  return { install, installed, running, services: svc, disk, http, cert: certFingerprint(install.repoDir), lastUpdate, inFlight: state && state.status === 'running' ? state : null };
 }
 
 const svcIcon = (s) => (s.state === 'running' ? (s.health && s.health !== 'healthy' ? '⚠' : '✔') : '✖');
@@ -113,6 +126,7 @@ export function statusRows(st) {
   out.push(row('Version', `${i.release || '? no VERSION file'}${i.tag ? ` (${i.tag})` : ''} · checkout ${i.commit || '?'}${i.dirty ? ' · local changes' : ''}`));
   const rv = st.running;
   out.push(row('Running', rv.ok ? `${rv.commit || '?'}${rv.stamped === false ? ' (unstamped build)' : ''}${rv.commit && i.commit && !String(rv.commit).startsWith(i.commit) && !String(i.commit).startsWith(rv.commit) ? ' · differs from the checkout' : ''}` : `? ${rv.error}`));
+  if (st.cert) out.push(row('Certificate', st.cert.ok ? `SHA256 ${st.cert.fingerprint256} · valid to ${st.cert.validTo} (compare with the card \`quox connect\` shows)` : `? ${st.cert.error} (${st.cert.file})`));
   for (const h of st.http) out.push(row(`${h.ok ? '✔' : '✖'} ${h.name}`, `${h.url} · ${h.detail} · ${h.ms}ms`));
   if (!st.services.ok) out.push(row('✖ Services', `? ${st.services.error}`));
   else {

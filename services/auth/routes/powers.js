@@ -9,6 +9,7 @@ import { encryptLegacy } from '../utils/encryption.js';
 import { probeMcpUrl } from '../lib/mcpProbe.js';
 import { assertSafeEgressUrl } from '../lib/egressGuard.js';
 import { assertJsonResponse, CrossServiceError } from '../lib/crossServiceFetch.js';
+import { powersHostHeaders } from '../lib/powersHostHeaders.js';
 import { detectTransport } from '../lib/repoTransportDetector.js';
 import {
   bulkPutPowersCredentials,
@@ -26,6 +27,7 @@ import { witnessAuthAudit } from '../lib/wardAdapter.js';
 import { emitPowersRouteL0toL5 } from '../lib/aoclAdapter.js';
 // LIFECYCLE-P3-D4: Durable retry queue for failed audit events
 import { queuePendingAuditEvent } from '../jobs/audit-event-reaper.js';
+import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
 
 // LIFECYCLE-P3-D2: Fire-and-forget VOLT event emission via collector internal endpoint.
 // Auth does not own the VOLT DB — collector does. We use Option B: POST to
@@ -145,12 +147,18 @@ function resolveCapFromMembership(db, user, membership, org, capability) {
  * @param {import('better-sqlite3').Database} db
  * @param {string} toolDefId - tool_definitions.id (ULID) — also powers_hosted.tool_id (the URL slug)
  * @param {string} toolInstId - tool_installations.id (ULID)
+ * @param {string} orgId - org that owns the tool; sent as X-Quox-Org (required,
+ *   powers-host binds /tools to the owning org, FND_01M6V4BM290E1G6AG25QP2B93E)
  *
  * INTROSPECT-P3-fix: the 4th param (canonical toolId slug) was dropped. powers-host
  * indexes by tool_definitions.id (= toolDefId), not by the canonical string. Using
  * the canonical slug caused a 404 on every probe. Now uses toolDefId for the URL.
  */
-async function _scheduleHostedToolsSync(db, toolDefId, toolInstId) {
+async function _scheduleHostedToolsSync(db, toolDefId, toolInstId, orgId) {
+  if (!orgId) {
+    console.warn('[INTROSPECT-P1] tools/list probe skipped tool_def_id=%s: no org (fail closed)', toolDefId);
+    return;
+  }
   const powersHostUrl = process.env.POWERS_HOST_URL || 'http://powers-host:9849';
   // INTROSPECT-P3-fix: URL slug = tool_definitions.id (= powers_hosted.tool_id)
   const url = `${powersHostUrl}/internal/mcp-hosted/${encodeURIComponent(toolDefId)}/tools`;
@@ -164,7 +172,7 @@ async function _scheduleHostedToolsSync(db, toolDefId, toolInstId) {
 
   let resp;
   try {
-    resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    resp = await fetch(url, { headers: powersHostHeaders({ orgId }), signal: AbortSignal.timeout(5000) });
   } catch (err) {
     // 404 is expected if the process hasn't been invoked yet — log and skip
     console.warn('[INTROSPECT-P1] tools/list probe FETCH ERROR tool_def_id=%s: %s', toolDefId, err.message);
@@ -843,7 +851,7 @@ router.post('/orgs/:orgId/powers/deploy/repo', async (req, res) => {
         `${powersHostUrl}/internal/powers/build`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: powersHostHeaders({ json: true }),
           body: JSON.stringify({ repo_url, tool_id: toolDefId, org_id: orgId }),
           signal: AbortSignal.timeout(8000),
         },
@@ -915,7 +923,8 @@ router.get('/orgs/:orgId/powers/deploy/repo/:toolDefId/status', async (req, res)
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const inst = db.prepare('SELECT id FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!inst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!inst) return res.status(404).json({ error: 'tool_not_found' });
 
   const powersHostUrl = process.env.POWERS_HOST_URL || 'http://powers-host:9849';
 
@@ -942,7 +951,7 @@ router.get('/orgs/:orgId/powers/deploy/repo/:toolDefId/status', async (req, res)
   try {
     const statusResp = await fetch(
       `${powersHostUrl}/internal/powers/build/${toolDefId}/status`,
-      { signal: AbortSignal.timeout(5000) }
+      { headers: powersHostHeaders(), signal: AbortSignal.timeout(5000) }
     );
     if (!statusResp.ok) {
       return res.status(statusResp.status).json({ error: 'powers_host_error', message: `Build status fetch failed: HTTP ${statusResp.status}` });
@@ -988,7 +997,8 @@ router.post('/orgs/:orgId/powers/deploy/repo/:toolDefId/finalize', async (req, r
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const toolInst = db.prepare('SELECT * FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!toolInst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!toolInst) return res.status(404).json({ error: 'tool_not_found' });
 
   // Verify build state via powers-host (or skip in test mode)
   if (process.env.POWERS_SKIP_BUILD_KICKOFF !== 'true') {
@@ -996,7 +1006,7 @@ router.post('/orgs/:orgId/powers/deploy/repo/:toolDefId/finalize', async (req, r
     try {
       const statusResp = await fetch(
         `${powersHostUrl}/internal/powers/build/${toolDefId}/status`,
-        { signal: AbortSignal.timeout(5000) }
+        { headers: powersHostHeaders(), signal: AbortSignal.timeout(5000) }
       );
       if (statusResp.ok) {
         const statusData = await statusResp.json();
@@ -1188,7 +1198,8 @@ router.post('/orgs/:orgId/powers/deploy/repo/:toolDefId/update', async (req, res
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const inst = db.prepare('SELECT id FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!inst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!inst) return res.status(404).json({ error: 'tool_not_found' });
 
   const oldRef = toolDef.version;
   const newVersion = repo_ref.trim();
@@ -1215,7 +1226,7 @@ router.post('/orgs/:orgId/powers/deploy/repo/:toolDefId/update', async (req, res
         `${powersHostUrl}/internal/powers/build`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: powersHostHeaders({ json: true }),
           body: JSON.stringify({ repo_url: repoUrl, tool_id: toolDefId, org_id: orgId, repo_ref: newVersion }),
           signal: AbortSignal.timeout(8000),
         },
@@ -1278,7 +1289,8 @@ router.post('/orgs/:orgId/powers/deploy/repo/:toolDefId/archive', async (req, re
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const inst = db.prepare('SELECT id FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!inst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!inst) return res.status(404).json({ error: 'tool_not_found' });
 
   const now = new Date().toISOString();
 
@@ -1319,7 +1331,8 @@ router.post('/orgs/:orgId/powers/deploy/repo/:toolDefId/restore', async (req, re
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const inst = db.prepare('SELECT id FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!inst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!inst) return res.status(404).json({ error: 'tool_not_found' });
 
   const now = new Date().toISOString();
 
@@ -1371,7 +1384,8 @@ router.patch('/orgs/:orgId/powers/deploy/repo/:toolDefId/config', async (req, re
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const inst = db.prepare('SELECT id FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!inst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!inst) return res.status(404).json({ error: 'tool_not_found' });
 
   // Find the agent associated with this tool
   const assignment = db.prepare(
@@ -1482,7 +1496,8 @@ router.delete('/orgs/:orgId/powers/deploy/repo/:toolDefId', async (req, res) => 
   if (!toolDef) return res.status(404).json({ error: 'tool_not_found' });
 
   const inst = db.prepare('SELECT id FROM tool_installations WHERE tool_definition_id = ? AND org_id = ?').get(toolDefId, orgId);
-  if (!inst) return res.status(403).json({ error: 'tool_not_in_org' });
+  // FND_01M8F2SGEV5FG3KVFYZXWGR4T7: a toolDefId outside this org answers exactly like a missing one, so existence never leaks across orgs.
+  if (!inst) return res.status(404).json({ error: 'tool_not_found' });
 
   // LIFECYCLE-P2-D3: Require explicit ?confirm=true to prevent accidental destroys
   if (req.query.confirm !== 'true') {
@@ -1599,7 +1614,7 @@ internalRouter.get('/powers/credentials/:toolDefId', (req, res) => {
     return res.status(401).json({ error: 'service_key_not_configured' });
   }
   const serviceKey = req.headers['x-service-key'];
-  if (!serviceKey || serviceKey !== expectedKey) {
+  if (!serviceKeyMatches(serviceKey, expectedKey)) {
     return res.status(401).json({ error: 'unauthorized', message: 'Invalid service key' });
   }
 
@@ -1646,7 +1661,7 @@ internalRouter.post('/powers/audit/secret-access', (req, res) => {
     return res.status(401).json({ error: 'service_key_not_configured' });
   }
   const serviceKey = req.headers['x-service-key'];
-  if (!serviceKey || serviceKey !== expectedKey) {
+  if (!serviceKeyMatches(serviceKey, expectedKey)) {
     return res.status(401).json({ error: 'unauthorized', message: 'Invalid service key' });
   }
 
@@ -1720,7 +1735,7 @@ internalRouter.get('/powers/audit/pending-stats', (req, res) => {
     return res.status(401).json({ error: 'service_key_not_configured' });
   }
   const serviceKey = req.headers['x-service-key'];
-  if (!serviceKey || serviceKey !== expectedKey) {
+  if (!serviceKeyMatches(serviceKey, expectedKey)) {
     return res.status(401).json({ error: 'unauthorized' });
   }
 

@@ -44,6 +44,13 @@ export const qlarity = {
     service: 'collector',
     path: ({ origin }) => `/api/v1/qlarity-allowlist?origin=${encodeURIComponent(origin)}`,
   },
+  // BROWSERQ P0: rotate the collector-minted Qlarity service key. Install
+  // admin + step-up PIN (scope override) on the server; fingerprints only.
+  'qlarity.key.rotate': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/qlarity-key/rotate`,
+  },
   'qlarity.allowlist': {
     method: 'GET',
     service: 'collector',
@@ -66,6 +73,15 @@ export const qlarity = {
     service: 'collector',
     path: (p) => `/api/v1/qlarity/sessions/${p.sessionId}`,
   },
+  /**
+   * qlarity#23: close a one-shot's dedicated page (opened with new_page)
+   * without closing the session, which may hold a login.
+   */
+  'qlarity.session.page.close': {
+    method: 'DELETE',
+    service: 'collector',
+    path: (p) => `/api/v1/qlarity/sessions/${p.sessionId}/pages/${p.pageId}`,
+  },
   'qlarity.session.open': {
     method: 'POST',
     service: 'collector',
@@ -85,13 +101,14 @@ export const qlarity = {
   'qlarity.session.console': {
     method: 'GET',
     service: 'collector',
-    path: (p) => `/api/v1/qlarity/sessions/${p.sessionId}/console`,
+    // qlarity#23: pageId targets a one-shot's own page in a reused session.
+    path: (p) => `/api/v1/qlarity/sessions/${p.sessionId}/console${p.pageId ? `?page_id=${encodeURIComponent(p.pageId)}` : ''}`,
     tags: ['live-safe'],
   },
   'qlarity.session.network': {
     method: 'GET',
     service: 'collector',
-    path: (p) => `/api/v1/qlarity/sessions/${p.sessionId}/network`,
+    path: (p) => `/api/v1/qlarity/sessions/${p.sessionId}/network${p.pageId ? `?page_id=${encodeURIComponent(p.pageId)}` : ''}`,
     tags: ['live-safe'],
   },
   'qlarity.session.screenshot': {

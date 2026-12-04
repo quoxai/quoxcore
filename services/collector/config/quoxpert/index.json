@@ -1,0 +1,252 @@
+{
+  "source": "quox-skills (~/.claude/skills quoxpert-*)",
+  "commit": "ad63ae6e4f8fcca018d38b9db8f7e021a501ad3f",
+  "domains": [
+    {
+      "domain": "routing",
+      "skill": "quoxpert",
+      "description": "Makes any Claude an instant expert at operating Quox, the governed multi-agent platform. Routing index: load this first to discover which Quoxpert sub-skill matches your task (CLI, MCP tools, workflows, fleet, plugins, protocols, deploy), then load that sub-skill for the actual recipes. Quox as a Claude-extension.",
+      "bytes": 5511
+    },
+    {
+      "domain": "bastion",
+      "skill": "quoxpert-bastion",
+      "description": "Operate QuoxBastion (the SSH-governed fleet command layer) and the quoxagent per-host sidecar via the quox CLI's `fleet` command group: host inventory, governed SSH execution, tools registry, agent deploy, fleet health, and HITL approval for risky commands. Load when the user wants to inspect, deploy to, or run commands against Quox-managed hosts.",
+      "bytes": 11521
+    },
+    {
+      "domain": "cli",
+      "skill": "quoxpert-cli",
+      "description": "Operate QuoxCORE from the terminal with the quox CLI and TUI: auth, agents, workflows, skills/crystals, triggers, memory, HITL inbox, traces, budgets. Load when the user wants scripted/terminal control of a Quox instance or is automating Quox in CI.",
+      "bytes": 43891
+    },
+    {
+      "domain": "cli-build",
+      "skill": "quoxpert-cli-build",
+      "description": "Reference for the `quox` verbs that build and manage what agents can do: agents (get/update/activate/slots/tool assignment), assistants (create/fork/deploy/publish), the tool catalog, skills (QSKL crystals: query/run/review/promote), org plugins, POWERS (MCP endpoints and hosted repos), workflows and runs, and the saved prompt library. Load when a task is \\\"give an agent a tool\\\", \\\"publish an ass",
+      "bytes": 12665
+    },
+    {
+      "domain": "cli-channels",
+      "skill": "quoxpert-cli-channels",
+      "description": "Reference for the `quox` verbs that reach people and the outside world: ContactsQ contacts, InboxQ mail, Calendar-Q, QuoxVoice telephony, QuoxChat website widgets, Qlarity governed browser inspection, QuoxSEO, X, YouTube, the Discord daemon and QuoxVault credentials. Load when a task is \\\"find a contact\\\", \\\"triage mail\\\", \\\"check the calendar\\\", \\\"inspect a page\\\", \\\"post to X\\\".",
+      "bytes": 16430
+    },
+    {
+      "domain": "cli-fleet",
+      "skill": "quoxpert-cli-fleet",
+      "description": "Reference for the `quox` verbs that show and coordinate live work: dev slots and their rooms, governed tmux sessions, who is active, presence, real-time watch dashboards, peek by id, LUCID and awareness ledgers, HYPERION VM activity, Proxmox VM tools, RouterOS read-only views, status-bar rows, side questions (aside), the dashboard opener and Telegram bridge verbs. Load when a task is \\\"who is doin",
+      "bytes": 10355
+    },
+    {
+      "domain": "cli-governance",
+      "skill": "quoxpert-cli-governance",
+      "description": "Reference for the `quox` verbs behind governance and evidence: policies and the WARD chain, certification, AEE envelopes, VOLT bundle verification, trace replay and comparison, the DoneEngine readiness check, QuoxSecurity engagements and findings, tool approvals and the HITL inbox, and the read-only cognitive implants (mind). Load when a task is \\\"is this actually done\\\", \\\"verify this evidence\\\",",
+      "bytes": 12578
+    },
+    {
+      "domain": "cli-knowledge",
+      "skill": "quoxpert-cli-knowledge",
+      "description": "Reference for the `quox` verbs over Quox knowledge stores: agent memory, the Brain/Qortex vaults and notes (search, brief, decide, distill, cite), knowledge-graph entities, files, tags, conversations, the Action Tracker and NotesQ. Load when a task is \\\"search my notes\\\", \\\"remember this\\\", \\\"list conversations\\\", \\\"add an action item\\\".",
+      "bytes": 8965
+    },
+    {
+      "domain": "cli-org",
+      "skill": "quoxpert-cli-org",
+      "description": "Reference for the `quox` verbs that manage an organization: orgs, teams, departments, custom roles (RBAC), SSO (OIDC/SAML), SCIM tokens, domain verification, org security policy (session, IP allowlist, MFA), your own account and MFA, invitations, webhook subscribers, data-processing consent and notification settings. Load when a task is \\\"add someone to a team\\\", \\\"create a role\\\", \\\"set up SSO\\\",",
+      "bytes": 11180
+    },
+    {
+      "domain": "cli-platform",
+      "skill": "quoxpert-cli-platform",
+      "description": "Reference for the `quox` verbs that operate the platform itself: admin (keys, config, retention, logs, stats), server (self-hosted install status/update/rollback/doctor), update, shortcut, service health, monitoring and mon (Docker fleet, Wazuh, metrics), settings and feature flags, CLI config/profiles, backups, spend budgets, LLM routing policy and provider status, governed fetch and research set",
+      "bytes": 19263
+    },
+    {
+      "domain": "contactsq",
+      "skill": "quoxpert-contactsq",
+      "description": "Make any Claude fluent at ContactsQ, Quox's governed contacts layer (the sibling of QuoxVault: Vault leases secrets, ContactsQ leases PEOPLE). Agents never hold a raw phone number or email: they get masked cards, and transports (the voice bridge, the email/SMS sender) redeem single-use INJECT leases. Covers `quox contacts` (add/search/resolve/call/import/merge/facts/consents/erase/dsar/ grants/set",
+      "bytes": 4841
+    },
+    {
+      "domain": "convert",
+      "skill": "quoxpert-convert",
+      "description": "Convert an existing tool (MCP server, monitoring dashboard, chat-ops bot, vertical AI agent, devops scripts, report-scraper micro-SaaS) into a Quox plugin. Load when the user has working code and wants to know the fastest path to bring it into Quox rather than building a plugin from scratch.",
+      "bytes": 4953
+    },
+    {
+      "domain": "core",
+      "skill": "quoxpert-core",
+      "description": "Orient on the QuoxCORE / Quox platform: what it is, the five pillars, the five governed concepts (crystals/agents/workflows/tools/governance), service topology, and which Quoxpert sub-skill to load next. Load when the user asks 'what is Quox', needs platform orientation, is debugging which service owns a symptom, or is deciding between the CLI/MCP/dashboard surfaces before doing anything else.",
+      "bytes": 8230
+    },
+    {
+      "domain": "deploy",
+      "skill": "quoxpert-deploy",
+      "description": "Install, configure, upgrade, back up, and restore a QuoxCORE instance: the Docker Compose stack (auth/collector/quoxflow/memory/tasks/ postgres/qdrant + optional profiles), the Setup Wizard, TLS/nginx, and the quox CLI's setup/backup/admin command groups. Load when the user wants to stand up a new instance, upgrade one, or manage its backups/health.",
+      "bytes": 6907
+    },
+    {
+      "domain": "discord",
+      "skill": "quoxpert-discord",
+      "description": "Operate Quox Discord Pro from a Claude: the daemon that bridges a Discord server to QuoxCORE (server management, feeds, grounded support, agentic team). The quox discord CLI, binding modes, checking gaps and health, the dashboard panel. Load when running or debugging Discord Pro.",
+      "bytes": 3312
+    },
+    {
+      "domain": "facebook",
+      "skill": "quoxpert-facebook",
+      "description": "Use the Quox Facebook plugin for governed Facebook Page publishing and reads (organic only; ads live in META-ADS). Covers the quox facebook CLI, the Facebook agent, the shared meta vault credential (pasted long-lived token, 60-day tracked expiry), bridge-level HITL on publishing, page-token resolution, lead form reads, and the /facebook dashboard. Load for Facebook Page posting, insights, leads, c",
+      "bytes": 2350
+    },
+    {
+      "domain": "flow",
+      "skill": "quoxpert-flow",
+      "description": "Operate the quoxflow workflow engine: AEE envelopes, the AOCL-aligned control pipeline, 18 node executors, the expression engine (vm sandbox), the policy DSL, the HITL approval gate, and evidence chains, via the quox CLI's workflow/run/trigger/objective/skills command groups. Load when the user wants to create, run, inspect, debug, or govern a Quox workflow, an autonomous objective, or a QSKL crys",
+      "bytes": 8349
+    },
+    {
+      "domain": "gripe",
+      "skill": "quoxpert-gripe",
+      "description": "Quoxpert sub-skill: quox gripe, one-liner complaint to filed GitHub issue.",
+      "bytes": 1316
+    },
+    {
+      "domain": "instagram",
+      "skill": "quoxpert-instagram",
+      "description": "Use the Quox Instagram plugin for governed Instagram publishing and reads. Own plugin SKU on the shared Meta foundation: the SAME meta vault credential as the Facebook plugin reaches the IG professional account through its linked Facebook Page. Covers the container publish flow (create, poll, publish), the 100-posts/24h quota, the quox instagram CLI, bridge-level HITL on publish and comment replie",
+      "bytes": 2942
+    },
+    {
+      "domain": "linkedin",
+      "skill": "quoxpert-linkedin",
+      "description": "Use the Quox LinkedIn plugin for governed LinkedIn publishing and reads. Covers the quox linkedin CLI, the LinkedIn agent, vault credentials (pasted 60-day token, tracked expiry), bridge-level HITL on every write, licence gates, image-by-URL attach, and the /linkedin dashboard. Load for LinkedIn posting, comments, feed reads, credentials or the LinkedIn panels. Live proof and undriven capabilities",
+      "bytes": 2717
+    },
+    {
+      "domain": "lucid",
+      "skill": "quoxpert-lucid",
+      "description": "Operate and develop LUCID, Quox's core, free situational awareness (one append-only journal, per-area plain-language situation, a Herald that speaks first, contradiction checks, a witnessed record of what it knew and told). Covers quox sitrep and quox lucid, the deck and /lucid page, the lucid agent, the phone read, the feeds (collector emit, plugin SDK aware, host gatherer, live tail), the regist",
+      "bytes": 11000
+    },
+    {
+      "domain": "mcp",
+      "skill": "quoxpert-mcp",
+      "description": "Install and wield QuoxMCP, the Model Context Protocol server that bridges any Claude (Desktop, Code, Agent SDK) to a QuoxCORE collector's RBAC-gated tool surface (130+ tools, 5 resources, 4 operational prompts, regenerated 2026-07-25). Load when the user wants Claude to directly drive Quox infrastructure from chat, or needs to connect/troubleshoot QuoxMCP itself.",
+      "bytes": 6174
+    },
+    {
+      "domain": "notesq",
+      "skill": "quoxpert-notesq",
+      "description": "Make any Claude fluent at NotesQ, the governed markdown notebook layer of Brain2 ($19 plugin). Notes are markdown with properties (collection, tags, pinned, archived), org or user scoped, revisioned, with optimistic-concurrency edits (409 on a stale base). Load when a session should list, read, create, edit, tag, append, duplicate, attach, export, import, restore or delete notes, submit a blog dra",
+      "bytes": 9370
+    },
+    {
+      "domain": "plugin-sdk",
+      "skill": "quoxpert-plugin-sdk",
+      "description": "Build, validate, sign, and install community plugins for QuoxCORE using the quox-plugin-sdk (scaffolder, sandbox runtime helpers, Vite build plugin and quox-plugin CLI) and the quox CLI's `plugin` command group. Load when the user wants to write a new Quox plugin, add a backend to one, or install/manage an already-built plugin on their instance.",
+      "bytes": 3844
+    },
+    {
+      "domain": "protocols",
+      "skill": "quoxpert-protocols",
+      "description": "The four Quox governance protocol specs, taught as one combined skill: AEE (Agent Envelope Exchange: message causality), AOCL (Agent Orchestration Control Layers: OSI-style control/audit stack), VOLT (Verifiable Operations Ledger & Trace: evidence bundles), WARD (Write-once Append-only Receipt Digests: tamper-evident hash-chain witnessing). Load when the user asks about Quox's compliance/audit/evi",
+      "bytes": 8569
+    },
+    {
+      "domain": "publish",
+      "skill": "quoxpert-publish",
+      "description": "Honest stub on distributing and monetising a Quox plugin. Covers what's real today (Ed25519 signing, licence generation, manifest marketplace fields, manual sideload install) and what isn't live yet (marketplace listing, payments, review pipeline). Load when a user asks about publishing, selling, or listing a plugin.",
+      "bytes": 3817
+    },
+    {
+      "domain": "qlarity",
+      "skill": "quoxpert-qlarity",
+      "description": "Make any Claude fluent at Qlarity, Quox's governed browser inspection for dev servers. Qlarity opens a real page in an isolated headless session and answers runtime questions directly: computed styles, pseudo-element rules, DOM reads, storage. Load when you need to know what a page is actually doing at runtime, when diagnosing a UI or visual bug, or before asking a human to check a page for you. C",
+      "bytes": 3802
+    },
+    {
+      "domain": "qloop",
+      "skill": "quoxpert-qloop",
+      "description": "Make any Claude fluent at operating QLoop, Quox's governed agentic loop: an Objective (execution_mode='loop') that hands its goal to a model's own native loop (claude -p / codex exec) on a governed fleet dev server, turn by turn, with every turn WARD-witnessed. Covers creating a loop objective (CLI + API), the two backends and codex provisioning, deny-by-default capability scopes + presets, the pr",
+      "bytes": 14074
+    },
+    {
+      "domain": "qluster",
+      "skill": "quoxpert-qluster",
+      "description": "Operate Qluster, the standalone fleet control plane for your OWN QuoxCORE installations (one operator, many boxes, one governed console; 'Proxmox for Quox'). Load when the user wants to monitor a fleet of QuoxCORE boxes, connect/enroll a box, run cross-instance checks/drift, pull encrypted backups centrally, delegate a governed task to a box's agent, use Colonel Qluster, or read/verify QLOGS evide",
+      "bytes": 2871
+    },
+    {
+      "domain": "quoxbuild",
+      "skill": "quoxpert-quoxbuild",
+      "description": "Make any Claude fluent at QuoxBuild, Quox's governed per-dev-server build queue (DEVSUITE-BUILD). A host-side executor (quoxagent dev.build) runs pre-registered build targets through a serialised coalescing queue with a durable journal and post-deploy verify probes; the collector control plane signs every dispatch and mirrors witnessed receipts. Load when you want to build/deploy something ON a re",
+      "bytes": 3428
+    },
+    {
+      "domain": "quoxidentity",
+      "skill": "quoxpert-quoxidentity",
+      "description": "Make any Claude fluent at QuoxIdentity, Quox's way to ATTACH a live Claude Code session to a registry agent: the session adopts the agent's system prompt, tool scope and memory namespace, does work witnessed UNDER the agent's identity, and the agent's memory persists server-side so a later session re-attaches and continues. Fixes the two failing shapes: rigid daemons and cold -p one-shots. Load wh",
+      "bytes": 4664
+    },
+    {
+      "domain": "quoxperticus",
+      "skill": "quoxpert-quoxperticus",
+      "description": ">- Make any Claude fluent at Quoxperticus, Quox's governed RESIDENT agent that ships with a self-hosted install and drives its own surfaces like a first-time power user: the OFF/OBSERVE/PARTIAL/FULL mode dial, the resident lifecycle (deploy/reboot/retire), the supervisor + hold-is-the-voice gate, witnessed turn receipts, and the honest execution boundary (platform calls are governed and witnessed;",
+      "bytes": 1864
+    },
+    {
+      "domain": "quoxplan",
+      "skill": "quoxpert-quoxplan",
+      "description": "Make any Claude fluent at QuoxPlan, Quox's roadmap and stream planning suite. QuoxPlan has been the canonical Quox roadmap store since the 2026-07-25 cutover (roadmap-cli is retired). Covers the quoxplan/quox plan CLIs, the TUI, the dashboard's Focus/Board/Timeline/Streams views, and the quoxplan_* agent tools ROADY uses. Load when the user wants to read or update a roadmap/stream, script roadmap ",
+      "bytes": 4948
+    },
+    {
+      "domain": "quoxseo",
+      "skill": "quoxpert-quoxseo",
+      "description": "Operate QuoxSEO, the witnessed SEO warehouse: read crawl health, GSC performance, orphan/inlink status and the signed change log; verify the WARD chain; run or schedule ingests on the warehouse host. Load when a task touches SEO data for a Quox-managed site, witnessed SEO history, or the quox seo CLI.",
+      "bytes": 7748
+    },
+    {
+      "domain": "quoxslots",
+      "skill": "quoxpert-quoxslots",
+      "description": "Make any Claude fluent at QuoxSlots, the Dev Suite's durable session addresses (DEVSUITE-SLOTS). A fixed, org-scoped pool of named slots that ephemeral agent sessions check out and release; each slot is a derived Matrix room, so you talk to the slot, not to whichever session holds it. Load when a session should claim a durable address, post or read slot messages, steer a slot-holding session, or r",
+      "bytes": 7429
+    },
+    {
+      "domain": "repobrain",
+      "skill": "quoxpert-repobrain",
+      "description": "Make any Claude fluent at RepoBrain, Quox's code-intelligence engine. Structure-first code retrieval (definitions, imports, file:line citations) that returns the right ~240 tokens instead of a 10,000-token file dump. Load when the user wants their agents to search a codebase, cite code, map blast radius, or connect and index repos, and to learn the discipline of reaching for it before grep.",
+      "bytes": 1724
+    },
+    {
+      "domain": "security",
+      "skill": "quoxpert-security",
+      "description": "Make any Claude fluent at QUOX-SECURITY, Quox's agentic security testing engagement/scope substrate. Covers the quox engagement CLI (create/list/show/add-target/verify-target/check-policy/scan/scan-async/job/jobs/tools), the risk-tier and environment-tier model, target domain-verification (dns_txt, well_known_file, and quoxagent_install for private-network targets), the async scan job model, and t",
+      "bytes": 7525
+    },
+    {
+      "domain": "tiktok",
+      "skill": "quoxpert-tiktok",
+      "description": "Use the Quox TikTok plugin for governed TikTok video publishing and reads. Covers the quox tiktok CLI, bridge-level HITL on publish and draft-upload, the org media root for video files, the 24-hour access token (no auto-refresh yet, daily rotate is the real contract), and the TWO hard external gates: unaudited TikTok apps post PRIVATE-ONLY (SELF_ONLY) until TikTok approves the app audit, and PULL_",
+      "bytes": 2818
+    },
+    {
+      "domain": "vault",
+      "skill": "quoxpert-vault",
+      "description": "Make any Claude fluent at QuoxVault, Quox's credential/integration layer: 400+ typed integration entries, org-scoped envelope-encrypted storage, folders, agent assignments, just-in-time leases, rotation, and a WARD-witnessed audit trail. Load when the task is 'connect an external service credential', 'why did a tool call fail to find its API key', or anything touching `quox vault`, the Vault/Integ",
+      "bytes": 5784
+    },
+    {
+      "domain": "x",
+      "skill": "quoxpert-x",
+      "description": "Use Quox X Publisher for governed X (Twitter) posting and reads. Covers the verified quox x CLI, HERALD, vault credentials, human approval, org budgets, browser image upload, mentions polling and the two scheduling lanes. Agent posts always require HITL; pre-authorised publishing is for human approvers in dashboard Compose only. Load for X posting, reading, credentials, the /x dashboard or X budge",
+      "bytes": 6583
+    },
+    {
+      "domain": "youtube",
+      "skill": "quoxpert-youtube",
+      "description": "Use the Quox YouTube plugin for governed YouTube publishing and reads. Covers the quox youtube CLI, the 14-tool connector (8 gated writes incl. upload, thumbnail, captions, comment reply/moderation, scheduling), the credential lifecycle that finally works (hourly access-token refresh with vault write-back and 401-retry; Google TESTING-mode apps get 7-day refresh tokens), the org media root for fil",
+      "bytes": 2946
+    }
+  ]
+}

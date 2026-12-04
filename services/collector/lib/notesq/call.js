@@ -22,7 +22,7 @@ function createNotesqCall(deps) {
   }
   const { isPluginLicensed, audit } = deps;
   const fetchImpl = deps.fetchImpl || fetch;
-  const brainUrl = String(deps.brainUrl || process.env.QUOXBRAIN_URL || 'http://quoxbrain:3106').replace(/\/$/, '');
+  const brainUrl = String(deps.brainUrl || require('../brainAddress.js').brainUrl()).replace(/\/$/, '');
   const serviceKey = deps.serviceKey !== undefined ? deps.serviceKey : (process.env.INTERNAL_SERVICE_KEY || '');
 
   // The envelope sender is the REAL actor. A blanket 'agent.notesq' labelled
@@ -49,7 +49,8 @@ function createNotesqCall(deps) {
 
   /**
    * @param {{ctx:{orgId,userId,isAdmin,actor}, method:string, path:string, query?:object,
-   *   body?:object, authored?:boolean (stamp author_kind from actor), intent?:string, noteId?:string, scope?:string|null}} o
+   *   body?:object, authored?:boolean (stamp author_kind from actor), intent?:string, noteId?:string, scope?:string|null,
+ *   timeoutMs?:number (opt-in abort on the brain fetch)}} o
    *   path is the brain path (/notesq/...); scope is the request scope used for the
    *   user_required check and evidence ('user'/'all' need a user id).
    */
@@ -83,6 +84,9 @@ function createNotesqCall(deps) {
       };
       if (ctx.userId) headers['X-User-Id'] = String(ctx.userId);
       const opts = { method: o.method, headers };
+      // quox#2082: an opt-in bound on the brain fetch (a note read in a chat turn's prompt build must not wait on a slow
+      // Brain2 for Node's ~300 s default). An abort is reported like any other unreachable brain: brain_unavailable.
+      if (typeof o.timeoutMs === 'number' && o.timeoutMs > 0) opts.signal = AbortSignal.timeout(o.timeoutMs);
       if (o.body) opts.body = JSON.stringify(o.authored ? { ...o.body, author_kind: actor === 'agent' ? 'agent' : 'human' } : o.body);
 
       let upstream;

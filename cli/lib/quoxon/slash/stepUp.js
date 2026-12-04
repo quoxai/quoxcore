@@ -204,14 +204,14 @@ export function createStepUp({ api, agentLogin = false, onAgentLogin = () => {},
     busy = true; card.phase = 'verifying'; card.filled = 0; refresh();
     const t0 = now();
     let res = null; let err = null;
-    try { res = await api.stepUpVerify(pin, { orgId: card.orgId, scopes: card.scopes }); }
+    try { res = await api.stepUpVerify(pin, { orgId: card.orgId, scopes: card.scopes, ...(card.bind ? { subject: card.bind } : {}) }); } // bind: the token is signed for that one item
     catch (e) { err = e; }
     const waited = now() - t0;
     if (waited < BEAT_MS) await sleep(BEAT_MS - waited); // cosmetic floor only; a slow call is never padded
     if (!card) return;
     if (res?.step_up_token) {
       const until = now() + WINDOW_MS;
-      for (const s of res.scopes || card.scopes) tokens.set(s, { token: res.step_up_token, until });
+      if (!card.fresh) for (const s of res.scopes || card.scopes) tokens.set(s, { token: res.step_up_token, until }); // a fresh (one-shot) token is handed to the caller only, never kept
       if (card.window) presentUntil = until;
       card.phase = 'ok'; card.until = until; card.now = now(); refresh(); emit({ type: 'stepup.result', ok: true });
       await sleep(RESULT_HOLD_MS);
@@ -245,16 +245,18 @@ export function createStepUp({ api, agentLogin = false, onAgentLogin = () => {},
     view() { return card ? { ...card, filled: box.count(), tries, now: now() } : null; },
     /**
      * Ask for a person. Resolves { ok, token?, reason? } and never throws. Reuses a live token for the scope.
-     * opts: { scope: 'approve'|'override', scopes?, orgId?, subject?, window?: true (the /authenticate window) }
+     * opts: { scope: 'approve'|'override', scopes?, orgId?, subject?, window?: true (the /authenticate window), fresh?: true (always ask for the PIN, never reuse a live token, never keep the one issued: for one-shot strict tokens),
+     *   bind?: '<kind>:<id>' (QUOXIDENTITY AS-10(e): the token is signed for that one item, e.g. run_request:<id>; always fresh) }
      */
-    request({ scope = 'approve', scopes = null, orgId = null, subject = {}, window: asWindow = false, title = null } = {}) {
+    request({ scope = 'approve', scopes = null, orgId = null, subject = {}, window: asWindow = false, title = null, fresh: fresh0 = false, bind = null } = {}) {
+      const fresh = fresh0 || Boolean(bind); // a token bound to one item is never reused or kept
       if (typeof agentLogin === 'function' ? agentLogin() : agentLogin) { note(`This window is an agent login: ${NEEDS_PERSON}.`, 'warn'); onAgentLogin(); return Promise.resolve({ ok: false, reason: 'agent_login' }); }
-      if (!asWindow && live(scope)) return Promise.resolve({ ok: true, token: live(scope).token, scopes: [scope], reused: true });
+      if (!asWindow && !fresh && live(scope)) return Promise.resolve({ ok: true, token: live(scope).token, scopes: [scope], reused: true });
       if (card) return Promise.resolve({ ok: false, reason: 'busy' });
       if (lockedUntil > now()) { note(`⛔ LOCKED · PIN entry is locked for ${mmss(lockedUntil - now())}. Use your phone or a human session.`, 'error'); return Promise.resolve({ ok: false, reason: 'locked' }); }
       tries = MAX_TRIES;
       box.clear();
-      card = { phase: 'input', subject, title, scope, scopes: scopes || (asWindow ? ['approve', 'override'] : [scope]), orgId, window: asWindow, error: null, offset: 0 };
+      card = { phase: 'input', subject, title, scope, scopes: scopes || (asWindow ? ['approve', 'override'] : [scope]), orgId, window: asWindow, fresh, ...(bind ? { bind: String(bind) } : {}), error: null, offset: 0 };
       refresh();
       return new Promise((r) => { resolveCard = r; });
     },

@@ -8,13 +8,9 @@
 import { queryEnvelopesServer, getConversationsServer, getStatsServer, gatherVoltEvidenceServer } from './complianceDataService'
 import { isComplianceSuiteEnabled, getAvailableExportFormats } from '../aoclPluginService'
 // CRP-BE-5: orgGet/orgSet removed — jobs and reports now stored server-side
-import { formatSOC2Report } from './formatters/soc2Formatter'
-import { formatHIPAAReport } from './formatters/hipaaFormatter'
-import { formatGDPRReport } from './formatters/gdprFormatter'
-import { formatISO27001Report } from './formatters/iso27001Formatter'
-import { formatEUAIActReport } from './formatters/euAiActFormatter'
-import { formatISO42001Report } from './formatters/iso42001Formatter'
-import { formatNISTAIRMFReport } from './formatters/nistAiRmfFormatter'
+// Filter, redaction, sampling and the per-framework formatters live in reportCore.js, shared with the
+// collector's compliance_generate_report tool so chat and the dashboard build the same report.
+import { buildTraceData, formatComplianceReport } from './reportCore.js'
 
 // VOLT imports — lazy-loaded to avoid circular deps and IndexedDB init at import time
 let voltModulesLoaded = false
@@ -145,42 +141,7 @@ export async function generateComplianceReport(format, options = {}) {
   }
 
   // Format-specific report generation
-  let report
-  switch (format) {
-    case 'soc2':
-      report = formatSOC2Report(traceData, period, baseReport)
-      break
-    case 'hipaa':
-      report = formatHIPAAReport(traceData, period, baseReport)
-      break
-    case 'gdpr':
-      report = formatGDPRReport(traceData, period, baseReport)
-      break
-    case 'iso27001':
-      report = formatISO27001Report(traceData, period, baseReport)
-      break
-    case 'euAiAct':
-    case 'eu-ai-act':
-      report = formatEUAIActReport(traceData, period, baseReport)
-      break
-    case 'iso42001':
-      report = formatISO42001Report(traceData, period, baseReport)
-      break
-    case 'nistAiRmf':
-    case 'nist-ai-rmf':
-      report = formatNISTAIRMFReport(traceData, period, baseReport)
-      break
-    case 'json':
-    default:
-      report = {
-        ...baseReport,
-        data: {
-          envelopes: traceData.envelopes,
-          layerEvents: traceData.layerEvents,
-          conversations: traceData.conversations
-        }
-      }
-  }
+  const report = formatComplianceReport(format, traceData, period, baseReport)
 
   // Add evidence section if requested
   if (includeEvidence && format !== 'json') {
@@ -205,79 +166,6 @@ export async function generateComplianceReport(format, options = {}) {
 /**
  * Gather trace data for the specified period
  */
-// CRP-AU-3: Compliance-relevant intent prefixes (exclude fleet ops noise)
-const COMPLIANCE_INTENT_PREFIXES = [
-  'quox.chat.',        // User-AI interactions — the core decision trail
-  'quox.flow.',        // Workflow execution decisions
-  'quox.agent.message', // Agent delegation/responses
-  'aocl.',             // AOCL layer processing evidence
-]
-
-function isComplianceRelevant(envelope) {
-  const intent = envelope.intent || ''
-  if (COMPLIANCE_INTENT_PREFIXES.some(p => intent.startsWith(p))) return true
-  if (envelope.type === 'error') return true  // Keep errors for incident detection
-  return false
-}
-
-// IP pattern for redaction
-const IP_PATTERN = /\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?::\d+)?\b/g
-
-/**
- * Redact sensitive content from envelope before including in compliance reports.
- * Strips: internal metadata (_synced, _synced_at, _synced_status), internal IPs,
- * raw user prompts (truncated), API keys, hostnames.
- */
-function redactEnvelope(envelope) {
-  const clean = { ...envelope }
-
-  // Strip internal sync metadata
-  delete clean._synced
-  delete clean._synced_at
-  delete clean._synced_status
-  delete clean._id
-
-  // Redact payload content
-  if (clean.payload && typeof clean.payload === 'object') {
-    const p = { ...clean.payload }
-
-    // Strip raw prompts and responses (keep only length)
-    if (typeof p.text === 'string' && p.text.length > 100) {
-      p.text = `[${p.text.length} chars redacted]`
-    }
-    if (typeof p.prompt === 'string' && p.prompt.length > 100) {
-      p.prompt = `[${p.prompt.length} chars redacted]`
-    }
-    if (typeof p.response === 'string' && p.response.length > 100) {
-      p.response = `[${p.response.length} chars redacted]`
-    }
-    if (typeof p.message === 'string' && p.message.length > 200) {
-      p.message = p.message.substring(0, 100) + `... [${p.message.length} chars, truncated]`
-    }
-
-    // Strip secrets
-    delete p.api_key
-    delete p.token
-    delete p.password
-    delete p.authorization
-
-    // Redact internal IPs from string fields
-    for (const key of Object.keys(p)) {
-      if (typeof p[key] === 'string') {
-        p[key] = p[key].replace(IP_PATTERN, '[INTERNAL_IP]')
-      }
-    }
-
-    clean.payload = p
-  }
-
-  // Redact IPs from top-level string fields
-  if (typeof clean.from === 'string') clean.from = clean.from.replace(IP_PATTERN, '[INTERNAL_IP]')
-  if (typeof clean.to === 'string') clean.to = clean.to.replace(IP_PATTERN, '[INTERNAL_IP]')
-
-  return clean
-}
-
 async function gatherTraceData(period, sampleSize) {
   // CRP-BE-2: Query server-side SQLite first, IndexedDB fallback
   const rawEnvelopes = await queryEnvelopesServer({
@@ -285,14 +173,6 @@ async function gatherTraceData(period, sampleSize) {
     before: period.end,
     limit: 10000
   })
-
-  // CRP-AU-3: Filter to compliance-relevant envelopes only
-  const envelopes = rawEnvelopes.filter(isComplianceRelevant).map(redactEnvelope)
-
-  // Get layer events specifically
-  const layerEvents = envelopes.filter(e =>
-    e.intent?.startsWith('aocl.layer.') || e.intent?.startsWith('aocl.run.')
-  )
 
   // Get conversations
   const conversations = await getConversationsServer({
@@ -303,40 +183,11 @@ async function gatherTraceData(period, sampleSize) {
   // Get overall stats
   const stats = await getStatsServer()
 
-  // Get sample traces (random selection)
-  const sampleTraces = selectRandomSample(
-    envelopes.filter(e => e.type === 'task' || e.type === 'result'),
-    sampleSize
-  )
-
-  // Get layer samples
-  const layerSamples = {}
-  const layerTypes = ['L0', 'L2', 'L3', 'L5', 'L7', 'L8', 'L9', 'L10']
-  for (const layer of layerTypes) {
-    const layerEvts = layerEvents.filter(e =>
-      e.payload?.layer === layer || e.intent?.includes(layer.toLowerCase())
-    )
-    layerSamples[layer] = selectRandomSample(layerEvts, 5)
-  }
-
-  // Get policy decisions (L3 events)
-  const policyDecisions = layerEvents.filter(e =>
-    e.payload?.layer === 'L3' || e.intent?.includes('policy')
-  )
-
   // CRP-BE-2: Gather VOLT evidence from server-side SQLite first
   const voltEvidence = await gatherVoltEvidenceServer(period)
 
-  return {
-    envelopes,
-    layerEvents,
-    conversations,
-    stats,
-    sampleTraces,
-    layerSamples,
-    policyDecisions,
-    voltEvidence
-  }
+  // CRP-AU-3: compliance-relevant envelopes only, redacted, sampled (reportCore.js)
+  return buildTraceData(rawEnvelopes, { conversations, stats, voltEvidence, sampleSize })
 }
 
 /**
@@ -406,15 +257,6 @@ export async function gatherVoltEvidence(period) {
     console.warn('[Compliance] VOLT evidence gathering failed:', err.message)
     return null
   }
-}
-
-/**
- * Select random sample from array
- */
-function selectRandomSample(arr, size) {
-  if (arr.length <= size) return arr
-  const shuffled = [...arr].sort(() => 0.5 - Math.random())
-  return shuffled.slice(0, size)
 }
 
 /**

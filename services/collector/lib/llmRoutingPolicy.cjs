@@ -1,5 +1,6 @@
 const path = require('path')
 const { pathToFileURL } = require('url')
+const { resolveOrgPrimaryProvider } = require('./orgPrimaryProvider.js')
 
 const AUTH_BASE_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`
 const POLICY_CACHE_TTL_MS = 30000
@@ -160,6 +161,8 @@ async function resolveCollectorPolicyPlan({
   cliOAuthToken = '',
   providerKeys = {},
   localSource = null,
+  defaultChatProviderSetting,
+  extraConnectedProviders = [],
 }) {
   const modules = await loadRoutingModules()
   let policyPayload = null
@@ -183,6 +186,32 @@ async function resolveCollectorPolicyPlan({
     isChief,
     capabilityOverride,
   }, policyPayload.policy)
+
+  // Provider parity: when the org's execution policy is disabled (or names no default for
+  // this capability) and the caller requested nothing, the system default must be a
+  // provider the org actually has connected, not the built-in anthropic/claude pair.
+  // Anthropic stays the default only when nothing is connected (or no key info was given).
+  const noPolicyDefault = !(policyContext.policyDefault?.provider && policyContext.policyDefault?.model)
+  if (policyContext.policyEnabled === false || noPolicyDefault) {
+    let setting = defaultChatProviderSetting
+    if (setting === undefined && orgId) {
+      try { setting = require('./configResolver.js').getSetting(orgId, 'DEFAULT_CHAT_PROVIDER')?.value || null } catch { setting = null }
+    }
+    const primary = await resolveOrgPrimaryProvider({
+      orgId,
+      providerKeys,
+      anthropicApiKey,
+      cliOAuthToken,
+      localSource,
+      setting: setting || null,
+      extraConnected: extraConnectedProviders,
+      getDefaultModel: modules.getDefaultModel,
+    })
+    if (primary.provider && primary.model) {
+      policyContext.systemDefault = { provider: primary.provider, model: primary.model }
+      policyContext.primaryProvider = primary
+    }
+  }
 
   // LLM-CHOICE Phase 1: capability-level credential_constraints.allow_oauth
   // beats the org policy root's enforcement.allow_oauth_credentials, which
@@ -210,6 +239,25 @@ async function resolveCollectorPolicyPlan({
     specialistLock,
     systemDefault: policyContext.systemDefault,
   })
+
+  // QLLAMA-P1d: an org default naming a LOCAL provider stays local. The shared resolver replaces
+  // providers outside the catalogue and coerces unverified ones (the parity guard) to the cloud
+  // default; for a non-explicit plan that would silently send the turn to a cloud provider. The
+  // plan stays on the local provider, whose own connection check fails honestly. Explicit choices
+  // (a user selection, a vault credential, a specialist lock) are left to the route guard.
+  const localPrimary = policyContext.primaryProvider
+  if (localPrimary && localPrimary.localOnly
+    && !['user_selection', 'vault_credential_selection', 'specialist_lock'].includes(plan.source)
+    && !require('./localProviderGuard.js').isLocalProvider(plan.provider, plan.preset)) {
+    plan = {
+      ...plan,
+      provider: localPrimary.provider,
+      // 'default' is the orgPrimary placeholder; null lets the local provider pick its own model.
+      model: localPrimary.model && localPrimary.model !== 'default' ? localPrimary.model : null,
+      source: 'system_default',
+      reasons: [...(plan.reasons || []), `Org default ${localPrimary.provider} is local; it is not replaced by ${plan.provider}.`],
+    }
+  }
 
   const fallbackChain = []
   const allowHiddenFallbacks = plan.source === 'policy_default'

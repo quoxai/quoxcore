@@ -23,6 +23,14 @@
 const crypto = require('crypto');
 
 const SLOT_NAME_RE = /^[a-z0-9-]{1,32}$/;
+// VULCAN HOLD (AS-7 paste injection): holder_session / member_session are
+// caller-written and shown to the owner (the sessions board, `quox sessions`),
+// so a value a shell would read as syntax is refused at write time. Wider than the
+// paste-safe session name (sessionsIndex.js SAFE_SESSION_NAME_RE) because real
+// holders include `resident:<host>` and `resident:<host>@<lease8>` (agentAttach.js)
+// and conversation UUIDs; still no space, quote, $, `, ;, |, &, <, >, newline, and
+// no leading `-` or `#`. The board only offers a copy for the stricter rule.
+const HOLDER_SESSION_RE = /^[A-Za-z0-9_][A-Za-z0-9._:@#-]{0,127}$/;
 
 // QUOXIDENTITY P10: a member row lapses (and is dropped by the sweep) after
 // this long without a heartbeat. Matches the default held TTL.
@@ -76,6 +84,10 @@ function rowToRecord(row) {
     assigned_to: row.assigned_to || null,
     discord_channel_id: row.discord_channel_id || null,
     discord_webhook_url: row.discord_webhook_url || null,
+    // QUOXIDENTITY AS-4 (064): Discord is off by default for new slots. A row read
+    // without the column (pre-064 schema) predates the flag and is treated as on,
+    // the same answer the 064 backfill gives it.
+    discord_enabled: row.discord_enabled === undefined || row.discord_enabled === null ? true : row.discord_enabled === 1,
     last_read_at: row.last_read_at || null,
     last_read_rowid: row.last_read_rowid == null ? null : row.last_read_rowid,
     // DEVSUITE-SLOTS P1-TRUST slice 3: sweepStale stamps last_heartbeat_at
@@ -119,9 +131,16 @@ function countUnreadMessages(db, { orgId, slotId, holderSession, sinceExclusive,
     where += ' AND (from_label IS NULL OR from_label != ?)';
     params.push(holderSession);
   }
-  const row = db.prepare(`SELECT COUNT(*) AS c FROM dev_slot_messages WHERE ${where}`).get(...params);
+  // Bounded work (QUOXON, a 13 s blocking GET /api/v1/slots): the count stops at
+  // UNREAD_COUNT_CAP, so a slot nobody ever read costs at most that many rows, not its
+  // whole history. The (org_id, slot_id) index carries rowid, so the cursor is a seek.
+  params.push(UNREAD_COUNT_CAP);
+  const row = db.prepare(`SELECT COUNT(*) AS c FROM (SELECT 1 FROM dev_slot_messages WHERE ${where} LIMIT ?)`).get(...params);
   return row ? row.c : 0;
 }
+
+// unread_count saturates here: a value of UNREAD_COUNT_CAP reads as "this many or more".
+const UNREAD_COUNT_CAP = 999;
 
 /**
  * @param {object} deps
@@ -145,7 +164,7 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
 
   // Attaches the derived unread_count (see countUnreadMessages above) to an
   // already-built record. A no-op for null (unknown slot).
-  function withUnread(record) {
+  function withUnread(record, members) {
     if (!record) return record;
     const unread_count = countUnreadMessages(db(), {
       orgId: record.org_id,
@@ -154,7 +173,24 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
       sinceExclusive: record.last_read_at,
       sinceRowid: record.last_read_rowid,
     });
-    return { ...record, unread_count, members: listLiveMembers(record.org_id, record.name) };
+    return { ...record, unread_count, members: members || listLiveMembers(record.org_id, record.name) };
+  }
+
+  // Every live member of every slot in one org, one query, grouped by slot name
+  // (listSlots used to run listLiveMembers once per slot).
+  function liveMembersBySlot(orgId) {
+    const cutoff = new Date(Date.parse(now()) - MEMBER_TTL_MS).toISOString();
+    const rows = db().prepare(`
+      SELECT slot_name, member_key, agent_id, splinter, member_session, joined_at, last_heartbeat_at
+      FROM dev_slot_members WHERE org_id = ? AND last_heartbeat_at >= ?
+      ORDER BY joined_at ASC, rowid ASC
+    `).all(orgId, cutoff);
+    const bySlot = new Map();
+    for (const { slot_name, ...m } of rows) {
+      if (!bySlot.has(slot_name)) bySlot.set(slot_name, []);
+      bySlot.get(slot_name).push(m);
+    }
+    return bySlot;
   }
 
   function listLiveMembers(orgId, name) {
@@ -173,6 +209,8 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
     if (!orgId || !name || !memberKey || !agentId || !memberSession) {
       throw new Error('joinMember: orgId, name, memberKey, agentId and memberSession are required');
     }
+    // A member is promoted to holder on release, so its session meets the holder rule.
+    if (!HOLDER_SESSION_RE.test(String(memberSession))) return { ok: false, code: 'bad_session' };
     const slot = getSlotRow(orgId, name);
     if (!slot) return { ok: false, code: 'not_found' };
     if (slot.state !== 'held') return { ok: false, code: 'not_held' };
@@ -191,7 +229,8 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
   function listSlots({ orgId } = {}) {
     if (!orgId) throw new Error('listSlots: orgId is required');
     const rows = db().prepare('SELECT * FROM dev_slots WHERE org_id = ? ORDER BY name').all(orgId);
-    return rows.map(rowToRecord).map(withUnread);
+    const members = liveMembersBySlot(orgId);
+    return rows.map(rowToRecord).map((r) => withUnread(r, members.get(r.name) || []));
   }
 
   // DEVSUITE-SLOTS Phase 5: single-slot lookup for the say/read routes
@@ -266,6 +305,7 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
     if (!orgId || !name || !holderSession) {
       throw new Error('checkoutSlot: orgId, name and holderSession are required');
     }
+    if (!HOLDER_SESSION_RE.test(String(holderSession))) return { ok: false, code: 'bad_session' };
     if (create) {
       if (!SLOT_NAME_RE.test(name)) return { ok: false, code: 'bad_name' };
       const t = now();
@@ -506,14 +546,16 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
   // session is simply skipped, never stolen. Returns the list of slots the
   // caller actually won; an empty array is a normal outcome (nothing
   // assigned, or everything assigned is already held elsewhere).
-  function claimForSession({ orgId, session, holderKind, hostId } = {}) {
+  // FND_01M772PBVFC4HGBBVQ97F4AZFE: holderIdentity (the caller's VERIFIED identity) binds
+  // the claimed hold, or the claimant could not release its own claim (release is identity-proven).
+  function claimForSession({ orgId, session, holderKind, hostId, holderIdentity } = {}) {
     if (!orgId || !session) throw new Error('claimForSession: orgId and session are required');
     const rows = db().prepare(
       "SELECT * FROM dev_slots WHERE org_id = ? AND assigned_to = ? AND state = 'free'"
     ).all(orgId, session);
     const claimed = [];
     for (const row of rows) {
-      const result = checkoutSlot({ orgId, name: row.name, holderSession: session, holderKind, hostId });
+      const result = checkoutSlot({ orgId, name: row.name, holderSession: session, holderKind, hostId, holderIdentity });
       if (result.ok) claimed.push(result.slot);
     }
     return claimed;
@@ -578,7 +620,7 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
     // caller can rewrite per-slot status surfaces (the Discord pinned card,
     // item 5) for exactly the slots that transitioned, without a diff pass.
     const wentStale = skipHeld ? [] : db().prepare(`
-      SELECT org_id, name, holder_session, host_id, discord_channel_id FROM dev_slots
+      SELECT org_id, name, holder_session, host_id, discord_channel_id, discord_enabled FROM dev_slots
       WHERE state = 'held' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < ? AND ${noLiveMember}
     `).all(heldCutoff, heldCutoff);
     const heldToStale = skipHeld ? 0 : db().prepare(`
@@ -587,7 +629,7 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
     `).run(t, heldCutoff, heldCutoff).changes;
 
     const wentFree = skipStale ? [] : db().prepare(`
-      SELECT org_id, name, holder_session, host_id, discord_channel_id FROM dev_slots
+      SELECT org_id, name, holder_session, host_id, discord_channel_id, discord_enabled FROM dev_slots
       WHERE state = 'stale' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < ?
     `).all(staleCutoff);
     const staleToFree = skipStale ? 0 : db().prepare(`
@@ -615,6 +657,16 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
     db().prepare(
       'UPDATE dev_slots SET discord_channel_id = ?, discord_webhook_url = ? WHERE org_id = ? AND name = ?'
     ).run(channelId || null, webhookUrl || null, orgId, name);
+    return { ok: true, slot: rowToRecord(getSlotRow(orgId, name)) };
+  }
+
+  // QUOXIDENTITY AS-4: the per-slot Discord switch. Off stops the bridge; it never
+  // touches discord_channel_id, so the channel and its history are kept.
+  function setSlotDiscordEnabled({ orgId, name, enabled }) {
+    const existing = getSlotRow(orgId, name);
+    if (!existing) return { ok: false, code: 'not_found' };
+    db().prepare('UPDATE dev_slots SET discord_enabled = ? WHERE org_id = ? AND name = ?')
+      .run(enabled ? 1 : 0, orgId, name);
     return { ok: true, slot: rowToRecord(getSlotRow(orgId, name)) };
   }
 
@@ -647,6 +699,7 @@ function createDevSlotsStore({ getDb, now = () => new Date().toISOString() } = {
     claimForSession,
     setSlotRoomId,
     setSlotDiscord,
+    setSlotDiscordEnabled,
     sweepStale,
     listHeldSlots,
   };
@@ -660,6 +713,8 @@ function readThroughOf(delivered) {
 
 module.exports = {
   SLOT_NAME_RE,
+  HOLDER_SESSION_RE,
+  UNREAD_COUNT_CAP,
   MEMBER_TTL_MS,
   isSlotVoice,
   createDevSlotsStore,

@@ -56,9 +56,17 @@ async function signBundleManifest(manifest, options = {}) {
   const canonical = canonicalize(message);
   const data = Buffer.from(canonical, 'utf-8');
 
+  let kp = null;
+  let kpErr = null;
+  try { kp = getHookKeypair(); } catch (err) { kpErr = err; }
+
+  // TRUST-LAYER P2 signer mode: the signer signs (typed volt-bundle request) or the bundle stays unsigned with
+  // the reason. The ephemeral and HMAC fallbacks below are never used in signer mode.
+  if (isSignerFacade(kp)) return signViaSigner(kp, manifest, message, data);
+
   // Primary: persistent WARD keypair
   try {
-    const kp = getHookKeypair();
+    if (kpErr) throw kpErr;
     if (kp && kp.privateKey && kp.publicKey && kp.keyId) {
       const sigBuf = crypto.sign(null, data, kp.privateKey);
       const pubDer = kp.publicKey.export({ type: 'spki', format: 'der' });
@@ -125,7 +133,36 @@ async function signBundleManifest(manifest, options = {}) {
   };
 }
 
+/** TRUST-LAYER P2: a getHookKeypair() result that is the signer-mode facade (lib/trust/signerClient.js). */
+function isSignerFacade(kp) {
+  return !!(kp && kp.mode === 'signer' && !kp.privateKey);
+}
+
+/** The record for an artifact the signer did not sign: no signature, the reason in plain words. */
+function unsignedRecord(base, err) {
+  const why = String((err && (err.code || err.message)) || err || 'unknown').slice(0, 160);
+  return { ...base, sig_type: 'none', key_id: null, signature: null, public_key: null, unsigned_reason: `signer did not sign (${why})` };
+}
+
+async function signViaSigner(facade, manifest, message, data) {
+  const base = { sig_version: '0.1', signer_id: 'quox-signer', signed_ts: new Date().toISOString(), scope: 'bundle', message };
+  try {
+    if (typeof facade.signVoltManifest !== 'function') throw Object.assign(new Error('signer not configured'), { code: 'signer_not_configured' });
+    const r = await facade.signVoltManifest(manifest, { expectedBytes: data });
+    // The signer rebuilt the message itself; it must be the one this collector would have signed.
+    if (!r || !r.message || canonicalize(r.message) !== canonicalize(message)) {
+      throw Object.assign(new Error('signer message differs from the manifest message'), { code: 'signer_message_mismatch' });
+    }
+    return { ...base, signed_ts: r.signed_at || base.signed_ts, sig_type: 'ed25519', key_id: r.key_id, signature: r.sig, public_key: r.public_key };
+  } catch (err) {
+    console.warn('[VOLT/Sign] signer mode: bundle left unsigned:', (err && (err.code || err.message)) || err);
+    return unsignedRecord(base, err);
+  }
+}
+
 module.exports = {
   signBundleManifest,
   canonicalize,
+  isSignerFacade,
+  unsignedRecord,
 };

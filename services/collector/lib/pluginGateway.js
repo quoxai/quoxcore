@@ -13,6 +13,14 @@ const http = require('http');
 const https = require('https');
 const { isPluginLicensed: defaultIsPluginLicensed } = require('./licenseGate.js');
 const { mintOrgTicket } = require('./pluginOrgTicket.js');
+const { callerOrgRole, CAPPED_ROLES: READ_ONLY_ROLES } = require('./roleToolCap.js');
+
+// VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: methods a read-only org role may send
+// through ANY plugin backend. Plugin backends gate little on their own, so the
+// gateway is the one place viewer and runner are held to reads. The role set is
+// roleToolCap's CAPPED_ROLES itself (not a copy), so the agent tool cap and this
+// gate cannot drift apart.
+const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 // ── Plugin backend registry ──────────────────────────────────────────────
 
@@ -82,6 +90,15 @@ function buildBackendTarget(baseUrl, rawPath) {
         throw new Error('Plugin path attempted to change the backend target');
     }
     return target;
+}
+
+/** Drop every `_method` query key (case-insensitive, after decoding). The query
+ *  is only re-serialised when one was present, so other requests pass byte for byte. */
+function stripMethodOverride(target) {
+    const keys = [...new Set([...target.searchParams.keys()])];
+    const overrides = keys.filter((k) => k.toLowerCase() === '_method');
+    if (overrides.length === 0) return;
+    for (const k of overrides) target.searchParams.delete(k);
 }
 
 /** TLS verification is on unless an admin opted this backend out explicitly. */
@@ -248,6 +265,15 @@ async function proxyToPlugin(req, res, pluginId, deps = {}) {
         return res.status(401).json({ error: 'authentication_required' });
     }
 
+    // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: org role gate. The role comes
+    // only from the verified token (never a client header); a viewer may read
+    // but every write method is refused here, before anything is forwarded.
+    // Service-key calls carry no req.user and are unchanged.
+    const userRole = req.user ? callerOrgRole(req) : null;
+    if (userRole && READ_ONLY_ROLES.has(userRole) && !READ_METHODS.has(String(req.method || '').toUpperCase())) {
+        return res.status(403).json({ error: 'read_only_role', role: userRole, plugin: pluginId });
+    }
+
     // Rate limit check — per user, so one busy cockpit never starves others.
     if (!checkRateLimit(pluginId, req.user?.id || req.ip || 'anon')) {
         return res.status(429).json({ error: 'Rate limit exceeded for plugin backend' });
@@ -264,6 +290,12 @@ async function proxyToPlugin(req, res, pluginId, deps = {}) {
         } catch (e) {
             return res.status(400).json({ error: `Invalid plugin path: ${e.message}` });
         }
+        // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: never forward a method
+        // override. A backend that later adds method-override support must not
+        // turn a read-only role's GET into a write behind the role gate. Any
+        // _method query key (any case, decoded) is dropped; override headers
+        // never pass because the forwarded headers are built from scratch below.
+        stripMethodOverride(target);
         const transport = target.protocol === 'https:' ? https : http;
         const orgTicket = req.user?.org_id
             ? mintOrgTicket({ pluginId, orgId: req.user.org_id, userId: req.user.id })
@@ -280,6 +312,9 @@ async function proxyToPlugin(req, res, pluginId, deps = {}) {
                 'X-Forwarded-For': req.ip,
                 // Forward user info if available
                 ...(req.user ? { 'X-User-Id': req.user.id, 'X-User-Email': req.user.email } : {}),
+                // The caller's org role, from the verified token, so backends
+                // can gate finer than the gateway's viewer read-only rule.
+                ...(userRole ? { 'X-User-Role': userRole } : {}),
                 // Org scoping for multi-tenant plugin backends: the backend
                 // must never trust a client-declared org — only this header,
                 // derived from the verified token (SPATIAL-W2).

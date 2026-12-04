@@ -26,6 +26,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { resolveOrgId } from './helpers.js';
+import { withStepUp } from '../core/stepUpPrompt.js';
 
 /**
  * Rethrow so bin/quox.js's handleError sets the house exit code (3 auth,
@@ -37,7 +38,7 @@ import { resolveOrgId } from './helpers.js';
  * The added value here is the EXPLANATION, not the exit code, so annotate and
  * rethrow rather than swallow.
  */
-function annotate(err) {
+export function annotate(err) {
   const msg = err?.message || String(err);
   if (/not licensed/i.test(msg)) {
     err.message = `${msg}\nThe service is running and refusing you: that is the licence gate working, not a fault.`;
@@ -49,10 +50,42 @@ function annotate(err) {
   throw err;
 }
 
+/**
+ * BROWSERQ P0: one line saying whether qlarity will honour this org's list.
+ * `enforcement` comes from GET /api/v1/qlarity-allowlist; an older collector
+ * that does not send it gets no line rather than a guess.
+ */
+export function enforcementLine(enforcement) {
+  if (!enforcement || typeof enforcement !== 'object') return null;
+  if (enforcement.enforced && enforcement.fingerprint) {
+    return `Qlarity org allowlists: ENFORCED (key ${enforcement.fingerprint})${enforcement.rotated_at ? `, rotated at ${enforcement.rotated_at}` : ''}`;
+  }
+  return 'Qlarity org allowlists: NOT ENFORCED (install-wide list only)';
+}
+
+/**
+ * Inspectors whose server-side run() calls assertSelector (qlarity/src/inspectors.js).
+ * The registry lives in another repo and `inspectors list` does not expose the
+ * flag, so this mirrors it; storage, dom_summary, layout_health and
+ * responsive_sweep default or skip the selector and are deliberately absent.
+ */
+export const SELECTOR_INSPECTORS = ['computed_style', 'pseudo_style', 'text_content', 'attribute', 'count', 'bounding_box', 'expect'];
+
+/** Keep scheme+host+port only (lowercased); anything unparseable goes through for the server to explain. */
+export function normaliseOrigin(input) {
+  try {
+    const u = new URL(String(input).trim());
+    if (!/^https?:$/.test(u.protocol)) return input;
+    return u.origin;
+  } catch {
+    return input;
+  }
+}
+
 // quox#907: a browser login is slower than a read; well above the client's 30s default.
 const LOGIN_TIMEOUT_MS = 120000;
 
-async function call(client, id, params = {}, body, extra = {}) {
+export async function call(client, id, params = {}, body, extra = {}) {
   const ep = resolveEndpoint(id, params);
   const opts = { service: ep.service, ...extra };
   if (body) opts.body = body;
@@ -122,7 +155,7 @@ export function findReusableSessionId(loggedInMap, liveSessions, targetOrigin) {
  * one-shot verb (that would silently log the caller back out). The
  * `reused` flag on the return value is what a caller uses to decide.
  */
-async function openSession(client, url, { waitUntil, extraWaitMs, sessionId: explicitSessionId } = {}) {
+export async function openSession(client, url, { waitUntil, extraWaitMs, sessionId: explicitSessionId } = {}) {
   let sessionId = explicitSessionId || null;
   let reused = Boolean(explicitSessionId);
 
@@ -155,6 +188,12 @@ async function openSession(client, url, { waitUntil, extraWaitMs, sessionId: exp
   }
 
   const openBody = { url };
+  // qlarity#23: a REUSED session (a login, or --session) may be in use by
+  // another one-shot right now. Take a dedicated page in it, so this call
+  // shares the login cookies but never another request's page. A qlarity
+  // that predates pages ignores the flag and returns no page_id, and the
+  // call falls back to the session's default page exactly as before.
+  if (reused) openBody.new_page = true;
   // SPA pages finish rendering AFTER the load event, so a plain 'load' capture
   // catches a splash/initialising screen. These pass through to qlarity's
   // navigate (wait_until + extra_wait_ms) so one-shots can wait for the app.
@@ -173,11 +212,33 @@ async function openSession(client, url, { waitUntil, extraWaitMs, sessionId: exp
     }
     throw err;
   }
-  return { sessionId, opened, reused };
+  return { sessionId, opened, reused, pageId: opened?.page_id || null };
+}
+
+/**
+ * The URL the server actually captured (qlarity#23 final_url), falling back
+ * to the older `url` field.
+ */
+export function shownUrl(opened) {
+  return opened?.final_url || opened?.url;
+}
+
+/**
+ * The one-shot exit path: a FRESH session is closed whole; a reused one only
+ * loses the page this call opened in it (never the session, which would log
+ * the caller out).
+ */
+export async function finishOneShot(client, { sessionId, reused, pageId }) {
+  if (!sessionId) return;
+  if (!reused) {
+    try { await call(client, 'qlarity.session.close', { sessionId }); } catch { /* reaper will get it */ }
+  } else if (pageId) {
+    try { await call(client, 'qlarity.session.page.close', { sessionId, pageId }); } catch { /* closed with the session */ }
+  }
 }
 
 /** Shared parse of the settle options common to the one-shot inspection verbs. */
-function settleOpts(options) {
+export function settleOpts(options) {
   const out = {};
   if (options.waitUntil) out.waitUntil = options.waitUntil;
   if (options.settle) {
@@ -217,11 +278,11 @@ export function parseCaptureGeometryOptions({ viewport, deviceScaleFactor } = {}
 }
 
 /** Where one-shot screenshots land. Binary, so stdout is the wrong place. */
-function screenshotDir() {
+export function screenshotDir() {
   return path.join(os.homedir(), '.local', 'share', 'quox', 'qlarity-shots');
 }
 
-function screenshotFilename(url) {
+export function screenshotFilename(url) {
   let host = 'page';
   try { host = new URL(url).hostname || host; } catch { /* keep default */ }
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
@@ -300,6 +361,8 @@ export function registerQlarityCommands(program, ctx) {
           process.stdout.write('install-wide (set by the operator, applies to every org):\n');
           for (const e of d.install_wide) process.stdout.write(`  ${e}\n`);
         }
+        const line = enforcementLine(d.enforcement);
+        if (line) process.stdout.write(`${line}\n`);
       } catch (err) {
         annotate(err);
       }
@@ -308,14 +371,21 @@ export function registerQlarityCommands(program, ctx) {
   al.command('add <origin>')
     .description('Declare an origin this org may inspect, e.g. https://staging.example.com')
     .option('--note <text>', 'why it is allowed, shown alongside it later')
-    .action(async (origin, opts) => {
+    .action(async (rawOrigin, opts) => {
+      const origin = normaliseOrigin(rawOrigin);
       try {
+        if (origin !== rawOrigin) process.stdout.write(`allowlisting ${origin} (scheme+host+port of ${rawOrigin})\n`);
         const d = await call(client, 'qlarity.orgAllowlist.add', {}, { origin, note: opts.note });
         process.stdout.write(`\u{1F50D} QLARITY: added ${d.entry.origin}\n`);
         process.stdout.write(`  ${d.origins.length} origin(s) now declared for this org\n`);
       } catch (err) {
         // A refusal here is usually a wildcard or a typo, and the server sends
         // the reason. Surface it instead of a bare 400.
+        if (err?.status === 403) {
+          process.stderr.write(`Not added: adding an origin is an org-admin action by design (an agent cannot self-authorize egress).\nRetry as an org admin: quox -p <admin-profile> qlarity origins add ${origin}\n`);
+          process.exitCode = 4;
+          return;
+        }
         if (err?.status === 400 && err?.message) {
           process.stderr.write(`Not added: ${err.message}\n`);
           process.exitCode = 1;
@@ -334,6 +404,38 @@ export function registerQlarityCommands(program, ctx) {
         else process.stdout.write(`nothing to remove: ${origin} was not declared for this org\n`);
       } catch (err) {
         annotate(err);
+      }
+    });
+
+  // BROWSERQ P0: the service key the collector proves itself to qlarity with.
+  // Minted by the collector; rotating it is an install-admin action with a
+  // step-up PIN. Only fingerprints are ever shown.
+  const key = q.command('key')
+    .description('The collector-minted key that lets qlarity honour org allowlists');
+
+  key.command('rotate')
+    .description('Mint a new Qlarity service key (install admin + step-up PIN; fingerprints only)')
+    .action(async () => {
+      const ep = resolveEndpoint('qlarity.key.rotate');
+      let d;
+      try {
+        d = await withStepUp(
+          (headers) => client.post(ep.path, { service: ep.service, headers }),
+          { client, orgId: ctx.auth?.getOrgId?.(program.opts().org) || null, scope: 'override', io: ctx.stepUpIO, what: 'Rotating the Qlarity service key' },
+        );
+      } catch (err) {
+        if (err?.status === 403 && err?.body?.error === 'install_admin_required') {
+          process.stderr.write('Not rotated: the Qlarity service key is install-wide, so rotating it needs an install admin (an org admin is not enough).\n');
+          process.exitCode = 4;
+          return;
+        }
+        throw err;
+      }
+      if (wantsJson({})) { process.stdout.write(`${JSON.stringify(d, null, 2)}\n`); return; }
+      process.stdout.write(`\u{1F50D} QLARITY: service key rotated ${d.old_fingerprint || 'none'} -> ${d.fingerprint}${d.rotated_at ? ` at ${d.rotated_at}` : ''}\n`);
+      process.stdout.write('  qlarity picks the new key up on its next mismatch (within 30s); the first session after may need a retry.\n');
+      if (d.env_override_active) {
+        process.stdout.write('  warning: QLARITY_SERVICE_KEY is set in the collector env and still wins; this rotation has no effect until it is removed.\n');
       }
     });
 
@@ -395,14 +497,22 @@ export function registerQlarityCommands(program, ctx) {
     .option('--session <id>', 'reuse an existing session (e.g. one left open by `quox qlarity login`) instead of opening a fresh one')
     .option('--json', 'raw JSON output')
     .action(async (url, options) => {
+      if (SELECTOR_INSPECTORS.includes(options.inspector) && !options.selector) {
+        process.stderr.write(`${options.inspector} needs --selector. Try: quox qlarity read ${url} --inspector ${options.inspector} --selector 'body'\n`);
+        process.exitCode = 2;
+        return;
+      }
       let sessionId = null;
       let reused = false;
+      let pageId = null;
       try {
-        const { sessionId: sid, opened, reused: wasReused } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
+        const { sessionId: sid, opened, reused: wasReused, pageId: pid } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
         sessionId = sid;
         reused = wasReused;
+        pageId = pid;
 
         const args = {};
+        if (pageId) args.page_id = pageId;
         if (options.selector) args.selector = options.selector;
         if (options.key) args.key = options.key;
         if (options.properties) args.properties = options.properties.split(',').map((x) => x.trim());
@@ -423,7 +533,7 @@ export function registerQlarityCommands(program, ctx) {
         if (wantsJson(options)) {
           process.stdout.write(`${JSON.stringify({ page: opened, result: r.result, blocked: blocked.blocked }, null, 2)}\n`);
         } else {
-          process.stdout.write(`\u{1F50D} QLARITY: ${opened.url} (${opened.status}) ${opened.title || ''}\n\n`);
+          process.stdout.write(`\u{1F50D} QLARITY: ${shownUrl(opened)} (${opened.status}) ${opened.title || ''}\n\n`);
           process.stdout.write(`${options.inspector}:\n${JSON.stringify(r.result, null, 2)}\n`);
           if (blocked.blocked?.length) {
             // Surfaced even on success: a page that silently failed to load a
@@ -439,10 +549,9 @@ export function registerQlarityCommands(program, ctx) {
         // `quox qlarity login` session, or an explicit --session): closing
         // one of those would silently log the caller back out. A stranded
         // FRESH context lives until the reaper and counts against this
-        // org's concurrency cap meanwhile, so those are always closed.
-        if (sessionId && !reused) {
-          try { await call(client, 'qlarity.session.close', { sessionId }); } catch { /* reaper will get it */ }
-        }
+        // org's concurrency cap meanwhile, so those are always closed. A
+        // reused session only loses the page this call opened (qlarity#23).
+        await finishOneShot(client, { sessionId, reused, pageId });
       }
     });
 
@@ -460,17 +569,19 @@ export function registerQlarityCommands(program, ctx) {
     .action(async (url, options) => {
       let sessionId = null;
       let reused = false;
+      let pageId = null;
       try {
-        const { sessionId: sid, opened, reused: wasReused } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
+        const { sessionId: sid, opened, reused: wasReused, pageId: pid } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
         sessionId = sid;
         reused = wasReused;
+        pageId = pid;
 
-        const c = await call(client, 'qlarity.session.console', { sessionId });
+        const c = await call(client, 'qlarity.session.console', { sessionId, pageId });
 
         if (wantsJson(options)) {
           process.stdout.write(`${JSON.stringify({ page: opened, messages: c.messages, total: c.total, dropped: c.dropped }, null, 2)}\n`);
         } else {
-          process.stdout.write(`\u{1F50D} QLARITY: ${opened.url} (${opened.status}) ${opened.title || ''}\n\n`);
+          process.stdout.write(`\u{1F50D} QLARITY: ${shownUrl(opened)} (${opened.status}) ${opened.title || ''}\n\n`);
           process.stdout.write(`console (${c.total}):\n${JSON.stringify(c.messages, null, 2)}\n`);
           if (c.dropped) {
             // Reported, never hidden: a caller reading a truncated log would
@@ -481,9 +592,7 @@ export function registerQlarityCommands(program, ctx) {
       } catch (err) {
         annotate(err);
       } finally {
-        if (sessionId && !reused) {
-          try { await call(client, 'qlarity.session.close', { sessionId }); } catch { /* reaper will get it */ }
-        }
+        await finishOneShot(client, { sessionId, reused, pageId });
       }
     });
 
@@ -496,17 +605,19 @@ export function registerQlarityCommands(program, ctx) {
     .action(async (url, options) => {
       let sessionId = null;
       let reused = false;
+      let pageId = null;
       try {
-        const { sessionId: sid, opened, reused: wasReused } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
+        const { sessionId: sid, opened, reused: wasReused, pageId: pid } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
         sessionId = sid;
         reused = wasReused;
+        pageId = pid;
 
-        const n = await call(client, 'qlarity.session.network', { sessionId });
+        const n = await call(client, 'qlarity.session.network', { sessionId, pageId });
 
         if (wantsJson(options)) {
           process.stdout.write(`${JSON.stringify({ page: opened, events: n.events, total: n.total, dropped: n.dropped }, null, 2)}\n`);
         } else {
-          process.stdout.write(`\u{1F50D} QLARITY: ${opened.url} (${opened.status}) ${opened.title || ''}\n\n`);
+          process.stdout.write(`\u{1F50D} QLARITY: ${shownUrl(opened)} (${opened.status}) ${opened.title || ''}\n\n`);
           process.stdout.write(`network (${n.total}):\n${JSON.stringify(n.events, null, 2)}\n`);
           if (n.dropped) {
             process.stdout.write(`\n${n.dropped} event(s) dropped (ring buffer full)\n`);
@@ -515,9 +626,7 @@ export function registerQlarityCommands(program, ctx) {
       } catch (err) {
         annotate(err);
       } finally {
-        if (sessionId && !reused) {
-          try { await call(client, 'qlarity.session.close', { sessionId }); } catch { /* reaper will get it */ }
-        }
+        await finishOneShot(client, { sessionId, reused, pageId });
       }
     });
 
@@ -542,6 +651,7 @@ export function registerQlarityCommands(program, ctx) {
     .action(async (url, options) => {
       let sessionId = null;
       let reused = false;
+      let pageId = null;
       try {
         // Validate before any session exists: nothing to leak on a typo.
         let geometry;
@@ -552,11 +662,13 @@ export function registerQlarityCommands(program, ctx) {
           process.exitCode = 2;
           return;
         }
-        const { sessionId: sid, opened, reused: wasReused } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
+        const { sessionId: sid, opened, reused: wasReused, pageId: pid } = await openSession(client, url, { ...settleOpts(options), sessionId: options.session });
         sessionId = sid;
         reused = wasReused;
+        pageId = pid;
 
         const body = { ...geometry };
+        if (pageId) body.page_id = pageId;
         if (options.selector) body.selector = options.selector;
         if (options.fullPage) body.full_page = true;
         if (options.waitFor) body.wait_for = options.waitFor;
@@ -568,10 +680,11 @@ export function registerQlarityCommands(program, ctx) {
 
         const dir = screenshotDir();
         fs.mkdirSync(dir, { recursive: true });
-        const file = path.join(dir, screenshotFilename(opened.url || url));
+        const file = path.join(dir, screenshotFilename(shownUrl(opened) || url));
         fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
 
-        process.stdout.write(`\u{1F50D} QLARITY: ${opened.url} (${opened.status}) ${opened.title || ''}\n`);
+        // qlarity#23: the page the screenshot actually captured.
+        process.stdout.write(`\u{1F50D} QLARITY: ${shot.final_url || shownUrl(opened)} (${opened.status}) ${opened.title || ''}\n`);
         process.stdout.write(`saved ${shot.bytes} bytes to ${file}\n`);
         process.stdout.write(`sha256 ${shot.sha256}\n`);
         if (shot.viewport) {
@@ -580,9 +693,7 @@ export function registerQlarityCommands(program, ctx) {
       } catch (err) {
         annotate(err);
       } finally {
-        if (sessionId && !reused) {
-          try { await call(client, 'qlarity.session.close', { sessionId }); } catch { /* reaper will get it */ }
-        }
+        await finishOneShot(client, { sessionId, reused, pageId });
       }
     });
 
@@ -660,10 +771,23 @@ export function registerQlarityCommands(program, ctx) {
           throw loginErr;
         }
 
-        if (r.logged_in) {
-          loggedIn[normalizedOrigin] = { sessionId, logged_in_at: new Date().toISOString() };
+        if (r.logged_in && r.org_switched === false) {
+          // quox#1786: the credential asked for a dashboard org and the switch
+          // was refused. The session IS logged in, but to the wrong org, so it
+          // is not recorded as reusable: later one-shots would silently
+          // inspect the wrong org.
+          process.stdout.write(`\u{1F50D} QLARITY: logged in to ${normalizedOrigin} but the switch to org ${r.org_id} was refused (status ${r.org_switch_status ?? 'none'}, ${r.org_switch_error || 'unknown'})\n`);
+          process.stdout.write(`session ${sessionId} left open for inspection (not marked reusable); close it with \`quox qlarity close ${sessionId}\` when done\n`);
+          process.exitCode = 1;
+        } else if (r.logged_in) {
+          loggedIn[normalizedOrigin] = {
+            sessionId,
+            logged_in_at: new Date().toISOString(),
+            ...(r.org_switched ? { org_id: r.org_id } : {}),
+          };
           writeLoggedInSessions(loggedIn);
           process.stdout.write(`\u{1F50D} QLARITY: logged in to ${normalizedOrigin} — session ${sessionId} kept open for reuse\n`);
+          if (r.org_switched) process.stdout.write(`dashboard org: ${r.org_id}\n`);
           process.stdout.write(`evidence: ${r.evidence}\n`);
         } else {
           // Do NOT record this session as reusable: a failed login left

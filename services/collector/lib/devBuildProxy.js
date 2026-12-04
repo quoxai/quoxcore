@@ -114,12 +114,36 @@ function requireBuildHost(req, res, getServer, hostId) {
     res.status(403).json({ error: 'org_scope_mismatch' });
     return null;
   }
+  // FND_01M84CHFR99HY7FT3H2ZSQQWTJ: a service caller acting FOR an org (BOB's approved dispatch names
+  // the caller's org) may only touch that org's host. An org-less service caller is unchanged.
+  const assertedOrg = req.service ? ((req.body && req.body.org_id) || (req.query && req.query.org_id) || null) : null;
+  // VULCAN follow-up: an org-less service call is refused outright, so no future caller can act on a host without
+  // naming whose it is (BOB, the only service caller, always sends the caller's org).
+  if (req.service && !assertedOrg) {
+    res.status(403).json({ error: 'org_required' });
+    return null;
+  }
+  if (assertedOrg && server.org_id && assertedOrg !== server.org_id) {
+    res.status(403).json({ error: 'org_scope_mismatch' });
+    return null;
+  }
   const enabled = Array.isArray(server.enabled_capabilities) ? server.enabled_capabilities : [];
   if (!enabled.includes(DEV_BUILD_CAPABILITY)) {
     res.status(409).json({ error: `dev.build is not enabled on ${hostId} (enabled: ${enabled.join(', ') || 'none'})` });
     return null;
   }
   return server;
+}
+
+/**
+ * The org whose dev-profile key signs the envelope. The host only trusts its
+ * OWN org's key, so a host with an org always wins; the caller-derived org is
+ * only a fallback for an unowned host row. Without this, a service-key caller
+ * with no org in the request (an approved bob_dispatch_build) was signed as
+ * 'default' and the host refused it with "unknown key ID" (QUOXON 11-05).
+ */
+function signingOrgFor(server, req, resolveOrgId) {
+  return (server && server.org_id) || resolveOrgId(req);
 }
 
 /**
@@ -136,9 +160,10 @@ function createDevBuildDispatchHandler(deps) {
     if (!target || typeof target !== 'string' || !target.trim()) {
       return res.status(400).json({ error: 'target is required' });
     }
-    if (!requireBuildHost(req, res, getServer, hostId)) return;
+    const server = requireBuildHost(req, res, getServer, hostId);
+    if (!server) return;
 
-    const orgId = resolveOrgId(req);
+    const orgId = signingOrgFor(server, req, resolveOrgId);
     const caller = (req.user && (req.user.email || req.user.id)) || 'service';
     const input = {
       target: target.trim(),
@@ -180,9 +205,10 @@ function createDevBuildStatusHandler(deps) {
   const { getServer, invoke, resolveOrgId } = deps;
   return async function devBuildStatusHandler(req, res) {
     const hostId = req.params.hostId;
-    if (!requireBuildHost(req, res, getServer, hostId)) return;
+    const server = requireBuildHost(req, res, getServer, hostId);
+    if (!server) return;
     try {
-      const output = await invoke({ orgId: resolveOrgId(req), hostId, method: 'status', input: {} });
+      const output = await invoke({ orgId: signingOrgFor(server, req, resolveOrgId), hostId, method: 'status', input: {} });
       return res.json({ host_id: hostId, ...output });
     } catch (err) {
       const status = err && err.agentRefusal ? 422 : 502;
@@ -199,9 +225,10 @@ function createDevBuildTargetsHandler(deps) {
   const { getServer, invoke, resolveOrgId } = deps;
   return async function devBuildTargetsHandler(req, res) {
     const hostId = req.params.hostId;
-    if (!requireBuildHost(req, res, getServer, hostId)) return;
+    const server = requireBuildHost(req, res, getServer, hostId);
+    if (!server) return;
     try {
-      const output = await invoke({ orgId: resolveOrgId(req), hostId, method: 'targets', input: {} });
+      const output = await invoke({ orgId: signingOrgFor(server, req, resolveOrgId), hostId, method: 'targets', input: {} });
       return res.json({ host_id: hostId, ...output });
     } catch (err) {
       const status = err && err.agentRefusal ? 422 : 502;

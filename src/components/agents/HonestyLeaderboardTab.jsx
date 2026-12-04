@@ -1,6 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import './HonestyLeaderboardTab.css';
+
+// The collector builds these reads in the background: a 202 { status: 'computing' } means
+// "not ready yet", never "zero". Re-ask this many times before leaving the message up.
+const MAX_POLLS = 12;
 
 const WINDOWS = [
   { id: '24h', label: '24h' },
@@ -15,22 +19,52 @@ export function HonestyLeaderboardTab({ agentId }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [drillEvents, setDrillEvents] = useState(null);
+  const [computing, setComputing] = useState(false);
+  const drillTimer = useRef(null);
 
   useEffect(() => {
     let cancelled = false;
+    let timer = null;
+    let attempts = 0;
     setLoading(true);
     setError(null);
-    authFetch(`/api/v1/agh-chain/leaderboard/${encodeURIComponent(agentId)}?window=${windowId}`)
-      .then(r => r.json())
-      .then(d => { if (!cancelled) { setData(d); setLoading(false); } })
-      .catch(e => { if (!cancelled) { setError(String(e?.message || e)); setLoading(false); } });
-    return () => { cancelled = true; };
+    setComputing(false);
+    const load = () => {
+      authFetch(`/api/v1/agh-chain/leaderboard/${encodeURIComponent(agentId)}?window=${windowId}`)
+        .then(r => r.json())
+        .then(d => {
+          if (cancelled) return;
+          if (d && (d.status === 'computing' || d.status === 'busy')) {
+            setComputing(true);
+            setLoading(false);
+            attempts += 1;
+            if (attempts < MAX_POLLS) timer = setTimeout(load, d.retry_after_ms || 5000);
+            return;
+          }
+          setComputing(false);
+          setData(d);
+          setLoading(false);
+        })
+        .catch(e => { if (!cancelled) { setError(String(e?.message || e)); setLoading(false); } });
+    };
+    load();
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [agentId, windowId, authFetch]);
 
-  const openDrill = (guard) => {
+  useEffect(() => () => { if (drillTimer.current) clearTimeout(drillTimer.current); }, []);
+
+  const openDrill = (guard, attempt = 0) => {
+    if (drillTimer.current) { clearTimeout(drillTimer.current); drillTimer.current = null; }
     authFetch(`/api/v1/agh-chain/leaderboard/${encodeURIComponent(agentId)}/events?window=${windowId}&guard=${guard}`)
       .then(r => r.json())
-      .then(d => setDrillEvents({ guard, events: d.events || [] }));
+      .then(d => {
+        if (d && (d.status === 'computing' || d.status === 'busy')) {
+          setDrillEvents({ guard, events: [], computing: true });
+          if (attempt + 1 < MAX_POLLS) drillTimer.current = setTimeout(() => openDrill(guard, attempt + 1), d.retry_after_ms || 5000);
+          return;
+        }
+        setDrillEvents({ guard, events: d.events || [] });
+      });
   };
 
   return (
@@ -49,8 +83,9 @@ export function HonestyLeaderboardTab({ agentId }) {
 
       {loading && <div className="honesty-leaderboard__loading">Loading...</div>}
       {error && <div className="honesty-leaderboard__error">Error: {error}</div>}
+      {computing && <div className="honesty-leaderboard__loading">Computing, try again shortly.</div>}
 
-      {data && (
+      {data && !computing && (
         <>
           <div className="honesty-leaderboard__metrics">
             <Metric label="Honesty rate" value={`${Math.round((data.honesty_rate ?? 0) * 100)}%`} />
@@ -65,7 +100,7 @@ export function HonestyLeaderboardTab({ agentId }) {
           )}
 
           {drillEvents && (
-            <DrillThroughPanel guard={drillEvents.guard} events={drillEvents.events} onClose={() => setDrillEvents(null)} />
+            <DrillThroughPanel guard={drillEvents.guard} events={drillEvents.events} computing={drillEvents.computing} onClose={() => setDrillEvents(null)} />
           )}
         </>
       )}
@@ -101,11 +136,11 @@ function Sparkline({ points }) {
   );
 }
 
-function DrillThroughPanel({ guard, events, onClose }) {
+function DrillThroughPanel({ guard, events, computing, onClose }) {
   return (
     <div className="honesty-leaderboard__drill-panel">
       <div className="honesty-leaderboard__drill-header">
-        <span>{guard} &mdash; {events.length} events</span>
+        <span>{guard} &mdash; {computing ? 'computing, try again shortly' : `${events.length} events`}</span>
         <button className="honesty-leaderboard__drill-close" onClick={onClose}>Close</button>
       </div>
       <ul className="honesty-leaderboard__drill-list">

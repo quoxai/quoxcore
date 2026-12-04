@@ -15,7 +15,6 @@
  * Page content is never put in evidence.
  */
 
-const TurndownService = require('turndown');
 const configResolver = require('./configResolver.js');
 const net = require('node:net');
 const { pinnedFetch, pinnedLookup } = require('./pinnedHttp.js');
@@ -67,7 +66,13 @@ function resolveDeps(deps = {}) {
     getProviderKeys: deps.getProviderKeys || (async () => ({})),
     assertSafeEgressHost: deps.assertSafeEgressHost || ((h) => require('./securityDomainVerification.js').assertSafeEgressHost(h)),
     emit: deps.emit || null,
+    // #1381: provenance gate and read hook, wired by the web_read tool; absent (direct callers, tests) means no gate
+    authorizeUrl: typeof deps.authorizeUrl === 'function' ? deps.authorizeUrl : null,
+    onRead: typeof deps.onRead === 'function' ? deps.onRead : null,
+    onContent: typeof deps.onContent === 'function' ? deps.onContent : null,
+    onReadRecord: typeof deps.onReadRecord === 'function' ? deps.onReadRecord : null, // QINTEL-3: the durable read row
     agentId: deps.agentId || null,
+    userId: deps.userId || null,
   };
 }
 
@@ -78,19 +83,22 @@ function pinFor(host, checked) {
   return ip ? { lookup: pinnedLookup(host, ip) } : {};
 }
 
+// QINTEL-3: returns the stored envelope id when the sink reports one ({ stored, id } from storeAuditEnvelope), else null.
+const storedId = (r) => (r && typeof r === 'object' && r.stored !== false && (r.id || r.envelope_id)) ? String(r.id || r.envelope_id) : null;
 async function emitEvidence(d, intent, payload) {
   if (d.emit) {
-    try { await d.emit({ intent, payload }); } catch { /* evidence is best-effort */ }
-    return;
+    try { return storedId(await d.emit({ intent, payload })); } catch { /* evidence is best-effort */ }
+    return null;
   }
-  if (!_audit) return;
+  if (!_audit) return null;
   try {
-    await _audit({
+    return storedId(await _audit({
       type: 'event', from: `agent.${d.agentId || 'unknown'}`, to: 'audit.system', intent,
       corr: `RESEARCH_${d.orgId || 'noorg'}`,
       payload: { org_id: d.orgId || null, agent_id: d.agentId || null, ...payload },
-    });
+    }));
   } catch (err) { console.error(`[webResearch] ${intent} receipt failed: ${err.message}`); }
+  return null;
 }
 
 // FND_01M5AAZNW7E1S4N7RPFFF8J6VP: the provider fetch goes through the egress guard on EVERY hop, exactly like
@@ -202,6 +210,7 @@ async function webSearch({ query, count = 6 } = {}, { orgId, deps } = {}) {
 let _td = null;
 function turndown() {
   if (!_td) {
+    const TurndownService = require('turndown'); // lazy: heavy, first use only
     _td = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
     _td.remove(['script', 'style', 'nav', 'footer', 'iframe', 'noscript', 'svg', 'form']);
   }
@@ -214,7 +223,8 @@ function stripBoilerplate(html) {
     .replace(/<(script|style|nav|footer|noscript|svg)\b[\s\S]*?<\/\1>/gi, '');
 }
 
-async function readBodyCapped(res) {
+// maxBytes: per-call cap (CO-P1 brand stylesheets use 500 KB); webRead and getJson keep the 2 MB default.
+async function readBodyCapped(res, maxBytes = MAX_BYTES) {
   if (res.body && typeof res.body.getReader === 'function') {
     const reader = res.body.getReader();
     const chunks = [];
@@ -223,13 +233,13 @@ async function readBodyCapped(res) {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.length;
-      if (total > MAX_BYTES) { try { await reader.cancel(); } catch { /* ignore */ } throw new Error('too_large'); }
+      if (total > maxBytes) { try { await reader.cancel(); } catch { /* ignore */ } throw new Error('too_large'); }
       chunks.push(Buffer.from(value));
     }
     return Buffer.concat(chunks).toString('utf8');
   }
   const text = await res.text();
-  if (Buffer.byteLength(text) > MAX_BYTES) throw new Error('too_large');
+  if (Buffer.byteLength(text) > maxBytes) throw new Error('too_large');
   return text;
 }
 
@@ -239,6 +249,12 @@ async function webRead({ url, maxChars = 12000 } = {}, { orgId, deps } = {}) {
   const limit = Math.min(Math.max(parseInt(maxChars, 10) || 12000, 500), 50000);
   let current;
   try { current = new URL(String(url || '').trim()); } catch { return { success: false, error: 'invalid_url' }; }
+
+  // #1381: only a URL with provenance (the user's words, a web_search result, a link on an already-read host)
+  if (d.authorizeUrl && !d.authorizeUrl(current.toString())) {
+    await emitEvidence(d, 'quox.research.read', { host: current.hostname, ok: false, resultCount: 0, error: 'unsourced_url' });
+    return { success: false, error: 'unsourced_url', message: `Refused ${clip(current.toString(), 200)}: not from a search result, a link on a read page, a trusted source or your own message. Search first: call web_search (or delegate to the research agent) and read a result URL.` };
+  }
 
   let res = null;
   let host = current.hostname;
@@ -250,7 +266,7 @@ async function webRead({ url, maxChars = 12000 } = {}, { orgId, deps } = {}) {
       res = await d.fetchImpl(current.toString(), {
         redirect: 'manual',
         ...pinFor(host, checked),
-        headers: { Accept: 'text/html,text/plain;q=0.9', 'User-Agent': 'QuoxResearch/1.0' },
+        headers: { Accept: 'text/html,text/plain;q=0.9,application/json;q=0.9', 'User-Agent': 'QuoxResearch/1.0' },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (res.status >= 300 && res.status < 400) {
@@ -277,7 +293,9 @@ async function webRead({ url, maxChars = 12000 } = {}, { orgId, deps } = {}) {
   const ctype = String((res.headers && res.headers.get && res.headers.get('content-type')) || '').toLowerCase();
   const isHtml = ctype.includes('text/html') || ctype.includes('application/xhtml');
   const isText = ctype.startsWith('text/plain');
-  if (!isHtml && !isText) {
+  // #1382: JSON feeds (the CISA KEV catalogue) are readable text; application/json and any +json type.
+  const isJson = /^application\/(?:[\w.-]+\+)?json\b/.test(ctype);
+  if (!isHtml && !isText && !isJson) {
     await emitEvidence(d, 'quox.research.read', { host, ok: false, resultCount: 0, error: 'unsupported_content_type' });
     return { success: false, error: 'unsupported_content_type', message: `Cannot read content type "${clip(ctype, 60) || 'unknown'}".` };
   }
@@ -296,11 +314,20 @@ async function webRead({ url, maxChars = 12000 } = {}, { orgId, deps } = {}) {
     const m = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     title = clip(m ? m[1] : '', TITLE_MAX);
     md = turndown().turndown(stripBoilerplate(raw)).replace(/\n{3,}/g, '\n\n').trim();
+  } else if (isJson) {
+    // pretty-printed so a clipped read still breaks at readable boundaries; a body that does not parse is returned as sent
+    try { md = JSON.stringify(JSON.parse(raw), null, 2); } catch { md = raw.trim(); }
   } else {
     md = raw.trim();
   }
   const truncated = md.length > limit;
-  await emitEvidence(d, 'quox.research.read', { host, ok: true, resultCount: 1 });
+  const envelopeId = await emitEvidence(d, 'quox.research.read', { host, ok: true, resultCount: 1 });
+  const fetchedAt = new Date().toISOString();
+  // QINTEL-3: the read's provenance row carries the envelope id and a hash of the full extracted text (not the page).
+  const contentHash = `sha256:${require('node:crypto').createHash('sha256').update(md).digest('hex')}`;
+  if (d.onRead) { try { d.onRead(String(url).trim(), current.toString()); } catch { /* provenance is best-effort */ } }
+  if (d.onReadRecord) { try { d.onReadRecord({ url: String(url).trim(), finalUrl: current.toString(), envelopeId, contentHash, fetchedAt, ...(d.userId ? { userId: d.userId } : {}) }); } catch { /* provenance is best-effort */ } }
+  if (d.onContent) { try { d.onContent(md); } catch { /* provenance is best-effort */ } }
   return {
     success: true,
     url: String(url).trim(),
@@ -308,8 +335,46 @@ async function webRead({ url, maxChars = 12000 } = {}, { orgId, deps } = {}) {
     title,
     content_markdown: truncated ? md.slice(0, limit) : md,
     truncated,
-    fetched_at: new Date().toISOString(),
+    fetched_at: fetchedAt,
+    ...(envelopeId ? { envelope_id: envelopeId } : {}),
   };
 }
 
-module.exports = { webSearch, webRead, NO_PROVIDER, configureWebResearch };
+// CO-P1 (Brand Canon ingest): the same guarded hop loop as webRead, but it hands back the RAW body (webRead turns
+// HTML into markdown and drops <style>, which the brand palette extraction needs). Every hop: http(s) only, the
+// egress guard, a DNS pin to the checked address, manual redirects (MAX_HOPS), a per-hop timeout. The body is read
+// only for a 2xx and capped at maxBytes. `sameOrigin` (an origin string) refuses any hop that leaves it (a page's
+// stylesheets). `beforeHop(url)` runs on every hop before the egress guard and throws to refuse. Throws on refusal or failure (messages: invalid_url, blocked_host..., cross_origin..., bad_redirect,
+// too_many_redirects, too_large, or the fetch error); a non-2xx comes back as { ok: false, status } with no body.
+async function fetchGuarded(url, { deps, maxBytes = MAX_BYTES, timeoutMs = FETCH_TIMEOUT_MS, accept = 'text/html,text/plain;q=0.9', sameOrigin = null, userAgent = 'QuoxBrandIngest/1.0', beforeHop = null } = {}) {
+  const d = resolveDeps(deps);
+  let current;
+  try { current = new URL(String(url || '').trim()); } catch { throw new Error('invalid_url'); }
+  for (let hop = 0; hop <= MAX_HOPS; hop++) {
+    if (current.protocol !== 'http:' && current.protocol !== 'https:') throw new Error('invalid_url: only http and https');
+    const bare = current.hostname.replace(/^\[|\]$/g, '');
+    if (sameOrigin && current.origin !== sameOrigin) throw new Error(`cross_origin: ${bare} is not ${sameOrigin}`);
+    if (typeof beforeHop === 'function') await beforeHop(current); // caller policy (ports, org rules); throws to refuse
+    const checked = await d.assertSafeEgressHost(bare);
+    const res = await d.fetchImpl(current.toString(), {
+      redirect: 'manual',
+      ...pinFor(bare, checked),
+      headers: { Accept: accept, 'User-Agent': userAgent },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers && res.headers.get && res.headers.get('location');
+      if (!loc) throw new Error('bad_redirect');
+      if (hop === MAX_HOPS) throw new Error('too_many_redirects');
+      current = new URL(loc, current);
+      continue;
+    }
+    const contentType = String((res.headers && res.headers.get && res.headers.get('content-type')) || '').toLowerCase();
+    if (!res.ok) return { ok: false, status: res.status, finalUrl: current.toString(), contentType, body: '' };
+    const body = await readBodyCapped(res, maxBytes);
+    return { ok: true, status: res.status, finalUrl: current.toString(), contentType, body, bytes: Buffer.byteLength(body) };
+  }
+  throw new Error('too_many_redirects');
+}
+
+module.exports = { webSearch, webRead, fetchGuarded, NO_PROVIDER, configureWebResearch };

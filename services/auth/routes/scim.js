@@ -9,6 +9,7 @@
  * land in Phase C2.
  */
 
+import { recordPrimaryEmailChange } from '../utils/emailChange.js';
 import { Router } from 'express';
 import { ulid } from '../utils/helpers.js';
 import { getDb } from '../db/index.js';
@@ -330,6 +331,8 @@ router.put('/Users/:id', (req, res) => {
                          updated_at = datetime('now')
         WHERE id = ?
     `).run(parsed.email, parsed.displayName, parsed.externalId, existing.id);
+    // AQ-1C: a changed email is stamped and left unverified (it cannot back a mailbox claim).
+    recordPrimaryEmailChange(db(req), existing.id, existing.primary_email, parsed.email);
 
     db(req).prepare(`
         UPDATE org_memberships SET status = ?, updated_at = datetime('now')
@@ -364,6 +367,7 @@ router.patch('/Users/:id', (req, res) => {
                          updated_at = datetime('now')
         WHERE id = ?
     `).run(next.email, next.displayName ?? null, next.externalId ?? null, existing.id);
+    recordPrimaryEmailChange(db(req), existing.id, existing.primary_email, next.email);
 
     db(req).prepare(`
         UPDATE org_memberships SET status = ?, updated_at = datetime('now')

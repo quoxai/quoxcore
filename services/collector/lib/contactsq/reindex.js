@@ -75,7 +75,11 @@ function reindexOrg(orgId) {
   const st = biState.getState(db, orgId);
   const fp = cx.biKeyFingerprint(orgId);
   const already = Boolean(st && st.key_fp === fp);
-  const target = already ? st.version : ((st && st.version) || 1) + 1;
+  // No state row and no previous key configured: no rotation has happened, so every row is already under the
+  // current key at version 1. Advancing would report unprovable suppressions as unconvertible (needing a
+  // previous key that does not exist) though they match today (CONTACTS-Q 2026-11-20, scratch org).
+  const firstWithoutRotation = !st && !cx.previousKeyConfigured();
+  const target = already ? st.version : firstWithoutRotation ? 1 : ((st && st.version) || 1) + 1;
   const counts = {
     contacts_reindexed: 0, contacts_already_current: 0, contacts_shredded: 0, contacts_failed: 0,
     identifiers_reindexed: 0, identifiers_already_current: 0, suppressions_reindexed: 0,
@@ -110,7 +114,12 @@ function reindexOrg(orgId) {
     `).run(orgId, fp, target, store.nowIso(), JSON.stringify({ suppressions_unconvertible: counts.suppressions_unconvertible }));
   }
   const complete = counts.contacts_failed === 0;
-  return { bi_version: target, counts, failed_ids: failedIds, complete, previous_key_removable: complete && counts.suppressions_unconvertible === 0 };
+  return {
+    bi_version: target, counts, failed_ids: failedIds, complete,
+    previous_key_removable: complete && counts.suppressions_unconvertible === 0,
+    // Lets the caller avoid telling an admin to "keep" a previous key this instance does not have.
+    previous_key_configured: cx.previousKeyConfigured(),
+  };
 }
 
 /** Rewrap helper: has the org's blind index been rotated, and is anything still tied to the previous key? */

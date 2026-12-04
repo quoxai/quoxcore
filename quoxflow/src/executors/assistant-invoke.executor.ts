@@ -39,6 +39,8 @@ import {
   buildLlmUsagePayload,
 } from './lib/llm-envelope.js';
 import { combineAbortSignals } from './lib/abort-utils.js';
+import { collectorFetch, collectorUnreachableFailure, resolveCollectorRetry, type CollectorRetryOptions } from './lib/collector-client.js';
+import { resolveRunOrg } from './run-org.js';
 
 export interface AssistantInvokeConfig {
   assistant_id: string;
@@ -68,6 +70,8 @@ export interface AssistantInvokeExecutorOptions {
   serviceKey?: string;
   evidenceStore?: EvidenceStore;
   inlineMaxBytes?: number;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 export class AssistantInvokeExecutor implements NodeExecutor {
@@ -77,12 +81,14 @@ export class AssistantInvokeExecutor implements NodeExecutor {
   private serviceKey: string;
   private evidenceStore?: EvidenceStore;
   private inlineMaxBytes: number;
+  private retryOpts: CollectorRetryOptions;
 
   constructor(options?: AssistantInvokeExecutorOptions) {
     this.collectorUrl = options?.collectorUrl || process.env.COLLECTOR_URL || 'http://collector:9848';
     this.serviceKey = options?.serviceKey || process.env.INTERNAL_SERVICE_KEY || '';
     this.evidenceStore = options?.evidenceStore;
     this.inlineMaxBytes = options?.inlineMaxBytes ?? 16 * 1024;
+    this.retryOpts = resolveCollectorRetry(options?.retry);
   }
 
   setEvidenceStore(store: EvidenceStore): void {
@@ -108,7 +114,13 @@ export class AssistantInvokeExecutor implements NodeExecutor {
     // Extract org_id/user_id
     const wfMeta = (context.workflow.metadata ?? {}) as Record<string, unknown>;
     const inputData = (typeof input === 'object' && input !== null) ? input as Record<string, unknown> : {};
-    const orgId = (wfMeta.orgId ?? inputData.orgId ?? undefined) as string | undefined;
+    // VULCAN FND_01M7NWBHB39ZQJXAEDJJA891M6: the run's authenticated org wins;
+    // metadata/input naming a different org fails the node before any request.
+    const runOrg = resolveRunOrg(context.orgId, wfMeta.orgId, inputData.orgId);
+    if (!runOrg.ok) {
+      return { success: false, output: null, error: runOrg.error, envelopes: emitted };
+    }
+    const orgId = runOrg.orgId;
     const userId = (wfMeta.userId ?? inputData.userId ?? undefined) as string | undefined;
 
     // Capture prompt for invoked envelope
@@ -190,7 +202,7 @@ export class AssistantInvokeExecutor implements NodeExecutor {
       }
 
       const startTime = Date.now();
-      const response = await fetch(url, {
+      const response = await collectorFetch(url, () => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -198,7 +210,7 @@ export class AssistantInvokeExecutor implements NodeExecutor {
         },
         body: JSON.stringify(body),
         signal: combineAbortSignals(AbortSignal.timeout(timeoutMs), context.cancellationSignal),
-      });
+      }), { retry: this.retryOpts, signal: context.cancellationSignal });
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -371,16 +383,19 @@ export class AssistantInvokeExecutor implements NodeExecutor {
       };
 
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      const isTimeout = errorMsg.includes('abort') || errorMsg.includes('timeout');
+      const unreachable = collectorUnreachableFailure(err);
+      const errorMsg = unreachable ? unreachable.message : err instanceof Error ? err.message : String(err);
+      const isTimeout = !unreachable && (errorMsg.includes('abort') || errorMsg.includes('timeout'));
+      const failCode = unreachable ? 'COLLECTOR_UNREACHABLE' : isTimeout ? 'ASSISTANT_INVOKE_TIMEOUT' : 'ASSISTANT_INVOKE_FAILED';
 
       emitted.push(factory.error(startEnvelope, 'quox.flow.llm.failed', {
-        code: isTimeout ? 'ASSISTANT_INVOKE_TIMEOUT' : 'ASSISTANT_INVOKE_FAILED',
+        code: failCode,
         message: errorMsg,
         details: {
+          ...unreachable?.details,
           nodeId: node.id,
           assistant_id: assistantId,
-          error_code: isTimeout ? 'ASSISTANT_INVOKE_TIMEOUT' : 'ASSISTANT_INVOKE_FAILED',
+          error_code: failCode,
           error_message: errorMsg,
           cancelled: false,
           partial_output: null,
@@ -393,8 +408,9 @@ export class AssistantInvokeExecutor implements NodeExecutor {
         success: false,
         output: null,
         error: {
-          code: isTimeout ? 'ASSISTANT_INVOKE_TIMEOUT' : 'ASSISTANT_INVOKE_FAILED',
+          code: failCode,
           message: errorMsg,
+          ...(unreachable ? { details: unreachable.details } : {}),
         },
         envelopes: emitted,
       };

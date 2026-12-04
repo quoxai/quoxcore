@@ -19,13 +19,15 @@
 /**
  * @param {object|null} resolved - result of resolveCredentialForAgent(orgId, 'atlas', 'proxmox'):
  *   { credentials: { base_url, token_id, token_secret }, source, ... } | { leaseBlocked, leaseReason } | null
- * @param {object} [env] - process.env (injected for testability), defaults to process.env
+ * @param {object} [env] - the instance env to fall back to. Defaults to NONE (VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD:
+ *   PROXMOX_URL / PROXMOX_API_TOKEN are the instance operator's cluster, so only a caller that has established it is
+ *   the operator, via operatorOnlyTools.proxmoxEnvFallbackAllowed, passes process.env here).
  * @returns {{ url: string, token: string, tlsFingerprint?: string }}
  * @throws {Error} with `.leaseBlocked = true` when the org's lease-enforcement
  *   mode blocks this agent from the credential (no fallback to env in that
  *   case — mirrors resolveWazuhConnection()'s rule).
  */
-function resolveProxmoxConnection(resolved, env = process.env) {
+function resolveProxmoxConnection(resolved, env = {}) {
   if (resolved && resolved.leaseBlocked) {
     const err = new Error(`Proxmox credential lease required: ${resolved.leaseReason || 'lease_required'}`);
     err.leaseBlocked = true;

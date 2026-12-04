@@ -55,6 +55,12 @@
           "default": 1.0,
           "description": "Controls randomness (0.0-2.0). Lower = more deterministic, higher = more creative"
         },
+        "provider": {
+          "type": "string",
+          "required": false,
+          "enum": ["gemini", "openai"],
+          "description": "Optional. Use only this image provider (no fall-through). Omit to try Gemini first, then OpenAI, using only providers the org already connected; the result says which provider made the image."
+        },
         "number_of_images": {
           "type": "number",
           "required": false,

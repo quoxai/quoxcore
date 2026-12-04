@@ -3,9 +3,10 @@
  */
 
 import { formatOutput, formatDetail, printSuccess } from '../core/output.js';
+import { buildProfilesSnapshot, shareSnapshot, SHARE_HELP } from '../core/cliSnapshot.js';
 
 export function registerConfigCommands(program, ctx) {
-  const { config } = ctx;
+  const { config, client } = ctx;
 
   const cfg = program
     .command('config')
@@ -19,7 +20,9 @@ export function registerConfigCommands(program, ctx) {
   profile
     .command('list')
     .description('List all profiles')
-    .action(() => {
+    .option('--no-share', 'do not share the summary with your Quox (chat then cannot answer from this run)')
+    .addHelpText('after', `\n${SHARE_HELP} Only profiles on the server you are using now are shared.`)
+    .action(async (opts) => {
       const profiles = config.listProfiles();
       formatOutput({
         columns: ['name', 'url', 'active', 'loggedIn', 'email'],
@@ -30,6 +33,9 @@ export function registerConfigCommands(program, ctx) {
           loggedIn: p.loggedIn ? 'yes' : '',
         })),
       }, { format: program.opts().output });
+      // QUOXON chatgen-config-profile-list: share profile names, org names and signed-in only (never URLs, emails,
+      // ids or tokens) with this person's own server store, so a conversation can answer "which profiles do I have".
+      if (opts.share !== false) await shareSnapshot({ client, config, kind: 'profiles', body: buildProfilesSnapshot(config) });
     });
 
   profile

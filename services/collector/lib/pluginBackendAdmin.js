@@ -49,6 +49,19 @@ async function checkInstanceAdmin(req, deps = {}) {
 async function isInstanceAdmin(req, deps = {}) {
   try { return (await checkInstanceAdmin(req, deps)) === 'yes'; } catch { return false; }
 }
+// DEVFLEET CX-2: instance OWNER = the superadmin instance role. 'yes' | 'no' | 'unavailable'. FAIL CLOSED: any error,
+// timeout, a missing role, or a non-superadmin role is NOT owner. Used to gate set/unset of the instance-wide roles
+// registry (repointing a role is cross-tenant, so admin is not enough).
+async function checkInstanceOwner(req, deps = {}) {
+  if (!deps.isHumanAdmin || !deps.isHumanAdmin(req) || !req || !req.user || !req.user.id) return 'no';
+  try {
+    const chk = await authGet(`/api/internal/instance-admin/${encodeURIComponent(req.user.id)}`, deps);
+    if (!chk || chk.isAdmin !== true) return 'no';
+    return chk.role === 'superadmin' ? 'yes' : 'no';
+  } catch {
+    return 'unavailable';
+  }
+}
 
 /** The org's own enabled install of pluginId: {image, port, healthPath} or null. */
 async function resolveOrgBackend(orgId, pluginId, deps = {}) {
@@ -281,4 +294,4 @@ function createPluginBackendHandlers(deps) {
   return { register, ensure, remove, tools };
 }
 
-module.exports = { isInstanceAdmin, checkInstanceAdmin, resolveOrgBackend, instanceBackend, trustPath, registrationConflict, installsConflict, reseedPluginBackends, createPluginBackendHandlers };
+module.exports = { isInstanceAdmin, checkInstanceAdmin, checkInstanceOwner, resolveOrgBackend, instanceBackend, trustPath, registrationConflict, installsConflict, reseedPluginBackends, createPluginBackendHandlers };

@@ -16,6 +16,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { collectGroupAliases } from './leaf-tree-group-aliases.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT = join(here, '..', '..', 'services', 'collector', 'config', 'cliLeafTree.json');
 const check = process.argv.includes('--check');
@@ -92,7 +94,9 @@ try {
   for (const k of keys) sorted[k] = leaves[k];
   // One leaf per line: compact to load, still a readable diff when a command changes.
   const lines = keys.map((k) => `  ${JSON.stringify(k)}: ${JSON.stringify(sorted[k])}`);
-  const body = `{"generated_by": "cli/scripts/export-leaf-tree.mjs", "leaf_count": ${keys.length}, "leaves": {\n${lines.join(',\n')}\n}}\n`;
+  // quox#1998: group aliases (`signal ideas` -> `signal proposals`), so chat accepts the paths the CLI accepts.
+  const groupAliases = collectGroupAliases(program);
+  const body = `{"generated_by": "cli/scripts/export-leaf-tree.mjs", "leaf_count": ${keys.length}, "group_aliases": ${JSON.stringify(groupAliases)}, "leaves": {\n${lines.join(',\n')}\n}}\n`;
   if (check) {
     const cur = existsSync(OUT) ? readFileSync(OUT, 'utf8') : '';
     if (cur !== body) { console.error('cliLeafTree.json is stale; run: node cli/scripts/export-leaf-tree.mjs'); process.exitCode = 1; }

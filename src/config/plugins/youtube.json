@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "displayName": "YouTube",
   "tagline": "Publish and Manage YouTube from QuoxCORE",
-  "description": "Upload videos, manage metadata, organise playlists, and monitor your YouTube channel — all from Quox. Vault-integrated Google OAuth, channel dashboard, upload panel, and AI-assisted metadata.",
+  "description": "Governed YouTube channel management from Quox. Every upload, edit, thumbnail, playlist add, caption upload, scheduled publish and comment reply files a human approval card and runs only after approval. Your own Google OAuth credential lives in Vault and its access token refreshes automatically. Files are uploaded from the org media root; there is no OAuth broker and no browser upload.",
   "shortDescription": "YouTube channel management and video publishing.",
   "author": "QUOX",
   "license": "commercial",
@@ -20,8 +20,8 @@
   "docsUrl": "https://quox.ai/docs/plugins/youtube",
   "route": "/youtube",
   "marketingPoints": [
-    "Upload videos directly from Quox workflows or chat",
-    "AI-assisted titles, descriptions, and tags",
+    "Governed uploads: every write files an approval card and runs only after an approver says yes",
+    "Upload from files in the org media root (no browser upload)",
     "Manage playlists and organise content",
     "Custom thumbnail uploads",
     "Channel overview dashboard with key metrics",
@@ -30,19 +30,19 @@
   "features": {
     "videoUpload": {
       "name": "Video Upload",
-      "description": "Upload MP4, MOV, and WebM videos with full metadata control. Resumable uploads handle large files and network interruptions.",
+      "description": "Upload MP4, MOV, WebM, AVI and MKV files (up to 256MB) from the org media root with full metadata control, after owner approval. Resumable upload.",
       "icon": "upload",
       "highlight": true
     },
     "metadataManagement": {
       "name": "Metadata Management",
-      "description": "Edit titles, descriptions, tags, categories, and privacy status. AI-assisted suggestions for SEO-friendly metadata.",
+      "description": "Edit titles, descriptions, tags, categories, and privacy status, each edit approval-gated.",
       "icon": "edit",
       "highlight": true
     },
     "thumbnailUpload": {
       "name": "Thumbnail Upload",
-      "description": "Set custom thumbnails on videos. Supports JPG and PNG up to 2MB at 1280x720.",
+      "description": "Set custom thumbnails on videos from the media root, after approval. JPG and PNG up to 2MB.",
       "icon": "image"
     },
     "playlistManagement": {
@@ -69,22 +69,22 @@
     },
     "comments": {
       "name": "Comment Management",
-      "description": "Read, reply to, and moderate comments. Sentiment overview and inline reply drafting.",
+      "description": "Read comments per video; replies and moderation are approval-gated.",
       "icon": "message-square"
     },
     "scheduling": {
       "name": "Scheduled Publishing",
-      "description": "Schedule videos for future publication at a specific date and time.",
+      "description": "Set a video's publishAt for future publication, after approval. One publish time per video; no queues or recurring lanes.",
       "icon": "clock"
     },
     "seo": {
       "name": "SEO Optimisation",
-      "description": "AI-assisted title, description, and tag suggestions following YouTube search best practices.",
+      "description": "Agent-drafted title, description, and tag suggestions you review before anything is sent.",
       "icon": "search"
     },
     "captions": {
       "name": "Caption Upload",
-      "description": "Upload SRT or VTT subtitle files to videos for accessibility and search discoverability.",
+      "description": "Upload SRT or VTT subtitle files (up to 1MB) from the media root, after approval.",
       "icon": "subtitles"
     }
   },
@@ -107,7 +107,7 @@
   },
   "requirements": {
     "quox": ">=1.0.0",
-    "external": "YouTube channel with YouTube Data API v3 enabled via Google Cloud Console. Google OAuth credentials stored in Quox Vault."
+    "external": "YouTube channel with YouTube Data API v3 enabled via Google Cloud Console. You create the Google OAuth client and store its credentials in Quox Vault (no OAuth broker). Google quota applies (about 10,000 units a day; an upload costs about 1,600)."
   },
   "integration": {
     "connector": "youtube",
@@ -169,7 +169,13 @@
     ],
     "requiresApproval": [
       "youtube_upload_video",
-      "youtube_update_video"
+      "youtube_update_video",
+      "youtube_set_thumbnail",
+      "youtube_add_to_playlist",
+      "youtube_reply_comment",
+      "youtube_moderate_comment",
+      "youtube_upload_captions",
+      "youtube_schedule_video"
     ],
     "aeeRequired": true,
     "killSwitchEnabled": true
@@ -227,11 +233,9 @@
     }
   },
   "futureFeatures": [
-    "YouTube Analytics dashboard",
-    "Comment management and moderation",
-    "SEO optimisation suggestions",
-    "Scheduled publishing",
-    "Caption/subtitle upload",
+    "Scheduling queues and recurring lanes",
+    "Browser upload",
+    "Channel-wide comment reads",
     "YouTube Shorts support",
     "Multi-channel management",
     "APOLLO video rendering integration"
@@ -248,6 +252,16 @@
         "Channel overview dashboard",
         "YOUTUBE agent with chat sidebar",
         "Vault-integrated Google OAuth credentials"
+      ]
+    },
+    "0.2.0": {
+      "date": "2026-10-24",
+      "changes": [
+        "Automatic Google access-token refresh with vault write-back",
+        "All eight writes approval-gated with typed cards",
+        "Media-root containment on every file path",
+        "Six-tab surface and activity ledger",
+        "quox youtube CLI verbs"
       ]
     }
   },

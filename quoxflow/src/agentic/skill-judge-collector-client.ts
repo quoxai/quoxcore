@@ -3,6 +3,7 @@
  * /api/internal/agents/invoke endpoint. Wired in server.ts (Slice 4).
  */
 
+import { collectorFetch, resolveCollectorRetry, type CollectorRetryOptions } from '../executors/lib/collector-client.js';
 import type { SkillJudgeLlmClient } from './skill-judge-llm-client.js';
 
 export interface CollectorLlmClientConfig {
@@ -10,6 +11,8 @@ export interface CollectorLlmClientConfig {
   collectorUrl: string;
   /** Service-to-service API key */
   serviceKey: string;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 /**
@@ -27,6 +30,7 @@ export interface CollectorLlmClientConfig {
  */
 export function createCollectorLlmClient(config: CollectorLlmClientConfig): SkillJudgeLlmClient {
   const { collectorUrl, serviceKey } = config;
+  const retry = resolveCollectorRetry(config.retry);
 
   return {
     async complete(req) {
@@ -39,14 +43,14 @@ export function createCollectorLlmClient(config: CollectorLlmClientConfig): Skil
         ...(req.max_tokens !== undefined ? { max_tokens: req.max_tokens } : {}),
       };
 
-      const response = await fetch(`${collectorUrl}/api/internal/agents/invoke`, {
+      const response = await collectorFetch(`${collectorUrl}/api/internal/agents/invoke`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Service-Key': serviceKey,
         },
         body: JSON.stringify(body),
-      });
+      }, { retry });
 
       if (!response.ok) {
         const text = await response.text().catch(() => '<unreadable>');

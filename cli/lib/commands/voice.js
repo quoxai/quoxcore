@@ -110,6 +110,32 @@ export function registerVoiceCommands(program, ctx) {
       printSuccess(`Removed ${number}`);
     });
 
+  // VOICEQ 2026-11-14: fictional call fixtures for scratch-org proof runs only. The server decides (the shared fixture
+  // gate: "Fixture data for test orgs" on AND the org marked scratch by an instance admin); a real org is refused.
+  const fixtures = voice.command('fixtures').description('Load or remove fictional call fixtures (scratch orgs only; the server refuses real orgs)');
+
+  fixtures
+    .command('seed <name>')
+    .description('Load a seeded set of fictional calls into this scratch org (e.g. scratch-voice-week). Loading again updates in place.')
+    .action(async (name) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('telephony.calls.fixtures.seed');
+      const data = await client.post(ep.path, { service: ep.service, body: { seed: name }, query: { org_id: resolveOrgId(auth, program) } });
+      if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); return; }
+      printSuccess(`Loaded ${data.loaded} fictional calls from ${data.seed}`);
+    });
+
+  fixtures
+    .command('remove <name>')
+    .description('Remove a seed\'s fictional calls from this scratch org (only that seed\'s calls)')
+    .action(async (name) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('telephony.calls.fixtures.remove', { seed: name });
+      const data = await client.delete(ep.path, { service: ep.service, query: { org_id: resolveOrgId(auth, program) } });
+      if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); return; }
+      printSuccess(`Removed ${data.removed} fictional calls from ${data.seed}`);
+    });
+
   const identities = voice.command('identities').description('Map caller numbers to users (voice on-behalf-of identity)');
 
   identities

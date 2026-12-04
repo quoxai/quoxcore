@@ -152,10 +152,15 @@ function listSettingsHistory(db, { org_id, key, limit = 100, offset = 0 } = {}) 
 function setOrgSetting(db, orgId, key, rawValue, actor = {}) {
   if (!db) throw new Error('platform settings storage not available');
   if (!orgId) throw new Error('org_id is required');
-  if (!SETTABLE_KEYS.has(key)) {
+  const entry = CAPABILITY_BY_KEY.get(key);
+  // AQ-9H LADON-P1B: an instanceOnly entry (FIXTURE_PROVIDERS) is not in SETTABLE_KEYS (it is not an org
+  // setting and never appears in an org's flag list) but IS writable in the instance scope, and only there.
+  // No org, whatever its role, may store a per-org value for it.
+  if (entry && entry.instanceOnly) {
+    if (orgId !== INSTANCE_SCOPE_ORG_ID) throw new Error(`${key} is an instance-wide setting, not an org setting`);
+  } else if (!SETTABLE_KEYS.has(key)) {
     throw new Error(`not a settable flag: ${key}`);
   }
-  const entry = CAPABILITY_BY_KEY.get(key);
   // VAULT-INTEG P14 slice 1: validation lives in ONE place —
   // platformCapabilities.validateSettingValue() — keyed off the entry's
   // declared type + constraints. This is the only enforcement point; the

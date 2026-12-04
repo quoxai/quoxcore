@@ -103,7 +103,9 @@ function startCoreLocalLoop({
   args = [],
   maxDurationMs = 0,
   maxTurns = 0,
+  seqStart = 0,
   collectorUrl,
+  workdir: durableWorkdir = null,
   spawnFn = spawn,
   fetchFn = fetch,
   log = console,
@@ -114,7 +116,9 @@ function startCoreLocalLoop({
     throw new Error('coreLocalLoopRunner: sessionRef, ingestToken and collectorUrl are required');
   }
 
-  const workdir = path.join('/tmp/core-loops', sessionRef);
+  // QLOOP (2026-10-26): a durable per-objective workspace (loopWorkspace.js) when the caller has one, shared by every turn
+  // of the loop and surviving restarts; otherwise the old per-session scratch dir.
+  const workdir = durableWorkdir || path.join('/tmp/core-loops', sessionRef);
   try { fs.mkdirSync(workdir, { recursive: true }); } catch { /* spawn cwd fallback below */ }
 
   const child = spawnFn(backend, baseArgs.concat(Array.isArray(args) ? args : []), {
@@ -144,8 +148,11 @@ function startCoreLocalLoop({
     log.warn(`[CoreLoop] ${sessionRef}: stdin write failed: ${err.message}`);
   }
 
-  let seq = 0;
+  let stderrTail = '';
+  let sawResult = false;
+  let seq = Number(seqStart) > 0 ? Number(seqStart) : 0; // a resumed session continues its witnessed sequence
   let turns = 0;
+  let lastMessageId = null;
   let batch = [];
   let flushTimer = null;
   let sending = Promise.resolve();
@@ -201,11 +208,24 @@ function startCoreLocalLoop({
     if (!line.trim()) return;
     let type = '';
     try { type = String(JSON.parse(line).type || ''); } catch { /* non-JSON line: stored raw with empty type */ }
+    if (type === 'result') sawResult = true;
     seq += 1;
     batch.push({ seq, type, raw: line });
     if (type === 'assistant') {
-      turns += 1;
-      if (maxTurns > 0 && turns >= maxTurns) doKill('max_turns');
+      // QLOOP (2026-10-25): stream-json emits one assistant event per content block (thinking, text, each
+      // tool_use), so counting events killed a "two turn" loop after its first tool call and before any
+      // result (obj 01M5THZZHM). A turn is one model message: count distinct message ids, and let the Nth
+      // turn finish; the cap trips when turn N+1 begins. Events with no message id keep the per-event count.
+      let mid = null;
+      try { mid = JSON.parse(line).message?.id || null; } catch { /* counted per event below */ }
+      if (mid === null) {
+        turns += 1;
+        if (maxTurns > 0 && turns >= maxTurns) doKill('max_turns');
+      } else if (mid !== lastMessageId) {
+        lastMessageId = mid;
+        turns += 1;
+        if (maxTurns > 0 && turns > maxTurns) doKill('max_turns');
+      }
     }
     if (batch.length >= BATCH_MAX_EVENTS) flush();
     else if (!flushTimer) {
@@ -214,7 +234,6 @@ function startCoreLocalLoop({
     }
   });
 
-  let stderrTail = '';
   child.stderr.on('data', (d) => {
     stderrTail = (stderrTail + d.toString()).slice(-2000);
   });
@@ -225,6 +244,16 @@ function startCoreLocalLoop({
     // The dying words matter when a loop produced nothing.
     if (code !== 0 && stderrTail) {
       log.warn(`[CoreLoop] ${sessionRef}: child exited code=${code} signal=${signal || ''} stderr tail: ${stderrTail.slice(-500)}`);
+    }
+    // QLOOP (2026-10-25): a child that died without finishing used to leave the consumer with only "ended without a
+    // result event". Put the dying words in the stream (before the done marker) so the failure can name its cause.
+    // A kill WE requested (halt, max_turns, max_duration) is not an accident and gets no extra event.
+    if (code !== 0 && !entry.killed && !sawResult) {
+      // QLOOP (2026-10-26): the process's own words when it said any, always with the exit code / signal that ended it.
+      const how = `exit code ${code === null ? 'none' : code}${signal ? `, signal ${signal}` : ''}`;
+      const said = stderrTail.trim().slice(-500);
+      seq += 1;
+      batch.push({ seq, type: 'seam_error', raw: JSON.stringify({ type: 'seam_error', message: `the ${backend} process exited early: ${said || how}${said ? ` (${how})` : ''}` }) });
     }
     flush(true);
     registry.delete(sessionRef);

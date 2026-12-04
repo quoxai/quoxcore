@@ -33,10 +33,7 @@
       "usage": "/agents [list [text] | <name> [tools]]",
       "desc": "pick an agent from the list, or show one's card: role, tools, slot, last action and its WARD witness",
       "status": "active",
-      "aliases": [
-        "agent"
-      ],
-      "detail": "/agents or /agents list opens a picker (name, role, status); Enter shows that agent's card; /agents list sec narrows it. /agents <name> shows the card, /agents <name> tools lists the tools it may use. /agent is the same command."
+      "detail": "/agents or /agents list opens a picker (name, role, status); Enter shows that agent's card; /agents list sec narrows it. /agents <name> shows the card, /agents <name> tools lists the tools it may use. /agent is now /attach, but /agent list and /agent <name> tools still land here."
     },
     {
       "id": "answer",
@@ -54,9 +51,10 @@
     },
     {
       "id": "approvals",
-      "usage": "/approvals [mine|agents|old|<agent>|N]",
+      "usage": "/approvals [mine|agents|old|<agent>|N|auto on|off]",
       "desc": "the questions waiting for you, one at a time",
-      "status": "active"
+      "status": "active",
+      "detail": "New approvals and questions open by themselves as the one-at-a-time card (after your draft, typing pause or turn; never mid-typing, never answered for you), including ones in your other orgs, which are answered there without switching. /approvals auto off keeps them as the ⏸ line; the setting is saved on this profile."
     },
     {
       "id": "approve",
@@ -78,9 +76,10 @@
       "desc": "send your turns to a specific agent; alone shows the current one",
       "status": "active",
       "aliases": [
-        "summon"
+        "summon",
+        "agent"
       ],
-      "detail": "The agent name is checked against your org's agent list. Later turns go to that agent (the chat stream assistant field) until /detach."
+      "detail": "The agent name is checked against your org's agent list. Later turns go to that agent (the chat stream assistant field) until /detach. /agent is the same command; /agent list [text] and /agent <name> tools still show the agents list and tools, as /agents does."
     },
     {
       "id": "authenticate",
@@ -121,13 +120,24 @@
     },
     {
       "id": "broadcast",
-      "usage": "/broadcast [--slots a,b] [--priority urgent] [--ack] <text>",
+      "usage": "/broadcast [--slots a,b] [--agents a,b] [--priority urgent] [--ack] [--active] [--dry-run] <text>",
       "desc": "tell every held slot in this org at once, signed as you",
       "status": "active",
       "aliases": [
-        "roar"
+        "roar",
+        "broadcast-active"
       ],
-      "detail": "One server call delivers to every slot held in this org (never another org), or only --slots a,b. --priority urgent marks it red for recipients. --ack asks them to reply /ack <id>; you then see \"Broadcast delivery: delivered N / acknowledged M / awaiting K\" update. You get a framed card: how many sessions have it (stored in the slot, listening sessions see it at once) and a separate chat-rooms count (sent / sending / failed). /broadcast status <id> redraws it. Typing it is your consent. Not yet: --at (schedule), --fleet, --org, --voice."
+      "detail": "One server call delivers to every slot held in this org (never another org), or only --slots a,b. --priority urgent marks it red for recipients. --ack asks them to reply /ack <id>; you then see \"Broadcast delivery: delivered N / acknowledged M / awaiting K\" update. You get a framed card: how many sessions have it (stored in the slot, listening sessions see it at once) and a separate chat-rooms count (sent / sending / failed). /broadcast status <id> redraws it. Typing it is your consent. --active (or /broadcast-active) reaches only sessions listening right now (a live slot wait); dormant slots are skipped and not woken, and the card says how many. --dry-run (with --active) lists who would be reached and who is skipped, and sends nothing. --agents a,b sends only to those sessions or agents (a session name, an agent id like forge, or a display name like VULCAN), each resolved to the slot it holds; one that cannot be resolved stops the whole broadcast, and --dry-run shows what each name resolved to. Not yet: --at (schedule), --fleet, --org, --voice."
+    },
+    {
+      "id": "callmeforapprovals",
+      "usage": "/callmeforapprovals [on|off|status]",
+      "desc": "phone me when a high-risk approval sits unanswered: status, on or off (human org admin only)",
+      "status": "active",
+      "aliases": [
+        "callme"
+      ],
+      "detail": "The same call as quox approvals call-me. Alone it shows whether the phone-me switch is on, how long an approval waits before the call, quiet hours, the minimum risk tier, and whether the watcher on the server is actually alive (or says it cannot tell). on or off flips only the switch (add --after <minutes> or --quiet 22:00-08:00 to tune it); every other setting is kept. The call only reads you one approval and asks: approve needs a keypad PIN, nothing is ever approved for you. Org admins only; an agent login is refused."
     },
     {
       "id": "capabilities",
@@ -142,6 +152,13 @@
       "desc": "an adversarial review of the last answer by a different provider (costs one extra model turn)",
       "status": "active",
       "detail": "Brutaloop on demand. Sends the last answer and that turn's tool calls and receipts to ONE review turn on a different connected provider (else a different model on the same provider; it says which). The reviewer lists factual errors, unsupported claims, missed failures and unsafe actions, each with a severity and the evidence it rests on, and does not rewrite anything. Read-only, but it costs one extra model turn. Afterwards \"Resolve these? y/N\": y sends the findings back to the agent that answered, as a normal turn, to fix or rebut each one. The optional focus narrows the review, e.g. /challenge security."
+    },
+    {
+      "id": "claude",
+      "usage": "/claude [login|status|logout|cancel]",
+      "desc": "sign this Quox server in to Claude from here (its own sign-in, used by chat on the Claude subscription): login, status, logout, cancel",
+      "status": "active",
+      "detail": "The server's own Claude Code sign-in, the one chat on the Claude subscription runs on (the same as Settings > Core Integrations > Claude Subscription > Open Terminal in the dashboard, and quox provider login|status|logout claude). /claude login: the server starts the sign-in and shows a link; open it in your browser, sign in to the Claude account this server should use, and paste the code the page shows as your next line. The code goes to your server once and is never shown, sent to chat or kept in history. /claude or /claude status: signed in or not, which account, the plan, when the token renews, and whether Claude is limited and until when. /claude logout signs the server out (asks first; chat on the subscription stops for everyone here). /claude cancel stops a sign-in waiting for its code. Use it when chat says Claude is limited (sign in to another account) or not signed in. Instance admins only: an agent login is refused."
     },
     {
       "id": "clear",
@@ -184,6 +201,13 @@
       "desc": "AI data sharing consent: see where you stand, or give your OK and carry on",
       "status": "active",
       "detail": "Cloud AI providers (OpenAI and other hosted ones) receive your messages and tool results, so Quox needs your OK first; it is personal, not an admin setting. /consent shows where you stand. /consent grant [provider] records your OK (the same as quox consent grant --provider <name>, or Settings > Privacy in the dashboard) and, if a message just failed for lack of it, sends that message again. A local model (Ollama) never needs it."
+    },
+    {
+      "id": "contact",
+      "usage": "/contact new <name> [--phone N] [--email E] [--relationship R]",
+      "desc": "add a contact (same as quox contacts add); /contact list pages them",
+      "status": "active",
+      "detail": "Builds a quox contacts add command from what you type: --mobile, --tel and --number become --phone, a multi-word name is quoted for you, and a flag the command does not have is refused with the list it does take. It goes through the same approval rules as the CLI."
     },
     {
       "id": "context",
@@ -231,6 +255,13 @@
       "detail": "Creates a sign-in link for this profile that is valid for 10 minutes and works once, then opens it in your default browser. Over SSH it only prints the link (the browser would open on the wrong machine); terminals that support hyperlinks make it clickable. The link is a credential: it is shown on screen only and never written to the dev transcript or history. An older server without one-time links gets the plain dashboard URL and you sign in as usual. Also: quox dashboard [page]."
     },
     {
+      "id": "deck",
+      "usage": "/deck on|off|status",
+      "desc": "QuoxDeck: an optional MIDI pad surface; pads open an approval or preselect an answer, you confirm here",
+      "status": "active",
+      "detail": "Provided by the optional quoxdeck extension, not by core: npm i -g quoxdeck, then quox ext add quoxdeck (until then /deck says so). quoxon pushes approvals, health and loops to the deck at most once a second. A pad only opens an approval view or fills the composer with the answer; it never answers for you, and high risk still needs the step-up PIN. The setting is saved, so the deck comes back on at the next start."
+    },
+    {
       "id": "demo",
       "usage": "/demo",
       "desc": "play the simulated demo journey on its own (same as quox --demo --autoplay); nothing real runs",
@@ -246,7 +277,20 @@
     {
       "id": "detach",
       "usage": "/detach",
-      "desc": "back to CommanderQ",
+      "desc": "plain text goes to Quox chat again",
+      "status": "active"
+    },
+    {
+      "id": "devnote",
+      "usage": "/devnote <text>",
+      "desc": "jot an observation for the dev observer (also: // text); not sent to Quox",
+      "status": "active",
+      "detail": "Records your text in the dev transcript only: not sent to the model or the server, no turn, not in chat history. Needs dev transcripts on (touch ~/.config/quox/dev-transcripts). Up to 2000 characters."
+    },
+    {
+      "id": "devservers",
+      "usage": "/devservers [name]",
+      "desc": "your registered dev servers; /devservers <name> shows its go command",
       "status": "active"
     },
     {
@@ -257,8 +301,25 @@
       "detail": "Runs the same checks as `quox doctor` (services, auth token, CLI version) in this process, then chat checks: the chat routes answer, a provider is connected, the capability contract."
     },
     {
+      "id": "done",
+      "usage": "/done <ids>",
+      "desc": "mark Action Tracker items done: /done td1,td2",
+      "status": "active",
+      "detail": "Marks Action Tracker items done by the short ids /todos last showed: /done td1,td2 or /done td1 td2. Each one is confirmed by title. Same as /todo move td1,td2 done. No model call and no approval: you typing it is the authorization."
+    },
+    {
+      "id": "donotdisturb",
+      "usage": "/donotdisturb [on|off] [until HH:MM]",
+      "desc": "sleep means sleep: collect arrivals quietly (no notices, cards, bells) until you ask for /morningreport; also /dnd",
+      "status": "active",
+      "aliases": [
+        "dnd"
+      ],
+      "detail": "On sets your presence to sleeping with the note \"do not disturb\" (sessions see it) and the window only counts what arrives: \"🌙 do not disturb · N waiting · /morningreport\". Bare /dnd toggles. /afk and /sleep imply it. Saying you are going to sleep (chat or /broadcast) offers it, y/N. A restarted window restores it from the server. /back or /dnd off ends it."
+    },
+    {
       "id": "dragon",
-      "usage": "/dragon [explain|ask [question]|sleep|fly|hero|fire|classic]",
+      "usage": "/dragon [explain|ask [question]|sleep|fly|hero|fire|classic|companion on|greeting|off|status]",
       "desc": "the Q comes alive; /dragon explain gives the simplest possible explanation of the last output, /dragon ask [question] answers one question just as simply, /dragon sleep is a katakana screensaver (any key wakes)",
       "status": "active",
       "detail": "Plain /dragon plays the dragon (googly eyes, a talking smile, tail sway and whip, then fire from its mouth); classic and hero are the same show, /dragon fire is the breath alone. explain and ask are ordinary turns on whichever AI you have selected (tools and approvals still apply); the answer stays in the conversation as \"Dragon explains\" or \"Dragon answers\". With no AI connected you get the usual connect card. /dragon ask with no question waits for your next line. /dragon sleep hides the screen under katakana with the dragon asleep; any key wakes it and is not typed, an approval wakes it, Ctrl+C quits. It only changes what is drawn, never the conversation. Quiet motion or NO_COLOR shows a still screen."
@@ -269,6 +330,27 @@
       "desc": "the dragon flies across the screen, wings beating (same as /dragon fly)",
       "status": "active",
       "detail": "One 9 second pass of the dragon in flight, wings beating; Esc stops it early. It only changes what is drawn, never the conversation. Quiet motion or NO_COLOR shows a single still frame instead."
+    },
+    {
+      "id": "evidence",
+      "usage": "/evidence",
+      "desc": "signed evidence bundle for this conversation",
+      "status": "active",
+      "aliases": [
+        "envelope",
+        "envelopes",
+        "aee",
+        "volt",
+        "ward"
+      ],
+      "detail": "The same export as `quox evidence bundle`: a zip with envelopes.json/csv, ward-receipts.json, volt.json, a manifest of file hashes and an Ed25519 signature, scoped to your org and this conversation. It prints the path, the envelope count, the receipt count and the command to check it offline (`quox evidence verify <file>`). /ward does the same and lists the WARD receipts; /envelope, /envelopes and /aee show the envelope ids (same as /proof); /volt points at the VOLT run inside the bundle."
+    },
+    {
+      "id": "ext",
+      "usage": "/ext list|on|off|tab|set|settings <name>",
+      "desc": "optional extensions (npm packages) that add surfaces to this window",
+      "status": "active",
+      "detail": "Extensions load only when installed (npm i -g <pkg>) and listed (quox ext add <pkg>). /ext list shows each one and where it was found, on|off switches one for the next start and now. An extension can open an approval or preselect an answer; it cannot answer for you. /ext tab <name> (or Ctrl+]) focuses an extension panel and Esc returns to the composer; /ext set <name> <key> <value> and /ext settings <name> change and show its settings. Contract: cli/lib/quoxon/EXTENSIONS.md."
     },
     {
       "id": "feedback",
@@ -296,6 +378,13 @@
         "gripe!"
       ],
       "detail": "The same governed path as `quox gripe`: the GRIPE agent files the issue through your org's GitHub connector (default repo quoxai/quox). /gripe <text> shows what would be filed and asks; /gripe! (alone, within 2 minutes) files it, or /gripe! <text> files straight away. The issue link is shown when one comes back; with no link it says so and treats it as not filed."
+    },
+    {
+      "id": "gripes",
+      "usage": "/gripes",
+      "desc": "gripes waiting to be filed and recently filed, with issue links",
+      "status": "active",
+      "detail": "When Quox does not answer (timeout, network, server error) /gripe! saves the gripe on this machine, in ~/.quox/gripe-queue.json, and files it when Quox answers again: on start, then at most every 2 minutes, giving up after 24 hours with a visible line. Each gripe carries a key so a filing that actually succeeded before the timeout is never filed twice. /gripes lists what is waiting and what was filed, with the issue links."
     },
     {
       "id": "hat",
@@ -331,7 +420,7 @@
     {
       "id": "huh",
       "usage": "/huh [question]",
-      "desc": "the dragon explains what just happened (same as /dragon explain)",
+      "desc": "explain the last output in plain words, using one turn on your model (same as /dragon explain)",
       "status": "active"
     },
     {
@@ -340,6 +429,22 @@
       "desc": "which VMs HYPERION has out and who holds each one, one line per VM",
       "status": "active",
       "detail": "Read-only, no model call. One line per held VM: vmid, name, node, status, who holds it (pool lease or standing-grant lane), purpose and expiry or age. Same data as quox hyperion, which also shows node load, pool counts and the last 5 operations; quox hyperion deck is the live full-screen view. A VM nobody holds is not listed; a part the server cannot read is named, never shown as empty."
+    },
+    {
+      "id": "inbox",
+      "usage": "/inbox [list | more | page N | unread [page N] | N | show N | read N|N-M|all | unread N|N-M|all | open N | mute <from> [1h|8h|1d] | unmute <from> | mutes]",
+      "desc": "your Quox inbox: the latest 10 as a table, more / page N for the rest and unread for only unread (numbers stay the same on every page), N (or show N, N show) shows one in full, read marks read without showing, open takes an approval to /approvals and shows any other item; mute silences a source's arrival lines (default 8h, approvals never muted), repeats of the same title collapse to (×N)",
+      "status": "active"
+    },
+    {
+      "id": "incident",
+      "usage": "/incidents | /incident [list | N | show N | N claim | N assign <slot|agent> | N resolve \"<what you did>\" | N false-positive \"<why>\"]",
+      "desc": "open governance incidents (Wazuh, policy) as a short numbered list, each with its next step; N acts on one from the last list",
+      "status": "active",
+      "aliases": [
+        "incidents"
+      ],
+      "detail": "The same reads and writes as quox monitoring incidents list|get|claim|assign|status. /incidents (or /incident list) shows the open, assigned and investigating ones, most severe first: number, severity, age, host, title, owner, and under each the next step. N refers to the last list shown. /incident N (or show N) shows one in full. claim = you take it on: it becomes yours, moves to investigating and leaves the unowned queue; nothing runs on any host. /incident N assign <slot|agent> hands it on: a slot (a held session, e.g. a security session) is told in its slot; a built-in agent is recorded as the owner but only works inside a chat turn, so it is NOT told and you start it with /attach. slot:<name> or agent:<id> picks the kind when a name is both. resolve and false-positive (also fp) close it with your words (required). Every move is witnessed (an AEE envelope linked on the incident)."
     },
     {
       "id": "join",
@@ -360,6 +465,19 @@
       "desc": "sign in again without leaving quox (email, masked password, MFA code if asked)",
       "status": "active",
       "detail": "Opens a card here: your email (prefilled with the last one this profile used), then a masked password, then your authenticator code if the server asks for one. It is the same sign-in as quox login, so status, approvals and the digest come back without a restart. The password is never echoed, logged or saved. CLI sign-ins last 30 days by default; an org session policy can set a shorter limit."
+    },
+    {
+      "id": "loop",
+      "usage": "/loop [list|watch <id>|peek <id>|focus]",
+      "desc": "follow a loop live in a card that updates in place",
+      "status": "active",
+      "detail": "A loop you start from chat gets a live card: the turn strip (✔ ok, ⚠ waiting or denied, ✖ error, ◐ running), the receipts counter, host and scope, and the last lines of what it is writing. Milestones and errors land as normal chat lines beneath it, and a finished loop prints one line with the proof command. /loop list shows loops, /loop watch <id> follows one that is already running (and gives it the keys), /loop peek <id> prints one snapshot, /loop focus gives the keys back. Keys: Enter expands the output, s asks to halt (y confirms, never immediate), Esc collapses and leaves. Under 60 columns the card is one line. Needs a server with the loop event routes; one without them says so."
+    },
+    {
+      "id": "mail",
+      "usage": "/mail [N | focus|fyi|auto|screened]",
+      "desc": "your triaged email (InboxQ), read only: the latest 10, N reads one with its triage reason",
+      "status": "active"
     },
     {
       "id": "memory",
@@ -396,6 +514,12 @@
       "detail": "Alone: opens a chooser (arrow keys, Enter selects for this session). Favourites are listed first, numbered, then the live models of each CONNECTED provider (listed by the provider, never from a fixed list). In the chooser f toggles a favourite, d makes the highlighted model your default, Esc closes; current and default are marked. /model list prints what is connected with real status from your org vault (the same source as /connect). /model openai, /model openai gpt-5.4-mini, /model anthropic, /model auto (server policy) pick directly. Favourites: /model fav lists them, /model fav add <provider> <model>, /model fav rm <n|model>, /model <n> or /model fav <n> switch at once. Default: /model default shows it, /model default <provider> <model> sets it, /model default clear removes it; new sessions start on it when its provider is connected (otherwise you are told once and the usual rules apply). A model id missing from the live list is kept with a warning, because new models appear before lists update. Favourites and the default are saved to your account on the server (your user preferences), so they follow you across machines; this profile keeps a copy for offline use. Same for every provider. The choice is sent with each turn; the server decides, and the status line shows what it actually ran. A provider that is not connected is refused with a /connect offer. quox --provider openai does the same for one run. A trailing compact or full picks the prompt profile: compact is a short system prompt for small or local models (the default on Ollama, LM Studio and vLLM), full is the default elsewhere; --prompt-profile does the same for one --print run."
     },
     {
+      "id": "morningreport",
+      "usage": "/morningreport",
+      "desc": "everything collected while do not disturb was on: incidents first, approvals, inbox (xN), slot messages, sessions that need you; then offers to turn it off",
+      "status": "active"
+    },
+    {
       "id": "mouse",
       "usage": "/mouse [on|off]",
       "desc": "clicks: a ◆ sender to reply, a card's y / n / c to answer, select text in your draft (off by default)",
@@ -405,9 +529,16 @@
     {
       "id": "note",
       "usage": "/note <text>",
-      "desc": "jot an observation for the dev observer (also: // text); not sent to Quox",
+      "desc": "save a NotesQ note (first line is the title); not sent to Quox. /notes lists them",
       "status": "active",
-      "detail": "Records your text in the dev transcript only: not sent to the model or the server, no turn, not in chat history. Needs dev transcripts on (touch ~/.config/quox/dev-transcripts). Up to 2000 characters."
+      "detail": "Creates a NotesQ note through the same backend as quox notes new: the first line (or first 60 characters) becomes the title and your text is the body. It confirms with the title and id. If NotesQ is not licensed or enabled for your org it says so and how to enable it. /notes lists recent notes (quox notes ls)."
+    },
+    {
+      "id": "notes",
+      "usage": "/notes",
+      "desc": "list your recent NotesQ notes (same as quox notes ls)",
+      "status": "active",
+      "detail": "Runs quox notes list in this window. /note <text> saves a new one."
     },
     {
       "id": "observe",
@@ -427,11 +558,32 @@
       "detail": "Facts only, read from persisted data: the LUCID situation (without moving your cursor), recent changes, lessons taught, and the reflect / learn / insight counters. Nothing is summarised by a model."
     },
     {
+      "id": "oculus",
+      "usage": "/oculus [question | off]",
+      "desc": "OCULUS lane: what waits on you, own conversation",
+      "status": "active",
+      "detail": "/oculus opens a second lane above the composer and focuses it: plain text then goes to OCULUS (its own conversation for this window, never mixed with the main one), Ctrl+] or Esc returns to the main conversation and Ctrl+] goes back. The lane shows rows from the OCULUS feed with no model (needs-owner items, stalls, answers, run requests), polled with a cursor and slowing down while nothing changes; a source it could not read is said, never shown as nothing waiting. OCULUS answers only a question you type, or once for new needs-owner items (at most one such turn every few minutes). /oculus watch NAME... (or all) turns the OCULUS watcher on for the sessions on this machine, as quox oculus on does: only from your own login, and only while you hold OCULUS (quox agent attach oculus); /oculus watch alone says what it watches, /oculus watch off stops it. The header names the slot this window holds, or says requests go to the owner-decider path. /oculus <question> (or @oculus <question> at the start of a line) asks without switching; a bare @oculus opens the lane; /oculus off closes the lane. Also: quox oculus feed, quox oculus ask."
+    },
+    {
+      "id": "orchestrator",
+      "usage": "/orchestrator [on [names...] [--nudge] | off | status]",
+      "desc": "watch this machine's sessions from this window: alert hitl once when one stalls (usage limit, quiet while busy); --nudge pages idle ones",
+      "status": "active",
+      "detail": "The same check as quox sessions watch, every 5 minutes while this window is open, as you. A session on the usage limit, or busy with no screen change for 30 minutes, gets ONE alert in the hitl room (posted by this window), and one follow-up if it is still stuck 30 minutes later; when it recovers, a later stall alerts again. Permission questions are left to the stuck-session hook, and idle sessions are never alerted. /orchestrator on NAME... watches only those. --nudge also pages each idle session once through its slot (\"are you there?\"), the same page /poke sends; a session with no slot is skipped and named. An agent window may watch but not nudge. Nothing is ever typed into a session. The status line shows watching N while it runs; /orchestrator status (or /orchestrator alone) says what it is doing; /orchestrator off stops it. What was alerted is kept in ~/.quox/sessions-watch.json, so a restart does not repeat an alert."
+    },
+    {
       "id": "org",
       "usage": "/org [switch <name|id> | back]",
       "desc": "list your orgs (current marked), switch this session to another one, or go back to the last one",
       "status": "active",
       "detail": "/org lists the orgs your login belongs to. /org switch <name or id> matches loosely, asks y/N (or /org yes), then re-scopes the login (the same exchange as quox org switch) and starts a new conversation in that org; the status line shows the org. /org back (or /org -) returns to the org you were in before, with the same single y/N. A switch only succeeds for orgs you are a member of; the server decides."
+    },
+    {
+      "id": "outbox",
+      "usage": "/outbox [drop N|send]",
+      "desc": "messages saved while QuoxCORE did not answer; sent when it does",
+      "status": "active",
+      "detail": "When a /say or @slot message cannot be sent because QuoxCORE is not answering (connection failed, refused, timeout, server error), it is kept on this machine in ~/.quox/slot-outbox.json (mode 0600, up to 50) and sent in order when QuoxCORE answers again, with a line per message. A refusal (permission, no such slot) is never queued: the error shows and your text is back in the prompt. /outbox lists them, /outbox drop N removes one, /outbox send retries now. A message whose window closed mid-send is marked as possibly delivered and is only retried by /outbox send, so nothing is sent twice by surprise."
     },
     {
       "id": "override",
@@ -442,8 +594,8 @@
     },
     {
       "id": "page",
-      "usage": "/page <slot> <text>",
-      "desc": "urgent message to one slot, acknowledgement requested",
+      "usage": "/page <slot>[,<slot>...] <text>",
+      "desc": "urgent message to one or more slots (a,b,c or a b c), acknowledgement requested",
       "status": "active",
       "detail": "Like /broadcast to a single slot with --priority urgent --ack: it shows red there, asks them to /ack, and you see when they have."
     },
@@ -455,9 +607,23 @@
       "detail": "Works out what the id is from its shape and asks only the read endpoints that fit: a ULID is tried as an envelope, inbox item, objective and workflow run at once; a UUID as a WARD receipt; a name as an agent. Shows a compact card and the quox command for the full record. Nothing found says what was tried and what each answered. Read only, in this window's org. Also: quox peek <id>."
     },
     {
+      "id": "plugins",
+      "usage": "/plugins [name]",
+      "desc": "plugins (extensions, add-ons) your org has installed: enabled state and version; /plugins <name> shows one",
+      "status": "active",
+      "aliases": [
+        "plugin",
+        "extensions",
+        "extension",
+        "addons",
+        "apps"
+      ],
+      "detail": "Read-only. Lists the plugins installed for the active org (the same call as quox plugin list) with enabled or disabled and the version. /plugins <name> shows one plugin (as quox plugin get). Also answers to /extensions, /extension, /addons and /apps; \"/extension list\" works too."
+    },
+    {
       "id": "poke",
-      "usage": "/poke <slot or session> [text]",
-      "desc": "wake a session: an urgent page asking it to acknowledge (also /wake, /nudge, /ping)",
+      "usage": "/poke <slot>[,<slot>...] [text]",
+      "desc": "wake one or more sessions by slot, session or agent name (a,b,c or a b c): an urgent page asking each to acknowledge (also /wake, /nudge, /ping)",
       "status": "active",
       "aliases": [
         "wake",
@@ -475,6 +641,13 @@
       "detail": "/profile alone names this window's profile and opens a chooser: the signed-in profiles (this window's marked *), profiles on this machine that are not signed in, then this login's orgs. Up/Down and Enter switch; an org asks y/N first, like /org. Every switch is for this window only: the shared default profile and org in your quox config stay as they were, so other windows and scripts are untouched. /profile <name> also switches straight away. /profile <name> switches this window to that profile in place (or restarts into it carrying the conversation, attach, slot and org). /login <name> does the same when that profile is already signed in. A profile that is not signed in gets a run card for quox login -p <name>. An agent-login window that hits approvals or a step-up offers the switch as a y/N card; it never switches on its own."
     },
     {
+      "id": "progress-report",
+      "usage": "/progress-report [--active] [--detailed] [NAME...]",
+      "desc": "how every session here is doing, one line each: busy or idle, x of y stages, task, blocker (read only; same as `quox sessions progress-report`)",
+      "status": "active",
+      "detail": "One line per quox session on this machine: its name, busy or idle Nm (claude agents and its last real tool call), x of y stages, what it is doing and what blocks it (or none), from the small status each session sets itself (quox sessions status set --stream ID --task \"...\" --blocker \"...\"). With a stream the stages are counted from QuoxPlan (DONE phases of all), never taken from the session. A status older than 2 hours is marked stale. --active hides sessions idle over 60 minutes; NAMEs show only those (any case, or a unique start or part: connect finds CONNECT-AUTH); --detailed adds each status line and the stall facts (words typed but not sent, quiet while busy). Read only. Asking \"what is everyone doing\", \"how is everyone doing\" or \"progress report\" runs it too; \"what is VULCAN doing\" still peeks at that one."
+    },
+    {
       "id": "proof",
       "usage": "/proof [envelope]",
       "desc": "the evidence chain for the last tool call: AEE, AOCL, tool, WARD",
@@ -482,11 +655,25 @@
       "detail": "Each link is read back from the server and drawn confirmed only when the read says so. WARD is the server-verified inclusion receipt; it can be slow on a large chain and is bounded, so a link may stay open."
     },
     {
+      "id": "proposals",
+      "usage": "/proposals [<n> [approve|reject|defer <time>|link|open] | new | report | help | show <handle> | decide <handle> ...]",
+      "desc": "the proposals waiting for your decision, grouped by where they came from, the same list as quox proposals list; /proposals report makes a proposals report; /proposals show or decide runs that quox proposals command",
+      "status": "active",
+      "detail": "Bare /proposals reads every proposal in your org and prints the people-first list, numbered: how many are pending for you, each open proposal under the source it came from, its risk in words, what you can do with it, and its short handle. /proposals 2 opens number 2 with a numbered menu (approve, reject, defer, link, open); typing just a number right after the list or menu picks from it, and every write asks y/N first (a high or critical approve asks your PIN). Numbers mean the list this window showed, for 15 minutes, in this org; decide stays bound to the revision and round that list showed. Words after it can also name a quox proposals command: /proposals show <handle>, /proposals decide <handle> --approve --rev N --round N. /proposals new drafts a proposal for a new QuoxPlan stream: five short questions (title, why, roadmap, stream name, risk), then quox proposals draft behind y/N; a person who may decide it approves it, never you. /proposals help lists them all. /proposals report generates and shows a new proposals-summary report (the same as quox reports generate --kind proposals-summary): how many are waiting for a decision, decided and expiring soon first, then each proposal; quox reports show <id> checks its cites. A failed read says so and is never shown as no proposals."
+    },
+    {
       "id": "prove",
       "usage": "/prove",
       "desc": "independently check that the last turn's tool calls really did what they said: receipt chain plus a read-back of the effect",
       "status": "active",
       "detail": "For each tool call of the last turn: the receipt chain is re-read from the server (as in /proof), and where the tool is a write we know how to read back (today: slot_create, memory_save) the effect is read from the system of record. ✔ proven = the chain agrees and the effect is there (or it was a read and the chain agrees). ⚠ unproven = it cannot be shown from here (no read mapping for that write, a read failed, no receipt). ✖ contradicts = the call failed, the server recorded a failure, or the effect is not there. Nothing is assumed: an unmapped write is never called proven. /proof is unchanged and shows one call's chain."
+    },
+    {
+      "id": "qpe",
+      "usage": "/qpe 0|1|2|3|4|all|off|detail|rows N",
+      "desc": "how many proof engine rows show above the status bar (0 hides them); detail for the rest",
+      "status": "active",
+      "detail": "The proof engine rows (quox-qpe-row, grid qpe) are a PROOF PROGRESS scoreboard, each stat x of y and %: PASS cases passing now (strict), PROOF proof-integrity cases (reproduced on 2+ days), AREAS areas fully proven, REL areas release-proven, TOOLS chat tools demonstrated, CLI commands reproduced, with the day change where the board has one, and improved / regressed / reviews. A field the board lacks shows a dash. /qpe detail shows the rest (content, guides, weakest, the strict breakdown). /qpe N keeps the first N rows (saved to this profile); narrow windows drop low-value items whole."
     },
     {
       "id": "quit",
@@ -506,6 +693,13 @@
       "aliases": [
         "reply"
       ]
+    },
+    {
+      "id": "rally",
+      "usage": "/rally [--idle [min]] [message]",
+      "desc": "nudge every running session here that holds a slot to pick up its next step (--idle: only idle ones), after one yes",
+      "status": "active",
+      "detail": "The same as quox sessions rally. One question lists every running quox session on this machine that holds a slot (with --idle, only those whose last real tool call is older than 30 minutes, or --idle N minutes) and names the ones skipped (no slot, active recently, last active not known); y sends each ONE page through its slot, the same page /orchestrator --nudge and /poke send, 2 seconds apart. The text is \"pick up your next unblocked step\" unless you write your own (up to 300 characters; control, escape, bidi and zero-width characters are removed). Nothing is ever typed into a session. Only a person can rally (an agent window is refused), and at most once every 10 minutes from this machine (kept in ~/.quox/sessions-rally.json). Saying \"wake everyone up\" or \"get everyone moving\" asks the same question."
     },
     {
       "id": "reconcile",
@@ -533,6 +727,13 @@
       "desc": "restart into the latest installed quox and resume this conversation",
       "status": "active",
       "detail": "Re-runs the quox on your PATH in this terminal with the same arguments and profile, plus --resume for this conversation. During a turn it asks first: restarting disconnects the turn and the server stops it before its next step (this server cannot reattach a running turn yet); /restart again within 5 s goes ahead. When a newer build is installed than the one running, a dim line says so (checked at most once a minute, no network). /restart auto on restarts for you when that happens and you are idle (5 s countdown, any key cancels); bare /restart auto toggles. Saved per profile, off by default."
+    },
+    {
+      "id": "restore",
+      "usage": "/restore [go|core] [--only a,b] [--skip x] [--fresh x] [--resume x] [--last]",
+      "desc": "bring back the sessions a reboot stopped",
+      "status": "active",
+      "detail": "/restore shows the sessions that were running in the 24 h before this machine last booted and are off now, grouped: agent-attached sessions, stream sessions, slots with no live holder. Each row says its agent and slot, when it was last active, its handover, unread slot messages, and what a resume would cost in tokens; ✔ marks the suggestion (resume a short conversation, start fresh from the handover when the conversation is long, skip one with no open work). /restore go starts the ✔ rows in the background, two at a time, each in its own governed tmux session with its agent and slot; --only, --skip, --fresh and --resume shape the choice, --last repeats the last one. Only a person can start sessions: an agent window may read the plan, not start it. Each start is witnessed like /sessions attach. When the machine booted in the last 2 hours and sessions that ran are off, the window says so at start."
     },
     {
       "id": "resume",
@@ -572,9 +773,16 @@
       "detail": "/rules shows the precedence: QUOX.md and the dev pack only guide; armed governance policies on the server are enforced and win. /rules files shows the QUOX.md text. QUOX.md in this directory and parents up to the git root, plus ~/.quox/QUOX.md, are sent with each turn as your rules. World-writable files and symlinks leaving your home or repo are ignored. /rules N shows page N."
     },
     {
+      "id": "runs",
+      "usage": "/runs [id | kill id]",
+      "desc": "run requests running in the background: list, output, stop",
+      "status": "active",
+      "detail": "When a session asks you to run a command and you press y, it runs in the background: no terminal, input closed, so a password prompt can never hang it, and this window stays yours. /runs lists the runs in this window (running, exit code, who asked), /runs r1 shows its whole output (secrets redacted), /runs kill r1 stops it. r on the card runs it here instead, with the terminal handed over, for a password or a prompt. The result goes back to the session that asked either way."
+    },
+    {
       "id": "say",
       "usage": "/say <slot>[,<slot>...] <text>",
-      "desc": "message one or more slots directly (no model turn); a,b,c sends each a copy naming everyone it went to",
+      "desc": "message one or more slots directly (no model turn); a session or agent name (vulcan, forge) reaches the slot it holds; a,b,c sends each a copy naming everyone it went to",
       "status": "active",
       "aliases": [
         "ask"
@@ -597,10 +805,13 @@
     },
     {
       "id": "sessions",
-      "usage": "/sessions [all|refs]",
-      "desc": "everything live in your org by name and where it runs; refs adds ids, all adds every chat",
+      "usage": "/sessions [all|refs] [streams|crew|agents|adhoc]",
+      "desc": "everything live in your org by name and where it runs; peek, connect or kill one by session, agent or slot name; stalls lists the stuck ones",
       "status": "active",
-      "detail": "Each row leads with the session name and where it runs (host, or \"host unknown\" when the server does not know), then how long it has been up and when it was last active. Sections: terminal sessions, slots, work (objectives, loops, workflows) and chats. /sessions refs adds ids and attach commands under each row; /sessions all includes every chat from the last 24 h. The same data as `quox sessions`. Names set with /rename are kept on this machine (~/.config/quox/sessions.json)."
+      "aliases": [
+        "session"
+      ],
+      "detail": "Each row is its number, its status (● busy, ⏸ waiting, ○ idle, ✖ failing), the session name and when it last did real work; sessions that are off are one line (N off · /sessions all). /sessions streams, crew, agents or adhoc shows only those session types (combine them: /sessions streams crew), each row with its type (◆ stream, ★ crew, ◎ agent, · adhoc) and one line counting them all; the type is worked out (crew by name, stream by its status stream or a QuoxPlan stream id, agent for loops, objectives, workflows and agent chats), and quox sessions type set <name> <type> overrides it on this machine. /sessions detailed shows the wide rows: where it runs (host, or \"host unknown\" when the server does not know), agent, slot, how long it has been up, sections for terminal sessions, slots, work (objectives, loops, workflows) and chats, and the Off group. /sessions refs adds ids and attach commands under each row; /sessions all includes every chat from the last 24 h. The same data as `quox sessions`. Names set with /rename are kept on this machine (~/.config/quox/sessions.json). /sessions peek <name> prints its last 40 lines here (read only, never types). /sessions connect <name> (or /session connect <name>) goes into it after you answer yes; Ctrl-b d comes back (Ctrl-b L when Quoxon runs in tmux); in the browser terminal it shows a peek instead. The name can be loose: any case, or a unique start or part of a running session (wazuh finds WAZUH-AUDIT); when several match it names them and asks which. /session peek <name> is /sessions peek. /sessions attach <name> is the old word for connect; attach now means an agent identity (/attach). /sessions kill <name> (or stop) ends it after you answer yes; its conversation and address are kept. /sessions start <NAME> [--as <agent>] [--slot <slot>] starts a new session in the background after you answer yes: attached as that agent, holding its slot (the name in lower case unless you name one), says when it is up, tells hitl and offers to go in; only a person can start one. /sessions restart <NAME> stops it and resumes the same conversation with the same agent and slot after you answer yes, then says when it is up. <name> can be a session (VULCAN), an agent id (forge) or a slot. /sessions stalls lists this machine's quox sessions that are stuck, read only: on the usage limit (with the reset time when shown), on a permission question, or busy with no screen change for 30 minutes (/sessions stalls 45 sets the minutes): quiet when it may be hung, idle when its turn finished and it waits for a person; each row names the attach command."
     },
     {
       "id": "share",
@@ -633,13 +844,13 @@
     {
       "id": "sleep",
       "usage": "/sleep",
-      "desc": "mark yourself sleeping (sessions stop waiting on approvals, which still queue) and the dragon curls up (/dragon sleep)",
+      "desc": "tell other sessions you are away sleeping so they stop waiting on your approvals (they still queue), then the dragon curls up (same as /dragon sleep)",
       "status": "active"
     },
     {
       "id": "slot",
       "usage": "/slot <name>",
-      "desc": "give this session a slot address (checks out the slot)",
+      "desc": "give this session a slot address (checks out the slot); /slot list (or all) shows the slots, /slot log the recent messages, /slot say <slot> --at <time> <text> files a message for later",
       "status": "active",
       "detail": "Checks out the slot, creating it if needed, as `quox slot checkout <name> --create --session <session>` does; typing it is your consent. While you hold it, every message to the slot (other windows, Discord, Matrix) shows here live, above the composer. /slot log [n] shows the last n messages. A start in the same folder offers to reattach the slot you last held. /config sets a bell for incoming lines."
     },
@@ -674,6 +885,16 @@
       "detail": "The provider and model shown are what the server last reported running (turn.started), not what was asked for. Server health is checked live. Asking \"what is my status\" in words prints the same panel as a tip."
     },
     {
+      "id": "stop",
+      "usage": "/stop",
+      "desc": "stop the current turn, same as Esc",
+      "status": "active",
+      "aliases": [
+        "cancel"
+      ],
+      "detail": "Stops the turn that is running, exactly like Esc: the stream is cancelled, the working animation ends and the status line goes back to normal. /cancel does the same. With nothing running it says so."
+    },
+    {
       "id": "tip",
       "usage": "/tip",
       "desc": "a \"did you know\" tip about something Quox can do on this install",
@@ -693,6 +914,20 @@
       "desc": "search the tips: /tips social media, /tips integrations; alone lists the topics",
       "status": "active",
       "detail": "Bare /tips lists the topics with how many tips each has. /tips <words> ranks tips by topic, title, text and command and shows up to 5; add \"more\" at the end for the rest. It respects /tip-settings: tips your setting hides are counted, not shown. /tip still gives one random tip."
+    },
+    {
+      "id": "todo",
+      "usage": "/todo <text>",
+      "desc": "add an Action Tracker item; /todo move do2 done moves one; /todo alone lists",
+      "status": "active",
+      "detail": "Moves: /todo move do5 done, /todo do5 done, /todo mark do2 done, /todo td3 doing (td = to do, do = doing, dn = done; the numbers are the ones /todos last showed, and if the list changed since, it says so and still moves the item you saw). Adds one item to your Action Tracker (status todo) as you, the same as quox actions add \"<text>\" or adding it in the dashboard, then confirms with the item id. No model call and no approval: you typing it is the authorization. /todo with no text lists your open items, the same as /todos. Mark one done with quox actions done <id>."
+    },
+    {
+      "id": "todos",
+      "usage": "/todos",
+      "desc": "your Action Tracker by column, numbered td1 do1 dn1 for /todo move",
+      "status": "active",
+      "detail": "Read-only. Lists your whole Action Tracker (every page) by column: To do td1.., Doing do1.., Done dn1.. (the 10 newest; the rest via quox actions list --status done), newest first. Use the numbers with /todo move do2 done. /todo <text> adds one."
     },
     {
       "id": "undo",
@@ -716,11 +951,25 @@
       "detail": "off (default) keeps the screen to your conversation, the tool result lines and ONE AOCL footer per turn (layers, tool count, time). on shows the compact AEE / VOLT / AOCL / WARD protocol lines as they happen. full adds the thinking stream. Saved to your profile. The full list of tools offered to the model for the last turn is in /aocl."
     },
     {
+      "id": "verify-email",
+      "usage": "/verify-email <email> --reason \"<why>\"",
+      "desc": "mark a user email verified (instance admin; preview, then your PIN; audited)",
+      "status": "active",
+      "detail": "The TUI front of quox admin users verify-email: the same endpoint, and the server stays the only gate (instance admin, a human caller, a one-shot step-up token, a reason). --reason is required and is recorded in the audit log; --user-id <id> refuses unless the address belongs to that user. You see what will happen and answer y/N, then the private PIN card opens. It always asks for the PIN afresh: a live /authenticate window is not reused or spent. The PIN is never an argument, never shown, saved or logged."
+    },
+    {
       "id": "vm",
       "usage": "/vm <verb> <target> [args]",
       "desc": "Proxmox VMs via the HYPERION agent: list, info, doctor, start|stop|reboot|shutdown, snapshot, rehearse, pool",
       "status": "active",
       "detail": "Same verbs as quox vm. /vm list [--node n] [--type qemu|lxc]; /vm info <name|vmid>; /vm doctor <name|vmid> (why is it slow or unhealthy: verdict and ranked findings with evidence and a suggested fix, read only); /vm start|stop|reboot|shutdown <name|vmid>; /vm snapshot <name|vmid> [--name s]; /vm rehearse <name|vmid> [--check url:..|unit:..|cmd:..] [--keep-twin] [--no-wait] -- <command> (runs the command on a network-isolated twin and waits for pass/fail, minutes); /vm pool status|lease|done <vmid>|config. Every action goes through the governed tool route, so a held call prints its approval id and quox approvals result <id> to read the outcome; it is never re-submitted. Names match exactly; an ambiguous name lists the candidates."
+    },
+    {
+      "id": "waiting",
+      "usage": "/waiting",
+      "desc": "everything waiting, in the order it opens",
+      "status": "active",
+      "detail": "One queue: the open prompt, walkthrough cards, run requests, wake asks and approvals, each with who asks and its org. A run request held because it came from another org says so and names the /org switch that opens it. Read only: it never ends a walkthrough."
     },
     {
       "id": "walkthrough",
@@ -761,6 +1010,13 @@
       "desc": "describe something Quox cannot do yet; Quox drafts a governed spec, you decide (one card, y/n)",
       "status": "active",
       "detail": "Quox drafts a short spec through a normal turn: what it does, which existing tools or APIs it would use, the hat and permissions, what tests prove it, and which shape fits (skill, workflow, power or code). On y, a skill is created through skill_manage (experimental, queued for human review) and a workflow through the workflow tool, inactive; a power or anything that needs code is filed as a feature request with the spec. Nothing installs code: that goes through the normal build and review path."
+    },
+    {
+      "id": "withdraw",
+      "usage": "/withdraw [id]",
+      "desc": "take back an approval you raised (it waits on others)",
+      "status": "active",
+      "detail": "An approval you raised is never offered to you as y/n: the server refuses a person approving their own request. /withdraw takes back the latest one of yours; /withdraw <id> (or its last few characters) names one. Same as quox approvals withdraw."
     },
     {
       "id": "workflow",

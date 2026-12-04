@@ -32,5 +32,16 @@
       "minRole": "builder"
     }
   },
-  "minQuoxVersion": "1.0.0"
+  "minQuoxVersion": "1.0.0",
+  "agent": "beacon",
+  "aware": {
+    "feed": "hitl",
+    "subjects": [
+      {
+        "prefix": "kuma:",
+        "area": "systems",
+        "kind": "kuma"
+      }
+    ]
+  }
 }

@@ -35,6 +35,13 @@ const { loadTree, loadPolicy, classifyLeaf, classifyCall } = require('./quoxCli/
 const { buildCall, displayCommand } = require('./quoxCli/validate.js');
 const { runCli } = require('./quoxCli/runner.js');
 const { redactOutput, scrubString } = require('./quoxCli/redact.js');
+const { hideAddresses } = require('./qllamaReadTools.js');
+
+// QLLAMA live finding 2026-11-23 (proof case qllama-provider-test-scratch, dry run): a chat answer repeated a local
+// model host's LAN address, because `quox llama hosts` (and status/models/ps) print each host's origin URL and that
+// reached the model through quox_cli unscrubbed. llama and provider leaf results get the same hideAddresses scrub the
+// llama_* chat tools use; every other leaf is unchanged.
+const ADDRESS_SCRUBBED_LEAF = /^(?:llama|provider)(?: |$)/;
 
 const READ_TOOL = 'quox_cli';
 const WRITE_TOOL = 'quox_cli_write';
@@ -76,9 +83,27 @@ function callerBearerProblem(ctx) {
     // (lib/turnBearerStore.js). Reaching here means the turn has ended or expired.
     return 'quox_cli could not run: the conversation turn that asked for it has ended or expired. Ask again.';
   }
+  // VULCAN FND_01M7DSFWKJ0K0ZBYZE400W39PR: an expired (or about to expire) session never reaches the CLI, which would
+  // only come back with a bare 401. The collector holds no refresh token, so it cannot renew it: say so plainly.
+  if (Number.isFinite(Number(claims.exp)) && Number(claims.exp) * 1000 <= Date.now() + EXPIRY_SKEW_MS) return SESSION_EXPIRED;
   if (claims.org_id && String(claims.org_id) !== String(ctx.orgId)) return 'Your session token is for a different organization than this conversation; quox_cli runs only in the conversation\'s organization.';
   return null;
 }
+
+// A CLI run that outlives the token fails mid-call, so a token this close to expiry counts as expired.
+const EXPIRY_SKEW_MS = 30000;
+
+/** True only when the caller's token exp has REALLY passed (no margin): for explaining a failed run after the fact. */
+function bearerExpiredNow(ctx) {
+  try {
+    const claims = JSON.parse(Buffer.from(String(ctx.token || '').split('.')[1] || '', 'base64url').toString('utf8'));
+    return Number.isFinite(Number(claims.exp)) && Number(claims.exp) * 1000 <= Date.now();
+  } catch { return false; }
+}
+const SESSION_EXPIRED = 'Your session has expired, so quox_cli did not run it. Sign in again, then ask again.';
+// Only Quox's OWN refusal text: a connector's "token has expired" or an upstream 401 is someone else's credential,
+// and telling the person to sign in to Quox again would be wrong (VULCAN second review).
+const UNAUTHENTICATED = /Valid JWT or service key required/i;
 
 function stripControl(input) {
   const out = {};
@@ -99,7 +124,7 @@ function fullArgv(built, cls) {
   return ['--json', ...(runsNonInteractive ? ['--yes'] : []), ...leafArgv];
 }
 
-function witness({ toolName, ctx, built, cls, argv, disposition, exitCode = null, durationMs = null, truncated = false, outputBytes = null, approvalId = null, reason = null }) {
+function witness({ toolName, ctx, built, cls, argv, disposition, exitCode = null, durationMs = null, truncated = false, outputBytes = null, approvalId = null, approvedBy = null, reason = null }) {
   const common = {
     tool: toolName,
     leaf: built ? `quox ${built.pathKey}` : null,
@@ -113,6 +138,8 @@ function witness({ toolName, ctx, built, cls, argv, disposition, exitCode = null
     exit_code: exitCode,
     duration_ms: durationMs,
     ...(approvalId ? { approval_id: approvalId } : {}),
+    // quox#1748: the human who approved it, from the stored approval row (never tool input).
+    ...(approvedBy ? { approved_by: String(approvedBy) } : {}),
     ...(reason ? { reason: String(reason).slice(0, 200) } : {}),
   };
   try {
@@ -168,13 +195,30 @@ function failureText(text) {
  * quox#882: a failed run always says which command, how it ended and why, so the model and
  * the tool.finished receipt never read an empty "failed".
  */
-function failureReason(built, r, secrets) {
+function failureReason(built, r, secrets, { sessionLapsed = false } = {}) {
   const cmd = `quox ${built.pathKey}`;
   if (r.timedOut) return `${cmd} ran past its time limit (${Math.round((r.durationMs || 0) / 1000)} s) and was stopped.`;
   if (r.error) return `${cmd} could not start: ${scrubString(String(r.error), secrets).slice(0, 300)}`;
+  // VULCAN FND_01M7DSFWKJ0K0ZBYZE400W39PR: the Quox session lapsed during the run (Quox's own refusal text, or the
+  // token's exp has really passed by now); say that, not the raw 401 text.
+  if (sessionLapsed || UNAUTHENTICATED.test(`${r.stderr || ''}\n${r.stdout || ''}`)) return `${cmd} could not run: ${SESSION_EXPIRED}`;
   const how = r.exitCode != null ? `exited with code ${r.exitCode}` : `was stopped by ${r.signal || 'a signal'}`;
   const why = scrubString(failureText(r.stderr) || failureText(r.stdout), secrets).slice(0, 400);
   return `${cmd} ${how}: ${why || 'no output'}`;
+}
+
+// SDK-TEAM 2026-11-15 (fleet/fleet-tools-count ev_mwid2jur_8f6d0d): the cap note said "narrow the query (--limit,
+// filters)" for every leaf, and fleet tools has no --limit (its narrowing option is --summary), so the model sent
+// args {"limit":...} and was refused. Name only the narrowing options this leaf really has.
+const NARROWING_OPTION = /^--(?:summary|limit|select|fields|status|state|since|until|days|category|kind|type|host|query|search|filter|tag|folder|top)$/;
+function truncatedNote(built, bytes) {
+  const head = `Output stopped at ${Math.round(bytes / 1024)} KB`;
+  const opts = (built.leaf.options || []).map((o) => o.long).filter((l) => l && NARROWING_OPTION.test(l));
+  if (!opts.length) return `${head}; quox ${built.pathKey} has no option to narrow it, so answer from what is shown and say the list was cut short.`;
+  const summary = opts.includes('--summary')
+    ? ` For totals and counts, run quox_cli with input ${JSON.stringify({ path: built.pathKey.split(' '), args: { summary: true } })}.`
+    : '';
+  return `${head}; narrow it with this command's own options: ${opts.join(', ')}.${summary}`;
 }
 
 function refuse(toolName, ctx, { built = null, cls = null, argv = null, error, reason, extra = {} }) {
@@ -188,7 +232,30 @@ function refuse(toolName, ctx, { built = null, cls = null, argv = null, error, r
  */
 function planCall(input, { tree = loadTree(), policy = loadPolicy() } = {}) {
   const built = buildCall(stripControl(input), { tree });
-  if (!built.ok) return { ok: false, error: built.error };
+  if (!built.ok) {
+    // VULCAN: a real leaf refused because it touches the server filesystem. A never leaf keeps
+    // its own plain reason (the floor speaks first); either way there is no closer command to suggest.
+    if (built.fsLeaf) {
+      const floorCls = classifyLeaf(built.pathKey, { tree, policy });
+      if (floorCls.class === 'never') return { ok: false, leafRefused: true, reason: floorCls.reason, error: `quox ${built.pathKey} is not available from a conversation: ${floorCls.reason}.` };
+      return { ok: false, leafRefused: true, reason: 'server_filesystem', error: built.error };
+    }
+    // quox#1998: a path that names a command GROUP (["signal","items"]) stays refused, but names the group's
+    // runnable leaves (never-class ones left out) so the next call is a real command, not a give-up.
+    if (built.unknownPath) {
+      const prefix = `${built.unknownPath} `;
+      const groupLeaves = Object.keys(tree.leaves).filter((k) => k.startsWith(prefix)).sort()
+        .sort((a, b) => Number(b.endsWith(' list')) - Number(a.endsWith(' list')))
+        .map((leaf) => ({ leaf, cls: classifyLeaf(leaf, { tree, policy }) }))
+        .filter(({ cls }) => cls.class !== 'never')
+        .slice(0, 12)
+        .map(({ leaf, cls }) => ({ leaf, class: cls.class, description: (tree.leaves[leaf] && tree.leaves[leaf].description) || '' }));
+      if (groupLeaves.length) {
+        return { ok: false, groupLeaves, error: `quox ${built.unknownPath} is a command group, not a runnable command. Call one of: ${groupLeaves.map(({ leaf }) => `quox ${leaf}`).join(', ')}.` };
+      }
+    }
+    return { ok: false, error: built.error };
+  }
   const leafCls = classifyLeaf(built.pathKey, { tree, policy });
   if (built.help) {
     // --help only prints the leaf's usage: a read on any leaf except a never one (the floor stands).
@@ -197,6 +264,19 @@ function planCall(input, { tree = loadTree(), policy = loadPolicy() } = {}) {
   }
   const cls = classifyCall(leafCls, built.leafArgv, built.pathKey);
   return { ok: true, built, cls, argv: fullArgv(built, cls) };
+}
+
+// CONTACTS-Q 11-28 (ev_mx0nab4z_56aef3): a bare writing group action (`contacts settings`, no arguments) only prints,
+// so a read call runs the group's read child (show, list, status) instead of refusing. Any argument refuses. Shared by
+// execute and cliLeafOf, so the turn evidence names the leaf that really ran.
+function groupReadChild(built, deps = {}) {
+  if (!built || !built.ok || !built.leaf || !built.leaf.has_subcommands) return null;
+  if (built.leafArgv.length !== built.pathKey.split(' ').length) return null;
+  const tree = deps.tree || loadTree();
+  const child = ['show', 'list', 'status'].map((c) => `${built.pathKey} ${c}`).find((k) => tree.leaves[k]);
+  if (!child) return null;
+  const childPlan = planCall({ path: child.split(' ') }, deps);
+  return childPlan.ok && childPlan.cls.class === 'read' ? child : null;
 }
 
 async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
@@ -210,10 +290,11 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
   const bearerProblem = callerBearerProblem(ctx);
   if (bearerProblem) return refuse(toolName, ctx, { error: bearerProblem, reason: 'bearer_refused' });
   const plan = planCall(input || {}, deps);
+  if (!plan.ok && plan.leafRefused) return refuse(toolName, ctx, { error: plan.error, reason: plan.reason });
   if (!plan.ok) {
     // J2: answer a wrong guess with the closest real commands (lib/quoxCli/candidates.js).
-    let candidates = [];
-    try {
+    let candidates = plan.groupLeaves || [];
+    if (!candidates.length) try {
       const ask = [...((input && input.path) || []), ...((input && input.positional) || [])].join(' ');
       candidates = require('./quoxCli/candidates.js').rankCandidateLeaves(ask, { k: 5 }).candidates.map(({ leaf, class: cls, description }) => ({ leaf, class: cls, description }));
     } catch { /* suggestions are best-effort */ }
@@ -226,6 +307,8 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
     return refuse(toolName, ctx, { built, cls, argv, error: `quox ${built.pathKey} is not available from a conversation: ${cls.reason}.`, reason: cls.reason });
   }
   if (toolName === READ_TOOL && cls.class !== 'read') {
+    const readChild = groupReadChild(built, deps);
+    if (readChild) return executeQuoxCli(toolName, { path: readChild.split(' ') }, ctx, deps);
     return refuse(toolName, ctx, {
       built, cls, argv,
       error: `quox ${built.pathKey} changes state (${cls.reason}). Use quox_cli_write with the same input; it asks for your approval first${cls.class === 'immediate' ? ' (an emergency stop runs at once)' : ''}.`,
@@ -237,7 +320,11 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
     return refuse(toolName, ctx, { built, cls, argv, error: `quox ${built.pathKey} only reads. Use quox_cli with the same input.`, reason: 'needs_read_tool', extra: { use_tool: READ_TOOL } });
   }
 
-  const execute = async (approvalId = null) => {
+  const execute = async (approvalId = null, approvedBy = null) => {
+    // VULCAN FND_01M7DSFWKJ0K0ZBYZE400W39PR: an approved write runs later than the pre-flight above, so the held
+    // bearer is checked again here, right before the spawn.
+    const lateProblem = callerBearerProblem(ctx);
+    if (lateProblem) return refuse(toolName, ctx, { built, cls, argv, error: lateProblem, reason: 'bearer_refused' });
     const key = turnKey(ctx);
     if (inFlight.has(key)) {
       return refuse(toolName, ctx, { built, cls, argv, error: 'Another quox_cli call is still running in this turn. Wait for its result, then call again.', reason: 'concurrent_call' });
@@ -248,14 +335,15 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
       const secrets = [ctx.token];
       const red = redactOutput(r.stdout, { exactSecrets: secrets, truncated: r.truncated });
       const disposition = r.timedOut ? 'timed_out' : 'executed';
-      witness({ toolName, ctx, built, cls, argv, disposition, exitCode: r.exitCode, durationMs: r.durationMs, truncated: r.truncated, outputBytes: red.bytes, approvalId });
+      witness({ toolName, ctx, built, cls, argv, disposition, exitCode: r.exitCode, durationMs: r.durationMs, truncated: r.truncated, outputBytes: red.bytes, approvalId, approvedBy });
       // The runner SIGKILLs the child at the output cap (truncated, no exit code): that is a
       // complete-enough read with a narrow-it note, not a failure (quox#882: `voice calls` failed first, then
       // the model retried narrower).
       const cappedByRunner = r.truncated && r.exitCode == null && r.signal === 'SIGKILL';
       const ok = (r.exitCode === 0 || cappedByRunner) && !r.timedOut && !r.error;
-      const failure = ok ? null : failureReason(built, r, secrets);
-      return {
+      const failure = ok ? null : failureReason(built, r, secrets, { sessionLapsed: bearerExpiredNow(ctx) });
+      const scrubLeaf = ADDRESS_SCRUBBED_LEAF.test(built.pathKey) ? hideAddresses : (x) => x;
+      return scrubLeaf({
         success: ok,
         command: cmd,
         class: cls.class,
@@ -263,11 +351,12 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
         duration_ms: r.durationMs,
         output: red.output,
         format: red.format,
-        ...(r.truncated ? { truncated: true, note: `Output stopped at ${Math.round(red.bytes / 1024)} KB; narrow the query (--limit, filters).` } : {}),
+        ...(() => { if (!ok) return {}; const cp = require('./countPhrase.js').countPhraseFor(built.pathKey, red.output); return cp ? { count_phrase: cp } : {}; })(),
+        ...(r.truncated ? { truncated: true, note: truncatedNote(built, red.bytes) } : {}),
         ...(failure ? { error: failure } : {}),
         ...(!ok && r.stderr ? { stderr: scrubString(r.stderr, secrets).slice(0, STDERR_RETURN) } : {}),
         ...(approvalId ? { _approval: { id: approvalId, status: 'approved' } } : {}),
-      };
+      });
     } finally {
       inFlight.delete(key);
     }
@@ -278,13 +367,15 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
   // WRITE: the shared approval gate decides; this closure runs only once a human approved.
   const approvalId = input && input._approvalId ? String(input._approvalId) : null;
   const result = await gate(WRITE_TOOL, input, async () => {
+    let approvedBy = null;
     if (approvalId) {
       const row = store.getByApprovalId(approvalId);
       if (row && row.user_id && ctx.userId && String(row.user_id) !== String(ctx.userId)) {
         return refuse(toolName, ctx, { built, cls, argv, error: 'This approval was given for another person\'s request; it runs only in their session.', reason: 'approval_user_mismatch' });
       }
+      approvedBy = row && row.caller_approved_by && row.caller_approved_by !== 'approver' ? row.caller_approved_by : null;
     }
-    return execute(approvalId);
+    return execute(approvalId, approvedBy);
   }, ctx);
   if (result && result.pending) {
     witness({ toolName, ctx, built, cls, argv, disposition: 'held', approvalId: result.approvalId || (result._approval && result._approval.id) || null });
@@ -311,13 +402,13 @@ const INPUT_SCHEMA = {
 const QUOX_CLI_TOOLS = {
   [READ_TOOL]: {
     name: READ_TOOL,
-    description: 'Run a read-only quox CLI command as the signed-in user, in this org, and get its JSON output. Use it for anything the CLI can read that no dedicated tool covers; prefer a dedicated tool when one exists. Commands that change state are refused here (use quox_cli_write). Answer straight from the JSON it returns and never post-process it with a shell (no jq, grep, python, cat, sed, awk or pipes). Large output: use --select/--summary, never a shell pipe.',
+    description: 'The READ tool: run a quox CLI command that reads, as the signed-in user, in this org, and get its JSON output. A change the user asks for goes through quox_cli_write instead (it runs as them or files their approval card), so this tool never means you are read-only. Use it for anything the CLI can read that no dedicated tool covers; prefer a dedicated tool when one exists. Commands that change state are refused here (use quox_cli_write). Answer straight from the JSON it returns and never post-process it with a shell (no jq, grep, python, cat, sed, awk or pipes). Large output: use --select/--summary, never a shell pipe. They go on the quox tool exec call itself, beside --args and never inside args (they are not quox CLI options); otherwise narrow with the command\'s own options.',
     input_schema: INPUT_SCHEMA,
     execute: (input, ctx) => executeQuoxCli(READ_TOOL, input, ctx || {}),
   },
   [WRITE_TOOL]: {
     name: WRITE_TOOL,
-    description: 'Run a quox CLI command that changes state, as the signed-in user, in this org. When the user asked for this change themselves it runs at once; otherwise it files an approval card first and runs once after approval (an emergency stop runs at once). Use it when the user asks for a change and no dedicated tool does it. It already runs as them: do not ask who they are, and use the names they gave (slot, session, host) as given. Answer straight from the JSON it returns and never post-process it with a shell (no jq, grep, python, cat, sed, awk or pipes). Large output: use --select/--summary, never a shell pipe.',
+    description: 'Run a quox CLI command that changes state, as the signed-in user, in this org. When the user asked for this change themselves it runs at once; otherwise it files an approval card first and runs once after approval (an emergency stop runs at once). Use it when the user asks for a change and no dedicated tool does it. It already runs as them: do not ask who they are, and use the names they gave (slot, session, host) as given. Answer straight from the JSON it returns and never post-process it with a shell (no jq, grep, python, cat, sed, awk or pipes). Large output: use --select/--summary, never a shell pipe. They go on the quox tool exec call itself, beside --args and never inside args (they are not quox CLI options); otherwise narrow with the command\'s own options.',
     input_schema: { ...INPUT_SCHEMA, properties: { ...INPUT_SCHEMA.properties, _approvalId: { type: 'string', description: 'After approval: the approval id, to run the approved command.' } } },
     execute: (input, ctx) => executeQuoxCli(WRITE_TOOL, input, ctx || {}),
   },
@@ -365,7 +456,23 @@ function summarizeWriteCall(input) {
   return ['quox', ...path, ...pos.map(q), ...flags].join(' ');
 }
 
+// SITE-CLI coverage wave: the resolved leaf path of a quox_cli / quox_cli_write input (the command words only, never
+// positionals or option values), for the turn evidence. null when the input does not resolve to a leaf.
+function cliLeafOf(input, { tree, tool } = {}) {
+  try {
+    if (!input || typeof input !== 'object') return null;
+    const built = buildCall(stripControl(input), { tree: tree || loadTree() });
+    if (!built || !built.ok || typeof built.pathKey !== 'string') return null;
+    if (tool === READ_TOOL && classifyCall(classifyLeaf(built.pathKey, { tree: tree || loadTree() }), built.leafArgv, built.pathKey).class !== 'read') {
+      const child = groupReadChild(built, tree ? { tree } : {});
+      if (child) return child;
+    }
+    return built.pathKey;
+  } catch { return null; }
+}
+
 module.exports = {
+  cliLeafOf,
   summarizeWriteCall,
   QUOX_CLI_TOOLS,
   READ_TOOL,

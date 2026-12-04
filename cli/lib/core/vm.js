@@ -134,6 +134,11 @@ export async function listVms(exec, { node, type } = {}) {
  * does not know it, fall back to client-side exact match over proxmox_vms + proxmox_containers.
  * Ambiguity is an error listing candidates; never a guess.
  */
+/** DEVFLEET INV-1: list rows for `quox vm list`, with each VM's Proxmox tags as one cell ('' when untagged). */
+export function vmListRows(vms) {
+  return vms.map(({ raw, ...r }) => ({ ...r, tags: Array.isArray(raw && raw.tags) ? raw.tags.join(', ') : '' }));
+}
+
 export async function resolveTarget(exec, target) {
   const t = String(target ?? '').trim();
   if (!t) throw new Error('a VM name or vmid is required');
@@ -281,7 +286,7 @@ export async function poolLease(rest, { lessee, pubkey, cores, memoryGb, diskGb,
   if (diskGb != null) input.disk_gb = Number(diskGb);
   if (ttlH != null) input.ttl_h = Number(ttlH);
   if (purpose) input.purpose = purpose;
-  if (avx) input.require_avx2 = true;   // hyp-07 is the only AVX2 node here; the server errors if no lane can take it
+  if (avx) input.require_avx2 = true;   // set when only some nodes have AVX2; the server errors if no lane can take it
   if (node) input.node = node;
   return rest.lease(input);   // 201 {lease} when a warm VM fits, 202 {vmid,state:'building'} when built to order
 }
@@ -357,5 +362,56 @@ export function doctorLines(report) {
     for (const g of report.gaps) lines.push(`  ${g}`);
   }
   if (report.report_id) lines.push('', `report ${report.report_id}`);
+  return lines;
+}
+
+/**
+ * HYPERION-NEXT P9: "is each VM backed up?" Read only. The server aggregates (services/collector/lib/
+ * proxmoxBackups.js, the same answer chat gets from proxmox_read view=backups per_vm:true). A reply in
+ * any other shape (an older server's task summary) is an error, never rendered as an empty report.
+ */
+export async function vmBackups(exec, { staleDays } = {}) {
+  const input = { per_vm: true };
+  if (staleDays !== undefined && staleDays !== null) {
+    const n = Number(staleDays);
+    if (!Number.isFinite(n) || n <= 0 || n > 365) throw new Error('--stale-days must be a number of days, 1 to 365');
+    input.stale_days = n;
+  }
+  const p = payloadOf(await exec('proxmox_backup_status', input));
+  if (!p || typeof p !== 'object' || p.per_vm !== true || !Array.isArray(p.vms) || typeof p.verdict !== 'string') {
+    throw new Error('proxmox_read view=backups did not return a per-VM report (the server may predate per_vm); nothing to show');
+  }
+  return p;
+}
+
+/** Human lines for a per-VM backup report: verdict, gaps, then one row per VM (worst first, as sent). */
+export function backupLines(report) {
+  const lines = [`VERDICT  ${report.verdict}`];
+  if (report.gaps && report.gaps.length) {
+    lines.push('Could not check:');
+    for (const g of report.gaps) lines.push(`  ${g}`);
+  }
+  if (Array.isArray(report.storages) && report.storages.length) {
+    lines.push('', 'Backup storage:');
+    for (const st of report.storages) {
+      if (!st.ok) { lines.push(`  ${String(st.storage).padEnd(20)} ${String(st.type || '').padEnd(8)} could not read: ${st.error || 'no answer'}`); continue; }
+      const pct = st.used_pct === null || st.used_pct === undefined ? '?' : `${st.used_pct}%`;
+      lines.push(`  ${String(st.storage).padEnd(20)} ${String(st.type || '').padEnd(8)} ${pct.padEnd(6)} ${(st.near_full ? 'NEAR FULL' : '').padEnd(9)} ${st.volumes} volumes, ${st.vms} VMs`.trimEnd());
+    }
+  }
+  if (!report.vms.length) return lines;
+  lines.push('', `${'VMID'.padEnd(6)} ${'NAME'.padEnd(24)} ${'NODE'.padEnd(8)} ${'STATE'.padEnd(8)} ${'LAST GOOD BACKUP'.padEnd(20)} ${'AGE'.padEnd(6)} NOTE`);
+  for (const v of report.vms) {
+    const state = v.state === 'ok' ? 'ok' : String(v.state).toUpperCase();
+    const age = v.age_days === null || v.age_days === undefined ? '-' : `${v.age_days}d`;
+    const notes = [];
+    if (v.last_attempt) notes.push(`last run ${v.last_attempt.at} failed: ${v.last_attempt.status}`);
+    if (v.flags && v.flags.includes('never') && v.state !== 'never') notes.push('never backed up');
+    if (v.verified === true) notes.push('verified');
+    if (v.flags && v.flags.includes('verify_failed')) notes.push('a newer volume failed verification');
+    if (v.reason) notes.push(v.reason);
+    if (v.running) notes.push('a backup is running now');
+    lines.push(`${String(v.vmid).padEnd(6)} ${String(v.name || '').padEnd(24)} ${String(v.node || '?').padEnd(8)} ${state.padEnd(8)} ${String(v.last_ok || (v.state === 'unknown' ? 'unknown' : 'never')).padEnd(20)} ${age.padEnd(6)} ${notes.join('; ')}`.trimEnd());
+  }
   return lines;
 }

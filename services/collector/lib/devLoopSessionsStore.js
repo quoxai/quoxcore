@@ -32,16 +32,17 @@ function newSessionId() {
  * Create a session row; returns { id, ingestToken } — the ONLY time the
  * raw token is available.
  */
-function createLoopSession(db, { orgId, hostId, backend }) {
+function createLoopSession(db, { orgId, hostId, backend, objectiveId = null }) {
   if (!db || !orgId || !hostId || !backend) {
     throw new Error('createLoopSession: db, orgId, hostId and backend are required');
   }
   const id = newSessionId();
   const ingestToken = crypto.randomBytes(24).toString('hex');
+  const objId = typeof objectiveId === 'string' && objectiveId.trim() ? objectiveId.trim().slice(0, 100) : null;
   db.prepare(`
-    INSERT INTO dev_loop_sessions (id, org_id, host_id, backend, ingest_token_hash, status, created_at)
-    VALUES (?, ?, ?, ?, ?, 'spawned', datetime('now'))
-  `).run(id, orgId, hostId, backend, sha256Hex(ingestToken));
+    INSERT INTO dev_loop_sessions (id, org_id, host_id, backend, ingest_token_hash, status, created_at, objective_id)
+    VALUES (?, ?, ?, ?, ?, 'spawned', datetime('now'), ?)
+  `).run(id, orgId, hostId, backend, sha256Hex(ingestToken), objId);
   return { id, ingestToken };
 }
 
@@ -55,6 +56,13 @@ function setAgentSessionId(db, id, agentSessionId) {
     .run(agentSessionId, 'streaming', id);
 }
 
+/** Remember the WARD turn envelope that witnessed (session, seq), so the turn record can be cited by it. */
+function setEventEnvelopeId(db, sessionId, seq, envelopeId) {
+  if (!envelopeId) return;
+  db.prepare('UPDATE dev_loop_session_events SET envelope_id = ? WHERE session_id = ? AND seq = ? AND envelope_id IS NULL')
+    .run(String(envelopeId), sessionId, seq);
+}
+
 function markLoopSessionError(db, id, message) {
   db.prepare(`UPDATE dev_loop_sessions SET status = 'error', done_at = datetime('now') WHERE id = ?`).run(id);
   // The error detail goes into the event stream so readers see it inline,
@@ -64,6 +72,23 @@ function markLoopSessionError(db, id, message) {
     INSERT OR IGNORE INTO dev_loop_session_events (session_id, seq, type, raw, received_at)
     VALUES (?, ?, 'seam_error', ?, datetime('now'))
   `).run(id, last + 1, JSON.stringify({ type: 'seam_error', message: String(message).slice(0, 2000) }));
+}
+
+/** Remember how a core-local session was spawned so a collector restart can resume it (migration 053). */
+function setSpawnParams(db, id, params) {
+  db.prepare('UPDATE dev_loop_sessions SET spawn_params = ? WHERE id = ?').run(JSON.stringify(params || {}), id);
+}
+
+/** Mint a fresh ingest token for an existing session (resume after restart). The old token stops working. */
+function rotateIngestToken(db, id) {
+  const ingestToken = crypto.randomBytes(24).toString('hex');
+  db.prepare('UPDATE dev_loop_sessions SET ingest_token_hash = ? WHERE id = ?').run(sha256Hex(ingestToken), id);
+  return ingestToken;
+}
+
+/** Core-local sessions that were mid-flight (a restart means none of them has a live child any more). */
+function listActiveCoreLocalSessions(db) {
+  return db.prepare(`SELECT * FROM dev_loop_sessions WHERE host_id = 'core-local' AND status IN ('spawned', 'streaming')`).all();
 }
 
 /**
@@ -133,7 +158,7 @@ function listEventsSince(db, sessionId, sinceSeq = 0, limit = 200) {
     throw err;
   }
   const rows = db.prepare(`
-    SELECT seq, type, raw, received_at FROM dev_loop_session_events
+    SELECT seq, type, raw, received_at, envelope_id FROM dev_loop_session_events
     WHERE session_id = ? AND seq > ?
     ORDER BY seq ASC
     LIMIT ?
@@ -160,7 +185,7 @@ function listLoopSessions(db, { orgId, hostId, limit = 50 } = {}) {
   params.push(Math.max(1, Math.min(200, Number(limit) || 50)));
   return db.prepare(`
     SELECT s.id, s.org_id, s.host_id, s.backend, s.agent_session_id, s.status,
-           s.created_at, s.done_at,
+           s.created_at, s.done_at, s.objective_id,
            COALESCE((SELECT MAX(e.seq) FROM dev_loop_session_events e WHERE e.session_id = s.id), 0) AS latest_seq,
            (SELECT MAX(e.received_at) FROM dev_loop_session_events e WHERE e.session_id = s.id) AS last_turn_at
     FROM dev_loop_sessions s
@@ -174,7 +199,11 @@ module.exports = {
   createLoopSession,
   getLoopSession,
   setAgentSessionId,
+  setEventEnvelopeId,
   markLoopSessionError,
+  setSpawnParams,
+  rotateIngestToken,
+  listActiveCoreLocalSessions,
   ingestEventBatch,
   listEventsSince,
   listLoopSessions,

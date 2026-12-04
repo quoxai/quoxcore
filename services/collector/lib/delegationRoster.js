@@ -27,6 +27,8 @@ const DOMAINS = [
   { key: 'workflows', label: 'workflows (list, run, executions)', match: /(^|_)workflows?(_|$)|^list_executions$/ },
   { key: 'research', label: 'web research with citations', match: /^web_read$/ },
   { key: 'files', label: 'files and documents', match: /^(list_files|read_file|search_files)$/ },
+  // TRUST-LAYER AUDITUS-B: the trust-layer self-audit (run it, its score and past runs) and the served signed key set.
+  { key: 'trust', label: 'the trust layer (run the trust audit, its score and past runs, the signed key set and its signer keys)', match: /^trust_(audit|keys)_/ },
 ];
 
 const MAX_PER_DOMAIN = 4;
@@ -74,7 +76,9 @@ let _cache = null;
 // verbatim here so each prompt site renders them from one place (CUSTOM-HATS).
 const UNSCOPED_OTHER_AGENT_LINES = [
   '- Anything else: any agent or custom agent by its id (agent_directory lists them).',
-  '- Plugin specialists (only when the org has that plugin; if a delegation is refused as not enabled, tell the user plainly): inboxq = email and inbox, calendar-q = calendar and schedule, contactsq = people, contacts and reaching them, notesq = notes ("jot this down", "write that down", find, read or edit a note). Never claim you saved a note yourself: delegate to notesq and report what it returned.',
+  '- Plugin specialists (only when the org has that plugin; if a delegation is refused as not enabled, tell the user plainly): inboxq = email and inbox (reading mail and drafting replies to mail already received), calendar-q = calendar and schedule, contactsq = people, contacts and reaching them (a first or new email to a contact is contacts_send, which files an approval card), notesq = notes ("jot this down", "write that down", find, read or edit a note), ladon = the office chief of staff (what the user promised or is owed, their day across diary, inbox and tracker, meeting prep; it hands single-domain work on to the members itself), qllama = the org local model servers (Ollama, LM Studio, vLLM: is a host up, which models are installed or loaded, VRAM; reads only), brando = the brand profile (brand voice, tone of voice, style guide, palette and brand colours, positioning, audience personas: what the brand says, what is missing, is this text on brand, reading a site for brand guesses, recording what the person tells it), scribe = SCRIBE, the brand-voice writer (write or rewrite a blog post, a newsletter section, a LinkedIn post, an X post or thread, or a caption on the brand from a brief and the person\'s own story, number or opinion, each saved as a draft with a brand receipt; it never schedules, approves or publishes), xtwitter = HERALD, X and the content queue (post or thread on X, queue a saved draft for a person to approve, schedule it and publish it; for writing or rewriting the copy itself, delegate to scribe). Never claim you saved a note yourself: delegate to notesq and report what it returned.',
+  // QINTEL-PRAXIS: no generated domain covers proposals, so PRAXIS is named here or the Default hat never reaches it.
+  '- praxis = makes the case for pursuing an opportunity (a business case or a proposal: rationale, benefits, costs, risks, options and one recommended action, each claim evidenced). It files a pending proposal and a person decides; it never approves or executes. Reading or listing the proposals queue stays with you.',
 ].join('\n');
 
 /**

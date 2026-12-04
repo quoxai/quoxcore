@@ -271,6 +271,7 @@ const AUTH_GATED_REQUIRED_ENDPOINT_SERVICES = new Set(['quoxflow', 'quoxagent'])
  *
  * @param {string} serviceKey
  * @param {Object} [opts]
+ * @param {boolean} [opts.force=false] - Probe even inside a cooldown window.
  * @param {boolean} [opts.authenticated=true] - When false, skip the
  *   requiredEndpoints probes for services known to need an authenticated
  *   session (quoxflow, quoxagent). Health-endpoint pings still run so the
@@ -278,7 +279,9 @@ const AUTH_GATED_REQUIRED_ENDPOINT_SERVICES = new Set(['quoxflow', 'quoxagent'])
  *   checks are suppressed.
  */
 export async function checkService(serviceKey, opts = {}) {
-  const { authenticated = true } = opts
+  // force: probe even inside a cooldown. Used by the alert pipeline to
+  // re-check a candidate alert at send time (2026-11-06), never by the sweep.
+  const { authenticated = true, force = false } = opts
   const services = getAllServices()
   const service = services[serviceKey]
   if (!service) {
@@ -327,7 +330,7 @@ export async function checkService(serviceKey, opts = {}) {
   // asserting the stronger one from a cache is the falsehood. Mark the reading
   // stale so downstream reporting can say what it actually knows.
   const cooldownUntil = _serviceUnavailableUntil[serviceKey] || 0
-  if (Date.now() < cooldownUntil) {
+  if (!force && Date.now() < cooldownUntil) {
     result.stale = true
     result.cachedUntil = new Date(cooldownUntil).toISOString()
     result.error = 'Status unknown: not re-checked since the last failure (cached)'

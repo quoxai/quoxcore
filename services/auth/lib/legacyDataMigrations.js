@@ -237,6 +237,101 @@ export function applyBackupComponentsD1b(database) {
 }
 
 /**
+ * QUOXON 2026-10-29: a real 'withdrawn' inbox_items.status. The status CHECK (000-baseline.sql) allows
+ * open/in_progress/waiting/resolved/cancelled/expired only, so `approvals withdraw` had to store 'cancelled' with
+ * response_json.action='withdraw'. SQLite cannot ALTER a CHECK, and inbox_items is the parent of several ON DELETE
+ * CASCADE tables, so a DROP/RENAME rebuild would be unsafe on live data. This edits the stored CREATE TABLE text in
+ * place (sqlite's documented route for relaxing a CHECK: one transaction, schema_version bumped so every connection
+ * reloads it) and copies no rows. Then it moves old withdraw rows to 'withdrawn'. Idempotent: it only touches the
+ * schema when 'withdrawn' is absent from the status CHECK, and only re-labels rows still carrying the old marker.
+ */
+export function widenInboxItemsStatusWithdrawn(database) {
+    const def = database.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='inbox_items'`).get();
+    if (!def || !def.sql) return;
+    if (!/'withdrawn'/.test(def.sql)) {
+        let changed = false;
+        const next = def.sql.replace(/CHECK\s*\(\s*status\s+IN\s*\(([^)]*)\)\s*\)/i, (m, list) => {
+            changed = true;
+            return `CHECK (status IN (${list.trim()}, 'withdrawn'))`;
+        });
+        if (!changed) {
+            console.error('[legacyDataMigrations] widenInboxItemsStatusWithdrawn: status CHECK not found in inbox_items, leaving it as-is');
+            return;
+        }
+        // better-sqlite3 opens connections in SQLite's defensive mode, which forbids writing sqlite_master; unsafeMode lifts it for this one transaction.
+        database.unsafeMode(true);
+        try {
+            database.exec('BEGIN IMMEDIATE');
+            try {
+                const v = database.pragma('schema_version', { simple: true });
+                database.pragma('writable_schema = ON');
+                database.prepare(`UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'inbox_items'`).run(next);
+                database.pragma(`schema_version = ${Number(v) + 1}`);
+                database.pragma('writable_schema = OFF');
+                // Never a whole-database scan here (integrity_check over the live 3.7 GB auth.db held the write lock for
+                // over an hour on 2026-10-30). Re-parsing the edited table is the check that matters: prepare fails if
+                // the new CREATE TABLE text does not parse.
+                database.prepare('SELECT status FROM inbox_items LIMIT 0').all();
+                database.exec('COMMIT');
+            } catch (err) {
+                try { database.pragma('writable_schema = OFF'); } catch { /* best effort */ }
+                try { database.exec('ROLLBACK'); } catch { /* no open transaction */ }
+                throw err;
+            }
+        } finally {
+            database.unsafeMode(false);
+        }
+        console.log("inbox_items.status CHECK widened to allow 'withdrawn'");
+    }
+    // Uses idx_ii_status (status = 'cancelled'), so this reads only cancelled rows, not the whole table.
+    const moved = database.prepare(
+        `UPDATE inbox_items SET status = 'withdrawn'
+          WHERE status = 'cancelled' AND response_json IS NOT NULL AND json_valid(response_json) AND json_extract(response_json, '$.action') = 'withdraw'`
+    ).run();
+    if (moved.changes) console.log(`inbox_items: ${moved.changes} withdrawn row(s) moved from cancelled to withdrawn`);
+}
+
+/**
+ * READ-COLD 2026-11-18: a real 'returned' inbox_items.status (a person handed a session's card back as unclear; never
+ * approved, never denied). Same in-place CHECK edit as widenInboxItemsStatusWithdrawn above (no row copy, schema_version
+ * bumped, defensive mode lifted for the one transaction); it appends 'returned' to whatever the status CHECK lists, so it
+ * runs after the withdrawn widening. Idempotent: it only touches the schema when 'returned' is absent. Copies no rows.
+ */
+export function widenInboxItemsStatusReturned(database) {
+    const def = database.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='inbox_items'`).get();
+    if (!def || !def.sql || /'returned'/.test(def.sql)) return;
+    let changed = false;
+    const next = def.sql.replace(/CHECK\s*\(\s*status\s+IN\s*\(([^)]*)\)\s*\)/i, (m, list) => {
+        changed = true;
+        return `CHECK (status IN (${list.trim()}, 'returned'))`;
+    });
+    if (!changed) {
+        console.error('[legacyDataMigrations] widenInboxItemsStatusReturned: status CHECK not found in inbox_items, leaving it as-is');
+        return;
+    }
+    database.unsafeMode(true);
+    try {
+        database.exec('BEGIN IMMEDIATE');
+        try {
+            const v = database.pragma('schema_version', { simple: true });
+            database.pragma('writable_schema = ON');
+            database.prepare(`UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'inbox_items'`).run(next);
+            database.pragma(`schema_version = ${Number(v) + 1}`);
+            database.pragma('writable_schema = OFF');
+            database.prepare('SELECT status FROM inbox_items LIMIT 0').all();
+            database.exec('COMMIT');
+        } catch (err) {
+            try { database.pragma('writable_schema = OFF'); } catch { /* best effort */ }
+            try { database.exec('ROLLBACK'); } catch { /* no open transaction */ }
+            throw err;
+        }
+    } finally {
+        database.unsafeMode(false);
+    }
+    console.log("inbox_items.status CHECK widened to allow 'returned'");
+}
+
+/**
  * Phase 4: widen CHECK constraints on notification_channels.channel_type,
  * notification_deliveries (recreated to drop the now-obsolete CHECK), and
  * integrations.integration_type. SQLite can't ALTER a CHECK constraint, so
@@ -648,6 +743,12 @@ export function applyLegacyDataMigrations(database) {
 
     try { widenNotificationAndIntegrationChecks(database); }
     catch (err) { console.warn('[legacyDataMigrations] widenNotificationAndIntegrationChecks failed (non-fatal):', err.message); }
+
+    try { widenInboxItemsStatusWithdrawn(database); }
+    catch (err) { console.error('[legacyDataMigrations] widenInboxItemsStatusWithdrawn failed (withdraw will 500 until fixed):', err.message); }
+
+    try { widenInboxItemsStatusReturned(database); }
+    catch (err) { console.error('[legacyDataMigrations] widenInboxItemsStatusReturned failed (returning a card as unclear will 500 until fixed):', err.message); }
 
     try { widenBackupsStatusCheck(database); }
     catch (err) { console.warn('[legacyDataMigrations] widenBackupsStatusCheck failed (non-fatal):', err.message); }

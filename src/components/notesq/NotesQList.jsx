@@ -1,6 +1,7 @@
 /** Middle pane: debounced search + note list. */
 import { useEffect, useState } from 'react'
-import { SearchIcon, PinIcon, NotesIcon, ChevronsLeftIcon, ChatIcon } from './icons'
+import { SearchIcon, PinIcon, NotesIcon, ChevronsLeftIcon, ChatIcon, LockIcon } from './icons'
+import { isSealedNote } from './lib/sealed'
 import { relativeTime } from './lib/listQuery'
 import { VIEWS } from './lib/propertyViews'
 import { tagChipClass } from './lib/tagHue'
@@ -68,6 +69,7 @@ export default function NotesQList({ q, onQ, notes, total, loading, error, selec
               aria-current={n.id === selectedId ? 'true' : undefined}>
               <span className="nq-row-item__top">
                 <span className="nq-row-item__title">{n.title || 'Untitled'}</span>
+                {isSealedNote(n) ? <span role="img" aria-label="Sealed" title="Sealed"><LockIcon /></span> : null}
                 {n.properties?.pinned ? <span title="Pinned"><PinIcon /></span> : null}
               </span>
               {n.excerpt ? <span className="nq-row-item__excerpt qx-hint">{n.excerpt}</span> : null}

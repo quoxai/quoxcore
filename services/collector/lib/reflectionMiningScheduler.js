@@ -62,6 +62,8 @@
 const watermarkStore = require('./reflectionMiningWatermark.js')
 const configResolver = require('./configResolver.js')
 const { runChatMining } = require('./reflectionChatMining.js')
+const { runAttributed } = require('./jobs/defaultRunner.js')
+const { createPacedYield } = require('./bootYield.js')
 
 const MEMORY_URL = `http://${process.env.MEMORY_HOST || 'memory'}:${process.env.MEMORY_PORT || '3103'}`
 const AUTH_URL = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`
@@ -469,7 +471,8 @@ async function runReflectionMining({
   alertAlreadySentFn = defaultAlertAlreadySentFn,
   recordAlertSentFn = defaultRecordAlertSentFn,
   maxEnvelopesPerConversation = DEFAULT_MAX_ENVELOPES_PER_CONVERSATION,
-  yieldFn = () => new Promise((resolve) => setImmediate(resolve)),
+  // COLLECTOR-RES P0e: a TIMED yield between conversations (setImmediate gave the loop one poll, not time)
+  yieldFn = createPacedYield(),
 } = {}) {
   const results = { orgId, conversationsProcessed: 0, conversationsFailed: 0, memoriesExtracted: 0, patternsDetected: 0, alertsGenerated: 0, alertsSkippedDuplicate: 0, errors: [] }
 
@@ -862,7 +865,8 @@ function startReflectionMiningScheduler({
         // no extra await when chat mining is not wired: keeps tick timing identical
         for (const orgId of (chatMiningWired ? batch : [])) {
           try {
-            totalMemoriesExtracted += await mineChatsForOrg(orgId)
+            // COLLECTOR-RES P0b2: the per-org runFn is attributed by server.js; chat mining is attributed here.
+            totalMemoriesExtracted += await runAttributed('reflection-chat-mining', () => mineChatsForOrg(orgId), { org: orgId })
           } catch (err) {
             console.warn(`[ReflectionMining] org=${orgId}: chat mining failed (${err.message})`)
           }

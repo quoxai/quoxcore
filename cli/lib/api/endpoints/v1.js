@@ -20,6 +20,12 @@ export const v1 = {
     path: () => `/api/v1/platform/settings/flags`,
     tags: ['live-safe'],
   },
+  'v1.settings.capabilities': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/platform/capabilities`,
+    tags: ['live-safe'],
+  },
   'v1.settings.set': {
     method: 'PATCH',
     service: 'collector',
@@ -37,6 +43,22 @@ export const v1 = {
     service: 'collector',
     path: () => `/api/v1/agents`,
     tags: ['live-safe'],
+  },
+  // SDK-AGENT-ENROL: mint a single-use, host-bound enrolment token for the
+  // caller's session org (human org admin only). Used by `quox fleet enrol`.
+  'v1.agents.enroll.issue': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/agents/enroll/issue`,
+    tags: ['admin-write'],
+  },
+  // SDK-FLEET-UNENROL: revoke a host's per-host credential in the caller's
+  // session org (human org admin only). Used by `quox fleet unenrol`.
+  'v1.agents.enroll.revoke': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/agents/enroll/revoke`,
+    tags: ['admin-write'],
   },
   'v1.fleet.status.list': {
     method: 'GET',
@@ -58,6 +80,46 @@ export const v1 = {
     service: 'collector',
     path: () => `/api/v1/fleet/hosts`,
     tags: ['live-safe'],
+  },
+  // quoxbastion#34 — `quox fleet ping [host]`: governed Bastion host-state
+  // refresh (org admin; emits a quox.fleet.ping evidence envelope).
+  'v1.fleet.ping': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/ping`,
+    tags: ['admin-write'],
+  },
+  // BASTION-JANUS P3 — `quox fleet recipe list|show|add|remove|run`: the org's governed fleet
+  // recipe library. run hands the rendered recipe to the collector's ssh_exec gate (one card).
+  'v1.fleet.recipes.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/recipes`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.recipes.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ name }) => `/api/v1/fleet/recipes/${encodeURIComponent(name)}`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.recipes.create': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/recipes`,
+    tags: ['admin-write'],
+  },
+  'v1.fleet.recipes.delete': {
+    method: 'DELETE',
+    service: 'collector',
+    path: ({ name }) => `/api/v1/fleet/recipes/${encodeURIComponent(name)}`,
+    tags: ['admin-write'],
+  },
+  'v1.fleet.recipes.run': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/recipes/run`,
+    tags: ['live-write'],
   },
   // DEVSUITE-HUB Phase 2 — `quox dev enable` (see lib/commands/dev.js).
   // Constructs + signs + delivers a quoxagent dev.CapabilityProfile onto a
@@ -194,6 +256,116 @@ export const v1 = {
     path: () => `/api/v1/build-status`,
     tags: ['live-safe'],
   },
+  // DEVSUITE-TERMINAL P12: the live local build daemon queue (operator org admin/owner only), `quox build queue`.
+  'v1.build.queue.live': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/build-queue/live`,
+    tags: ['live-safe'],
+  },
+  // HYPERION-NEXT P10: fleet hardware health (bare-metal IPMI / RAID / SMART), `quox fleet hw`.
+  'v1.fleet.hw.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.hw.events': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/events`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.hw.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ host }) => `/api/v1/fleet/hw/${encodeURIComponent(host)}`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.hw.refresh': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/refresh`,
+    tags: ['live-write'],
+  },
+  // HYPERION-NEXT P11: the weekly hardware report, `quox fleet hw report`.
+  'v1.fleet.hw.report': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/report`,
+    tags: ['live-safe'],
+  },
+  // HYPERION-NEXT P11 (scheduled delivery): `quox fleet hw report schedule [set]` and `quox fleet hw report send`.
+  'v1.fleet.hw.report.schedule.get': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/report/schedule`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.hw.report.schedule.set': {
+    method: 'PUT',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/report/schedule`,
+    tags: ['live-write'],
+  },
+  'v1.fleet.hw.report.send': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/report/send`,
+    tags: ['live-write'],
+  },
+  // HYPERION-NEXT P13 S1 (quoxbastion#50): the org's own Bastion binding, `quox fleet bastion set|show|clear`.
+  'v1.fleet.bastion.binding.get': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/bastion/binding`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.bastion.binding.set': {
+    method: 'PUT',
+    service: 'collector',
+    path: () => `/api/v1/fleet/bastion/binding`,
+    tags: ['live-write'],
+  },
+  'v1.fleet.bastion.binding.clear': {
+    method: 'DELETE',
+    service: 'collector',
+    path: () => `/api/v1/fleet/bastion/binding`,
+    tags: ['live-write'],
+  },
+  // HYPERION-NEXT P13 S4: `quox fleet bastion approval-key` (the caller org's approval-grant public key; human org admin).
+  'v1.fleet.bastion.approval_key.get': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/bastion/approval-key`,
+    tags: ['live-safe'],
+  },
+  // HYPERION-NEXT P13 S2: `quox fleet bastion test` (calls the org's own Bastion and records the last test).
+  'v1.fleet.bastion.test': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/bastion/test`,
+    tags: ['live-write'],
+  },
+  // HYPERION-NEXT P10: the fleet hardware parts ("shopping") list, `quox fleet hw parts`.
+  'v1.fleet.hw.parts.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/parts`,
+    tags: ['live-safe'],
+  },
+  'v1.fleet.hw.parts.add': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/fleet/hw/parts`,
+    tags: ['live-write'],
+  },
+  'v1.fleet.hw.parts.set': {
+    method: 'PATCH',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/fleet/hw/parts/${encodeURIComponent(id)}`,
+    tags: ['live-write'],
+  },
   'v1.gpu.nodes.list': {
     method: 'GET',
     service: 'collector',
@@ -290,6 +462,71 @@ export const v1 = {
     path: () => `/api/v1/policies/validate`,
     tags: ['live-write'],
   },
+  // LAZY-AI-CLI: vendor CLIs (Claude Code, Codex) the user's own server installs from npm. Status is any
+  // signed-in caller; plan + install need a human instance admin (the binary is instance-wide).
+  'v1.providers.cli.status': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/providers/cli`,
+    tags: ['live-safe'],
+  },
+  'v1.providers.cli.plan': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ tool }) => `/api/v1/providers/cli/${encodeURIComponent(tool)}/plan`,
+    tags: ['live-safe'],
+  },
+  'v1.providers.cli.install': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ tool }) => `/api/v1/providers/cli/${encodeURIComponent(tool)}/install`,
+    tags: ['live-write'],
+  },
+  'v1.providers.cli.job': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/providers/cli/jobs/${encodeURIComponent(id)}`,
+    tags: ['live-safe'],
+  },
+  // QUOXON terminal login: the collector's own Claude sign-in (quox provider login|status|logout claude, /claude).
+  // Human instance admin only; an agent token gets 403.
+  'v1.providers.claude.status': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/providers/claude/status`,
+    tags: ['live-safe'],
+  },
+  'v1.providers.claude.login': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/providers/claude/login`,
+    tags: ['live-write'],
+  },
+  // COLLECTOR-RES-P7: how a start the server answered 202 pending is going (starting | url | waiting_code | failed).
+  'v1.providers.claude.login.poll': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/providers/claude/login/${encodeURIComponent(id)}`,
+    tags: ['live-safe'],
+  },
+  'v1.providers.claude.login.code': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/providers/claude/login/${encodeURIComponent(id)}/code`,
+    tags: ['live-write'],
+  },
+  'v1.providers.claude.login.cancel': {
+    method: 'DELETE',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/providers/claude/login/${encodeURIComponent(id)}`,
+    tags: ['live-write'],
+  },
+  'v1.providers.claude.logout': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/providers/claude/logout`,
+    tags: ['live-write'],
+  },
   'v1.tools.execute': {
     method: 'POST',
     service: 'collector',
@@ -331,6 +568,19 @@ export const v1 = {
     path: ({ id }) => `/api/v1/approvals/grants/${encodeURIComponent(id)}/revoke`,
     tags: ['live-write'],
   },
+  // ApprovalsQ call-me policy (2026-11-03): human org admin only; flips the stale-approval phone watcher.
+  'v1.approvals.call-me.get': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/approvalsq/call-me`,
+    tags: ['live-safe'],
+  },
+  'v1.approvals.call-me.put': {
+    method: 'PUT',
+    service: 'collector',
+    path: () => `/api/v1/approvalsq/call-me`,
+    tags: ['live-write'],
+  },
   'v1.tools.list': {
     method: 'GET',
     service: 'collector',
@@ -367,10 +617,24 @@ export const v1 = {
     path: () => `/api/v1/live-sessions/report`,
     tags: [],
   },
+  // QUOXIDENTITY AS-20: a session sets its own small status on its register row (`quox sessions status set`).
+  'v1.liveSessions.status.set': {
+    method: 'POST',
+    service: 'collector',
+    path: () => `/api/v1/live-sessions/status`,
+    tags: [],
+  },
   'v1.liveSessions.list': {
     method: 'GET',
     service: 'collector',
     path: () => `/api/v1/live-sessions`,
+    tags: ['live-safe'],
+  },
+  // QUOXIDENTITY AS-18: one host's durable restore record (`quox sessions restore` after a reboot).
+  'v1.liveSessions.restorePoints': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/live-sessions/restore-points`,
     tags: ['live-safe'],
   },
   // QUOXON J1: one org-scoped index of live sessions + the wrapper heartbeat.
@@ -460,10 +724,75 @@ export const v1 = {
     path: ({ name, id }) => `/api/v1/slots/${encodeURIComponent(name)}/control/${encodeURIComponent(id)}/ack`,
     tags: ['live-write'],
   },
+  // QUOXON RUN-REQUEST: the record behind `slot say --run`. decide/result are the human's TUI (server: human only,
+  // never the requester, single use, expiry); cancel is the requester's; list/get read the org's records.
+  'v1.slots.run.decide': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ name, id }) => `/api/v1/slots/${encodeURIComponent(name)}/run/${encodeURIComponent(id)}/decide`,
+    tags: ['live-write'],
+  },
+  'v1.slots.run.result': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ name, id }) => `/api/v1/slots/${encodeURIComponent(name)}/run/${encodeURIComponent(id)}/result`,
+    tags: ['live-write'],
+  },
+  'v1.slots.run.cancel': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ name, id }) => `/api/v1/slots/${encodeURIComponent(name)}/run/${encodeURIComponent(id)}/cancel`,
+    tags: ['live-write'],
+  },
+  'v1.runRequests.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => '/api/v1/run-requests',
+    tags: ['live-safe'],
+  },
+  // QUOXIDENTITY AS-10(e): run requests sent to a slot no person holds are decided by an org OWNER (direct login only).
+  // pending reads them; decide claims one (y needs a step-up token bound to run_request:<id>; n needs none).
+  'v1.runRequests.pending': {
+    method: 'GET',
+    service: 'collector',
+    path: () => '/api/v1/run-requests/pending',
+    tags: ['live-safe'],
+  },
+  'v1.runRequests.decide': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/run-requests/${encodeURIComponent(id)}/decide`,
+    tags: ['live-write'],
+  },
+  'v1.runRequests.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/run-requests/${encodeURIComponent(id)}`,
+    tags: ['live-safe'],
+  },
   'v1.slots.say': {
     method: 'POST',
     service: 'collector',
     path: ({ name }) => `/api/v1/slots/${encodeURIComponent(name)}/say`,
+    tags: ['live-write'],
+  },
+  // QUOXIDENTITY AS-21: a say filed for later (`slot say --at`); the collector delivers it once through the say.
+  'v1.slots.schedule': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ name }) => `/api/v1/slots/${encodeURIComponent(name)}/schedule`,
+    tags: ['live-write'],
+  },
+  'v1.slots.scheduled': {
+    method: 'GET',
+    service: 'collector',
+    path: () => '/api/v1/slots/scheduled',
+    tags: ['live-safe'],
+  },
+  'v1.slots.scheduled.cancel': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/slots/scheduled/${encodeURIComponent(id)}/cancel`,
     tags: ['live-write'],
   },
   // QUOXON-BROADCAST: fan one message out to the org's held slots; status and per-slot acks.
@@ -537,6 +866,13 @@ export const v1 = {
     method: 'POST',
     service: 'collector',
     path: ({ name }) => `/api/v1/slots/${encodeURIComponent(name)}/assign`,
+    tags: ['live-write'],
+  },
+  // QUOXIDENTITY AS-4: per-slot Discord switch (human org admin; on provisions or heals, off deletes nothing).
+  'v1.slots.discord': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ name }) => `/api/v1/slots/${encodeURIComponent(name)}/discord`,
     tags: ['live-write'],
   },
   'v1.slots.claim': {

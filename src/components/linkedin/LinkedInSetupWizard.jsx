@@ -273,7 +273,7 @@ export default function LinkedInSetupWizard({ onSave }) {
                   <span className="lis-field__required">Required</span>
                 </label>
                 <p className="lis-field__help">
-                  Find this in your app's <strong>Auth</strong> tab, or ask the LinkedIn agent after connecting: "What is my member URN?"
+                  Find this in your app's <strong>Auth</strong> tab, or ask the LinkedIn agent after connecting: "What is my member URN?" (it reads the member_urn from your connected account, which needs the openid and profile scopes).
                 </p>
                 <input
                   className="lis-field__input"

@@ -55,6 +55,7 @@
  */
 
 import LocalInferenceSettings from '../../src/components/settings/LocalInferenceSettings.jsx'
+import QllamaView from '../../src/components/qllama/QllamaView.jsx'
 
 const PLUGIN_ID = 'local-inference'
 const CAPABILITY = 'settings.local-inference'
@@ -66,10 +67,20 @@ function capabilityPanels() {
 }
 
 const pluginExports = {
-    // No route and no sidebar row of its own: the surface is a section of core
-    // /settings, whose row is static core metadata (settingsSections.js) and is
-    // visible either way — locked when unentitled, the real panel when not.
-    routes: {},
+    // QLLAMA P10: the live local inference monitor. Same shape as quox-nucleus
+    // (plugins-src/quox-nucleus/index.jsx): the view still LIVES in src/ and is
+    // imported from there, so Rollup compiles it into this bundle and the free
+    // build never reaches it (no App.jsx lazy import, no routeRegistry row, no
+    // navRegistry rail row). The root path /qllama is honoured only because the
+    // host verifies this plugin's manifest signature against a Quox publisher
+    // key; unsigned it would land under /plugins/local-inference/qllama.
+    // The settings panel below stays a section of core /settings.
+    routes: {
+        '/qllama': QllamaView,
+    },
+    sidebar: [
+        { path: '/qllama', label: 'QLLAMA', icon: 'server', badge: 'NEW' },
+    ],
     hooks: {
         onActivate() {
             capabilityPanels()?.register(CAPABILITY, LocalInferenceSettings)

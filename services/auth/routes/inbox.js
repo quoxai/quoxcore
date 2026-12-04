@@ -7,7 +7,10 @@
 
 import { buildStatusFilter, HISTORY_ORDER } from '../utils/inboxStatusFilter.js';
 import { Router } from 'express';
+import { resumeNativeToolApproval } from '../lib/nativeToolResume.js';
+import { principalDecideRefusal, principalDecideView, principalCardRecipient } from '../lib/principalOnlyDecide.js';
 import { timingSafeEqual } from 'node:crypto';
+import { requireScopedServiceKey } from '../utils/scopedServiceKey.js';
 import { prepare, transaction, getDb } from '../db/index.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireOrgMembership } from '../middleware/org.js';
@@ -21,20 +24,31 @@ import { clearCache as clearResolverCache } from '../services/credentialResolver
 import { resolveChannelOrigin } from '../lib/channelOrigin.js';
 import { emitApprovalVoltWitness } from '../jobs/volt-witness-reaper.js';
 import { isDenyAction, isApproveAction } from '../lib/inboxResponseClassifier.js';
+import { syncBastionRequestFromInboxDecision } from '../lib/bastionApprovalDecision.js';
 import { findItemByIdOrApprovalId, alreadyResolvedBody, notFoundBody } from '../lib/alreadyResolved.js';
-import { dispatchApprovalCallback } from '../lib/approvalCallback.js';
-import { requireHumanDecider, sandboxApproverLeaseActive, userRowIsNonHuman } from '../utils/principal.js';
+import { dispatchApprovalCallback, isValidInternalCallbackPath } from '../lib/approvalCallback.js';
+import { requireHumanDecider, sandboxApproverLeaseActive, userRowIsNonHuman, isNonHumanPrincipal } from '../utils/principal.js';
 import { forwardCheckpointDecision } from '../lib/checkpointDecision.js';
 import { signWithApprovalKey } from '../lib/approvalEvents.js';
-import { requireStepUpForApprove, stepUpRequiredFor, checkStepUpToken, getPinStatus, stepUpEnforced } from '../lib/stepUp.js';
-import { openApprovals, visibilityClause as sharedVisibility, isDecisionRow, expireDueDecisions } from '../lib/openApprovals.js';
+import { requireStepUpForApprove, stepUpRequiredFor, checkStepUpToken, getPinStatus, stepUpEnforcedFor } from '../lib/stepUp.js';
+import { openApprovals, visibilityClause as sharedVisibility, readVisibilityClause, isDecisionRow, expireDueDecisions } from '../lib/openApprovals.js';
 import { toRepoRelative } from '../lib/repoPath.js';
 import { buildDecision, resolveDecisionResponse, decisionView } from '../lib/decisions.js';
+import { decisionAnswerNotice, postDecisionAnswer } from '../lib/decisionAnswerNotice.js';
+import { UNCLEAR_ACTION, RETURNED_STATUS, UNCLEAR_NEEDS_HUMAN, UNCLEAR_NOTE_REQUIRED, NOT_RETURNABLE, unclearNote, isReturnableCard, filerKeyOf, creatorIsNonHuman, bumpClarity, readClarity, decisionReturnedNotice } from '../lib/unclearReturn.js';
 import { bulkHeldReason } from '../lib/bulkGuard.js';
 import { computeInboxStats } from '../lib/inboxStats.js';
+import { resolvePersonView, NOT_ORG_MEMBER } from '../lib/personView.js';
 import { queryInboxQueue, parseQueueFilters, groupInboxByTitle, getInboxItemDetail, closeItem, snoozeItem, assignItem, bulkDismissInfo, HousekeepingError, activeMembership as triageActiveMembership } from '../lib/inboxQueue.js';
+import { recordInboxDecision, buildDecisionDescriptor } from '../lib/inboxDecisionEvent.js';
 import { describedApprovalPayload } from '../lib/approvalWhat.js';
+import { readColdGaps, refuseIfUnclear, agentCardGaps, systemCardFlags, bodyWithFlags } from '../lib/readColdGate.js';
+import { isTrustedGrantService, stripGrantBindingKeys } from '../lib/grantBindingPayload.js';
 import { isDisposableTestInstance, getTestApproverLeaseUntil } from '../lib/quoxperticusInstance.js';
+import { HUMAN_DECISION_HEADER, mintHumanDecisionToken, verifyHumanDecisionToken, consumeHumanDecisionNonce, normaliseDecision } from '../lib/humanDecisionToken.js';
+import { humanProofEnforced } from '../lib/humanProofEnforcement.js';
+import { isProposalSubjectItem, decideOnProposalBody, DECIDE_ON_PROPOSAL_PAGE } from '../lib/proposalSubject.js';
+import { mintTicket as mintPhoneTicket, loadLiveTicket, spendPinAttempt, recordWrongPin, recordVerifiedPin, pinMatches, consumeTicket as consumePhoneTicket, validCallSid, MAX_PIN_ATTEMPTS as PHONE_PIN_MAX_ATTEMPTS } from '../lib/phoneAnswerTickets.js';
 
 // VAULT-P5.I (F4) — default lease duration granted when a credential lease
 // is approved via the GENERIC inbox respond endpoint (which has no
@@ -47,6 +61,10 @@ const router = Router();
 
 // Item kinds
 const ITEM_KINDS = ['approval', 'question', 'task', 'incident', 'info', 'override_required'];
+// VULCAN FND_01M7GTTFKD0PVRTEAQEVZE7G56: kinds whose assignees DECIDE something (respond); reassigning them is approval authority.
+const DECISION_REASSIGN_KINDS = new Set(['approval', 'override_required', 'question']);
+// Payload types whose card drives an approve->execute (or withdraw) bridge; internal route only.
+const MEMBER_RESERVED_PAYLOAD_TYPES = new Set(['native_tool_approval', 'qluster_delegation', 'quoxhat_switch_proposal']);
 
 // ========================================================================
 // Internal router — no auth, no CSRF (service-to-service within Docker)
@@ -78,7 +96,20 @@ function requireInternalAuth(req, res, next) {
   return res.status(401).json({ error: 'Unauthorized: invalid service key' });
 }
 
-internalRouter.use(requireInternalAuth);
+// VULCAN #447 slice 1: the DECISION routes (internal resolve, voice
+// approval resolve, and the QUOX-VOICE-OUTBOUND voice/question/* routes) take
+// DECISION_SERVICE_KEY once it is set, and then refuse
+// the plain INTERNAL_SERVICE_KEY. While it is unset they fall back to
+// requireInternalAuth exactly as before. The router-wide gate dispatches by
+// path so a decision key is not refused here first; the per-route gate below
+// stays authoritative (a path this regex misses falls to requireInternalAuth,
+// which refuses the decision key, and then to the route gate, which refuses
+// the plain key: fail closed either way).
+const requireDecisionKey = requireScopedServiceKey('decision', requireInternalAuth);
+const DECISION_PATH_RE = /^\/(?:orgs\/[^/]+\/inbox\/[^/]+\/resolve|voice\/approval\/resolve|voice\/question\/(?:ticket|pin|read|answer))\/?$/i;
+internalRouter.use((req, res, next) => (DECISION_PATH_RE.test(req.path)
+    ? requireDecisionKey(req, res, next)
+    : requireInternalAuth(req, res, next)));
 
 /**
  * POST /orgs/:orgId/inbox
@@ -96,14 +127,22 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
         if (!title) {
             return res.status(400).json({ error: 'title is required' });
         }
+        // READ-COLD: an agent-filed question or approval must make sense to a person reading it cold (422 before any
+        // write). Platform cards are never refused; session text they carry is flagged on the card instead.
+        if (refuseIfUnclear(res, agentCardGaps({ kind, title, body_md, payload }))) return;
+        const readColdFlags = systemCardFlags(payload);
         // A priority outside the schema's set hit the CHECK constraint and 500'd, so an agent's queued approval was
         // silently lost (story-a onboarding journey, 2026-10-17); refuse it with the allowed values, like the org route.
         if (priority != null && !PRIORITIES.includes(priority)) {
             return res.status(400).json({ error: `Invalid priority ${JSON.stringify(priority)}. Must be one of: ${PRIORITIES.join(', ')}` });
         }
+        // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: only the collector/tasks may write a grant binding.
+        if (!isTrustedGrantService(req)) payload = stripGrantBindingKeys(payload);
         // APPROVAL-WHAT: an approval must say what will happen and to what, or it is refused (422).
         payload = describedApprovalPayload(req, res, { kind, payload, quoxflow_execution_id });
         if (payload === null) return;
+        if (readColdFlags.length) payload = { ...(payload && typeof payload === 'object' ? payload : {}), read_cold_flags: readColdFlags };
+        const cardBody = bodyWithFlags(body_md, readColdFlags);
 
         // Server-side dedup: skip if identical title+kind was created in last 30 min
         // QC-BRUTALOOP-W13: items that carry a conversation_id dedup per
@@ -114,6 +153,9 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
         // quox#1033: an approval card binds to ONE quoxflow execution. A gate's title is the same for every run of a
         // workflow, so title+kind alone folded run 3's card into run 1's: approving it resumed run 1 only.
         const dedupExec = (typeof quoxflow_execution_id === 'string' && quoxflow_execution_id) ? quoxflow_execution_id : null;
+        // AQ-9E phase 12: a caller may scope the dedupe to one subject with payload.dedupe_key (an InboxQ watch sends
+        // one per message), so two alerts with the same generic title are separate items; the same key still dedupes.
+        const dedupKey = (payload && typeof payload.dedupe_key === 'string' && payload.dedupe_key) ? payload.dedupe_key.slice(0, 200) : null;
         const dedup = prepare(`
             SELECT id, created_at FROM inbox_items
             WHERE org_id = ? AND title = ? AND kind = ?
@@ -122,8 +164,9 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
               AND deleted_at IS NULL
               AND (? IS NULL OR json_extract(payload_json, '$.conversation_id') = ?)
               AND (? IS NULL OR quoxflow_execution_id = ?)
+              AND (? IS NULL OR json_extract(payload_json, '$.dedupe_key') = ?)
             ORDER BY created_at DESC LIMIT 1
-        `).get(orgId, title, kind, dedupConv, dedupConv, dedupExec, dedupExec);
+        `).get(orgId, title, kind, dedupConv, dedupConv, dedupExec, dedupExec, dedupKey, dedupKey);
 
         if (dedup) {
             return res.status(200).json({
@@ -141,7 +184,15 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
         // users.id and the route 500s. Reject with 400 so the caller
         // (LLM, workflow) can correct rather than dump a generic error.
         let targetUserIds = [];
-        if (assignee_user_id) {
+        // AQ-9H LADON (VULCAN 2026-11-30 16:39Z): a promise's transition card goes to its principal INSTEAD of the
+        // owners and admins, or it is not filed at all (no admin fallback).
+        const principalRoute = principalCardRecipient(payload, { orgId, trustedService: isTrustedGrantService(req), assigneeUserId: assignee_user_id || null });
+        if (principalRoute && principalRoute.refusal) {
+            return res.status(principalRoute.refusal.status).json(principalRoute.refusal.body);
+        }
+        if (principalRoute) {
+            targetUserIds = [principalRoute.userId];
+        } else if (assignee_user_id) {
             const member = prepare(`
                 SELECT u.id FROM users u
                 JOIN org_memberships m ON m.user_id = u.id
@@ -155,9 +206,13 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
             }
             targetUserIds = [member.id];
         } else {
+            // QUOXPROPOSALS P4 (VULCAN review of 4300898cf): a proposal_review card goes to ACTIVE owners and admins
+            // only; a suspended or removed decider is not told about a decision they can no longer take.
+            const activeOnly = !!(payload && typeof payload === 'object' && payload.type === 'proposal_review');
             const owners = prepare(`
                 SELECT user_id FROM org_memberships WHERE org_id = ? AND role IN ('owner', 'admin')
-            `).all(orgId);
+                  AND (? = 0 OR status = 'active')
+            `).all(orgId, activeOnly ? 1 : 0);
             targetUserIds = owners.map(o => o.user_id);
         }
         if (targetUserIds.length === 0) {
@@ -195,7 +250,7 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
             itemId, orgId, targetInboxId,
-            kind, priority || 'normal', title, body_md || null,
+            kind, priority || 'normal', title, cardBody || null,
             JSON.stringify(payload || {}), createdBy,  // quox#638: filing user (visibility), or NULL if system-generated/unresolvable
             aee_correlation_id || null,
             quoxflow_execution_id || null,
@@ -209,6 +264,8 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
                 VALUES (?, ?, 'user', ?, 'anyone')
             `).run(ulid(), itemId, userId);
         }
+
+        tallyFiledCard(orgId, itemId); // READ-COLD clarity tally
 
         const createdItem = {
             id: itemId,
@@ -229,7 +286,7 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
             kind,
             priority: priority || 'normal',
             title,
-            body_md: body_md || null,
+            body_md: cardBody || null,
             payload_json: JSON.stringify(payload || {})
         }).catch(err => {
             console.error('[Inbox] routeAndNotify error:', err.message);
@@ -256,16 +313,47 @@ internalRouter.post('/orgs/:orgId/inbox', async (req, res) => {
  * GET /orgs/:orgId/inbox/items
  * List inbox items with optional filters (for workflow watchers).
  * Query params: kind, status, source (matched against payload_json).
- * Docker-internal only — no auth.
+ * Service-key auth (router-wide).
+ *
+ * VULCAN FND_01M7KFEZE015GK3K19FJMVDJHT: scope is decided HERE, never by a caller flag.
+ *   ?user_id=U  U must be an active, unexpired PERSON member (an agent users row is refused).
+ *               Owners and admins (U's own membership role) see the org; anyone else sees what
+ *               their own GET /orgs/:orgId/inbox shows (the shared visibilityClause).
+ *   no user_id  refused (fail closed), unless the caller names the deliberate system read
+ *               ?scope=service: background watchers that act for no person (heartbeat auth
+ *               watch, pack install approvals, approvalsq watcher, qluster delegate self-heal,
+ *               chat out-of-band approvals note). A user_id always wins over scope=service.
  */
 internalRouter.get('/orgs/:orgId/inbox/items', async (req, res) => {
     try {
         const { orgId } = req.params;
         const { kind, status, source, limit: qLimit } = req.query;
+        const userId = typeof req.query.user_id === 'string' ? req.query.user_id.trim() : '';
+
+        let scope;
+        let vis = { sql: '', params: [] };
+        if (userId) {
+            const membership = prepare('SELECT role, status, expires_at FROM org_memberships WHERE org_id = ? AND user_id = ?').get(orgId, userId);
+            const expired = membership?.expires_at && !Number.isNaN(Date.parse(membership.expires_at)) && Date.parse(membership.expires_at) <= Date.now();
+            if (!membership || membership.status !== 'active' || expired) {
+                return res.status(403).json({ error: 'not_org_member', message: 'That user is not an active member of this organization' });
+            }
+            const userRow = prepare('SELECT actor_type, metadata_json FROM users WHERE id = ?').get(userId);
+            if (!userRow || userRowIsNonHuman(userRow)) {
+                return res.status(403).json({ error: 'not_a_person', message: 'Inbox items are read as a person; that user is an agent account' });
+            }
+            const isOrgAdmin = ['owner', 'admin'].includes(membership.role);
+            scope = isOrgAdmin ? 'org' : 'mine';
+            vis = sharedVisibility({ isOrgAdmin, personalInboxId: isOrgAdmin ? null : ensurePersonalInbox(orgId, userId), userId });
+        } else if (req.query.scope === 'service') {
+            scope = 'service';
+        } else {
+            return res.status(400).json({ error: 'user_id is required', message: 'Name the person the list is read for (user_id), or scope=service for a background system read' });
+        }
 
         const db = getDb();
-        let sql = 'SELECT * FROM inbox_items WHERE org_id = ?';
-        const params = [orgId];
+        let sql = `SELECT * FROM inbox_items ii WHERE org_id = ? AND deleted_at IS NULL ${vis.sql}`;
+        const params = [orgId, ...vis.params];
 
         if (kind) {
             sql += ' AND kind = ?';
@@ -295,7 +383,7 @@ internalRouter.get('/orgs/:orgId/inbox/items', async (req, res) => {
         }
 
         // With a source filter the match is post-filtered in JS, so only the page is known.
-        res.json({ items, total: total === null ? items.length : total, total_exact: total !== null });
+        res.json({ items, total: total === null ? items.length : total, total_exact: total !== null, scope });
     } catch (error) {
         console.error('[Inbox/Internal] Error listing inbox items:', error);
         res.status(500).json({ error: 'Failed to list inbox items' });
@@ -443,6 +531,26 @@ internalRouter.get('/orgs/:orgId/approvals/open', (req, res) => {
 });
 
 /**
+ * GET /api/internal/orgs/:orgId/users/:userId/approvals/open  (AQ-9H LADON-P3)
+ * ONE person's open approvals for the collector's scheduled office brief (no user session):
+ * exactly what that user's own GET /orgs/:orgId/approvals/open returns (same openApprovals call,
+ * same visibility). Service-key auth (router-wide). The user must be an active, unexpired member
+ * of a live org with an active account (lib/personView.js), else 403 and nothing else.
+ */
+internalRouter.get('/orgs/:orgId/users/:userId/approvals/open', (req, res) => {
+    try {
+        const { orgId, userId } = req.params;
+        const person = resolvePersonView(getDb(), orgId, userId);
+        if (!person) return res.status(403).json({ ...NOT_ORG_MEMBER });
+        const personalInboxId = ensurePersonalInbox(orgId, userId);
+        res.json(openApprovals({ orgId, userId, isOrgAdmin: person.isOrgAdmin, personalInboxId }));
+    } catch (error) {
+        console.error('[Inbox/Internal] Error listing a user\'s open approvals:', error);
+        res.status(500).json({ error: 'Failed to list open approvals' });
+    }
+});
+
+/**
  * GET /api/internal/orgs/:orgId/inbox/items/:itemId
  * Single-item read, service-key auth — mirrors the internal POST above.
  *
@@ -482,6 +590,18 @@ internalRouter.get('/orgs/:orgId/inbox/items/:itemId', async (req, res) => {
                 response,
                 created_at: item.created_at,
                 resolved_at: item.resolved_at,
+                // WHO decided (BROWSERQ P0, VULCAN review): resolved_by is set only
+                // for a person (the /respond route, or a proven human decision
+                // token); resolved_by_is_human is the same check the user-facing
+                // item read uses (true human row, false agent row, null nobody).
+                resolved_by: item.resolved_by || null,
+                resolved_by_is_human: resolverIsHuman(item.resolved_by),
+                // The resolver's ACTIVE role in this org (null if none): the voice bridge's
+                // quiet-hours override honours only an owner's decision (QVOICE-OVERRIDE).
+                resolved_by_role: item.resolved_by
+                    ? (db.prepare(`SELECT role FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`)
+                        .get(orgId, item.resolved_by)?.role || null)
+                    : null,
             },
         });
     } catch (error) {
@@ -607,6 +727,70 @@ internalRouter.post('/orgs/:orgId/inbox/cancel-by-execution', async (req, res) =
     }
 });
 
+/**
+ * POST /api/internal/orgs/:orgId/inbox/:itemId/withdraw-inboxq
+ * AQ-9E (VULCAN bar 3): the collector withdrew a pending InboxQ proposal, so its Approvals card
+ * closes as 'withdrawn': NOT a decision. resolved_by stays NULL and no decision_proof is written,
+ * so nothing can read it as approved or denied. Service key only (router-wide gate; this path is
+ * not a decision path). Deliberately narrow: only an approval card whose payload is source
+ * 'inboxq' AND bound to the proposal id the caller names; any other card is refused untouched.
+ * Org-scoped, and only an ACTIVE card transitions (a decided card is never overwritten).
+ * withdrawn_by / actor_kind are what the collector verified, recorded as its claim (responded_by
+ * is the service), never as a person's decision.
+ */
+const INBOXQ_WITHDRAW_REASON_MAX = 200;
+function cleanWithdrawText(v, max) {
+    if (typeof v !== 'string') return null;
+    const s = v.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max).trim();
+    return s || null;
+}
+internalRouter.post('/orgs/:orgId/inbox/:itemId/withdraw-inboxq', async (req, res) => {
+    try {
+        const { orgId, itemId } = req.params;
+        const proposalId = typeof req.body?.proposal_id === 'string' ? req.body.proposal_id : '';
+        if (!proposalId) return res.status(400).json({ error: 'proposal_id is required' });
+        const db = getDb();
+        const item = db.prepare(`SELECT id, status, kind, payload_json FROM inbox_items WHERE id = ? AND org_id = ? AND deleted_at IS NULL`).get(itemId, orgId);
+        if (!item) return res.status(404).json({ error: 'Inbox item not found' });
+        let payload = {};
+        try { payload = JSON.parse(item.payload_json || '{}') || {}; } catch { payload = {}; }
+        if (item.kind !== 'approval' || payload.source !== 'inboxq') {
+            return res.status(409).json({ error: 'not_an_inboxq_proposal_card' });
+        }
+        if (payload.proposalId !== proposalId) return res.status(409).json({ error: 'proposal_mismatch' });
+        const reason = cleanWithdrawText(req.body?.reason, INBOXQ_WITHDRAW_REASON_MAX);
+        const withdrawnBy = cleanWithdrawText(req.body?.withdrawn_by, 128);
+        const actorKind = ['human', 'agent', 'other'].includes(req.body?.actor_kind) ? req.body.actor_kind : null;
+        const response = {
+            action: 'withdraw',
+            ...(reason ? { comment: reason } : {}),
+            responded_by: 'service:collector:inboxq',
+            responded_at: new Date().toISOString(),
+            ...(withdrawnBy ? { withdrawn_by: withdrawnBy } : {}),
+            ...(actorKind ? { actor_kind: actorKind } : {}),
+        };
+        const info = db.prepare(`
+            UPDATE inbox_items
+            SET status = 'withdrawn', response_json = ?, resolved_by = NULL, resolved_at = datetime('now')
+            WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')
+        `).run(JSON.stringify(response), itemId, orgId);
+        if (info.changes !== 1) {
+            const current = db.prepare('SELECT status FROM inbox_items WHERE id = ?').get(itemId);
+            return res.status(409).json({ error: 'already_decided', status: current?.status || null });
+        }
+        createAuditEvent({
+            orgId, actorType: 'service', actorId: 'collector:inboxq', action: 'hitl.item_withdrawn',
+            targetType: 'inbox_item', targetId: itemId,
+            metadata: { kind: item.kind, source: 'inboxq', proposal_id: proposalId, withdrawn_by: withdrawnBy, actor_kind: actorKind, ...(reason ? { reason } : {}) },
+        });
+        emitStatsUpdate(orgId);
+        res.json({ withdrawn: true, item: { id: itemId, status: 'withdrawn' } });
+    } catch (error) {
+        console.error('[Inbox/Internal] inboxq withdraw error:', error);
+        res.status(500).json({ error: 'Failed to withdraw inbox item' });
+    }
+});
+
 
 /**
  * POST /api/internal/orgs/:orgId/inbox/:itemId/resolve
@@ -618,7 +802,7 @@ internalRouter.post('/orgs/:orgId/inbox/cancel-by-execution', async (req, res) =
  * already_resolved: true) if the item isn't open, so calling it after the
  * normal /respond path already resolved the item is always safe.
  */
-internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', async (req, res) => {
+internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', requireDecisionKey, async (req, res) => {
     try {
         const { orgId, itemId } = req.params;
         const { action, reason } = req.body;
@@ -633,10 +817,13 @@ internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', async (req, res) => {
         // test-approver lease, where the resolution is recorded as the
         // synthetic test-approver with the AGENT-DRIVEN-TEST-APPROVAL stamp
         // (DEC-4: no agent-chosen identity ever sits on an approval record).
-        // Honest limit: header claims are only as strong as the shared
-        // service key until per-service identity (#447) lands; this puts the
-        // default-deny at the endpoint so that fix slots in without another
-        // redesign.
+        // VULCAN #447 slice 2 (FND_01M72ZJTRVBP4JT5FRVKR8TYAV): a service key
+        // proves which service called, never that a person decided. A human
+        // claim is PROVEN only by an x-human-decision token auth minted on the
+        // person's own JWT (POST .../human-decision-token), bound to this org,
+        // item, user and decision, single use. A human claim without one is
+        // recorded as decision_proof 'human_unproven' (never resolved_by, and
+        // approval-grants/mint refuses it); a service as service:<name>.
         const actorType = String(req.headers['x-actor-type'] || '').toLowerCase();
         const actorId = String(req.headers['x-actor-id'] || '');
         if (!['human', 'service', 'agent'].includes(actorType)) {
@@ -645,6 +832,17 @@ internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', async (req, res) => {
 
         let respondedBy;
         let comment = reason || '';
+        let decisionProof;
+        let humanClaims = null;
+        const proofToken = req.headers[HUMAN_DECISION_HEADER];
+        if (actorType === 'human' && proofToken) {
+            const v = verifyHumanDecisionToken(String(proofToken), { orgId, itemId, userId: actorId, decision: action || 'approved' });
+            if (!v.ok) {
+                console.warn(`[Inbox/Internal] human decision token refused org=${orgId} item=${itemId} reason=${v.reason}`);
+                return res.status(403).json({ error: 'human_decision_unproven', reason: v.reason });
+            }
+            humanClaims = v.claims;
+        }
         if (actorType === 'agent') {
             const cfgDb = getDb();
             const leaseUntil = getTestApproverLeaseUntil(cfgDb);
@@ -656,33 +854,79 @@ internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', async (req, res) => {
             }
             respondedBy = 'synthetic:test-approver';
             comment = `[AGENT-DRIVEN-TEST-APPROVAL driven_by=${actorId || 'agent'}]${comment ? ' ' + comment : ''}`;
+            decisionProof = 'agent_driven_test';
+        } else if (actorType === 'service') {
+            const name = actorId.replace(/^service:/, '') || 'unnamed';
+            respondedBy = `service:${name}`;
+            decisionProof = 'service';
+        } else if (humanClaims) {
+            respondedBy = humanClaims.user_id;
+            decisionProof = 'human_token';
         } else {
+            // COMPAT (until human_proof_enforced_since, checked below once the
+            // item is known): an unproven human claim is recorded as what it
+            // is. It never sets resolved_by and can never mint a grant.
+            console.warn(`[Inbox/Internal] UNPROVEN human decision claim org=${orgId} item=${itemId} actor=${actorId || '-'} (no ${HUMAN_DECISION_HEADER} token)`);
             respondedBy = actorId || 'system';
+            decisionProof = 'human_unproven';
         }
 
         const db = getDb();
-        const item = db.prepare(`SELECT id, status, kind FROM inbox_items WHERE id = ? AND org_id = ?`).get(itemId, orgId);
+        const item = db.prepare(`SELECT id, status, kind, payload_json FROM inbox_items WHERE id = ? AND org_id = ?`).get(itemId, orgId);
         if (!item) {
             return res.status(404).json({ error: 'Inbox item not found' });
         }
         if (!['open', 'in_progress', 'waiting'].includes(item.status)) {
             return res.json({ resolved: false, already_resolved: true });
         }
+        // QUOXPROPOSALS P1: a proposal-subject card is decided on the proposal. Refused before any write
+        // (and before a human decision token is spent).
+        if (isProposalSubjectItem(item)) return res.status(409).json(decideOnProposalBody(item));
+
+        // Past the visible compat window (instance_config
+        // approval_decisions.human_proof_enforced_since; a new install is
+        // enforced from the start) an unproven human claim is refused.
+        if (decisionProof === 'human_unproven' && humanProofEnforced(db)) {
+            return res.status(403).json({ error: 'human_decision_unproven', reason: 'missing_token', message: `A human decision relayed by a service needs the ${HUMAN_DECISION_HEADER} token auth mints on that person's own login` });
+        }
+
+        // Spend the token only once the write is certain to be attempted; a
+        // replayed token is refused here and records nothing.
+        if (humanClaims && !consumeHumanDecisionNonce(db, humanClaims)) {
+            console.warn(`[Inbox/Internal] human decision token replay refused org=${orgId} item=${itemId}`);
+            return res.status(403).json({ error: 'human_decision_unproven', reason: 'token_already_used' });
+        }
 
         const response = {
             action: action || 'approved',
             comment,
             responded_by: respondedBy,
-            responded_at: new Date().toISOString()
+            responded_at: new Date().toISOString(),
+            decision_proof: decisionProof,
+            ...(humanClaims ? { step_up_verified: humanClaims.step_up === true } : {}),
         };
-        db.prepare(`
+        const provenUser = humanClaims && db.prepare('SELECT 1 FROM users WHERE id = ?').get(humanClaims.user_id) ? humanClaims.user_id : null;
+        const info = db.prepare(`
             UPDATE inbox_items
-            SET status = 'resolved', response_json = ?, resolved_by = NULL, resolved_at = datetime('now')
-            WHERE id = ?
-        `).run(JSON.stringify(response), itemId);
+            SET status = 'resolved', response_json = ?, resolved_by = ?, resolved_at = datetime('now')
+            WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')
+        `).run(JSON.stringify(response), provenUser, itemId, orgId);
+        if (info.changes !== 1) {
+            // Closed by another decision since the read above (VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4).
+            const current = db.prepare('SELECT status FROM inbox_items WHERE id = ?').get(itemId);
+            return res.status(409).json({ error: 'already_decided', status: current?.status || null });
+        }
 
         emitItemResponded(orgId, itemId, action || 'approved', null);
         emitStatsUpdate(orgId);
+
+        // BASTION-HARDEN: keep a Bastion card's request row consistent. An approve counts only when a
+        // proven person made it (the same bar the grant mint applies); a deny closes it from any source.
+        syncBastionRequestFromInboxDecision({ ...item, org_id: orgId }, {
+            action: action || 'approved',
+            deciderUserId: decisionProof === 'human_token' ? provenUser : null,
+            comment,
+        }, db);
 
         // P2: witness the resolution in VOLT, same discipline as the
         // authenticated /respond route (approval-kind items only). A sandbox
@@ -696,7 +940,7 @@ internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', async (req, res) => {
                     itemId,
                     decision: isDenyAction(action) ? 'denied' : 'granted',
                     actor: respondedBy,
-                    actorType: actorType === 'agent' ? 'agent_driven_test' : actorType,
+                    actorType: actorType === 'agent' ? 'agent_driven_test' : (decisionProof === 'human_unproven' ? 'human_unproven' : actorType),
                     comment,
                 });
             } catch (err) {
@@ -739,7 +983,7 @@ internalRouter.post('/orgs/:orgId/inbox/:itemId/resolve', async (req, res) => {
  * asynchronously through the governed resume (same as the dashboard route — the
  * effect is witnessed, not returned inline).
  */
-internalRouter.post('/voice/approval/resolve', async (req, res) => {
+internalRouter.post('/voice/approval/resolve', requireDecisionKey, async (req, res) => {
     try {
         const { approval_id, action, org_id, caller_verified, caller_ref } = req.body || {};
 
@@ -777,6 +1021,9 @@ internalRouter.post('/voice/approval/resolve', async (req, res) => {
         if (!item) {
             return res.status(404).json({ success: false, error: 'approval_not_found' });
         }
+        // QUOXPROPOSALS P1: a proposal-subject card is decided on the proposal, never by voice. Refused
+        // before any write or side effect (the voice path resolves the card before the shared chain runs).
+        if (isProposalSubjectItem(item)) return res.status(409).json({ success: false, ...decideOnProposalBody(item) });
 
         // IDEMPOTENT: a second resolve of the same approval must NEVER re-run the
         // effect. If the item is already resolved, report the prior decision; a
@@ -813,6 +1060,9 @@ internalRouter.post('/voice/approval/resolve', async (req, res) => {
         if (!isOrgAdminOrOwner(membership) && !isApprovalAssignee(item.id, ownerUserId)) {
             return res.status(403).json({ success: false, error: 'not_authorized_approver' });
         }
+        // AQ-9H LADON: a promise's transition card is decided by its principal only; refused before any write.
+        const voiceNotPrincipal = principalDecideRefusal(item, ownerUserId, db);
+        if (voiceNotPrincipal) return res.status(403).json({ success: false, ...voiceNotPrincipal });
 
         const callerRefStr = caller_ref
             ? (typeof caller_ref === 'string' ? caller_ref : JSON.stringify(caller_ref))
@@ -826,11 +1076,17 @@ internalRouter.post('/voice/approval/resolve', async (req, res) => {
             channel: 'voice',
             caller_ref: caller_ref || null,
         };
-        db.prepare(`
+        // Conditional on the card still being open (VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4): if another
+        // decision closed it since the read above, report it and run NO side effects.
+        const info = db.prepare(`
             UPDATE inbox_items
             SET status = 'resolved', response_json = ?, resolved_by = ?, resolved_at = datetime('now')
-            WHERE id = ?
-        `).run(JSON.stringify(response), ownerUserId, item.id);
+            WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')
+        `).run(JSON.stringify(response), ownerUserId, item.id, org_id);
+        if (info.changes !== 1) {
+            const current = db.prepare('SELECT status FROM inbox_items WHERE id = ?').get(item.id);
+            return res.status(409).json({ success: false, error: 'already_decided', status: current?.status || null });
+        }
 
         // Synthetic req for the shared governed chain. applyResponseSideEffects
         // reads only req.user.{id,primary_email,display_name}, req.ip and
@@ -866,6 +1122,227 @@ internalRouter.post('/voice/approval/resolve', async (req, res) => {
     } catch (error) {
         console.error('[Inbox/Voice] approval resolve error:', error);
         return res.status(500).json({ success: false, error: 'resolve_failed' });
+    }
+});
+
+/**
+ * QUOX-VOICE-OUTBOUND P6 S1: a PIN-verified phone call answers one `quox ask` decision card.
+ *
+ *   POST /api/internal/voice/question/ticket  {org_id, item_id}                            -> {ticket_id, ticket_secret, expires_at}
+ *   POST /api/internal/voice/question/pin     {ticket_id, ticket_secret, digits, call_sid} -> {ok, attempts_left}
+ *   POST /api/internal/voice/question/read    {ticket_id, ticket_secret}                    -> {title, why, options, yn}
+ *   POST /api/internal/voice/question/answer  {ticket_id, ticket_secret, option_key, call_sid}
+ *
+ * Same gate as /voice/approval/resolve (decision key, fail closed). Verification lives ONLY on the ticket row
+ * (lib/phoneAnswerTickets.js): no body field can assert it. A card is phone-answerable only while it is an open
+ * decision card in that org that needs no person-proof: high_risk asks need the step-up PIN on the decide route,
+ * and anything the bulk guard holds for one-at-a-time answering is refused too (the phone has no step-up). The
+ * card is re-checked at answer time. The answer rides the same chain as the human decide route: the response
+ * object, the conditional UPDATE (here in one transaction with the ticket's used_at), applyResponseSideEffects,
+ * the slot notice and the hitl.decision_answered audit. The responder is the org owner, derived server-side and
+ * put through the declared-approver check. The digits are never logged, echoed or stored.
+ */
+function phoneAnswerableCard(db, orgId, itemId) {
+    if (typeof orgId !== 'string' || !orgId || typeof itemId !== 'string' || !itemId) return { ok: false, status: 400, error: 'org_id_and_item_id_required' };
+    expireDueDecisions(orgId);
+    const item = db.prepare(`
+        SELECT ii.*, r.id as run_id FROM inbox_items ii LEFT JOIN runs r ON ii.run_id = r.id
+        WHERE ii.id = ? AND ii.org_id = ? AND ii.deleted_at IS NULL
+    `).get(itemId, orgId);
+    if (!item || !isDecisionRow(item)) return { ok: false, status: 404, error: 'not_a_decision' };
+    if (isProposalSubjectItem(item)) return { ok: false, status: 409, error: 'decide_on_proposal' };
+    if (!['open', 'in_progress', 'waiting'].includes(item.status)) return { ok: false, status: 409, error: 'not_open' };
+    let dp = null;
+    try { dp = JSON.parse(item.payload_json || '{}'); } catch { dp = null; }
+    if (!dp || !Array.isArray(dp.options) || dp.options.length === 0) return { ok: false, status: 404, error: 'not_a_decision' };
+    if (dp.high_risk === true) return { ok: false, status: 403, error: 'high_risk_not_by_phone' };
+    const held = bulkHeldReason(item.title, dp);
+    if (held) return { ok: false, status: 403, error: 'held_not_by_phone', reason: held };
+    return { ok: true, item, dp };
+}
+
+function refuse(res, r) {
+    return res.status(r.status).json({ ok: false, error: r.error, ...(r.reason ? { reason: r.reason } : {}) });
+}
+
+internalRouter.post('/voice/question/ticket', requireDecisionKey, (req, res) => {
+    try {
+        const { org_id, item_id } = req.body || {};
+        const card = phoneAnswerableCard(getDb(), org_id, item_id);
+        if (!card.ok) return refuse(res, card);
+        const minted = mintPhoneTicket({ orgId: org_id, itemId: card.item.id });
+        createAuditEvent({
+            orgId: org_id, actorType: 'service', actorId: 'quox-voice', action: 'voice.question.ticket',
+            targetType: 'inbox_item', targetId: card.item.id, metadata: { ticket_id: minted.ticket_id, expires_at: minted.expires_at, channel: 'voice' },
+        });
+        return res.json(minted);
+    } catch (error) {
+        console.error('[Inbox/Voice] question ticket error:', error.message);
+        return res.status(500).json({ ok: false, error: 'ticket_failed' });
+    }
+});
+
+internalRouter.post('/voice/question/pin', requireDecisionKey, async (req, res) => {
+    try {
+        const { ticket_id, ticket_secret, digits, call_sid } = req.body || {};
+        const live = loadLiveTicket({ ticketId: ticket_id, ticketSecret: ticket_secret });
+        if (!live.ok) return res.status(live.status).json({ ok: false, attempts_left: live.ticket ? Math.max(0, PHONE_PIN_MAX_ATTEMPTS - live.ticket.pin_attempts) : 0, error: live.error });
+        if (live.ticket.pin_verified_at) return res.status(409).json({ ok: false, attempts_left: 0, error: 'already_verified' });
+        if (!validCallSid(call_sid)) return res.status(400).json({ ok: false, attempts_left: Math.max(0, PHONE_PIN_MAX_ATTEMPTS - live.ticket.pin_attempts), error: 'call_sid_required' });
+        // The attempt is spent BEFORE the comparison, so parallel guesses never get more than the allowed comparisons.
+        const attempts = spendPinAttempt({ ticketId: live.ticket.id });
+        if (attempts == null) return res.status(403).json({ ok: false, attempts_left: 0, error: 'ticket_dead' });
+        const right = await pinMatches(live.ticket.org_id, digits);
+        if (!right) {
+            const left = recordWrongPin({ ticketId: live.ticket.id, attempts });
+            createAuditEvent({
+                orgId: live.ticket.org_id, actorType: 'service', actorId: 'quox-voice', action: 'voice.question.pin_failed',
+                targetType: 'inbox_item', targetId: live.ticket.item_id, metadata: { ticket_id: live.ticket.id, call_sid, attempts, dead: left === 0 },
+            });
+            return res.status(403).json({ ok: false, attempts_left: left });
+        }
+        if (!recordVerifiedPin({ ticketId: live.ticket.id, callSid: call_sid })) return res.status(403).json({ ok: false, attempts_left: 0, error: 'ticket_dead' });
+        createAuditEvent({
+            orgId: live.ticket.org_id, actorType: 'service', actorId: 'quox-voice', action: 'voice.question.pin_verified',
+            targetType: 'inbox_item', targetId: live.ticket.item_id, metadata: { ticket_id: live.ticket.id, call_sid, attempts },
+        });
+        return res.json({ ok: true, attempts_left: Math.max(0, PHONE_PIN_MAX_ATTEMPTS - attempts) });
+    } catch (error) {
+        console.error('[Inbox/Voice] question pin error:', error.message);
+        return res.status(500).json({ ok: false, attempts_left: 0, error: 'pin_failed' });
+    }
+});
+
+internalRouter.post('/voice/question/read', requireDecisionKey, (req, res) => {
+    try {
+        const { ticket_id, ticket_secret } = req.body || {};
+        const live = loadLiveTicket({ ticketId: ticket_id, ticketSecret: ticket_secret });
+        if (!live.ok) return refuse(res, live);
+        if (!live.ticket.pin_verified_at) return res.status(403).json({ ok: false, error: 'pin_not_verified' });
+        const card = phoneAnswerableCard(getDb(), live.ticket.org_id, live.ticket.item_id);
+        if (!card.ok) return refuse(res, card);
+        const why = String(card.dp.why ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+        return res.json({
+            title: card.item.title,
+            why,
+            options: card.dp.options.map((o) => ({ key: String(o.key), label: String(o.label ?? o.key) })),
+            yn: card.dp.yn === true,
+        });
+    } catch (error) {
+        console.error('[Inbox/Voice] question read error:', error.message);
+        return res.status(500).json({ ok: false, error: 'read_failed' });
+    }
+});
+
+internalRouter.post('/voice/question/answer', requireDecisionKey, async (req, res) => {
+    try {
+        const { ticket_id, ticket_secret, option_key, call_sid } = req.body || {};
+        const db = getDb();
+        const live = loadLiveTicket({ ticketId: ticket_id, ticketSecret: ticket_secret });
+        if (!live.ok) return refuse(res, live);
+        const ticket = live.ticket;
+        if (!ticket.pin_verified_at) return res.status(403).json({ ok: false, error: 'pin_not_verified' });
+        if (!validCallSid(call_sid) || !ticket.call_sid || ticket.call_sid !== call_sid) return res.status(403).json({ ok: false, error: 'call_mismatch' });
+        const orgId = ticket.org_id;
+
+        // Re-check the card now: it may have closed, changed or become high risk since the ticket was minted.
+        const card = phoneAnswerableCard(db, orgId, ticket.item_id);
+        if (!card.ok) return refuse(res, card);
+        const { item, dp } = card;
+        const itemId = item.id;
+
+        // Exact key only: no case folding, no trimming, no fuzzy match.
+        const keys = dp.options.map((o) => o?.key);
+        if (typeof option_key !== 'string' || !keys.includes(option_key)) return res.status(400).json({ ok: false, error: 'option_not_on_card' });
+        const decisionOutcome = resolveDecisionResponse(dp, { action: 'answer', option: option_key });
+        if (!decisionOutcome.ok || decisionOutcome.option !== option_key) return res.status(400).json({ ok: false, error: 'option_not_on_card' });
+
+        // The responder is the org OWNER (the PIN-verified phone owner), derived here, never from the body, and still
+        // put through the declared-approver check.
+        const org = db.prepare('SELECT id, owner_user_id FROM orgs WHERE id = ?').get(orgId);
+        const ownerUserId = org?.owner_user_id || null;
+        const ownerUser = ownerUserId ? db.prepare('SELECT id, primary_email, display_name FROM users WHERE id = ?').get(ownerUserId) : null;
+        const membership = ownerUserId
+            ? db.prepare(`SELECT role FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`).get(orgId, ownerUserId)
+            : null;
+        if (!ownerUser || !membership) return res.status(403).json({ ok: false, error: 'no_resolvable_approver' });
+        if (!isOrgAdminOrOwner(membership) && !isApprovalAssignee(itemId, ownerUserId)) return res.status(403).json({ ok: false, error: 'not_authorized_approver' });
+        if (resolverIsHuman(ownerUserId) !== true) return res.status(403).json({ ok: false, error: 'no_resolvable_approver' });
+
+        const callerRef = { call_sid, ticket_id: ticket.id };
+        const comment = `[VOICE-PIN-ANSWER ${JSON.stringify(callerRef)}]`;
+        const response = {
+            action: decisionOutcome.action,
+            comment,
+            data: null,
+            option: decisionOutcome.option,
+            responded_by: ownerUserId,
+            responded_by_name: ownerUser.display_name || ownerUser.primary_email || ownerUserId,
+            responded_at: new Date().toISOString(),
+            // The phone PIN proves the caller holds the org's phone PIN, not a step-up PIN token.
+            step_up_verified: false,
+            channel: 'voice',
+            caller_ref: callerRef,
+        };
+        // Synthetic req for the shared chain (same shape as /voice/approval/resolve, plus empty headers: no step-up token).
+        const syntheticReq = {
+            user: { id: ownerUserId, primary_email: ownerUser.primary_email, display_name: ownerUser.display_name },
+            headers: {},
+            ip: null,
+            get: () => 'quox-voice/question-answer',
+        };
+
+        // Parity with the human route (a no-op for decision cards today: only approval mirrors forward).
+        const cpDecision = await forwardCheckpointDecision({ item, action: decisionOutcome.action, comment, userId: ownerUserId, orgId, role: membership.role });
+        if (!cpDecision.ok) return res.status(cpDecision.status || 502).json({ ok: false, error: cpDecision.error });
+
+        // The ticket is spent and the card resolved in ONE transaction, both conditional: a ticket answers at most
+        // once, and a card closed by any other decision since the reads above is reported, with NO side effects.
+        let outcome = null;
+        try {
+            transaction(() => {
+                if (!consumePhoneTicket({ ticketId: ticket.id, callSid: call_sid })) { outcome = 'ticket_used'; throw new Error('phone_ticket_not_consumed'); }
+                const info = db.prepare(`
+                    UPDATE inbox_items
+                    SET status = 'resolved', response_json = ?, resolved_by = ?, resolved_at = datetime('now')
+                    WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')
+                `).run(JSON.stringify(response), ownerUserId, itemId, orgId);
+                if (info.changes !== 1) { outcome = 'already_decided'; throw new Error('phone_card_not_open'); }
+                outcome = 'resolved';
+            });
+        } catch (err) {
+            // A refused claim rolls the whole transaction back (the ticket stays unused if the card was the loser).
+            if (outcome !== 'ticket_used' && outcome !== 'already_decided') throw err;
+        }
+        if (outcome !== 'resolved') {
+            const current = db.prepare('SELECT status FROM inbox_items WHERE id = ?').get(itemId);
+            return res.status(409).json({ ok: false, error: outcome || 'already_decided', status: current?.status || null });
+        }
+
+        await applyResponseSideEffects(item, { action: decisionOutcome.action, comment, data: null, method: 'voice_question_answer' }, syntheticReq);
+        const slotNotice = await notifyDecisionSlot(itemId, orgId, syntheticReq);
+
+        createAuditEvent({
+            orgId,
+            actorType: 'user',
+            actorId: ownerUserId,
+            action: 'hitl.decision_answered',
+            targetType: 'inbox_item',
+            targetId: itemId,
+            metadata: { action: decisionOutcome.action, option: decisionOutcome.option, kind: item.kind, channel: 'voice', call_sid, ticket_id: ticket.id },
+        });
+        emitStatsUpdate(orgId);
+
+        const after = db.prepare('SELECT * FROM inbox_items WHERE id = ?').get(itemId);
+        return res.json({
+            success: true,
+            decision: decisionView(after),
+            ...(slotNotice ? { slot_notice: slotNotice } : {}),
+            item: { id: itemId, status: after?.status || 'resolved', response },
+        });
+    } catch (error) {
+        console.error('[Inbox/Voice] question answer error:', error.message);
+        return res.status(500).json({ ok: false, error: 'answer_failed' });
     }
 });
 
@@ -1534,7 +2011,7 @@ router.post('/orgs/:orgId/inbox/auto-resolve', requireOrgMembership, async (req,
 });
 
 // Item statuses
-const ITEM_STATUSES = ['open', 'in_progress', 'waiting', 'resolved', 'cancelled', 'expired'];
+const ITEM_STATUSES = ['open', 'in_progress', 'waiting', 'resolved', 'cancelled', 'expired', 'withdrawn'];
 
 // Priorities
 const PRIORITIES = ['low', 'normal', 'high', 'urgent'];
@@ -1588,6 +2065,19 @@ function userCanAccessItem(item, orgId, userId, membership) {
 }
 
 /**
+ * READ-only visibility (show + the content of an awaiting_human row): userCanAccessItem's set plus the
+ * requester of a service-minted card (readVisibilityClause, the same SQL rule the list applies). Never
+ * use this for an action: userCanAccessItem gates reassign/escalate/delete/restore, and the requester
+ * must not gain those (reassigning to self would be approval authority).
+ */
+function userCanReadItem(item, orgId, userId, membership) {
+    if (!item) return false;
+    if (userCanAccessItem(item, orgId, userId, membership)) return true;
+    const rv = readVisibilityClause({ isOrgAdmin: false, personalInboxId: ensurePersonalInbox(orgId, userId), userId });
+    return !!prepare(`SELECT 1 FROM inbox_items ii WHERE ii.id = ? AND ii.org_id = ? ${rv.sql}`).get(item.id, orgId, ...rv.params);
+}
+
+/**
  * TASK-546 (declared-approver enforcement): kind === 'approval' items carry
  * no persisted "declared approvers" list — the collector's approvalGate.js
  * mint writes only type/toolName/action/targetId onto payload_json, never a
@@ -1601,6 +2091,18 @@ function userCanAccessItem(item, orgId, userId, membership) {
  * approve/deny path must pass this check IN ADDITION to userCanAccessItem
  * for kind === 'approval' items.
  */
+/** Per-viewer read state for a viewer with no assignee row (see migration 130). */
+function setViewerRead(itemId, userId, readValue) {
+    prepare(`
+        INSERT INTO inbox_item_viewer_state (inbox_item_id, user_id, is_read, updated_at)
+        VALUES (?, ?, ?, datetime('now'))
+        ON CONFLICT(inbox_item_id, user_id) DO UPDATE SET is_read = excluded.is_read, updated_at = excluded.updated_at
+    `).run(itemId, userId, readValue);
+}
+function viewerRead(itemId, userId) {
+    return prepare('SELECT is_read FROM inbox_item_viewer_state WHERE inbox_item_id = ? AND user_id = ?').get(itemId, userId)?.is_read;
+}
+
 function isApprovalAssignee(itemId, userId) {
     return !!prepare(`
         SELECT 1 FROM inbox_item_assignees
@@ -1611,6 +2113,50 @@ function isApprovalAssignee(itemId, userId) {
 
 function isOrgAdminOrOwner(membership) {
     return !!(membership && ['owner', 'admin'].includes(membership.role));
+}
+
+// VULCAN review of BASTION-HARDEN (HIGH): a Bastion approval card (filed by POST
+// /orgs/:orgId/bastion/request-approval) can be minted into a real Bastion grant. Only an org
+// admin/owner may decide it, on every sink, and it may only ever be assigned to admins/owners;
+// otherwise a requester reassigns it to a second account they control and approves it there.
+// Self-approval is refused separately (requireStepUpForApprove). The general reassign hole is
+// FND_01M7GTTFKD0PVRTEAQEVZE7G56.
+function isBastionApprovalItem(item) {
+    if (!item || !item.payload_json) return false;
+    try {
+        const p = JSON.parse(item.payload_json);
+        return !!(p && p.type === 'bastion_approval');
+    } catch {
+        // An unreadable payload is treated as the strict case.
+        return true;
+    }
+}
+const BASTION_ADMIN_ONLY_BODY = Object.freeze({
+    error: 'bastion_approval_admin_only',
+    message: 'Only an org admin or owner may decide a Bastion command approval',
+});
+function isActiveOrgAdminUser(orgId, userId) {
+    const m = prepare(`SELECT role FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`).get(orgId, userId);
+    return isOrgAdminOrOwner(m);
+}
+
+/**
+ * VULCAN FND_01M7GTTFKD0PVRTEAQEVZE7G56: who may be made able to DECIDE a card. One rule for every door that sets
+ * assignees (create, reassign, SLA reassign stages): each assignee is a user id that is an active member of the org,
+ * and on a decision card the requester is never an assignee. Routing a member's approval to another member stays
+ * (TASK-546); re-routing a decision card AFTER it is filed is an owner/admin act (reassign route).
+ * -> null | { status, error }
+ */
+function assigneeRefusal(orgId, { kind, requesterId, ids }) {
+    const decision = DECISION_REASSIGN_KINDS.has(kind);
+    const member = prepare(`SELECT role FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active' LIMIT 1`);
+    for (const id of ids) {
+        if (typeof id !== 'string' || !id) return { status: 400, error: 'Each assignee must be a user id' };
+        const m = member.get(orgId, id);
+        if (!m) return { status: 400, error: 'Each assignee must be an active member of this organisation' };
+        if (decision && requesterId && id === requesterId) return { status: 400, error: 'The requester cannot be made an assignee of their own decision card' };
+    }
+    return null;
 }
 
 /**
@@ -1629,6 +2175,33 @@ function markToolApprovalExpired(itemId, out = {}) {
         `).run(APPROVAL_EXPIRED_MESSAGE, Number(out.ageMs) || null, Number(out.maxAgeMs) || null, itemId);
     } catch (err) {
         console.error('[Inbox/ToolApproval] could not mark expired card:', err.message);
+    }
+}
+
+/**
+ * AQ-9H LADON (live 2026-11-30): the approved action ran and FAILED (or every row of it failed). The card keeps
+ * status 'resolved' (the decision stands) but its response records outcome 'failed' with the error, and the
+ * respond reply says it did not run, so the approver is never shown a silent success.
+ */
+function executionFailureError(out = {}) {
+    const r = out && out.result && typeof out.result === 'object' ? out.result : {};
+    const firstRow = Array.isArray(r.results) ? r.results.find((x) => x && x.ok === false && x.error) : null;
+    return String(r.error || (firstRow && firstRow.error) || 'execution_failed').slice(0, 300);
+}
+function markToolApprovalFailed(itemId, out = {}) {
+    const unknown = out && out.outcome_unknown === true;
+    const error = executionFailureError(out);
+    const message = unknown
+        ? `Approved, but no result came back in time (${error}); it may or may not have run.`
+        : `Approved, but it did not run: ${error}.`;
+    try {
+        getDb().prepare(`
+            UPDATE inbox_items
+            SET response_json = json_set(COALESCE(response_json, '{}'), '$.outcome', ?, '$.outcome_error', ?, '$.outcome_message', ?)
+            WHERE id = ?
+        `).run(unknown ? 'unknown' : 'failed', error, message, itemId);
+    } catch (err) {
+        console.error('[Inbox/ToolApproval] could not mark failed card:', err.message);
     }
 }
 
@@ -1656,10 +2229,36 @@ function markToolApprovalExpired(itemId, out = {}) {
  * @param {{action:string, comment?:string, data?:object}} response
  * @param {import('express').Request} req - for req.user (actor identity)
  */
-async function applyResponseSideEffects(item, { action, comment, data } = {}, req) {
+/**
+ * VULCAN FND_01M7GWE7NT6GDMW3EMMV068ZGS (second review): a callback acts in the org of the CARD, never an org named in
+ * its action_params. The collector decide handlers (QuoxPlan, Qlarity) read action_params.org_id, so an admin of org A
+ * could otherwise file a card whose approval changes org B. org_id is forced to the card's org on every dispatch.
+ */
+function cardScopedActionParams(actionParams, item) {
+    const base = actionParams && typeof actionParams === 'object' && !Array.isArray(actionParams) ? actionParams : {};
+    return { ...base, org_id: item.org_id };
+}
+
+async function applyResponseSideEffects(item, { action, comment, data, method = 'inbox_respond' } = {}, req) {
+    // QUOXPROPOSALS P1 (defence in depth): a proposal-subject card is decided on the proposal; no
+    // witness, resume, callback or assignee write may come from the inbox for it.
+    if (isProposalSubjectItem(item)) {
+        console.warn(`[Inbox/SideEffects] refused side effects for proposal-subject item ${item.id}: ${DECIDE_ON_PROPOSAL_PAGE}`);
+        return { blocked: DECIDE_ON_PROPOSAL_PAGE };
+    }
     const orgId = item.org_id;
     const itemId = item.id;
     const userId = req.user.id;
+    // DS-009: attributable, hash-chained record of who decided (never throws, never changes the outcome).
+    const decidedAt = new Date().toISOString();
+    {
+        let stepUp = { required: false, satisfied: false, enforced: false };
+        try { stepUp = { required: stepUpRequiredFor(item), satisfied: checkStepUpToken(req, 'approve', orgId).ok === true, enforced: await stepUpEnforcedFor(orgId) }; }
+        catch (err) { console.error('[DS-009] step-up state unavailable for approval event:', err.message); }
+        recordInboxDecision({ item, orgId, req, action, method, stepUp, decidedAt });
+    }
+    // BASTION-HARDEN: a Bastion card decided here also closes its request row, which the panel polls.
+    syncBastionRequestFromInboxDecision(item, { action, deciderUserId: userId, comment });
     const isRequestChanges = action === 'request_changes';
     const approver = req.user.primary_email || req.user.display_name || userId;
 
@@ -1878,8 +2477,13 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
     }
 
     // QLUSTER-LOOP-B Phase 6: delegated qluster chat resume
-    const isQlusterDelegation = payload?.type === 'qluster_delegation'
-        || /^QDEL_/.test(item.aee_correlation_id || '');
+    // VULCAN FND_01M78SEP4G5P64HC92MGDW961M: the approve->execute bridges below fire only for
+    // kind 'approval' items, the only kind the respond route puts behind the assignee check,
+    // step-up and the self-approval refusal. A member can create any other kind with any
+    // payload.type and correlation id, so those must never resume a held action.
+    const isApprovalItem = item.kind === 'approval';
+    const isQlusterDelegation = isApprovalItem && (payload?.type === 'qluster_delegation'
+        || /^QDEL_/.test(item.aee_correlation_id || ''));
     if (isQlusterDelegation && item.aee_correlation_id) {
         const collectorUrl = process.env.COLLECTOR_URL || process.env.QUOX_COLLECTOR_URL || 'http://collector:9848';
         try {
@@ -1915,19 +2519,21 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
 
     // HITL approve→execute bridge: native-tool approval gate resume.
     const isNativeToolApproval = payload?.type === 'native_tool_approval';
-    if (isNativeToolApproval && item.aee_correlation_id) {
+    // BASTION-HARDEN P2: only an approval card resumes a native tool (the kind check lives in the if, so the line
+    // above stays the anchor nativeToolResumeRetry.test.js slices from).
+    if (isApprovalItem && isNativeToolApproval && item.aee_correlation_id) {
         const collectorUrl = process.env.COLLECTOR_URL || process.env.QUOX_COLLECTOR_URL || 'http://collector:9848';
+        // quox#1635: one attempt that only console.error'd lost approvals made while the collector restarted.
+        // resumeNativeToolApproval awaits the first try as before, retries transient failures in the background
+        // (safe: the collector's claimForResume runs a resume at most once) and never fails silently.
+        const approvalId = item.aee_correlation_id;
         try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 10000);
-            const resumeRes = await fetch(`${collectorUrl}/api/internal/tools/resume`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(process.env.INTERNAL_SERVICE_KEY ? { 'X-Service-Key': process.env.INTERNAL_SERVICE_KEY } : {})
-                },
-                body: JSON.stringify({
-                    approvalId: item.aee_correlation_id,
+            const resumed = await resumeNativeToolApproval({
+                background: true,
+                collectorUrl,
+                headers: process.env.INTERNAL_SERVICE_KEY ? { 'X-Service-Key': process.env.INTERNAL_SERVICE_KEY } : {},
+                body: {
+                    approvalId,
                     action,
                     approver: userId,
                     // The responder's org role, verified by requireOrgMembership. The collector
@@ -1937,26 +2543,42 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
                     // TRUST-PROOF HITL E2E fix: the collector threads this onto
                     // ctx.hitlApprovedItemId to mint the X-Bastion-Approval-Grant
                     // bound to the item the human just approved.
-                    inbox_item_id: itemId
-                }),
-                signal: controller.signal
-            });
-            clearTimeout(timeout);
-
-            if (!resumeRes.ok) {
-                const errBody = await resumeRes.text();
-                console.error(`[Inbox/ToolApproval] Resume failed (${resumeRes.status}):`, errBody);
-            } else {
-                const out = await resumeRes.json().catch(() => ({}));
-                if (out && out.status === 'expired') {
+                    inbox_item_id: itemId,
+                    // DS-009: who decided, so `quox approvals result` can show the approver.
+                    decision: buildDecisionDescriptor({ req, decidedAt, method, isHuman: resolverIsHuman(req.user.id) === true, stepUpVerified: checkStepUpToken(req, 'approve', orgId).ok === true })
+                },
+                onExpired: (out) => {
                     // The collector refused a stale approval (toolResume.js T-AUTH expiry), so
                     // NOTHING ran. Never leave the card saying approved (live 2026-10-10: a
                     // NotesQ save approved at 84 min looked done and was not).
                     markToolApprovalExpired(itemId, out);
-                    console.warn(`[Inbox/ToolApproval] Approval ${item.aee_correlation_id} EXPIRED before it was approved; not executed`);
-                } else {
-                    console.log(`[Inbox/ToolApproval] Approval ${item.aee_correlation_id} resumed (action=${action})`);
-                }
+                    console.warn(`[Inbox/ToolApproval] Approval ${approvalId} EXPIRED before it was approved; not executed`);
+                },
+                onFailed: ({ status, error, attempts }) => {
+                    console.error(`[Inbox/ToolApproval] Resume of ${approvalId} FAILED after ${attempts} attempt(s): ${status ?? 'no response'} ${error || ''}`);
+                    mintIncidentItem(orgId, {
+                        title: `Approved action did NOT run: ${item.title || itemId}`,
+                        body_md: `This item was **${isDenyAction(action) ? 'denied' : 'approved'}**, but the decision could not be delivered to the collector after ${attempts} attempt(s), so the held action has **not run** (and was not denied there either).\n\n` +
+                            `- Approval: \`${approvalId}\`\n` +
+                            `- Last status: ${status ?? 'no response (collector unreachable)'}\n` +
+                            `- Error: ${error ? String(error).slice(0, 500) : 'unknown'}\n\n` +
+                            `Ask for the action again once the collector is healthy.`,
+                        payload: {
+                            source: 'native_tool_resume_failure',
+                            original_item_id: itemId,
+                            approval_id: approvalId,
+                            dispatch_action: action,
+                            status: status ?? null,
+                            error: error ?? null,
+                            attempts,
+                        },
+                    });
+                },
+            });
+            // AQ-9H LADON (live 2026-11-30): an approved action the collector ran and reported FAILED (it answers
+            // inline for fast local tools) must never leave the card saying a plain "approved".
+            if (resumed && resumed.outcome === 'resumed' && resumed.out && resumed.out.status === 'error') {
+                markToolApprovalFailed(itemId, resumed.out);
             }
         } catch (err) {
             console.error('[Inbox/ToolApproval] Resume error:', err.message);
@@ -1970,7 +2592,7 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
     // any non-approve action leaves the binding untouched. The bind itself
     // is audited (quoxhat.binding.selected) with the approver as actor; a
     // switch resets progressive-disclosure state (P4).
-    const isQuoxhatSwitch = payload?.type === 'quoxhat_switch_proposal' && payload?.target_hat && payload?.conversation_id;
+    const isQuoxhatSwitch = isApprovalItem && payload?.type === 'quoxhat_switch_proposal' && payload?.target_hat && payload?.conversation_id;
     if (isQuoxhatSwitch && isApproveAction(action)) {
         try {
             const { listHats, bindConversationHat } = await import('./quoxhatStore.js');
@@ -1999,7 +2621,13 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
     }
 
     // QUOXPLAN-HITLFIX: fire the collector's decide callback for QuoxPlan items.
-    const isQuoxplanCallback = payload?.source === 'quoxplan' && typeof payload?.callback_url === 'string';
+    // VULCAN FND_01M7GWE7NT6GDMW3EMMV068ZGS: only an approval card (whose requester can never approve it) fires the
+    // QuoxPlan callback, and only to an /api/internal/quoxplan/ path; a question/task/info card answered by its own
+    // creator, or a callback pointed anywhere else, fires nothing with the service key.
+    const isQuoxplanCallback = payload?.source === 'quoxplan' && typeof payload?.callback_url === 'string'
+        && item.kind === 'approval'
+        && isValidInternalCallbackPath(payload.callback_url)
+        && payload.callback_url.startsWith('/api/internal/quoxplan/');
     if (isQuoxplanCallback) {
         const collectorUrl = process.env.COLLECTOR_URL || process.env.QUOX_COLLECTOR_URL || 'http://collector:9848';
         const quoxplanAction = isApproveAction(action) ? 'approve' : 'deny';
@@ -2020,7 +2648,7 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
                         action: quoxplanAction,
                         approver,
                         reason: comment,
-                        action_params: payload.action_params
+                        action_params: cardScopedActionParams(payload.action_params, item)
                     }),
                     signal: controller.signal
                 });
@@ -2074,18 +2702,28 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
 
     // STREAM WAZ v2 GAP 1: generic approve->execute bridge via callback_url.
     if (item.kind === 'approval' && !isRequestChanges && payload?.source !== 'quoxplan' && typeof payload?.callback_url === 'string') {
-        const isExplicitDeny = isDenyAction(action);
-        const dispatchAction = isExplicitDeny ? 'deny' : 'approve';
+        // VULCAN FND_01M78RG3B19EYQCYV5Y9V2YMW4: approve ONLY on an explicit approve verb.
+        // Step-up and the self-approval refusal run only for isApproveAction verbs, and the
+        // VOLT witness records anything else as denied, so any other verb is delivered as deny.
+        const dispatchAction = isApproveAction(action) ? 'approve' : 'deny';
         const dispatchCallbackUrl = payload.callback_url;
         dispatchApprovalCallback(item, dispatchCallbackUrl, dispatchAction, {
             approver,
             reason: comment,
-            actionParams: payload.action_params,
+            actionParams: cardScopedActionParams(payload.action_params, item),
         }).then((result) => {
             // GOVERNANCE FIX (quox#529): dispatchApprovalCallback RESOLVES
             // {ok:false,...} on failure/timeout, it never rejects — a human
             // must not see "resolved" while the governed plugin action never
             // ran. Mint an incident so the failure is surfaced.
+            // AQ-9E-14: the ONE exception is a refusal the plugin marks final (final === true
+            // AND a non-empty string reason): it was verified and already explained to the
+            // decider, so it is logged, not raised. Anything else (bare 403, timeout, network
+            // error, final without reason, final as a string) still mints the incident.
+            if (result && !result.ok && isFinalCallbackRefusal(result.body)) {
+                console.log(`[Inbox/ApprovalCallback] Callback refused item ${itemId} as final (status=${result.status ?? 'n/a'}, reason=${String(result.body.reason).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 100)}); decider already told, no incident minted`);
+                return;
+            }
             if (!result || !result.ok) {
                 mintIncidentItem(orgId, {
                     title: `Approval callback FAILED to deliver: ${item.title || itemId}`,
@@ -2147,6 +2785,12 @@ async function applyResponseSideEffects(item, { action, comment, data } = {}, re
 
     // Emit real-time event for SSE clients
     emitItemResponded(orgId, itemId, action, userId);
+}
+
+/** AQ-9E-14: a callback refusal the plugin marks final: final === true and a non-empty string reason. */
+function isFinalCallbackRefusal(body) {
+    return !!body && typeof body === 'object' && !Array.isArray(body)
+        && body.final === true && typeof body.reason === 'string' && body.reason.trim() !== '';
 }
 
 /**
@@ -2270,10 +2914,11 @@ router.get('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
 
         // Exclude snoozed items unless explicitly requested
         if (req.query.include_snoozed !== 'true') {
-            conditions.push(`NOT EXISTS (
-                SELECT 1 FROM inbox_item_assignees iia_snz
-                WHERE iia_snz.inbox_item_id = ii.id
-                AND iia_snz.assignee_type = 'user'
+            // Uncorrelated NOT IN (evaluated once) instead of a correlated NOT EXISTS,
+            // which probed the user's whole assignment history once per candidate item.
+            conditions.push(`ii.id NOT IN (
+                SELECT iia_snz.inbox_item_id FROM inbox_item_assignees iia_snz
+                WHERE iia_snz.assignee_type = 'user'
                 AND iia_snz.assignee_id = ?
                 AND iia_snz.snoozed_until IS NOT NULL
                 AND iia_snz.snoozed_until > datetime('now')
@@ -2325,6 +2970,27 @@ router.get('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
             }
         }
 
+        // Per-viewer read state for items where the viewer has no assignee row: one query per page.
+        const viewerReadByItemId = new Map();
+        if (itemIds.length > 0) {
+            const ph = itemIds.map(() => '?').join(',');
+            for (const row of prepare(`SELECT inbox_item_id, is_read FROM inbox_item_viewer_state WHERE user_id = ? AND inbox_item_id IN (${ph})`).all(userId, ...itemIds)) {
+                viewerReadByItemId.set(row.inbox_item_id, row.is_read);
+            }
+        }
+
+        // awaiting_human for a non-admin: rows the viewer may READ (the same rule show applies: own inbox,
+        // filed by, assigned to, or the requester of a service-minted card) keep their content, so list and
+        // show agree; every other row stays redacted below.
+        const readableIds = new Set();
+        if (awaitingHumanMode && !isOrgAdmin && itemIds.length > 0) {
+            const rv = readVisibilityClause({ isOrgAdmin: false, personalInboxId, userId });
+            const ph = itemIds.map(() => '?').join(',');
+            for (const r of prepare(`SELECT ii.id FROM inbox_items ii WHERE ii.org_id = ? AND ii.id IN (${ph}) ${rv.sql}`).all(orgId, ...itemIds, ...rv.params)) {
+                readableIds.add(r.id);
+            }
+        }
+
         const enrichedItems = items.map(item => {
             const assignees = assigneesByItemId.get(item.id) || [];
 
@@ -2332,7 +2998,7 @@ router.get('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
             // metadata so an agent learns work is waiting without one user's
             // approval content (title, payload, response, body) leaking to
             // another. Admins fall through to the full enrichment below.
-            if (awaitingHumanMode && !isOrgAdmin) {
+            if (awaitingHumanMode && !isOrgAdmin && !readableIds.has(item.id)) {
                 return {
                     id: item.id,
                     kind: item.kind,
@@ -2353,7 +3019,7 @@ router.get('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
                 payload: item.payload_json ? JSON.parse(item.payload_json) : {},
                 response: item.response_json ? JSON.parse(item.response_json) : null,
                 assignees,
-                is_read: myAssignee?.is_read ?? 0,
+                is_read: myAssignee ? (myAssignee.is_read ?? 0) : (viewerReadByItemId.get(item.id) ?? 0),
                 is_flagged: myAssignee?.is_flagged ?? 0,
                 archived_at: myAssignee?.archived_at ?? null,
                 snoozed_until: myAssignee?.snoozed_until ?? null
@@ -2463,6 +3129,23 @@ function resolverIsHuman(resolvedBy) {
 }
 
 /**
+ * OCULUS-FOUNDATIONS (quoxai/quox#1830): after a decision is resolved, post the answer into the slot it names (same
+ * org, once; see lib/decisionAnswerNotice.js). Only a human principal whose users row is a person counts: a sandbox
+ * agent resolve never posts as if a human answered. Best effort: returns the notice outcome or null, never throws.
+ */
+async function notifyDecisionSlot(itemId, orgId, req) {
+    try {
+        const row = prepare(`SELECT id, org_id, kind, status, title, payload_json, response_json, resolved_by FROM inbox_items WHERE id = ? AND org_id = ?`).get(itemId, orgId);
+        const isHuman = !isNonHumanPrincipal(req) && resolverIsHuman(row?.resolved_by) === true;
+        const notice = decisionAnswerNotice(row, { isHuman });
+        return notice ? await postDecisionAnswer(notice) : null;
+    } catch (err) {
+        console.error(`[Decisions/SlotPost] ${itemId}: ${err.message}`);
+        return 'failed';
+    }
+}
+
+/**
  * LOOSEN-GUARD: a signed statement that a PERSON approved this item (resolved + approved, decided with a
  * live step-up PIN, by a human users row), listing the repo paths its text names. CI verifies it offline
  * with the committed public key (scripts/guards/loosening-attestation-key.json). null for anything else.
@@ -2558,7 +3241,9 @@ router.get('/inbox/items/:itemId', async (req, res) => {
                 response: item.response_json ? JSON.parse(item.response_json) : null,
                 sla_stages: item.sla_stages_json ? JSON.parse(item.sla_stages_json) : null,
                 resolved_by_is_human: resolverIsHuman(item.resolved_by),
-                loosening_attestation: looseningAttestation(item)
+                loosening_attestation: looseningAttestation(item),
+                // AQ-9H LADON: a promise card tells a non-principal they cannot decide it, and why.
+                ...principalDecideView(item, userId)
             },
             assignees,
             escalations: escalations.map(e => ({
@@ -2602,7 +3287,7 @@ router.get('/orgs/:orgId/inbox/:itemId', requireOrgMembership, async (req, res) 
         // Route-authz: only owners/admins, the personal-inbox owner, or an
         // assignee may read this item. 404 (not 403) so a member cannot probe
         // which item ids exist in inboxes they cannot see.
-        if (!userCanAccessItem(item, orgId, userId, req.orgMembership)) {
+        if (!userCanReadItem(item, orgId, userId, req.orgMembership)) {
             return res.status(404).json({ error: 'Inbox item not found' });
         }
 
@@ -2645,7 +3330,9 @@ router.get('/orgs/:orgId/inbox/:itemId', requireOrgMembership, async (req, res) 
                 response: item.response_json ? JSON.parse(item.response_json) : null,
                 sla_stages: item.sla_stages_json ? JSON.parse(item.sla_stages_json) : null,
                 resolved_by_is_human: resolverIsHuman(item.resolved_by),
-                loosening_attestation: looseningAttestation(item)
+                loosening_attestation: looseningAttestation(item),
+                // AQ-9H LADON: a promise card tells a non-principal they cannot decide it, and why.
+                ...principalDecideView(item, userId)
             },
             assignees,
             escalations: escalations.map(e => ({
@@ -2685,13 +3372,65 @@ router.post('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
         if (!ITEM_KINDS.includes(kind)) {
             return res.status(400).json({ error: 'Invalid item kind' });
         }
+        // VULCAN FND_01M78SEP4G5P64HC92MGDW961M: cards that resume a held action are minted only by
+        // services on the internal route. A member-created card naming one could deny, withdraw,
+        // shadow or phish an approval for someone else's held tool or delegation.
+        const reservedType = payload && typeof payload === 'object' && MEMBER_RESERVED_PAYLOAD_TYPES.has(payload.type);
+        if (reservedType || /^QDEL_/i.test(String(aee_correlation_id || ''))) {
+            return res.status(403).json({ error: 'reserved_item_type', message: 'This kind of approval card is created by the platform, not by a member.' });
+        }
+        // VULCAN FND_01M7GWE7NT6GDMW3EMMV068ZGS: a card that names a platform callback (callback_url, or a QuoxPlan
+        // source) makes auth call the collector with the service key when it is answered. Services mint those on the
+        // internal route; an org owner/admin may still file one here. A plain member may not: they could steer that
+        // call (and, before the side-effect guard, answer it themselves).
+        const namesCallback = payload && typeof payload === 'object'
+            && (Object.prototype.hasOwnProperty.call(payload, 'callback_url') || payload.source === 'quoxplan');
+        if (namesCallback && !isOrgAdminOrOwner(req.orgMembership)) {
+            return res.status(403).json({ error: 'reserved_item_type', message: 'A card that calls back into the platform is created by the platform, not by a member.' });
+        }
+        // Both keys a card is looked up by (findItemByIdOrApprovalId, bastion approvals): a member
+        // card may not reuse one another card already carries, or it would shadow that card.
+        const lookupKeys = [aee_correlation_id, payload && typeof payload === 'object' ? payload.approval_id : null]
+            .filter((k) => k !== undefined && k !== null && String(k) !== '').map(String);
+        for (const key of lookupKeys) {
+            if (prepare(`SELECT 1 FROM inbox_items WHERE org_id = ? AND (aee_correlation_id = ? OR json_extract(payload_json, '$.approval_id') = ?) LIMIT 1`).get(req.params.orgId, key, key)) {
+                return res.status(409).json({ error: 'correlation_in_use', message: 'Another inbox item already carries this correlation id.' });
+            }
+        }
         // APPROVAL-WHAT: an approval must say what will happen and to what, or it is refused (422).
-        const describedPayload = describedApprovalPayload(req, res, { kind, payload });
+        // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: a member-created card never carries a grant binding.
+        const describedPayload = describedApprovalPayload(req, res, { kind, payload: stripGrantBindingKeys(payload) });
         if (describedPayload === null) return;
 
         // Validate priority
         if (priority && !PRIORITIES.includes(priority)) {
             return res.status(400).json({ error: 'Invalid priority' });
+        }
+
+        // VULCAN FND_01M7GTTFKD0PVRTEAQEVZE7G56: create-time assignees and SLA stages are the same door as reassign. Every
+        // explicit assignee and every SLA reassign target passes assigneeRefusal; a decision card filed by a non-admin
+        // cannot carry an auto_approve stage (it would approve itself with no person deciding).
+        const createActorIsAdmin = isOrgAdminOrOwner(req.orgMembership);
+        if (assignees !== undefined && assignees !== null) {
+            if (!Array.isArray(assignees) || assignees.some((a) => ((a && a.type) || 'user') !== 'user')) {
+                return res.status(400).json({ error: 'Each assignee must be a user id' });
+            }
+            const refused = assigneeRefusal(orgId, { kind, requesterId: userId, ids: assignees.map((a) => a && a.id) });
+            if (refused) return res.status(refused.status).json({ error: refused.error });
+        }
+        if (sla_stages !== undefined && sla_stages !== null) {
+            if (!Array.isArray(sla_stages)) return res.status(400).json({ error: 'sla_stages must be a list' });
+            for (const stage of sla_stages) {
+                const action = (stage && stage.action) || 'notify';
+                if (action === 'auto_approve' && DECISION_REASSIGN_KINDS.has(kind) && !createActorIsAdmin) {
+                    return res.status(403).json({ error: 'A decision card filed by a member cannot approve itself on a timer' });
+                }
+                if (action === 'reassign') {
+                    const ids = stage && stage.target && Array.isArray(stage.target.user_ids) ? stage.target.user_ids : [];
+                    const refused = assigneeRefusal(orgId, { kind, requesterId: userId, ids });
+                    if (refused) return res.status(refused.status).json({ error: refused.error });
+                }
+            }
         }
 
         // Use provided inbox or user's personal inbox
@@ -2772,6 +3511,7 @@ router.post('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
             targetId: itemId,
             metadata: { kind, title, run_id }
         });
+        tallyFiledCard(orgId, itemId); // READ-COLD clarity tally
 
         const createdItem = {
             id: itemId,
@@ -2798,7 +3538,9 @@ router.post('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
  * POST /orgs/:orgId/decisions   (quox ask)
  * A session or agent files ONE decision request for a human: who (session + profile/agent), what, why, the
  * options, the recommendation and the expiry. Same inbox, same visibility as approvals; counted with them.
- * Body: { session, title, why?, options:[{key,label}], default?, recommend?, expires_in_seconds?, high_risk?, slot?, profile?, agent? }
+ * Body: { session, title, why?, options:[{key,label}], default?, recommend?, expires_in_seconds?, high_risk?, call_me?, slot?, profile?, agent? }
+ * call_me (boolean, default false; QUOX-VOICE-OUTBOUND P6): the ApprovalsQ watcher may ring the owner about the card
+ * if it sits unanswered. Refused with high_risk (a high-risk card is answered at the desk, not by phone).
  */
 router.post('/orgs/:orgId/decisions', requireOrgMembership, async (req, res) => {
     try {
@@ -2806,6 +3548,9 @@ router.post('/orgs/:orgId/decisions', requireOrgMembership, async (req, res) => 
         const userId = req.user.id;
         const built = buildDecision(req.body || {});
         if (!built.ok) return res.status(400).json({ error: 'invalid_decision', message: built.error });
+        // READ-COLD (owner 2026-11-18): the person answering reads this cold, without the asking session's context.
+        // Refused 422 before any write, for every client (quox ask checks the same rule before it sends).
+        if (refuseIfUnclear(res, readColdGaps({ title: built.title, why: built.why, options: built.payload.options }))) return;
         const inboxId = ensurePersonalInbox(orgId, userId);
         const itemId = ulid();
         prepare(`
@@ -2820,6 +3565,7 @@ router.post('/orgs/:orgId/decisions', requireOrgMembership, async (req, res) => 
             targetType: 'inbox_item', targetId: itemId,
             metadata: { session: built.payload.session, title: built.title, options: built.payload.options.map((o) => o.key), high_risk: built.payload.high_risk, expires_at: built.dueAt },
         });
+        bumpClarity(prepare, orgId, filerKeyOf({ payload_json: JSON.stringify(built.payload) }), 'filed'); // READ-COLD clarity tally
         const createdItem = { id: itemId, org_id: orgId, inbox_id: inboxId, kind: 'question', status: 'open', priority: built.payload.high_risk ? 'high' : 'normal', title: built.title };
         emitItemCreated(orgId, createdItem);
         emitStatsUpdate(orgId);
@@ -2832,8 +3578,24 @@ router.post('/orgs/:orgId/decisions', requireOrgMembership, async (req, res) => 
 });
 
 /**
+ * GET /orgs/:orgId/decisions/clarity?session=NAME   (quox ask clarity)
+ * READ-COLD: per-session clarity tally for this org: how many returnable cards each session or agent filed and how many
+ * a person handed back as unclear. Any member (a person or an agent) may read their own org's tally. Declared before
+ * /decisions/:id so "clarity" is never read as a decision id.
+ */
+router.get('/orgs/:orgId/decisions/clarity', requireOrgMembership, (req, res) => {
+    try {
+        const session = typeof req.query.session === 'string' && req.query.session.trim() ? req.query.session : null;
+        res.json({ clarity: readClarity(prepare, req.params.orgId, session) });
+    } catch (error) {
+        console.error('Error reading clarity tally:', error);
+        res.status(500).json({ error: 'Failed to read the clarity tally' });
+    }
+});
+
+/**
  * GET /orgs/:orgId/decisions/:id?wait=SECONDS
- * The asker's view: state pending|answered|denied|expired|cancelled plus the answer (option, note, who, when).
+ * The asker's view: state pending|answered|denied|expired|cancelled|withdrawn plus the answer (option, note, who, when).
  * wait (max 25) long-polls while it is still pending, so `quox ask wait` needs no tight loop.
  */
 router.get('/orgs/:orgId/decisions/:id', requireOrgMembership, async (req, res) => {
@@ -2858,12 +3620,91 @@ router.get('/orgs/:orgId/decisions/:id', requireOrgMembership, async (req, res) 
     }
 });
 
+/** READ-COLD clarity tally: a card a session or agent filed that a person could hand back as unclear counts as filed. Never throws. */
+function tallyFiledCard(orgId, itemId) {
+    try {
+        const row = prepare(`SELECT * FROM inbox_items WHERE id = ?`).get(itemId);
+        if (!row) return;
+        const byAgent = creatorIsNonHuman(prepare, row.created_by);
+        if (isReturnableCard(row, { creatorIsNonHuman: byAgent })) bumpClarity(prepare, orgId, filerKeyOf(row, { creatorIsNonHuman: byAgent }), 'filed');
+    } catch (err) { console.error('[Clarity] filed tally skipped:', err.message); }
+}
+
+/**
+ * READ-COLD: POST .../respond with action 'unclear' and a 1-500 character note (comment). A PERSON hands a card a session
+ * or agent filed back as unclear: status 'returned' (never resolved, so never approved, never denied, never attested),
+ * no resume or callback side effects, the filer hears it in its slot, and the clarity tally counts it. An agent login
+ * is refused 403 decision_needs_human, before any lookup.
+ */
+async function respondUnclear(req, res) {
+    const { orgId } = req.params;
+    // Strictly a person: unlike approve/deny, the disposable-test sandbox approver lease does not let an agent return a card.
+    if (isNonHumanPrincipal(req)) return res.status(403).json(UNCLEAR_NEEDS_HUMAN);
+    const note = unclearNote(req.body?.comment ?? req.body?.note);
+    if (!note) return res.status(400).json(UNCLEAR_NOTE_REQUIRED);
+    const userId = req.user.id;
+    const item = findItemByIdOrApprovalId(getDb(), orgId, req.params.itemId, { withRun: true });
+    if (!item) return res.status(404).json(notFoundBody(req.params.itemId));
+    const itemId = item.id;
+    if (!userCanAccessItem(item, orgId, userId, req.orgMembership)) {
+        return res.status(403).json({ error: 'forbidden', message: 'You do not have authority over this inbox item' });
+    }
+    if (item.kind === 'approval' && !isOrgAdminOrOwner(req.orgMembership) && !isApprovalAssignee(itemId, userId)) {
+        return res.status(403).json({ error: 'not_authorized_approver', message: 'Only an assigned approver or an org admin/owner may respond to this approval' });
+    }
+    const byAgent = creatorIsNonHuman(prepare, item.created_by);
+    if (!isReturnableCard(item, { creatorIsNonHuman: byAgent })) return res.status(400).json(NOT_RETURNABLE);
+    if (isDecisionRow(item)) {
+        expireDueDecisions(orgId);
+        const fresh = prepare(`SELECT status, resolved_at, resolved_by, response_json FROM inbox_items WHERE id = ?`).get(itemId);
+        if (fresh) Object.assign(item, fresh);
+    }
+    if (!['open', 'in_progress', 'waiting'].includes(item.status)) return res.status(400).json(alreadyResolvedBody(getDb(), item, UNCLEAR_ACTION));
+    const byName = req.user.display_name || req.user.primary_email || prepare(`SELECT COALESCE(display_name, primary_email) AS n FROM users WHERE id = ?`).get(userId)?.n || userId;
+    // No step_up_verified here: a return is never an approval, so it carries no person-proof for the loosening guard.
+    const response = { action: UNCLEAR_ACTION, comment: note, responded_by: userId, responded_by_name: byName, responded_at: new Date().toISOString() };
+    const info = prepare(`
+        UPDATE inbox_items SET status = '${RETURNED_STATUS}', response_json = ?, resolved_by = ?, resolved_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')
+    `).run(JSON.stringify(response), userId, itemId, orgId);
+    if (info.changes !== 1) {
+        const current = prepare(`SELECT status FROM inbox_items WHERE id = ?`).get(itemId);
+        return res.status(409).json({ error: 'already_decided', status: current?.status || null });
+    }
+    bumpClarity(prepare, orgId, filerKeyOf(item, { creatorIsNonHuman: byAgent }), 'returned');
+    let slotNotice = null;
+    try {
+        const row = prepare(`SELECT id, org_id, kind, status, title, payload_json, response_json, resolved_by FROM inbox_items WHERE id = ? AND org_id = ?`).get(itemId, orgId);
+        const isHuman = !isNonHumanPrincipal(req) && resolverIsHuman(row?.resolved_by) === true;
+        const notice = decisionReturnedNotice(row, { isHuman, byName });
+        slotNotice = notice ? await postDecisionAnswer(notice) : null;
+    } catch (err) {
+        console.error(`[Decisions/SlotPost] ${itemId} (returned): ${err.message}`);
+        slotNotice = 'failed';
+    }
+    createAuditEvent({
+        orgId, actorType: 'user', actorId: userId, action: 'hitl.item_returned_unclear',
+        targetType: 'inbox_item', targetId: itemId,
+        metadata: { kind: item.kind, note_length: note.length, filer: filerKeyOf(item, { creatorIsNonHuman: byAgent }) },
+    });
+    emitItemUpdated(orgId, itemId, { status: RETURNED_STATUS, updated_by: userId });
+    emitStatsUpdate(orgId);
+    const after = prepare(`SELECT * FROM inbox_items WHERE id = ?`).get(itemId);
+    res.json({
+        message: 'Returned as unclear',
+        ...(isDecisionRow(after) ? { decision: decisionView(after) } : {}),
+        ...(slotNotice ? { slot_notice: slotNotice } : {}),
+        item: { id: itemId, status: RETURNED_STATUS, response },
+    });
+}
+
 /**
  * POST /orgs/:orgId/inbox/:itemId/respond
  * Respond to an inbox item (approve, deny, answer, etc.)
  */
 router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (req, res) => {
     try {
+        if (String(req.body?.action ?? '').trim().toLowerCase() === UNCLEAR_ACTION) return await respondUnclear(req, res); // READ-COLD
         if (!requireHumanDecider(req, res)) return;
         const { orgId } = req.params;
         const { action, comment, data } = req.body;
@@ -2884,6 +3725,9 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
             return res.status(403).json({ error: 'forbidden', message: 'You do not have authority over this inbox item' });
         }
 
+        // QUOXPROPOSALS P1: a proposal-subject card is decided on the proposal. Refused before any write.
+        if (isProposalSubjectItem(item)) return res.status(409).json(decideOnProposalBody(item));
+
         // TASK-546 (declared-approver enforcement): userCanAccessItem above is
         // visibility, not approval authority — it also grants the personal-inbox
         // OWNER even when they are no longer an assignee (e.g. after /reassign).
@@ -2895,6 +3739,13 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
                 message: 'Only an assigned approver or an org admin/owner may respond to this approval'
             });
         }
+        if (isBastionApprovalItem(item) && !isOrgAdminOrOwner(req.orgMembership)) {
+            return res.status(403).json(BASTION_ADMIN_ONLY_BODY);
+        }
+        // AQ-9H LADON (owner rule, VULCAN + SEER 2026-11-30): a promise's transition card is decided (approve OR
+        // deny) by its principal only. Refused here, before any write, resume or step-up spend, so nothing is consumed.
+        const notPrincipal = principalDecideRefusal(item, userId);
+        if (notPrincipal) return res.status(403).json(notPrincipal);
 
         if (!['open', 'in_progress', 'waiting', 'in_progress'].includes(item.status)) {
             // CLI-ERRORS: say who closed it, when, and how; `code: already_resolved` + `resolution` are additive.
@@ -2919,7 +3770,7 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
             // Only a high-risk ask needs a person-proof; the asker answering their own plain ask is the normal case.
             // QUOXON-1191: a YES-class answer (anything but an explicit "n") to a high-risk ask needs the PIN even when
             // QUOX_STEP_UP_ENFORCE is off (dev ran with it off and three high-risk yeses resolved with no person-proof).
-            if (dp.high_risk === true && decisionOutcome.action === 'answer' && (stepUpEnforced() || decisionOutcome.option !== 'n') && !sandboxApproverLeaseActive(getDb())) {
+            if (dp.high_risk === true && decisionOutcome.action === 'answer' && ((await stepUpEnforcedFor(orgId)) || decisionOutcome.option !== 'n') && !sandboxApproverLeaseActive(getDb())) {
                 const chk = checkStepUpToken(req, 'approve', orgId);
                 if (!chk.ok) return res.status(403).json({ error: 'step_up_required', reason: chk.reason, scope: 'approve', pin_set: getPinStatus(req.user?.id, getDb()).set, message: 'This decision was marked high risk: confirm with your step-up PIN' });
             }
@@ -2928,7 +3779,7 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
 
         // QUOXON-STEPUP: a human JWT proves a login, not a person. Approving an agent/automation-raised
         // (or high-risk) approval needs a live step-up token; requester can never approve their own item.
-        if (item.kind === 'approval' && isApproveAction(action) && !requireStepUpForApprove(req, res, item, { orgId })) return;
+        if (item.kind === 'approval' && isApproveAction(action) && !await requireStepUpForApprove(req, res, item, { orgId })) return;
 
         // Build response
         const response = {
@@ -2959,12 +3810,19 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
         }
 
         {
-            // Normal resolve
-            prepare(`
+            // Normal resolve. Conditional on the card still being open: the status read above ran
+            // before the awaits (step-up, checkpoint forward), so a second decision in flight may
+            // have closed it since. The loser gets 409 and runs NO side effects (VULCAN
+            // ENG_01M72R5765F2YC6W13D9CS6PW4: no double resume, no late deny over an executed approve).
+            const info = prepare(`
                 UPDATE inbox_items
                 SET status = 'resolved', response_json = ?, resolved_by = ?, resolved_at = datetime('now')
-                WHERE id = ?
-            `).run(JSON.stringify(response), userId, itemId);
+                WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')
+            `).run(JSON.stringify(response), userId, itemId, orgId);
+            if (info.changes !== 1) {
+                const current = prepare(`SELECT status FROM inbox_items WHERE id = ?`).get(itemId);
+                return res.status(409).json({ error: 'already_decided', status: current?.status || null });
+            }
         }
 
         // Full post-resolve side-effect chain (VOLT witness, agent-standing,
@@ -2973,6 +3831,7 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
         // SSE emit) is shared with the bulk approve/deny path — see
         // applyResponseSideEffects above.
         await applyResponseSideEffects(item, { action: decisionOutcome ? decisionOutcome.action : action, comment, data }, req);
+        const slotNotice = decisionOutcome ? await notifyDecisionSlot(itemId, orgId, req) : null;
 
         // Audit
         createAuditEvent({
@@ -2989,20 +3848,146 @@ router.post('/orgs/:orgId/inbox/:itemId/respond', requireOrgMembership, async (r
 
         // A side effect can change the outcome (a stale tool approval is refused and
         // flips the card to expired); report the card's real status, not a guess.
-        const after = getDb().prepare('SELECT status FROM inbox_items WHERE id = ?').get(itemId);
+        const after = getDb().prepare('SELECT status, response_json FROM inbox_items WHERE id = ?').get(itemId);
         const expired = after?.status === 'expired';
+        // AQ-9H LADON: the approved action ran and failed (or its outcome is unknown): say so, never "Response recorded".
+        let execOutcome = null;
+        try { const rj = after?.response_json ? JSON.parse(after.response_json) : null; if (rj && (rj.outcome === 'failed' || rj.outcome === 'unknown')) execOutcome = rj; } catch { /* unreadable: no claim */ }
         res.json({
             ...(decisionOutcome ? { decision: decisionView(prepare(`SELECT * FROM inbox_items WHERE id = ?`).get(itemId)) } : {}),
-            message: expired ? APPROVAL_EXPIRED_MESSAGE : (isRequestChanges ? 'Changes requested — awaiting revision' : 'Response recorded'),
+            message: expired ? APPROVAL_EXPIRED_MESSAGE : (execOutcome ? execOutcome.outcome_message : (isRequestChanges ? 'Changes requested — awaiting revision' : 'Response recorded')),
+            ...(execOutcome ? { outcome: execOutcome.outcome } : {}),
+            ...(slotNotice ? { slot_notice: slotNotice } : {}),
             item: {
                 id: itemId,
                 status: expired ? 'expired' : 'resolved',
+                ...(execOutcome ? { outcome: execOutcome.outcome, error: execOutcome.outcome_error } : {}),
                 response
             }
         });
     } catch (error) {
         console.error('Error responding to inbox item:', error);
         res.status(500).json({ error: 'Failed to respond' });
+    }
+});
+
+/**
+ * POST /orgs/:orgId/inbox/:itemId/human-decision-token
+ * VULCAN #447 slice 2 (FND_01M72ZJTRVBP4JT5FRVKR8TYAV): a person's decision taken on ANOTHER service
+ * (a tasks checkpoint approve, any relay that holds the person's request) reaches the inbox through the
+ * keyed internal resolve. The key proves the service, not the person, so the relaying service asks HERE,
+ * on the person's own JWT, for a short-lived single-use token bound to {org, item, user, decision,
+ * step_up} and forwards it in x-human-decision. Same authority as /respond: a human principal only (no
+ * agent, no sandbox exemption: the sandbox has its own synthetic-approver path), approver of the card,
+ * card still open, and approving an item that needs the step-up PIN needs it here too.
+ * Body { decision: 'approve'|'deny'|<action> } -> { token, expires_at, step_up }
+ */
+router.post('/orgs/:orgId/inbox/:itemId/human-decision-token', requireOrgMembership, async (req, res) => {
+    try {
+        if (isNonHumanPrincipal(req)) {
+            return res.status(403).json({ error: 'human_principal_required', message: 'Only a person can be issued a human decision token' });
+        }
+        const { orgId, itemId } = req.params;
+        const userId = req.user.id;
+        const decision = req.body?.decision;
+        if (decision !== undefined && (typeof decision !== 'string' || !decision.trim())) {
+            return res.status(400).json({ error: 'bad_request', message: 'decision must be a non-empty string' });
+        }
+        const item = prepare(`SELECT * FROM inbox_items WHERE id = ? AND org_id = ? AND deleted_at IS NULL`).get(itemId, orgId);
+        if (!item) return res.status(404).json(notFoundBody(itemId));
+        if (!userCanAccessItem(item, orgId, userId, req.orgMembership)) {
+            return res.status(403).json({ error: 'forbidden', message: 'You do not have authority over this inbox item' });
+        }
+        if (item.kind === 'approval' && !isOrgAdminOrOwner(req.orgMembership) && !isApprovalAssignee(itemId, userId)) {
+            return res.status(403).json({ error: 'not_authorized_approver', message: 'Only an assigned approver or an org admin/owner may decide this approval' });
+        }
+        if (isBastionApprovalItem(item) && !isOrgAdminOrOwner(req.orgMembership)) {
+            return res.status(403).json(BASTION_ADMIN_ONLY_BODY);
+        }
+        // AQ-9H LADON: no relay token for a promise card to anyone but its principal.
+        const tokenNotPrincipal = principalDecideRefusal(item, userId);
+        if (tokenNotPrincipal) return res.status(403).json(tokenNotPrincipal);
+        if (!['open', 'in_progress', 'waiting'].includes(item.status)) {
+            return res.status(409).json({ error: 'already_decided', status: item.status });
+        }
+        const normalised = normaliseDecision(decision);
+        if (item.kind === 'approval' && normalised === 'approve' && !await requireStepUpForApprove(req, res, item, { orgId })) return;
+        const stepUp = checkStepUpToken(req, 'approve', orgId).ok === true;
+        const minted = mintHumanDecisionToken({ orgId, itemId, userId, decision: normalised, stepUp });
+        createAuditEvent({
+            orgId, actorType: 'user', actorId: userId, action: 'hitl.human_decision_token_issued',
+            targetType: 'inbox_item', targetId: itemId, metadata: { decision: normalised, step_up: stepUp },
+        });
+        res.json({ token: minted.token, expires_at: minted.expires_at, step_up: stepUp, decision: normalised });
+    } catch (error) {
+        console.error('[Inbox] human-decision-token error:', error.message);
+        res.status(500).json({ error: 'Failed to issue human decision token' });
+    }
+});
+
+/**
+ * POST /orgs/:orgId/inbox/:itemId/withdraw
+ * The identity that RAISED a hold takes it back (`quox approvals withdraw <id>`). Status becomes 'withdrawn' (never
+ * 'denied': nobody decided it), the collector is told so the held call can never run, the owner's open queue and stats
+ * drop it, and it is audited. Only the requester may: an org owner or admin is refused (deciding other people's cards is
+ * respond). Stored as status 'withdrawn' (own status; the CHECK is widened by legacyDataMigrations.widenInboxItemsStatusWithdrawn). Born from a proof run whose read ask filed a real ssh_exec card on the owner (2026-10-29).
+ */
+router.post('/orgs/:orgId/inbox/:itemId/withdraw', requireOrgMembership, async (req, res) => {
+    try {
+        const { orgId } = req.params;
+        const userId = req.user.id;
+        const item = findItemByIdOrApprovalId(getDb(), orgId, req.params.itemId, { withRun: true });
+        if (!item) return res.status(404).json(notFoundBody(req.params.itemId));
+        if (item.kind !== 'approval' && item.kind !== 'question') { // a question (`quox ask`) is the requester's own card too
+            return res.status(400).json({ error: 'not_withdrawable', message: 'Only an approval request or a question can be withdrawn' });
+        }
+        let payload = {};
+        try { payload = JSON.parse(item.payload_json || '{}') || {}; } catch { payload = {}; }
+        const ctx = payload.approval_context || {};
+        const raisers = [item.created_by, ctx.requested_by && ctx.requested_by.caller && ctx.requested_by.caller.user_id, ctx.on_behalf_of && ctx.on_behalf_of.user_id].filter(Boolean);
+        if (!raisers.includes(userId)) {
+            return res.status(403).json({ error: 'not_the_requester', message: 'Only the identity that raised this request can withdraw it' });
+        }
+        if (!['open', 'in_progress', 'waiting'].includes(item.status)) {
+            return res.status(400).json(alreadyResolvedBody(getDb(), item, 'withdraw'));
+        }
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : null;
+        const response = { action: 'withdraw', ...(reason ? { comment: reason } : {}), responded_by: userId, responded_at: new Date().toISOString() };
+        // Never 'resolved' or 'denied' (nobody decided it) and no longer 'cancelled': it has its own status.
+        const info = prepare(`UPDATE inbox_items SET status = 'withdrawn', response_json = ?, resolved_by = ?, resolved_at = datetime('now') WHERE id = ? AND org_id = ? AND status IN ('open', 'in_progress', 'waiting')`)
+            .run(JSON.stringify(response), userId, item.id, orgId);
+        if (info.changes !== 1) {
+            // A decision closed the card since the read above: never overwrite it, never notify the collector.
+            const current = prepare(`SELECT status FROM inbox_items WHERE id = ?`).get(item.id);
+            return res.status(409).json({ error: 'already_decided', status: current?.status || null });
+        }
+        // Tell the collector so the held call can never run (best effort: the card is already closed either way).
+        if (payload.type === 'native_tool_approval' && item.aee_correlation_id) {
+            const collectorUrl = process.env.COLLECTOR_URL || process.env.QUOX_COLLECTOR_URL || 'http://collector:9848';
+            try {
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 10000);
+                await fetch(`${collectorUrl}/api/internal/tools/resume`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', ...(process.env.INTERNAL_SERVICE_KEY ? { 'X-Service-Key': process.env.INTERNAL_SERVICE_KEY } : {}) },
+                    body: JSON.stringify({ approvalId: item.aee_correlation_id, action: 'withdraw', approver: userId, org_id: orgId, inbox_item_id: item.id, reason: reason || 'withdrawn_by_requester' }),
+                    signal: controller.signal
+                });
+                clearTimeout(timeout);
+            } catch (err) {
+                console.error('[Inbox/Withdraw] collector notify failed (card is closed regardless):', err.message);
+            }
+        }
+        createAuditEvent({
+            orgId, actorType: 'user', actorId: userId, action: 'hitl.item_withdrawn',
+            targetType: 'inbox_item', targetId: item.id,
+            metadata: { kind: item.kind, tool: payload.toolName || null, approval_id: item.aee_correlation_id || null, ...(reason ? { reason } : {}) }
+        });
+        emitStatsUpdate(orgId);
+        res.json({ message: 'Withdrawn', item: { id: item.id, status: 'withdrawn', response } });
+    } catch (error) {
+        console.error('Error withdrawing inbox item:', error);
+        res.status(500).json({ error: 'Failed to withdraw' });
     }
 });
 
@@ -3031,9 +4016,36 @@ router.post('/orgs/:orgId/inbox/:itemId/reassign', requireOrgMembership, async (
             return res.status(403).json({ error: 'forbidden', message: 'You do not have authority over this inbox item' });
         }
 
-        if (item.status === 'resolved' || item.status === 'cancelled') {
+        if (item.status === 'resolved' || item.status === 'cancelled' || item.status === 'withdrawn') {
             return res.status(400).json({ error: 'Cannot reassign resolved or cancelled items' });
         }
+
+        // VULCAN (BASTION-HARDEN): a Bastion command approval is reassigned only by an admin/owner, and
+        // only to active admin/owner users of this org (never a team, never a member, never an outsider).
+        if (isBastionApprovalItem(item)) {
+            if (!isOrgAdminOrOwner(req.orgMembership)) return res.status(403).json(BASTION_ADMIN_ONLY_BODY);
+            const allAdmins = Array.isArray(assignees) && assignees.every((a) => a && (a.type || 'user') === 'user'
+                && typeof a.id === 'string' && isActiveOrgAdminUser(orgId, a.id));
+            if (!allAdmins) {
+                return res.status(403).json({ error: 'bastion_approval_admin_only', message: 'A Bastion command approval can only be assigned to org admins or owners' });
+            }
+        }
+        // VULCAN FND_01M7GTTFKD0PVRTEAQEVZE7G56: reassign decides who may DECIDE a card (respond lets any assignee
+        // approve), so it is approval authority. A decision card is reassigned only by an org owner/admin, never to
+        // its requester; and every new user assignee must be an active member of this org. Checked for every
+        // assignee before anything changes.
+        const isDecisionCard = DECISION_REASSIGN_KINDS.has(item.kind);
+        if (isDecisionCard && !isOrgAdminOrOwner(req.orgMembership)) {
+            return res.status(403).json({ error: 'forbidden', message: 'Only an org owner or admin can reassign a card that carries a decision' });
+        }
+        if (!Array.isArray(assignees)) {
+            return res.status(400).json({ error: 'assignees must be a list' });
+        }
+        if (assignees.some((a) => ((a && a.type) || 'user') !== 'user')) {
+            return res.status(400).json({ error: 'Each assignee must be a user id' });
+        }
+        const refusedAssignee = assigneeRefusal(orgId, { kind: item.kind, requesterId: item.created_by, ids: assignees.map((a) => a && a.id) });
+        if (refusedAssignee) return res.status(refusedAssignee.status).json({ error: refusedAssignee.error });
 
         // Remove old assignees
         prepare(`DELETE FROM inbox_item_assignees WHERE inbox_item_id = ?`).run(itemId);
@@ -3146,7 +4158,14 @@ router.patch('/orgs/:orgId/inbox/:itemId/read', requireOrgMembership, async (req
         `).run(readValue, itemId, userId);
 
         if (result.changes === 0) {
-            return res.status(404).json({ error: 'Assignee record not found' });
+            // Read state is the viewer's own. A viewer who can see the item without being an
+            // assignee (org admin, the filer, the personal-inbox owner) keeps it in
+            // inbox_item_viewer_state; an assignee row would grant approval authority.
+            const item = prepare('SELECT * FROM inbox_items WHERE id = ? AND org_id = ? AND deleted_at IS NULL').get(itemId, orgId);
+            if (!item || !userCanAccessItem(item, orgId, userId, req.orgMembership)) {
+                return res.status(404).json({ error: 'Inbox item not found' });
+            }
+            setViewerRead(itemId, userId, readValue);
         }
 
         emitItemUpdated(orgId, itemId, { is_read: readValue, updated_by: userId });
@@ -3292,6 +4311,12 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
         if (item_ids.length > 100) {
             return res.status(400).json({ error: 'Maximum 100 items per bulk action' });
         }
+        const bulkWho = cancelActor(req, callerIsNonHuman(req)); // the audit names the real actor (FND_01M7MHXPB0E46VDFY99NQFJTD7)
+        if (action === 'delete' && bulkWho.actorType === 'agent' && !sandboxApproverLeaseActive()) { // FND_01M7MHXPB0E46VDFY99NQFJTD7: refuse the whole batch, cancel nothing
+            const ph = item_ids.map(() => '?').join(',');
+            const rows = prepare(`SELECT kind, payload_json FROM inbox_items WHERE org_id = ? AND id IN (${ph})`).all(orgId, ...item_ids);
+            if (rows.some(cancelNeedsHuman)) return res.status(403).json(AGENT_CANCEL_REFUSAL);
+        }
 
         const results = { success: 0, failed: 0, side_effect_failures: 0 };
         let requiresIndividual = [];
@@ -3316,6 +4341,14 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
             });
             results.failed += item_ids.length - idsToProcess.length;
 
+            // QUOXPROPOSALS P1: a bulk decision naming a proposal-subject card is refused whole, before any write.
+            if (action === 'approve' || action === 'deny') {
+                const proposalIds = idsToProcess.filter((id) => isProposalSubjectItem(byId.get(id)));
+                if (proposalIds.length > 0) {
+                    return res.status(409).json({ ...decideOnProposalBody(byId.get(proposalIds[0])), item_ids: proposalIds, message: 'Some of these cards are decided on their proposals, not in the inbox: quox proposals decide. Nothing was changed.' });
+                }
+            }
+
             // bulk-parity (quox#523): even though bulk now runs the FULL shared
             // side-effect chain (applyResponseSideEffects), items whose approval
             // needs to be individually confirmed/reviewed by a human before an
@@ -3329,14 +4362,15 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
                 // agent-raised / high-risk approval needs a live step-up token for the whole batch.
                 const before = idsToProcess.length;
                 const sandbox = sandboxApproverLeaseActive(db);
-                if (!sandbox && stepUpEnforced()) {
+                const bulkEnforced = await stepUpEnforcedFor(orgId);
+                if (!sandbox && bulkEnforced) {
                     idsToProcess = idsToProcess.filter((id) => { const it = byId.get(id); return !(it && it.kind === 'approval' && it.created_by === userId); });
                     results.failed += before - idsToProcess.length;
                 }
                 const gated = sandbox ? [] : idsToProcess.filter((id) => stepUpRequiredFor(byId.get(id)));
                 if (gated.length > 0) {
                     const chk = checkStepUpToken(req, 'approve', orgId);
-                    if (!chk.ok && !stepUpEnforced()) console.warn(`[StepUp] would require step-up (not enforced): bulk approve, reason=${chk.reason}`);
+                    if (!chk.ok && !bulkEnforced) console.warn(`[StepUp] would require step-up (not enforced): bulk approve, reason=${chk.reason}`);
                     else if (!chk.ok) {
                         return res.status(403).json({ error: 'step_up_required', reason: chk.reason, scope: 'approve', pin_set: getPinStatus(userId).set, item_ids: gated });
                     }
@@ -3353,6 +4387,8 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
                     const before = idsToProcess.length;
                     idsToProcess = idsToProcess.filter((id) => {
                         const it = byId.get(id);
+                        // VULCAN (BASTION-HARDEN): a Bastion command approval is admin/owner only, whoever holds it.
+                        if (isBastionApprovalItem(it)) return false;
                         if (!it || it.kind !== 'approval') return true;
                         return isApprovalAssignee(id, userId);
                     });
@@ -3369,7 +4405,10 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
                         || typeof p.callback_url === 'string'
                         || p.source === 'quoxplan'
                         // quox#896: a checkpoint is decided one at a time
-                        || p.source === 'objective_checkpoint';
+                        || p.source === 'objective_checkpoint'
+                        // VULCAN (BASTION-HARDEN): a Bastion card mints a real grant; only /respond decides
+                        // it, which always refuses self-approval (bulk drops own cards only under enforcement).
+                        || p.type === 'bastion_approval';
                 };
                 const safe = [];
                 for (const id of idsToProcess) {
@@ -3394,7 +4433,7 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
         if ((action === 'approve' || action === 'deny') && idsToProcess.length > 0) {
             approvalTargets = prepare(
                 `SELECT id, org_id, kind, run_id, payload_json, quoxflow_execution_id,
-                        tasks_objective_id, aee_correlation_id
+                        tasks_objective_id, aee_correlation_id, priority, created_by
                  FROM inbox_items
                  WHERE id IN (${idsToProcess.map(() => '?').join(',')}) AND org_id = ?
                    AND status IN ('open', 'in_progress', 'waiting')`
@@ -3411,10 +4450,10 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
                     let changed = true;
                     switch (action) {
                         case 'mark_read':
-                            prepare(`UPDATE inbox_item_assignees SET is_read = 1 WHERE inbox_item_id = ? AND assignee_type = 'user' AND assignee_id = ?`).run(itemId, userId);
+                            if (prepare(`UPDATE inbox_item_assignees SET is_read = 1 WHERE inbox_item_id = ? AND assignee_type = 'user' AND assignee_id = ?`).run(itemId, userId).changes === 0) setViewerRead(itemId, userId, 1);
                             break;
                         case 'mark_unread':
-                            prepare(`UPDATE inbox_item_assignees SET is_read = 0 WHERE inbox_item_id = ? AND assignee_type = 'user' AND assignee_id = ?`).run(itemId, userId);
+                            if (prepare(`UPDATE inbox_item_assignees SET is_read = 0 WHERE inbox_item_id = ? AND assignee_type = 'user' AND assignee_id = ?`).run(itemId, userId).changes === 0) setViewerRead(itemId, userId, 0);
                             break;
                         case 'flag':
                             prepare(`UPDATE inbox_item_assignees SET is_flagged = 1 WHERE inbox_item_id = ? AND assignee_type = 'user' AND assignee_id = ?`).run(itemId, userId);
@@ -3471,7 +4510,7 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
             const approved = action === 'approve';
             for (const item of approvalTargets) {
                 try {
-                    await applyResponseSideEffects(item, { action, comment: bulkComment }, req);
+                    await applyResponseSideEffects(item, { action, comment: bulkComment, method: 'inbox_bulk' }, req);
                 } catch (err) {
                     console.error(`[Inbox/bulk] side-effects failed for ${item.id}:`, err.message);
                     // bulk-parity (quox#523): the item was already resolved above, but
@@ -3485,6 +4524,8 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
                         payload: { source: 'bulk_side_effect_failure', original_item_id: item.id, bulk_action: action, error: err.message },
                     });
                 }
+                // OCULUS-FOUNDATIONS: a decision answered in bulk tells its asker too (null for anything else).
+                if (item.kind === 'question') await notifyDecisionSlot(item.id, orgId, req);
             }
         }
 
@@ -3492,12 +4533,12 @@ router.post('/orgs/:orgId/inbox/bulk', requireOrgMembership, async (req, res) =>
 
         createAuditEvent({
             orgId,
-            actorType: 'user',
+            actorType: bulkWho.actorType,
             actorId: userId,
             action: `hitl.bulk_${action}`,
             targetType: 'inbox_item',
             targetId: item_ids[0],
-            metadata: { action, count: item_ids.length, results }
+            metadata: { action, count: item_ids.length, results, ...bulkWho.meta }
         });
 
         res.json({ message: 'Bulk action completed', ...results, requires_individual_review: requiresIndividual });
@@ -3553,6 +4594,25 @@ router.post('/orgs/:orgId/inbox/:itemId/restore', requireOrgMembership, async (r
  * DELETE /orgs/:orgId/inbox/:itemId
  * Cancel/delete an inbox item
  */
+// VULCAN FND_01M7MHXPB0E46VDFY99NQFJTD7: cancelling a decision is a decision. A non-human caller (agent claims, an
+// attach lease, or an agent users row) may not cancel an approval, question or override, or any high_risk item.
+const CANCEL_NEEDS_HUMAN_KINDS = ['approval', 'override_required', 'question'];
+function callerIsNonHuman(req) {
+    if (isNonHumanPrincipal(req)) return true;
+    const row = req.user?.id ? prepare('SELECT actor_type, metadata_json FROM users WHERE id = ?').get(req.user.id) : null;
+    return userRowIsNonHuman(row);
+}
+function cancelNeedsHuman(item) {
+    if (CANCEL_NEEDS_HUMAN_KINDS.includes(item.kind)) return true;
+    try { return !!JSON.parse(item.payload_json || '{}')?.high_risk; } catch { return true; } // unreadable payload: fail closed
+}
+const AGENT_CANCEL_REFUSAL = { error: 'decision_needs_human', message: 'An agent cannot cancel an approval, a question or a high-risk item; a person does that from the inbox' };
+function cancelActor(req, nonHuman) {
+    const u = req.user || {};
+    if (!nonHuman) return { actorType: 'user', meta: {} };
+    return { actorType: 'agent', meta: { agent_id: u.agent_id || null, attach_lease_id: u.attach_lease_id || null, holder_user_id: u.holder_user_id || null } };
+}
+
 router.delete('/orgs/:orgId/inbox/:itemId', requireOrgMembership, async (req, res) => {
     try {
         const { orgId, itemId } = req.params;
@@ -3569,6 +4629,9 @@ router.delete('/orgs/:orgId/inbox/:itemId', requireOrgMembership, async (req, re
         if (!userCanAccessItem(item, orgId, userId, req.orgMembership)) {
             return res.status(403).json({ error: 'forbidden', message: 'You do not have authority over this inbox item' });
         }
+        const nonHuman = callerIsNonHuman(req);
+        if (nonHuman && cancelNeedsHuman(item) && !sandboxApproverLeaseActive()) return res.status(403).json(AGENT_CANCEL_REFUSAL);
+        const who = cancelActor(req, nonHuman);
 
         // Soft delete (mark as cancelled)
         prepare(`
@@ -3580,12 +4643,12 @@ router.delete('/orgs/:orgId/inbox/:itemId', requireOrgMembership, async (req, re
         // Audit
         createAuditEvent({
             orgId,
-            actorType: 'user',
+            actorType: who.actorType,
             actorId: userId,
             action: 'hitl.item_cancelled',
             targetType: 'inbox_item',
             targetId: itemId,
-            metadata: { reason }
+            metadata: { reason, ...who.meta }
         });
 
         // HITL-VOLT-WITNESS (QuoxPlan #2202): only approval-kind items carry a
@@ -3799,4 +4862,6 @@ router.delete('/orgs/:orgId/webhook-endpoints/:endpointId', requireOrgMembership
     }
 });
 
+// Exported for the QUOXPROPOSALS P1 guard test (tests/inboxProposalSubjectGuard.test.js).
+export { applyResponseSideEffects };
 export default router;

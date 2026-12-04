@@ -13,6 +13,9 @@ const BASTION_URL = process.env.BASTION_URL || '';
 const BASTION_TOKEN = process.env.BASTION_API_TOKEN || '';
 const { hostPath } = require('../utils/runtimePaths.js');
 const { BASTION_UNAVAILABLE_MESSAGE } = require('./bastionUnavailable');
+const { buildTraceCommand } = require('./traceCommand.js');
+// VULCAN #447: approval-grants/mint* are decision routes (DECISION_SERVICE_KEY when set).
+const { buildScopedServiceHeaders } = require('./internalServiceHeaders.js');
 
 // TRUST-PROOF slice 4 — QuoxBastion's (config-gated, rolling out) approval
 // gate verifies an X-Bastion-Approval-Grant header: a short-lived Ed25519-
@@ -47,19 +50,20 @@ const APPROVAL_GRANT_HEADER = 'X-Bastion-Approval-Grant';
  * @param {string[]} opts.targets - exact target host ids/aliases (or "group:<name>")
  * @returns {Promise<string|null>} grant_base64, or null on any failure
  */
-async function mintApprovalGrant({ itemId, action, command, toolId, params, targets }) {
+async function mintApprovalGrant({ itemId, action, command, stdinSha256, toolId, params, targets }) {
   if (!itemId || !AUTH_SERVICE_URL) return null;
   try {
     const resp = await fetch(`${AUTH_SERVICE_URL}/api/internal/approval-grants/mint`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(INTERNAL_SERVICE_KEY ? { 'X-Service-Key': INTERNAL_SERVICE_KEY } : {}),
+        ...buildScopedServiceHeaders('decision'),
       },
       body: JSON.stringify({
         item_id: itemId,
         action,
         ...(command ? { command } : {}),
+        ...(stdinSha256 ? { stdin_sha256: stdinSha256 } : {}),
         ...(toolId ? { tool_id: toolId } : {}),
         ...(params ? { params } : {}),
         targets: Array.isArray(targets) ? targets : [targets].filter(Boolean),
@@ -96,10 +100,10 @@ async function mintApprovalGrant({ itemId, action, command, toolId, params, targ
  * sites surface it as an executor error naming the mint step. Calls with
  * no approved item (ungated/legacy paths) still return null unchanged.
  */
-async function mintGrantForCtx(ctx, { action, command, toolId, params, targets }) {
+async function mintGrantForCtx(ctx, { action, command, stdinSha256, toolId, params, targets }) {
   const itemId = ctx && ctx.hitlApprovedItemId;
   if (!itemId) return null;
-  const grant = await mintApprovalGrant({ itemId, action, command, toolId, params, targets });
+  const grant = await mintApprovalGrant({ itemId, action, command, stdinSha256, toolId, params, targets });
   if (!grant) {
     const err = new Error(
       `approval grant mint failed for approved inbox item ${itemId} (targets: ${JSON.stringify(targets)}) — refusing to execute without the X-Bastion-Approval-Grant the human's approval is supposed to carry. Check the auth service and retry the approval.`
@@ -136,7 +140,7 @@ async function mintEngagementGrant({ orgId, engagementId, command, targets, targ
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(INTERNAL_SERVICE_KEY ? { 'X-Service-Key': INTERNAL_SERVICE_KEY } : {}),
+        ...buildScopedServiceHeaders('decision'),
       },
       body: JSON.stringify({
         org_id: orgId,
@@ -195,7 +199,7 @@ async function mintStandingGrant({ orgId, grantId, host, command, targets }) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(INTERNAL_SERVICE_KEY ? { 'X-Service-Key': INTERNAL_SERVICE_KEY } : {}),
+          ...buildScopedServiceHeaders('decision'),
         },
         body: JSON.stringify({
           org_id: orgId,
@@ -273,9 +277,23 @@ async function hostRequiredResult() {
   };
 }
 
-async function callBastion(hostId, command, grant, timeoutMs = 30000) {
+/**
+ * WAZ-1: `opts.stdin` pipes a string to the remote command's stdin (secret
+ * file delivery, e.g. `umask 077; cat > /etc/quox/x.curlrc`). The value is
+ * NEVER logged, never placed in argv/command, and never echoed back in the
+ * result; it travels only in the request body to Bastion, which audits just
+ * its sha256 + length. Bastion honors it only for a caller presenting
+ * X-Service-Key, so INTERNAL_SERVICE_KEY (== Bastion's TRUSTED_ACTOR_TOKEN, the same key every other Bastion call sends)
+ * must be set; without it the call is refused here, before any network I/O.
+ */
+async function callBastion(hostId, command, grant, timeoutMs = 30000, opts = {}) {
   if (!BASTION_URL || !BASTION_TOKEN) {
     return { success: false, error: BASTION_UNAVAILABLE_MESSAGE };
+  }
+  const stdin = opts && typeof opts.stdin === 'string' && opts.stdin !== '' ? opts.stdin : undefined;
+  const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
+  if (stdin !== undefined && !serviceKey) {
+    return { success: false, error: 'bastion_stdin_unavailable: INTERNAL_SERVICE_KEY is not configured, so secret stdin delivery is refused' };
   }
 
   const url = `${BASTION_URL}/api/v1/exec`;
@@ -287,9 +305,10 @@ async function callBastion(hostId, command, grant, timeoutMs = 30000) {
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${BASTION_TOKEN}`,
-        ...(grant ? { [APPROVAL_GRANT_HEADER]: grant } : {})
+        ...(grant ? { [APPROVAL_GRANT_HEADER]: grant } : {}),
+        ...(stdin !== undefined ? { 'X-Service-Key': serviceKey } : {})
       },
-      body: JSON.stringify({ targets: [hostId], command }),
+      body: JSON.stringify({ targets: [hostId], command, ...(stdin !== undefined ? { stdin } : {}) }),
       signal: AbortSignal.timeout(timeoutMs)
     });
 
@@ -302,6 +321,15 @@ async function callBastion(hostId, command, grant, timeoutMs = 30000) {
     }
 
     const data = await resp.json();
+    if (stdin !== undefined) {
+      // An older Bastion silently ignores the unknown `stdin` field and runs the command with EMPTY stdin.
+      // A Bastion that took it echoes sha256(stdin) per target: no matching ack, no success.
+      const want = require('node:crypto').createHash('sha256').update(stdin, 'utf8').digest('hex');
+      const r0 = data && Array.isArray(data.results) ? data.results[0] : null;
+      if (!r0 || r0.stdin_sha256 !== want) {
+        return { success: false, error_code: 'bastion_stdin_unsupported', error: 'bastion_stdin_unsupported: Bastion did not acknowledge the stdin it was sent (it is too old to take secret stdin), so the delivery is not trusted.' };
+      }
+    }
     if (data.results && data.results.length > 0) {
       const r = data.results[0];
       return {
@@ -436,9 +464,13 @@ function buildSystemCommand(toolId, input) {
     case 'system.logs': {
       const unit = input.unit ? `-u ${input.unit}` : '';
       const priority = input.priority ? `-p ${input.priority}` : '';
-      const since = input.since || '1h';
+      // A relative span gets exactly one " ago" (the model often sends "30 days ago" already:
+      // "30 days ago ago" made journalctl refuse, ev_mwimesvq_eb5262). Dates and keywords pass as-is.
+      const rawSince = String(input.since || '1h').trim().replace(/\s+ago$/i, '');
+      const absolute = /^\d{4}-\d{2}-\d{2}/.test(rawSince) || /^(today|yesterday|now)$/i.test(rawSince);
+      const since = absolute ? rawSince : `${rawSince} ago`;
       const lines = Math.min(parseInt(input.lines) || 100, 500);
-      let cmd = `journalctl ${unit} ${priority} --since "${since} ago" --no-pager -n ${lines}`;
+      let cmd = `journalctl ${unit} ${priority} --since "${since}" --no-pager -n ${lines}`;
       if (input.grep) {
         cmd += ` | grep -i '${input.grep.replace(/'/g, "'\\''")}'`;
       }
@@ -559,7 +591,8 @@ function buildNetworkCommand(toolId, input) {
       const target = input.target;
       if (!target) return { host, error: 'Missing required field: target' };
       const maxHops = Math.min(parseInt(input.maxHops) || 20, 30);
-      return { host, cmd: `traceroute -m ${maxHops} -w 2 ${target}` };
+      // traceroute, else tracepath (labelled), else a clear one-line note; never bare exit-127 "command not found"
+      return { host, cmd: buildTraceCommand({ target, maxHops, missingNote: `# traceroute and tracepath not installed on ${host}` }), timeoutMs: 45000 };
     }
 
     case 'network.dns': {
@@ -615,7 +648,7 @@ function buildNetworkCommand(toolId, input) {
       const target = input.target;
       if (!target) return { host, error: 'Missing required field: target' };
       const count = Math.min(parseInt(input.count) || 10, 30);
-      return { host, cmd: `mtr -r -c ${count} ${target} 2>/dev/null || traceroute -m 20 -w 2 ${target}` };
+      return { host, cmd: `mtr -r -c ${count} ${target} 2>/dev/null || { ${buildTraceCommand({ target, maxHops: 20, missingNote: `# mtr, traceroute and tracepath not installed on ${host}` })}; }`, timeoutMs: 45000 };
     }
 
     default:
@@ -633,18 +666,18 @@ function buildSecurityCommand(toolId, input) {
     case 'security.certificate_check': {
       const targets = input.targets;
       if (!targets || !Array.isArray(targets) || targets.length === 0) {
-        return { host: 'gw-01', error: 'Missing required field: targets' };
+        return { host, error: 'Missing required field: targets' };
       }
       const checks = targets.slice(0, 10).map(t => {
         const [domain, port] = t.includes(':') ? t.split(':') : [t, '443'];
         return `echo "=== ${t} ===" && echo | openssl s_client -servername ${domain} -connect ${domain}:${port} 2>/dev/null | openssl x509 -noout -dates -subject -issuer 2>/dev/null || echo "ERROR: Cannot connect"`;
       }).join(' && ');
-      return { host: 'gw-01', cmd: checks };
+      return { host, cmd: checks };
     }
 
     case 'security.failed_logins': {
       const hours = Math.min(parseInt(input.hours) || 24, 168);
-      return { host, cmd: `journalctl -u sshd --since "${hours}h ago" --no-pager | grep -i "failed\\|invalid" | tail -200` };
+      return { host, cmd: `journalctl -u ssh -u sshd --since "${hours}h ago" --no-pager | grep -i "failed\\|invalid" | tail -200` };
     }
 
     case 'security.active_sessions': {
@@ -743,7 +776,9 @@ function buildProxmoxExtCommand(toolId, input) {
 
     case 'proxmox.backup.status': {
       const days = Math.min(parseInt(input.days) || 7, 30);
-      return { host: node, cmd: `pvesh get /cluster/backup --output-format json 2>/dev/null && echo '---TASKS---' && pvesh get /nodes/$(hostname)/tasks --typefilter vzdump --limit 20 --output-format json 2>/dev/null` };
+      // HYPERION-NEXT P9: optional limit, an integer clamped 1..1000 (default 20, unchanged).
+      const limit = Math.min(1000, Math.max(1, parseInt(input.limit, 10) || 20));
+      return { host: node, cmd: `pvesh get /cluster/backup --output-format json 2>/dev/null && echo '---TASKS---' && pvesh get /nodes/$(hostname)/tasks --typefilter vzdump --limit ${limit} --output-format json 2>/dev/null` };
     }
 
     case 'proxmox.ha.status':
@@ -894,9 +929,18 @@ async function executeFleetTool(toolId, input) {
 async function executeAlertsTool(toolId, input, ctx = {}) {
   // quox#1061: resolved per call from the ALERTMANAGER_URL platform setting
   // (org > instance > env > legacy monitoring-config.json), never env-only.
-  const am = await require('./alertmanagerConfig.js').resolveAlertmanagerTarget(ctx && ctx.orgId);
+  // FND_01M6M9GA5AF135ZPF1R5THSX43: instance Alertmanager layers and the
+  // instance Prometheus serve only the operator org; others get the honest
+  // per-org message and no request reaches the operator's monitoring.
+  const amConfig = require('./alertmanagerConfig.js');
+  const am = await amConfig.resolveAlertmanagerTarget(ctx && ctx.orgId);
   const alertmanagerUrl = am.url;
-  const prometheusUrl = process.env.PROMETHEUS_URL || '';
+  const needsProm = toolId === 'alerts.history' || toolId === 'alerts.test';
+  const prom = needsProm
+    ? await amConfig.resolvePrometheusTarget(ctx && ctx.orgId, { readUrl: () => process.env.PROMETHEUS_URL || '' })
+    : { url: '' };
+  if (prom.notConfiguredForOrg) return { success: false, error: prom.error };
+  const prometheusUrl = prom.url;
 
   switch (toolId) {
     case 'alerts.active': {
@@ -934,16 +978,23 @@ async function executeAlertsTool(toolId, input, ctx = {}) {
 
     case 'alerts.silence': {
       if (!alertmanagerUrl) return { success: false, error: am.error };
-      if (!input.matchers) return { success: false, error: 'Missing required field: matchers' };
+      // Same parsers and refusals as alerts_manage (toolExecutors/monitoring.js): "10m" is ten minutes, never 10 hours,
+      // and matchers are real label matchers whether they come as a map, a list or a JSON string (never label "0").
+      const { parseSilenceDuration, silenceMatchers, MATCHERS_ERROR } = require('./toolExecutors/monitoring.js');
+      const matchers = silenceMatchers(input.matchers);
+      if (!matchers) return { success: false, error: MATCHERS_ERROR };
+      const durationMs = input.duration == null || input.duration === '' ? 2 * 60 * 60 * 1000 : parseSilenceDuration(input.duration);
+      if (durationMs == null) {
+        return { success: false, error: `Invalid duration ${JSON.stringify(String(input.duration).slice(0, 40))}: use minutes, hours or days like 10m, 2h or 1d (1 minute to 7 days).` };
+      }
       const startsAt = new Date();
-      const hours = parseInt(input.duration) || 2;
-      const endsAt = new Date(startsAt.getTime() + hours * 60 * 60 * 1000);
+      const endsAt = new Date(startsAt.getTime() + durationMs);
       try {
         const resp = await fetch(`${alertmanagerUrl}/api/v2/silences`, { redirect: 'manual',
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            matchers: Object.entries(input.matchers).map(([name, value]) => ({ name, value: String(value), isRegex: false })),
+            matchers,
             startsAt: startsAt.toISOString(),
             endsAt: endsAt.toISOString(),
             createdBy: input.created_by || 'quox',
@@ -965,6 +1016,16 @@ async function executeAlertsTool(toolId, input, ctx = {}) {
         const resp = await fetch(`${alertmanagerUrl}/api/v2/silences`, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
         if (!resp.ok) return { success: false, error: `Alertmanager returned ${resp.status}` };
         const all = await resp.json();
+        // all:true (strictly boolean) is `quox mon silences --all`: expired and pending too, each row naming its state.
+        // Anything else keeps the active-only default.
+        if (input.all === true) {
+          const rows = (Array.isArray(all) ? all : []).map(s => ({
+            id: s.id, state: s.status?.state || 'unknown', matchers: s.matchers, created_by: s.createdBy, comment: s.comment, starts_at: s.startsAt, ends_at: s.endsAt
+          }));
+          const by_state = {};
+          for (const s of rows) by_state[s.state] = (by_state[s.state] || 0) + 1;
+          return { success: true, silences: rows, count: rows.length, by_state };
+        }
         const active = (Array.isArray(all) ? all : []).filter(s => s.status?.state === 'active').map(s => ({
           id: s.id, matchers: s.matchers, created_by: s.createdBy, comment: s.comment, starts_at: s.startsAt, ends_at: s.endsAt
         }));
@@ -1038,11 +1099,47 @@ async function executeAlertsTool(toolId, input, ctx = {}) {
   }
 }
 
+// NQ-KUMA P7: uptime.sla_report is backed by Uptime Kuma heartbeat history, signed and verifiable
+// (lib/uptimeKuma/kumaSlaReports.js). The original honest message stays for an org with no usable Kuma credential.
+const SLA_NOT_CONNECTED = 'SLA reporting requires a monitoring backend (e.g., Uptime Kuma). Not yet connected.';
+const SLA_NO_CREDENTIAL_CODES = new Set(['org_required', 'not_configured', 'vault_unavailable']);
+async function executeKumaSlaReport(input, ctx) {
+  const orgId = ctx && ctx.orgId;
+  if (!orgId) return { success: false, error: SLA_NOT_CONNECTED };
+  const period = ['day', 'week', 'month', 'quarter'].includes(input.period) ? input.period : 'month';
+  const slaReports = require('./uptimeKuma/kumaSlaReports');
+  // Window anchored on the report module's clock (not the wall clock) so the spec and generateReport agree on "now".
+  const now = new Date(slaReports.now());
+  let spec;
+  if (period === 'month') {
+    spec = { month: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7) };
+  } else {
+    const days = { day: 1, week: 7, quarter: 90 }[period];
+    spec = { from: new Date(now.getTime() - days * 86400000).toISOString(), to: now.toISOString() };
+  }
+  const out = await slaReports.generateReport(orgId, spec, { ...ctx, agentId: (ctx && ctx.agentId) || 'beacon' });
+  if (!out.success) {
+    if (SLA_NO_CREDENTIAL_CODES.has(out.error_code)) return { success: false, error: SLA_NOT_CONNECTED };
+    return { success: false, error: out.error, error_code: out.error_code };
+  }
+  const r = out.report;
+  return {
+    success: true,
+    period: r.period.label,
+    report_id: out.report_id,
+    report_sha256: out.report_sha256,
+    trust_anchored: out.trust_anchored,
+    rollup: r.rollup,
+    services: r.monitors.map((m) => ({ id: m.monitor_id, name: m.name, status: m.status, uptime_pct: m.uptime_pct, outages: m.outages.count, downtime_seconds: m.outages.total_downtime_seconds })),
+    verify: `quox kuma sla verify ${out.report_id}`,
+  };
+}
+
 /**
  * Uptime tools (uptime.json)
  * HTTP-based service checks.
  */
-async function executeUptimeTool(toolId, input) {
+async function executeUptimeTool(toolId, input, ctx) {
   switch (toolId) {
     case 'uptime.check': {
       const urls = input.urls;
@@ -1080,7 +1177,7 @@ async function executeUptimeTool(toolId, input) {
     }
 
     case 'uptime.sla_report':
-      return { success: false, error: 'SLA reporting requires a monitoring backend (e.g., Uptime Kuma). Not yet connected.' };
+      return executeKumaSlaReport(input || {}, ctx);
 
     case 'uptime.incidents':
       return { success: false, error: 'Incident history requires a monitoring backend. Not yet connected.' };
@@ -1182,7 +1279,8 @@ async function auditHostsSoft(hosts, runOne, concurrency = PERMISSION_AUDIT_CONC
       const host = hosts[i];
       try {
         const r = await runOne(host);
-        if (r && r.success !== false) rows[i] = { host, status: 'audited', output: r.output || '' };
+        if (r && r.skipped) rows[i] = { host, status: 'registry_down', registry_state: r.registry_state };
+        else if (r && r.success !== false) rows[i] = { host, status: 'audited', output: r.output || '' };
         else rows[i] = { host, status: classifyHostFailure(r && r.error, r && r.http_status), error: String((r && r.error) || 'failed').slice(0, 300) };
       } catch (e) {
         rows[i] = { host, status: classifyHostFailure(e && e.message), error: String((e && e.message) || e).slice(0, 300) };
@@ -1192,7 +1290,46 @@ async function auditHostsSoft(hosts, runOne, concurrency = PERMISSION_AUDIT_CONC
   await Promise.all(Array.from({ length: Math.min(concurrency, hosts.length) }, worker));
   return rows;
 }
+
+// Registry-state pre-check for the security READ tools: a host Bastion already marks down is skipped, not connected to.
+// A cost and honesty optimisation, never a gate: unreadable registry or unknown host returns null and the call proceeds.
+const REGISTRY_CACHE_MS = 30000;
+const REGISTRY_SKIP_TOOLS = new Set(['security.failed_logins', 'security.active_sessions', 'security.audit', 'security.certificate_check', 'security.permission_audit']);
+let registryCache = null; // { at, map: Map<lowercased id, state|null> }
+async function registryHostState(hostId) {
+  if (!hostId || !BASTION_URL || !BASTION_TOKEN) return null;
+  try {
+    if (!registryCache || Date.now() - registryCache.at > REGISTRY_CACHE_MS) {
+      const b = await fetch(`${BASTION_URL}/api/v1/hosts`, { headers: { Authorization: `Bearer ${BASTION_TOKEN}` }, signal: AbortSignal.timeout(5000) });
+      if (!b || !b.ok) return null;
+      const data = await b.json();
+      const list = Array.isArray(data) ? data : (data && Array.isArray(data.hosts) ? data.hosts : null);
+      if (!list) return null;
+      const map = new Map();
+      for (const h of list) {
+        if (!h || typeof h !== 'object') continue;
+        const state = require('./fleetAsk.js').bastionHostFields(h).state;
+        for (const k of [h.id, h.host_id, h.hostname]) if (k) map.set(String(k).toLowerCase(), state);
+      }
+      registryCache = { at: Date.now(), map };
+    }
+    const st = registryCache.map.get(String(hostId).toLowerCase());
+    return typeof st === 'string' && st ? st : null;
+  } catch { return null; }
+}
+async function registrySkipResult(toolId, input) {
+  if (!REGISTRY_SKIP_TOOLS.has(toolId)) return null;
+  const host = input && input.host;
+  if (!host || typeof host !== 'string' || /[\s,]/.test(host) || /^(?:all|\*|fleet)$/i.test(host)) return null;
+  const state = await registryHostState(host);
+  if (!state || state.toLowerCase() === 'active') return null;
+  return { success: true, skipped: true, host, registry_state: state, message: `${host} is marked ${state} in the fleet registry, so it was not checked. Name it in your answer as not checked; do not retry it or fall back to ssh_exec.` };
+}
+// The read-only security tools that take a fleet form (host 'all' or a comma list), fanned out per host.
+// security.failed_logins joined after proof security.json asked for failed logins fleet-wide and Bastion 404'd on 'all'.
+const FLEET_FORM_TOOLS = new Set(['security.permission_audit', 'security.failed_logins']);
 async function executePermissionAudit(input, ctx, deps = {}) {
+  const toolId = deps.toolId || 'security.permission_audit';
   const hosts = parseAuditHosts(input.host);
   const isFleetForm = hosts === null || (hosts && hosts.length > 1);
   if (!isFleetForm) return null; // a single named host keeps the one-call path
@@ -1204,32 +1341,114 @@ async function executePermissionAudit(input, ctx, deps = {}) {
   const truncated = targets.length > PERMISSION_AUDIT_MAX_HOSTS;
   targets = targets.slice(0, PERMISSION_AUDIT_MAX_HOSTS);
   if (!targets.length) return { success: false, error: 'host_required', message: 'No fleet hosts to audit.' };
-  const built = buildSecurityCommand('security.permission_audit', { ...input, host: targets[0] });
+  const built = buildSecurityCommand(toolId, { ...input, host: targets[0] });
   if (built.error) return { success: false, error: built.error };
   // One host at a time through the SAME single-host path (grant mint, builder, callBastion): no new call site.
   const run = deps.runOne || (async (host) => {
-    const r = await module.exports.execute('security.permission_audit', { ...input, host }, ctx);
+    const r = await module.exports.execute(toolId, { ...input, host }, ctx);
+    if (r && r.skipped) return { skipped: true, registry_state: r.registry_state };
     return { success: r.success !== false, output: r.output || '', error: r.error, http_status: /Bastion returned 404/.test(String(r.error || '')) ? 404 : undefined };
   });
   const rows = await auditHostsSoft(targets, run);
   const count = (st) => rows.filter((r) => r.status === st).length;
-  const audited = count('audited'), stale = count('stale'), unreachable = count('unreachable'), errored = count('error');
+  const audited = count('audited'), stale = count('stale'), unreachable = count('unreachable'), registryDown = count('registry_down'), errored = count('error');
   const skipped = rows.filter((r) => r.status !== 'audited').map((r) => `${r.host} (${r.status})`);
   return {
     success: audited > 0,
-    tool: 'security.permission_audit',
-    path: input.path,
-    summary: { requested: targets.length, audited, stale, unreachable, error: errored, ...(truncated ? { truncated_at: PERMISSION_AUDIT_MAX_HOSTS } : {}) },
+    tool: toolId,
+    ...(toolId === 'security.permission_audit' ? { path: input.path } : {}),
+    summary: { requested: targets.length, audited, stale, unreachable, registry_down: registryDown, error: errored, ...(truncated ? { truncated_at: PERMISSION_AUDIT_MAX_HOSTS } : {}) },
     hosts: rows,
     message: `Audited ${audited} of ${targets.length} host(s)${skipped.length ? `; skipped ${skipped.join(', ')}` : ''}. Skipped hosts are reported per host, not fatal: finish the report for the audited hosts and list the skipped ones. Do not fall back to ssh_exec.`,
     ...(audited === 0 ? { error: 'no_host_audited' } : {}),
   };
 }
 
+/**
+ * VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: the grant_scope an approval card for this tool must carry,
+ * i.e. exactly what execute() below sends to the approval-grant mint on the approved resume:
+ * system.sudo_setup -> tool sudo-setup + { user } on input.host; every builder-backed tool -> its
+ * built command on built.host (security.permission_audit fleet form: one entry per named host).
+ * Tools that never mint here (fleet/alerts/uptime, security.user_audit, the multi-step proxmox
+ * snapshot/clone) return null. Pure function of the stored input (lib/grantScope.js).
+ */
+function grantScopeFor(toolId, input = {}) {
+  const { execEntry } = require('./grantScope.js');
+  const prefix = String(toolId || '').split('.')[0];
+  if (['fleet', 'alerts', 'uptime'].includes(prefix) || toolId === 'security.user_audit') return null;
+  if (toolId === 'proxmox.vm.snapshot' || toolId === 'proxmox.vm.clone') return null;
+  if (toolId === 'system.sudo_setup') {
+    if (!input.host || typeof input.host !== 'string') return null;
+    return [{ action: 'tool', tool_id: 'sudo-setup', params: { user: input.user || 'control' }, targets: [input.host], multi_use: false }];
+  }
+  const builders = { system: buildSystemCommand, docker: buildDockerCommand, network: buildNetworkCommand, security: buildSecurityCommand, proxmox: buildProxmoxExtCommand };
+  const build = builders[prefix];
+  if (!build) return null;
+  const entryFor = (inp) => {
+    const built = build(toolId, inp);
+    if (!built || built.error) return null;
+    return execEntry(built.cmd, [built.host]);
+  };
+  let hostsList = null;
+  if (FLEET_FORM_TOOLS.has(toolId)) {
+    const hosts = parseAuditHosts(input.host);
+    if (hosts === null) return null; // whole-fleet form: the host list is only known at run time
+    if (hosts.length > 1) hostsList = hosts.slice(0, PERMISSION_AUDIT_MAX_HOSTS);
+  }
+  const entries = (hostsList ? hostsList.map((h) => entryFor({ ...input, host: h })) : [entryFor(input)]);
+  return entries.every(Boolean) ? entries : null;
+}
+
+const FLEET_SCOPED_PREFIXES = new Set(['fleet', 'system', 'docker', 'network', 'security']);
+const FLEET_READ_TOOLS = new Set(['fleet.status', 'fleet.health_matrix']);
+// P13 S3: the entity tools a bound org reads from its own Bastion.
+const ORG_BASTION_READ_TOOLS = new Set(['fleet.status', 'security.failed_logins']);
+
 module.exports = {
   async execute(toolId, input, ctx) {
     // Determine the tool category from the ID prefix
     const prefix = toolId.split('.')[0];
+
+    // VULCAN FND_01M77BHSF3BXR7EBWZA9K06QXB: the fleet/system/docker/network/security tools run on the instance
+    // operator's fleet (Bastion with the env token on a model-supplied host, or the collector's own fleet list read with
+    // the service key). Same boundary as executeToolInner's host exec tools, judged on ctx.orgId only (never
+    // input.org_id), before the registry is read or Bastion is called. A fleet READ answers another org with the honest
+    // empty fleet; anything that runs on a host is refused. security.user_audit reads the caller's own org through auth
+    // and stays open.
+    // WAZ TOOLS climb 2026-11-21: a certificate check that names no fleet host (or only a local alias) runs on no fleet
+    // host at all: it is the collector's own TLS handshake to the targets, public egress only (tlsProbe.js
+    // assertSafeEgressHost), so it is the caller's read, not an action on the operator's fleet. It answers every org;
+    // naming a real fleet host still goes through the operator boundary below.
+    // VULCAN 2026-11-21: a non-operator org is held to TLS ports and a per-org rate, so the probe is never a port scanner
+    // in our name; the operator org keeps any port.
+    if (toolId === 'security.certificate_check' && input && (!input.host || isLocalHostAlias(input.host))) {
+      const orgId = ctx && ctx.orgId;
+      if (!orgId) return { success: false, error_code: 'org_required', error: 'A certificate check needs an organisation.' };
+      const operator = !(await require('./operatorOnlyTools').instanceFleetActionRefusal({ orgId, userId: ctx && ctx.userId }));
+      return await directCertificateCheck(input.targets, undefined, operator ? {} : { orgId, allowedPorts: TENANT_TLS_PORTS });
+    }
+    // HYPERION-NEXT P13 S3: fleet.status and security.failed_logins for an org with its OWN Bastion bound go to that
+    // Bastion only (fleetBastion/orgFleet.js: inventory read, one server-built template, host checked against the org's
+    // inventory). The operator keeps the path below; an unbound org is refused with the plain no-fleet answer; a bound
+    // org whose Bastion fails gets that error, never the instance fleet.
+    if (ORG_BASTION_READ_TOOLS.has(toolId)) {
+      const OF = require('./fleetBastion/orgFleet.js');
+      const route = await OF.orgFleetRoute({ orgId: ctx && ctx.orgId, userId: ctx && ctx.userId }, { host: input && input.host });
+      if (route.kind === 'bound') {
+        return toolId === 'security.failed_logins' ? OF.boundFailedLogins(route, input || {}) : OF.boundFleetStatus(route, input || {});
+      }
+      if (route.kind === 'refused' && toolId === 'fleet.status') return route.result;
+      if (route.kind === 'refused' && route.result && route.result.no_fleet_for_org) {
+        return { success: false, refused: true, no_fleet_for_org: true, error_code: 'not_fleet_operator', error: `Failed logins were not read and nothing ran: ${require('./operatorOnlyTools').NO_FLEET_MESSAGE}` };
+      }
+      if (route.kind === 'refused') return { refused: true, ...route.result, error_code: route.result.error_code || 'fleet_operator_unconfirmed' };
+    }
+    if (FLEET_SCOPED_PREFIXES.has(prefix) && toolId !== 'security.user_audit') {
+      const O = require('./operatorOnlyTools');
+      const who = { orgId: ctx && ctx.orgId, userId: ctx && ctx.userId };
+      const refusal = FLEET_READ_TOOLS.has(toolId) ? await O.instanceFleetRefusal(who) : await O.instanceFleetActionRefusal(who);
+      if (refusal) return refusal;
+    }
 
     // Tools that don't use SSH — handle directly
     if (prefix === 'fleet') {
@@ -1239,14 +1458,25 @@ module.exports = {
       return executeAlertsTool(toolId, input, ctx);
     }
     if (prefix === 'uptime') {
-      return executeUptimeTool(toolId, input);
+      return executeUptimeTool(toolId, input, ctx);
     }
     if (toolId === 'security.user_audit') {
       return executeUserAudit(input, ctx);
     }
-    if (toolId === 'security.permission_audit') {
-      const fleet = await executePermissionAudit(input, ctx);
+    {
+      const skip = await registrySkipResult(toolId, input);
+      if (skip) return skip;
+    }
+    if (FLEET_FORM_TOOLS.has(toolId)) {
+      const fleet = await executePermissionAudit(input, ctx, { toolId });
       if (fleet) return fleet;
+    }
+
+    // VULCAN FND_01M6QA1BS34DXKGEZH23EXAYTD: the proxmox.* tools reach the instance cluster (Bastion, env token).
+    // Same boundary as executeToolInner, judged on ctx.orgId only (never a model-supplied input.org_id).
+    if (prefix === 'proxmox') {
+      const proxmoxRefusal = await require('./operatorOnlyTools').instanceProxmoxRefusal(toolId, input || {}, { orgId: ctx && ctx.orgId, userId: ctx && ctx.userId });
+      if (proxmoxRefusal) return proxmoxRefusal;
     }
 
     // Proxmox golden-clone tools — multi-step (template-flag lookup + act),
@@ -1319,6 +1549,10 @@ module.exports = {
       path: 'path', unit: 'unit', priority: 'priority', user: 'user',
       target: 'host', domain: 'host', node: 'host',
       dns_type: 'dnsrr', dnsType: 'dnsrr', vmid: 'vmid', org_id: 'orgid', db_path: 'path',
+      // VULCAN FND_01M76M7K96ATN0HMCZCDHE6ZBG: network.connections `grep ':<port>'`, the traceroute/mtr fallback's
+      // `echo "... on <host>"` (host = input.host || input.source) and service_restart's `systemctl restart <service>`.
+      // test/bastionBuilderFieldsInjection.test.js scans every builder's input.<field> so a new field cannot skip this.
+      port: 'port', host: 'host', source: 'host', service: 'unit',
     };
     for (const [field, kind] of Object.entries(_scalarKinds)) {
       if (!isSafeShellArg(kind, input[field])) {
@@ -1376,6 +1610,12 @@ module.exports = {
       return { success: false, error: built.error };
     }
 
+    // TOOL-FAILS: certificate_check with no fleet host (or one Bastion does not know) probes the targets over TLS from
+    // the collector instead of failing on a borrowed host.
+    if (toolId === 'security.certificate_check' && (!input.host || isLocalHostAlias(input.host))) {
+      return await directCertificateCheck(input.targets);
+    }
+
     // TRUST-PROOF: fail-closed grant mint (see mintGrantForCtx) binding
     // this exact command+target to the approved HITL item.
     let execGrant;
@@ -1398,6 +1638,9 @@ module.exports = {
           () => callBastion(built.host, built.cmd, execGrant, built.timeoutMs), { convert: safeRead.convert, fallbackWhen: safeRead.fallbackWhen })
       : await callBastion(built.host, built.cmd, execGrant, built.timeoutMs);
 
+    if (toolId === 'security.certificate_check' && result.success === false && /host not found|Bastion returned 404/i.test(String(result.error || ''))) {
+      return await directCertificateCheck(input.targets);
+    }
     // quoxbastion#27: ONE stale (404) or unreachable host in a permission audit is a per-host skip, not a failed tool:
     // the model audits the other hosts instead of falling back to a shell sweep. Not audited, and said so.
     if (toolId === 'security.permission_audit' && result.success === false) {
@@ -1423,6 +1666,40 @@ module.exports = {
   }
 };
 
+const TENANT_TLS_PORTS = Object.freeze([443, 8443, 465, 587, 993, 995, 636]);
+const CERT_RATE_PER_MIN = 30;
+const _certRate = new Map(); // orgId -> timestamps (ms) of targets probed in the last minute
+function certRateTake(orgId, n, now = Date.now()) {
+  // Bounded: drop every org whose last probe is over a minute old (VULCAN 2026-11-21).
+  for (const [k, ts] of _certRate) if (!ts.length || now - ts[ts.length - 1] >= 60000) _certRate.delete(k);
+  const recent = (_certRate.get(orgId) || []).filter((t) => now - t < 60000);
+  if (recent.length + n > CERT_RATE_PER_MIN) { if (recent.length) _certRate.set(orgId, recent); return false; }
+  for (let i = 0; i < n; i++) recent.push(now);
+  _certRate.set(orgId, recent);
+  return true;
+}
+
+async function directCertificateCheck(targets, probe = require('./tlsProbe.js').probeTls, { orgId = null, allowedPorts = null } = {}) {
+  probe = probe || require('./tlsProbe.js').probeTls;
+  const list = (Array.isArray(targets) ? targets : []).slice(0, 10).map(String);
+  if (!list.length) return { success: false, error: 'Missing required field: targets' };
+  if (allowedPorts) {
+    const bad = list.filter((t) => { const p = t.includes(':') ? parseInt(t.split(':')[1], 10) : 443; return !allowedPorts.includes(p); });
+    if (bad.length) return { success: false, error_code: 'port_not_allowed', error: `Certificate checks from this organisation can use TLS ports ${allowedPorts.join(', ')} only; refused: ${bad.join(', ')}. Nothing was probed.` };
+    if (!certRateTake(orgId, list.length)) return { success: false, error_code: 'rate_limited', error: `At most ${CERT_RATE_PER_MIN} certificate targets a minute per organisation. Nothing was probed; try again in a minute.` };
+  }
+  const certificates = [];
+  for (const t of list) {
+    const [domain, port] = t.includes(':') ? t.split(':') : [t, '443'];
+    const r = await probe(domain, { port: parseInt(port, 10) || 443 });
+    certificates.push(r.success ? r.certificate : { domain, error: r.error, message: r.message });
+  }
+  const output = certificates.map((c) => c.error ? `=== ${c.domain} ===\nERROR: ${c.message || c.error}`
+    : `=== ${c.domain} ===\nnotAfter=${c.notAfter}\ndaysUntilExpiry=${c.daysUntilExpiry}\nsubject=${c.subject || ''}\nissuer=${c.issuer || ''}`).join('\n');
+  return { success: certificates.some((c) => !c.error), tool: 'security.certificate_check', checked_from: 'collector', certificates, output,
+    ...(certificates.every((c) => c.error) ? { error: certificates.map((c) => `${c.domain}: ${c.message || c.error}`).join('; ') } : {}) };
+}
+
 /** A builder may name exit codes that are an answer, not a failure (systemctl status exits 3 for a failed unit). */
 function okResult(built, out) {
   if (out.success === false && built && Array.isArray(built.okExitCodes) && built.okExitCodes.includes(out.exit_code)) {
@@ -1434,4 +1711,5 @@ function okResult(built, out) {
 
 // Test-only surface (bastionGrantFailClosed.test.js pins the fail-closed
 // mint semantics without driving a full executor call).
-module.exports._internal = { okResult, buildNetworkCommand, buildSecurityCommand, hostRequiredResult, executeFleetTool, classifyHostFailure, parseAuditHosts, auditHostsSoft, executePermissionAudit, buildSystemCommand, buildProxmoxExtCommand, callBastion, callBastionToolRun, mintGrantForCtx, mintApprovalGrant, mintEngagementGrant, mintStandingGrant, standingMintRetry };
+module.exports.grantScopeFor = grantScopeFor;
+module.exports._internal = { _certRateSize: () => _certRate.size, certRateTake, registryHostState, registrySkipResult, _resetRegistryCache: () => { registryCache = null; }, okResult, buildNetworkCommand, buildSecurityCommand, buildDockerCommand, hostRequiredResult, executeFleetTool, classifyHostFailure, parseAuditHosts, auditHostsSoft, executePermissionAudit, buildSystemCommand, buildProxmoxExtCommand, callBastion, callBastionToolRun, mintGrantForCtx, mintApprovalGrant, mintEngagementGrant, mintStandingGrant, standingMintRetry };

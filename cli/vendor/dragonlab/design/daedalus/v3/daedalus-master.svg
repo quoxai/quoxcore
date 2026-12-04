@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Daedalus — midnight architect, formerly Nova</title>
+<g id="wings">
+<path id="far-wing" fill="#344a76" d="M 308 279 L 226 244 L 177 75 L 161 160 L 112 124 L 143 231 L 120 223 L 174 278 L 267 308 Z"/>
+<path id="far-spars" fill="none" stroke="#b5a679" stroke-width="8" d="M 300 277 L 226 244 L 177 75 L 161 160 L 143 231 M 226 244 L 112 124 M 226 244 L 174 278 L 267 308"/>
+<path id="near-wing" fill="#405c91" d="M 345 278 Q 377 242 400 185 L 490 65 L 475 169 L 541 125 L 515 231 L 555 215 L 492 285 L 402 316 L 350 309 Z"/>
+<path id="near-panel-shade" fill="#304571" d="M 359 289 L 475 169 L 400 185 Z M 359 289 L 515 231 L 492 285 L 402 316 Z"/>
+<path id="near-spars" fill="none" stroke="#e7ce95" stroke-width="8" d="M 352 292 L 400 185 L 490 65 L 475 169 L 352 292 M 400 185 L 475 169 L 541 125 L 515 231 L 352 292 M 515 231 L 555 215 L 492 285 L 402 316 L 352 292"/>
+<path id="wing-crossbraces" fill="none" stroke="#9faed4" stroke-width="5" d="M 429 148 L 480 136 M 405 238 L 467 218 M 427 285 L 492 285 M 168 177 L 208 184"/>
+<path id="hinges" fill="#fff0c6" d="M 391 185 L 400 176 L 409 185 L 400 194 Z M 466 169 L 475 160 L 484 169 L 475 178 Z M 506 231 L 515 222 L 524 231 L 515 240 Z"/>
+</g>
+<g id="tail">
+<path id="tail-coil" fill="#405b91" d="M 320 351 C 250 354 236 431 150 429 C 84 431 62 381 95 350 Q 116 334 140 349 Q 100 345 100 377 C 103 414 173 413 208 375 Q 253 321 319 324 Z"/>
+<path id="tail-trace" fill="none" stroke="#dec78c" stroke-width="7" d="M 302 343 C 242 356 227 413 159 417 C 104 421 78 383 104 357"/>
+<path id="tail-tip" fill="#e6d7ae" d="M 130 347 L 160 325 L 151 354 L 164 369 L 136 361 Z"/>
+</g>
+<g id="body">
+<path id="torso" fill="#3e5687" d="M 300 235 Q 362 224 396 271 L 423 350 Q 414 399 369 413 L 288 394 L 263 353 Q 270 284 300 235 Z"/>
+<path id="belly" fill="#c9d3eb" d="M 326 257 Q 358 259 374 288 L 394 347 L 372 390 L 325 377 L 304 331 Z"/>
+<path id="belly-joints" fill="none" stroke="#667ba6" stroke-width="6" d="M 316 296 L 380 305 M 308 328 L 390 338 M 317 357 L 385 368"/>
+<path id="haunch" fill="#4f6b9d" d="M 281 323 Q 317 311 333 342 L 321 384 L 337 419 L 266 429 L 248 410 L 262 362 Z"/>
+<path id="far-foot" fill="#405783" d="M 369 364 L 404 359 L 425 410 L 460 424 L 457 439 L 379 436 L 356 410 Z"/>
+<path id="feet" fill="#6881ac" d="M 266 401 L 306 402 L 339 421 L 334 438 L 252 439 L 240 424 Z"/>
+<path id="talons" fill="#f5e5b6" d="M 256 422 L 247 441 L 265 435 L 279 421 L 276 440 L 296 435 L 310 422 L 309 439 L 333 433 M 392 422 L 382 439 L 402 435 L 418 422 L 416 440 L 437 435 L 449 426 L 448 440 L 465 435"/>
+</g>
+<g id="neck">
+<path id="neck-mass" fill="#4d679a" d="M 260 168 L 317 164 Q 340 200 329 243 L 354 281 L 306 302 L 274 268 Q 291 218 260 168 Z"/>
+<path id="throat" fill="#d7dff0" d="M 288 183 L 310 183 Q 325 216 315 247 L 336 278 L 311 285 L 291 262 Q 309 218 288 183 Z"/>
+</g>
+<g id="head">
+<path id="horn-far" fill="#e6c98d" d="M 248 125 Q 210 92 230 52 Q 224 85 264 98 Z"/>
+<path id="horn-near" fill="#fff0bf" d="M 295 109 Q 276 65 319 33 Q 298 70 322 100 Z"/>
+<path id="head-mass" fill="#6a82af" d="M 241 121 Q 273 92 307 112 Q 335 130 328 165 L 307 193 L 266 193 L 231 166 Z"/>
+<path id="ear-fin" fill="#d7dcf0" d="M 241 136 L 202 119 L 213 149 L 194 157 L 238 175 Z"/>
+<path id="crest" fill="#e8d096" d="M 271 109 L 273 83 L 290 106 L 305 90 L 312 119 Z"/>
+<path id="muzzle" fill="#c2cfea" d="M 299 160 Q 334 148 355 170 L 354 185 L 335 198 L 306 199 L 281 184 Z"/>
+<path id="nose" fill="#080d19" d="M 334 169 L 343 176 L 331 179 Z"/>
+<path id="mouth-opening" fill="#080d19" d="M 299 179 Q 324 187 354 176 L 350 191 Q 324 207 301 190 Z"/>
+<path id="lower-jaw" fill="#91a8ce" d="M 301 191 Q 326 204 350 190 L 340 207 L 316 211 L 296 199 Z"/>
+<path id="fang" fill="#fff0c5" d="M 337 184 L 345 181 L 339 192 Z"/>
+</g>
+<g id="shoulder">
+<path id="wing-shoulder" fill="#647ea9" d="M 342 258 Q 365 244 380 263 L 382 284 L 364 302 L 342 288 Z"/>
+<path id="shoulder-rim" fill="none" stroke="#e2c992" stroke-width="6" d="M 347 261 Q 369 252 376 273 L 364 291"/>
+</g>
+<g id="arms">
+<path id="upper-arm" fill="#617ca8" d="M 326 241 Q 345 220 370 229 L 407 245 L 442 231 L 455 238 L 450 252 L 411 268 L 369 253 L 347 270 Z"/>
+<path id="lower-arm" fill="#7993bd" d="M 343 296 Q 369 281 384 302 L 405 326 L 452 321 L 468 330 L 455 344 L 399 350 L 365 327 Z"/>
+<path id="claw-tips" fill="#fff0c5" d="M 439 232 L 457 216 L 451 237 L 467 230 L 455 246 L 449 253 M 447 322 L 461 309 L 457 326 L 473 320 L 465 336 L 452 343"/>
+<path id="cuffs" fill="none" stroke="#e2c992" stroke-width="7" d="M 402 244 L 411 264 M 401 326 L 405 348"/>
+</g>
+<g id="blueprint">
+<path id="assembly-top" fill="none" stroke="#ead59d" stroke-width="6" d="M 580 306 L 607 289 L 634 306 L 607 323 Z M 580 306 L 580 335 L 607 352 L 634 335 L 634 306 M 607 323 L 607 352"/>
+<path id="component-left" fill="none" stroke="#acbfe9" stroke-width="5" d="M 548 355 L 563 346 L 578 355 L 578 373 L 563 382 L 548 373 Z M 548 355 L 563 364 L 578 355 M 563 364 L 563 382"/>
+<path id="component-right" fill="none" stroke="#acbfe9" stroke-width="5" d="M 644 370 L 659 361 L 674 370 L 674 388 L 659 397 L 644 388 Z M 644 370 L 659 379 L 674 370 M 659 379 L 659 397"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 245 147 C 245 134.8497355 253.50658975 125 264 125 C 274.49341025 125 283 134.8497355 283 147 C 283 159.1502645 274.49341025 169 264 169 C 253.50658975 169 245 159.1502645 245 147 Z"/>
+<path id="far-eye-white" fill="#ffffff" d="M 250 147 C 250 137.61115925000001 256.2680135 130 264 130 C 271.7319865 130 278 137.61115925000001 278 147 C 278 156.38884074999999 271.7319865 164 264 164 C 256.2680135 164 250 156.38884074999999 250 147 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 263.5 147 C 263.5 143.13400675 265.514718625 140 268 140 C 270.485281375 140 272.5 143.13400675 272.5 147 C 272.5 150.86599325 270.485281375 154 268 154 C 265.514718625 154 263.5 150.86599325 263.5 147 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 279 146 C 279 132.19288125 289.29745075 121 302 121 C 314.70254925 121 325 132.19288125 325 146 C 325 159.80711875 314.70254925 171 302 171 C 289.29745075 171 279 159.80711875 279 146 Z"/>
+<path id="near-eye-white" fill="#ffffff" d="M 284 146 C 284 134.954305 292.0588745 126 302 126 C 311.9411255 126 320 134.954305 320 146 C 320 157.045695 311.9411255 166 302 166 C 292.0588745 166 284 157.045695 284 146 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 301.5 146 C 301.5 142.13400675 303.514718625 139 306 139 C 308.485281375 139 310.5 142.13400675 310.5 146 C 310.5 149.86599325 308.485281375 153 306 153 C 303.514718625 153 301.5 149.86599325 301.5 146 Z"/>
+</g>
+</svg>

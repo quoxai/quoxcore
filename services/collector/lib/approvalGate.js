@@ -19,6 +19,8 @@ const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://quox-auth:3101'
 const { listPolicies } = require('./policyStore.js');
 const { mintInboxItem } = require('./inboxMint.js');
 const { checkWhat } = require('./approvalWhat.js');
+const { targetLabel } = require('./approvalTargetLabel.js');
+const { hiddenCharsRe } = require('./hiddenChars.js');
 const { buildApprovalContext, buildContextTitle, renderContextMarkdown, describeApprovalWhat } = require('./approvalContext.js');
 const { resolveUserDisplayName } = require('./userDisplayName.js');
 const approvalTurnContext = require('./approvalTurnContext.js');
@@ -222,6 +224,9 @@ function computeInputFingerprint(input) {
  */
 function getStoredInputFingerprint(approvalId) {
   const row = toolApprovalStore.getByApprovalId(approvalId);
+  // FND_01M7MXX8DE070R4ADTY8KY7W6C: a decided row's input is redacted; the raw input's fingerprint was kept
+  // at that moment. Never recompute from the redacted json.
+  if (row && row.input_fingerprint) return { ok: true, fingerprint: row.input_fingerprint, row };
   if (!row || !row.input_json) {
     return { ok: false, reason: 'no_stored_input' };
   }
@@ -391,14 +396,72 @@ const AGENT_GATED_TOOLS = {
 // never contingent on an org having configured a matching GOV-4 policy.
 // quox#590-shape bypass is pinned directly in
 // test/calendarqApprovalMediation.test.js.
-const AGENT_ALWAYS_PROPOSE_TOOLS = new Set(['loop_halt', 'slot_assign', 'bob_dispatch_build', 'email_send', 'send_notification', 'remote_ssh', 'ssh_exec', 'db_query', 'alerts_manage', 'backup_run', 'keeper_backup_create', 'deploy_template', 'system_admin', 'proxmox_vm_action', 'proxmox_vm_clone', 'proxmox_vm_snapshot', 'proxmox_pool_configure', 'proxmox_pool_lease', 'proxmox_pool_release', 'docker_fleet_container_action', 'calendar_event_create', 'contacts_dial', 'contacts_send', 'contacts_context', 'contacts_dial_batch', 'contacts_send_batch', 'brain_garden_apply', 'proxmox_rehearse',
+const AGENT_ALWAYS_PROPOSE_TOOLS = new Set(['proposals_request_decision', 'intel_hypothesis_reassess', 'intel_prediction_resolve', 'lens_library_edit', 'loop_halt', 'slot_assign', 'bob_dispatch_build', 'email_send', 'send_notification', 'remote_ssh', 'ssh_exec', 'db_query', 'alerts_manage', 'backup_run', 'keeper_backup_create', 'deploy_template', 'system_admin', 'proxmox_vm_action', 'proxmox_vm_clone', 'proxmox_vm_snapshot', 'proxmox_pool_configure', 'proxmox_pool_lease', 'proxmox_pool_release', 'docker_fleet_container_action', 'calendar_event_create', 'contacts_dial', 'contacts_send', 'contacts_context', 'contacts_dial_batch', 'contacts_send_batch', 'contacts_add', 'brain_garden_apply', 'brain_tags_apply', 'proxmox_rehearse',
+  // NQ-KUMA P2: VIGIL's Uptime Kuma monitor writes. Never in DIRECT_REQUEST_OK_TOOLS: a human
+  // asking in chat does not skip the card for a change to what gets monitored and alerted on.
+  'kuma_monitor_add', 'kuma_monitor_edit', 'kuma_monitor_pause', 'kuma_monitor_resume', 'kuma_monitor_wire_alerts', 'kuma_monitor_delete',
+  // NQ-KUMA P8: silencing monitors for planned work and posting/unpinning PUBLIC status-page notices.
+  // Never in DIRECT_REQUEST_OK_TOOLS: a human asking in chat does not skip the card.
+  'kuma_maintenance_open', 'kuma_maintenance_end', 'kuma_status_incident_publish', 'kuma_status_incident_resolve',
+  // AQ-9H LADON P1a (owner S4, A18): a commitment confirm/done/drop asked for in chat files ONE card listing the
+  // resolved ids; the approved resume applies them as the approving human (lib/commitments/tools.js). Never in
+  // DIRECT_REQUEST_OK_TOOLS: the chat ask went to a model, the tap is the human's (done and dropped are terminal).
+  'commitments_request_transition',
+  // LUCID-INTELLIGENCE LI-4 (2026-11-17): chat's feedback on a LUCID insight files ONE card naming the insight by its
+  // headline; the approved resume records it as the approving human (lib/lucid/agentTools.js). Never in
+  // DIRECT_REQUEST_OK_TOOLS: insight feedback is a person's (insightStore.recordFeedback refuses agents).
+  'lucid_insight_feedback_request',
+  // LUCID-INTELLIGENCE LI-4 (2026-11-20): chat's change to the LUCID Herald's Pro switches (goal ranking, interruption
+  // budget) files ONE card naming each switch and its new value; the approved resume applies it (plan re-checked,
+  // approver must be an org admin or owner; lib/lucid/agentTools.js). Org settings writes from chat are held by default
+  // (settings_set, lib/settingsRisk.js deny-by-default). Never in DIRECT_REQUEST_OK_TOOLS. Its get action never reaches the gate.
+  'lucid_settings',
   // QUOXON-ASK lane J: a quox CLI write run for the caller. Not in DIRECT_REQUEST_OK_TOOLS;
   // superseded owner policy (J2, quox#852): a direct human ask for THIS change runs without
   // a card (quoxCliDirectAuthorizes); every other caller still gets the card.
   'quox_cli_write',
+  // WAZ-1: puts the Wazuh indexer password file on the Wazuh host. Never in DIRECT_REQUEST_OK_TOOLS.
+  'wazuh_indexer_credential_install',
+  // WAZ-6: creates a Quox alert hook, edits ossec.conf and restarts wazuh-manager. Never in DIRECT_REQUEST_OK_TOOLS.
+  'wazuh_hooks_install',
   // TRIAGE-TOOLS (2026-10-16): a mass dismiss of HITL info items. Never in DIRECT_REQUEST_OK_TOOLS:
   // an agent cannot silently mass-dismiss, and the auth route re-checks the approval id.
-  'hitl_bulk_dismiss']);
+  'hitl_bulk_dismiss',
+  // WAZ P4: ARGUS's three Wazuh writes. Never in DIRECT_REQUEST_OK_TOOLS: installing a security agent on a host,
+  // deleting one from the manager and triggering an active response (host isolation, firewall block) always get a card,
+  // even when a human asks in chat. Executors wrap withApprovalGate (lib/wazuhGated.js).
+  'wazuh_deploy_agent', 'wazuh_agent_remove', 'wazuh_active_response',
+  // WAZ P12 (VULCAN review): the host diagnosis a fix_needed card runs. Read-only, but it reaches the host, so a person
+  // decides every run: a direct call (ARGUS in chat, or a person's direct ask) files the card; only the approved resume
+  // runs it (lib/wazuhIncidentTools.js wraps withApprovalGate). Never in DIRECT_REQUEST_OK_TOOLS.
+  'wazuh_incident_diagnose',
+  // WAZ P12 R2 (VULCAN bar e): the CVE package upgrade a fix_needed patch card runs. It changes the host, so a person
+  // decides every run: always a card (risk high, step-up PIN), and the run itself refuses a decision that is not a
+  // person's with the PIN (lib/wazuhPatchProposal.js). Never in DIRECT_REQUEST_OK_TOOLS; no standing grant covers it.
+  'wazuh_patch_apply',
+  // QUOXON owner decision (6), 2026-11-05: blocking a mail sender or domain always gets a card, even when InboxQ
+  // calls inbox_block on the human's direct ask in its own sidebar. Never in DIRECT_REQUEST_OK_TOOLS.
+  'inbox_block',
+  // QLLAMA P4: minting a host push credential and revoking one always get a card, even on a person's direct ask
+  // (lib/qllamaTokenTools.js). Never in DIRECT_REQUEST_OK_TOOLS.
+  'llama_token_create', 'llama_token_revoke',
+  // QLLAMA P6: loading, pinning, unloading, pulling and deleting a model on an org Ollama host always get a card, even
+  // on a person's direct ask (lib/qllamaLifecycleTools.js). Never in DIRECT_REQUEST_OK_TOOLS.
+  'llama_warm', 'llama_unload', 'llama_pin', 'llama_pull', 'llama_rm', 'llama_bench',
+  // CO-P4 (docs/CONTENTQ_P4_CONTRACT.md): an agent queueing content to publish files ONE card showing the exact text
+  // and its frozen payload hash (lib/contentqQueueTools.js wraps withApprovalGate). Never in DIRECT_REQUEST_OK_TOOLS:
+  // a person asking in chat still gets the card. The only no-card path is a ContentQ standing grant, consulted below.
+  'content_queue']);
+
+// DENY-BY-DEFAULT org settings writes: an agent's settings_set files a human approval card (priority high),
+// bound to the exact key and value by the input fingerprint (a card approved for value A cannot release value
+// B), for every key except those in lib/settingsRisk.js SAFE_SETTINGS. A new setting is high risk until it is
+// classified. The human CLI and dashboard call the settings route directly and are not affected.
+const { isSafeSetting, SAFE_SETTINGS } = require('./settingsRisk.js');
+function isSensitiveSettingsWrite(toolName, input) {
+  if (toolName !== 'settings_set' || !input || typeof input !== 'object') return false;
+  return !isSafeSetting(input.key);
+}
 
 // AQ-9D P3 approval mode: NotesQ write tools are agent-gated ONLY when the org's
 // NOTESQ_AGENT_EDIT_POLICY is 'propose'. lib/notesqTools.js resolves that setting
@@ -449,7 +512,14 @@ function isAgentGated(toolName, ctx = {}) {
  */
 const DIRECT_REQUEST_OK_TOOLS = new Set([
   'ssh_exec', 'remote_ssh', 'db_query', 'proxmox_vm_action',
-  'alerts_manage', 'backup_run', 'keeper_backup_create', 'loop_halt', 'slot_assign',
+  'alerts_manage', 'backup_run', 'keeper_backup_create', 'slot_assign',
+  // VULCAN fork (a), 2026-11-16: alerts_silence (entity alerts.json, requiresApproval) reaches the SAME Alertmanager
+  // silence as alerts_manage action=silence, so it gets the SAME policy: a person's own direct, untainted ask runs it;
+  // every other caller (no direct ask, delegated, tainted, another user) still files the entity card.
+  'alerts_silence',
+  // loop_halt is deliberately NOT here (LOOPQ-HALT, 2026-10-26): its contract is "ALWAYS files a governed halt
+  // approval and returns the id". With it here, a human's direct ask skipped the card, the tool ran its kill
+  // straight away against a finished per-turn session and returned killed:false with no approval id, three times.
   'bob_dispatch_build', 'docker_fleet_container_action',
   // AQ-9D: in NotesQ approval mode the person asking IS the approval for their own
   // request; an agent acting unprompted still files a diff. Delete is not here, so
@@ -459,17 +529,58 @@ const DIRECT_REQUEST_OK_TOOLS = new Set([
   // ("get me ready for my call with X"), so their direct ask is the authorization. The outward lease
   // tools (dial, send and their batches) are NOT here: they still ask even when the human asked.
   'contacts_context',
+  // CONTACTSQ (owner 2026-10-25, "can not add contacts"): contacts_add only records a person the user just named; it
+  // reaches no one. Their direct ask in their own conversation is the authorization (an agent acting unprompted still
+  // files a card, see AGENT_ALWAYS_PROPOSE_TOOLS).
+  'contacts_add',
 ]);
 // Any match means "still ask". Deliberately broad: when in doubt, it asks.
 // #1071: a redirect to /dev/null, /dev/stdout or /dev/stderr is not a write; any other /dev target (a disk) is.
 const DESTRUCTIVE_SHELL = /(^|[\s;&|(])(sudo\s+)?(rm|rmdir|mkfs(\.\w+)?|dd|shred|wipefs|fdisk|parted|sgdisk|reboot|shutdown|poweroff|halt|kill|killall|pkill|userdel|groupdel|truncate|zpool)(\s|$)|crontab\s+-r|zfs\s+destroy|iptables\s+-[FX]|nft\s+flush|systemctl\s+(stop|disable|mask|kill|poweroff|reboot|halt|isolate)|docker\s+(rm|rmi|kill|stop|prune|system\s+prune|volume\s+rm|network\s+rm)|\b(qm|pct)\s+(stop|destroy|shutdown|reset|rollback)|\binit\s+[06]\b|>\s*\/(etc|boot|usr|var|bin|sbin|lib)|>\s*\/dev\/(?!(null|stdout|stderr)\b)|chmod\s+-R|chown\s+-R|drop\s+(table|database|schema)|\bdelete\s+from\b|\btruncate\s+table\b/i;
+// VULCAN (ENG_01M72R5765F2YC6W13D9CS6PW4): writes into system paths that do not use a `>` redirect, service
+// restarts, state-changing package managers, pipe-to-shell, crontab installs and account changes. Each is anchored
+// at a command position (line start, after ; & | ( or $(, then optional sudo/xargs/env/nohup and then/do/else) so a
+// read that merely MENTIONS the word ("grep install /var/log/dpkg.log", "getent passwd", "cat /etc/passwd") still
+// runs direct. A "segment" is the text up to the next ; & | or newline.
+const SHELL_CMD_AT = String.raw`(?:^|[;&|(\n]|\$\()\s*(?:(?:then|do|else)\s+)?(?:(?:sudo|xargs|env|nohup|command)\s+(?:-\S+\s+)*)*`;
+const SHELL_SYS_PATH = String.raw`['"]?(?:\/(?:etc|boot|usr|var|bin|sbin|lib|lib32|lib64|root|opt)(?:\/|\b)|[^\s;&|'"]*\.ssh\/)`;
+const SHELL_SEG = String.raw`[^;&|\n]*`;
+const SYSTEM_WRITE_SHELL = [
+  // tee (any arg) or chmod/chown/chgrp/chattr/truncate/dd (any arg) naming a system path
+  new RegExp(`${SHELL_CMD_AT}(?:tee|chmod|chown|chgrp|chattr|truncate|dd)\\b${SHELL_SEG}[\\s=]${SHELL_SYS_PATH}`, 'i'),
+  // sed in-place edit of a system path
+  new RegExp(`${SHELL_CMD_AT}sed\\b(?=${SHELL_SEG}\\s(?:-[a-zA-Z]*i|--in-place))${SHELL_SEG}\\s${SHELL_SYS_PATH}`, 'i'),
+  // mv touching a system path at all (it removes the source)
+  new RegExp(`${SHELL_CMD_AT}mv\\b${SHELL_SEG}\\s${SHELL_SYS_PATH}`, 'i'),
+  // cp / install / ln whose DESTINATION (last argument) is a system path; reading FROM /etc to /tmp is fine
+  new RegExp(`${SHELL_CMD_AT}(?:cp|install|ln|rsync)\\b${SHELL_SEG}\\s${SHELL_SYS_PATH}[^\\s;&|]*\\s*(?:$|[;&|\\n])`, 'i'),
+  // service state changes. Unit-file edits and manager reloads always ask. A plain restart/reload of an ordinary
+  // service stays direct (APPROVAL-SPAM e752727e2 pins "systemctl restart nginx" as a no-card ask); restarting the
+  // ssh daemon or the network stack can lock the operator out of the host, so those ask.
+  /\bsystemctl\s+(?:-\S+\s+)*(?:edit|daemon-reload|daemon-reexec)\b/i,
+  /\bsystemctl\s+(?:-\S+\s+)*(?:(?:try-|reload-or-)?restart|reload)\s+(?:-\S+\s+)*(?:sshd?|networking|network|NetworkManager|systemd-networkd|systemd-resolved|firewalld|ufw)(?:\.service)?\b/i,
+  /\bservice\s+(?:sshd?|networking|network|NetworkManager|firewalld|ufw)\s+(?:restart|reload|stop|force-reload)\b/i,
+  // package managers that change state
+  new RegExp(`${SHELL_CMD_AT}(?:apt|apt-get|aptitude|dnf|yum|zypper|apk|pip3?|python3?\\s+-m\\s+pip|npm|pnpm|yarn|snap|gem|dpkg)\\s+(?:-\\S+\\s+)*(?:install|i|add|remove|rm|del|uninstall|un|purge|autoremove|upgrade|dist-upgrade|full-upgrade|erase)\\b`, 'i'),
+  // pipe-to-shell and fetched-script execution
+  /\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+)?(?:ba|z|da|k)?sh\b/i,
+  /\b(?:ba|z|da|k)?sh\s+-c\s+["']?\$\(\s*(?:curl|wget)\b/i,
+  /<\(\s*(?:curl|wget)\b/i,
+  // crontab install (a file, stdin or -e); only -l is a read
+  new RegExp(`${SHELL_CMD_AT}crontab\\b(?!${SHELL_SEG}\\s-l\\b)`, 'i'),
+  // account and sudoers changes
+  new RegExp(`${SHELL_CMD_AT}(?:visudo|passwd|chpasswd|useradd|usermod|adduser|groupadd|groupmod|gpasswd)(?:\\s|$)`, 'i'),
+];
+function isDestructiveShell(cmd) {
+  return DESTRUCTIVE_SHELL.test(cmd) || SYSTEM_WRITE_SHELL.some((re) => re.test(cmd));
+}
 const READ_ONLY_SQL = /^\s*(select|show|explain|describe|desc|with)\b/i;
 const WRITE_SQL = /\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|replace|merge|attach|detach|vacuum|pragma)\b/i;
 
 function isDestructiveForDirectRequest(toolName, input = {}) {
   if (toolName === 'ssh_exec' || toolName === 'remote_ssh') {
     const cmd = String(input.command || '');
-    return !cmd.trim() || DESTRUCTIVE_SHELL.test(cmd);
+    return !cmd.trim() || isDestructiveShell(cmd);
   }
   if (toolName === 'db_query') {
     const q = String(input.query || input.sql || '');
@@ -500,6 +611,7 @@ function quoxCliDirectAuthorizes(input, ctx = {}) {
     const plan = require('./quoxCliTools.js').planCall(input || {});
     if (!plan.ok || plan.cls.class === 'never') return null;
     if (!require('./quoxCli/directIntent.js').askMatchesLeaf(human.message, plan.built, plan.argv)) return null;
+    if (!cliAskUnnegated(human.message, plan.built, plan.argv)) return null;
   } catch { return null; }
   return human;
 }
@@ -512,6 +624,18 @@ function quoxCliDirectAuthorizes(input, ctx = {}) {
 // X, then tag it"). A bare quote binds to nothing, so it never counts. HYPERION review 2026-10-17.
 const RETRACT_PHRASE = /\b(?:actually,?\s+no|no,?\s+wait|wait,?\s+no|never\s?mind|cancel\s+that|scratch\s+that|forget\s+(?:it|that)|on\s+second\s+thoughts?|ignore\s+that|undo\s+that|(?:don'?t|do\s+not)\s+do\s+(?:it|that|this)|nah|belay\s+that|scrap\s+(?:it|that)|hold\s+off|not\s+now)\b/i;
 const RETRACT_CLAUSE = /(?:^|[.!?;,]|\s[-\u2013\u2014])\s*(?:no|don'?t|do\s+not|never|cancel|stop)\b(?!\s+(?:the|my|a|an|this|that)\s+\w)/i;
+// VULCAN 2026-11-11 (2): negation and retraction are judged on BOTH views of the ask (lib/quoxCli/directIntent.js
+// askViews): the stripped text and the copy where zero-width characters are spaces ("do\u200Bnot" reads "do not").
+// A negator or retraction in either keeps the card. Offsets are into view.text.
+function negatedIn(view, from, to, neg) {
+  return neg.test(view.text.slice(from, to)) || neg.test(view.spaced.slice(view.toSpaced(from), view.toSpaced(to)));
+}
+function retractedFrom(view, end) {
+  return [view.text.slice(end), view.spaced.slice(view.toSpaced(end))].some((r) => {
+    const rest = r.replace(/"[^"]*"/g, ' ');
+    return RETRACT_PHRASE.test(rest) || RETRACT_CLAUSE.test(rest);
+  });
+}
 const NOTE_OBJECT = '(?:a|an|my|the|this|that|new|another)\\s+(?:[a-z0-9]+\\s+){0,2}notes?\\b';
 function noteWriteAsk(verbs) {
   // HYPERION follow-up: "change the text of my note X" names the note through "the text/contents/body/title of".
@@ -529,22 +653,19 @@ function noteWriteAsk(verbs) {
     return out;
   };
   // the END offset (in the whole ask) of the last unnegated match in one sentence, or -1
-  const lastEnd = (sent, re) => { let e = -1; for (const m of sent.matchAll(re)) if (!NEG.test(sent.slice(0, m.index))) e = m.index + m[0].length; return e; };
+  const lastEnd = (view, sent, at, re) => { let e = -1; for (const m of sent.matchAll(re)) if (!negatedIn(view, at, at + m.index, NEG)) e = m.index + m[0].length; return e; };
   // SITE-CLI 2026-10-17: a retraction AFTER the authorizing verb (same sentence or later) means no authorization.
   // Quoted text is the note's own words, never a retraction; a bare negator retracts only when it opens a clause.
-  const retracted = (rest) => {
-    const r = rest.replace(/"[^"]*"|\u201c[^\u201d]*\u201d/g, ' ');
-    return RETRACT_PHRASE.test(r) || RETRACT_CLAUSE.test(r);
-  };
   return { test: (ask) => {
-    const t = String(ask || ''); let end = -1;
+    const view = require('./quoxCli/directIntent.js').askViews(ask);
+    const t = view.text; let end = -1;
     for (const { s: sent, at, q } of sentences(t)) {
       if (q) continue;
-      let e = lastEnd(sent, named);
-      if (namesANote.test(sent)) e = Math.max(e, lastEnd(sent, pronoun));
+      let e = lastEnd(view, sent, at, named);
+      if (namesANote.test(sent)) e = Math.max(e, lastEnd(view, sent, at, pronoun));
       if (e >= 0) end = at + e;
     }
-    return end >= 0 && !retracted(t.slice(end));
+    return end >= 0 && !retractedFrom(view, end);
   } };
 }
 const DELEGATED_TOOL_ASK = {
@@ -557,10 +678,149 @@ const DELEGATED_TOOL_ASK = {
   notesq_restore: noteWriteAsk('restore|undelete|recover|bring\\s+back'),
 };
 
+// WAZ (VULCAN ruling 2026-11-16): the act a person's own words must ask for before their direct ask rides a
+// delegation hop to a specialist they did not name (delegatedDirectAskAuthorizes). Judged per sentence like
+// noteWriteAsk: an unnegated silence / mute / snooze used as a VERB (not "the current silence"), never in a plain
+// question (the polite "could you ..." form excepted), and no retraction after it.
+function alertSilenceAsk() {
+  const verb = /(?<!\b(?:the|a|an|this|that|any|my|current|active|existing|those|these|its|their)\s+)\b(?:silence|mute|snooze)\b(?!s\b)/gi;
+  const NEG = /\b(?:don'?t|do\s+not|never|no|not|stop|avoid|without)\b/i;
+  const POLITE_ASK = /^\s*(?:(?:please|pls|hey|hi|quox)[,\s]+)*(?:can|could|would|will)\s+you\b|^\s*please\b/i;
+  return { test: (ask) => {
+    const view = require('./quoxCli/directIntent.js').askViews(ask);
+    const p = view.text.split(/([.!?;])(?=\s|$)/); let off = 0; let end = -1;
+    for (let i = 0; i < p.length; i += 2) {
+      const sent = p[i]; const at = off; const q = p[i + 1] === '?' && !POLITE_ASK.test(sent);
+      off += sent.length + (p[i + 1] || '').length;
+      if (q) continue;
+      for (const m of sent.matchAll(verb)) if (!negatedIn(view, at, at + m.index, NEG)) end = at + m.index + m[0].length;
+    }
+    return end >= 0 && !retractedFrom(view, end);
+  } };
+}
+// Kept apart from DELEGATED_TOOL_ASK on purpose: these tools ride a hop ONLY through delegatedDirectAskAuthorizes
+// (every VULCAN condition), never through the ask-names-the-specialist path.
+const DELEGATION_HOP_TOOL_ASK = {
+  alerts_manage: alertSilenceAsk(),
+  alerts_silence: alertSilenceAsk(),
+};
+
+/**
+ * VULCAN gap (iv), 2026-11-16: the matcher values a silence would apply, or null when it is not a plain, named,
+ * exact silence (no matcher, an empty value, isRegex, or a regex/glob metacharacter). alerts_manage takes one
+ * alert_name (alertname=<it>); alerts_silence takes matchers as { label: value } (or a list of { name, value, isRegex }).
+ */
+const SILENCE_WILDCARD = /[*?[\]{}()|^$\\+~]|\.\*|\.\+/;
+function silenceMatcherValues(toolName, input = {}) {
+  let pairs = [];
+  if (toolName === 'alerts_manage') pairs = [{ value: input.alert_name, isRegex: false }];
+  else if (toolName === 'alerts_silence') {
+    const m = input.matchers;
+    if (Array.isArray(m)) pairs = m.map((x) => (x && typeof x === 'object' ? { value: x.value, isRegex: x.isRegex === true || x.isEqual === false } : { value: null }));
+    else if (m && typeof m === 'object') pairs = Object.values(m).map((v) => ({ value: v, isRegex: false }));
+  } else return null;
+  if (!pairs.length) return null;
+  const out = [];
+  for (const { value, isRegex } of pairs) {
+    if (isRegex || (typeof value !== 'string' && typeof value !== 'number')) return null;
+    const v = String(value).trim();
+    if (!v || SILENCE_WILDCARD.test(v)) return null;
+    out.push(v);
+  }
+  return out;
+}
+/** Is every value named in the ask as a whole token (case-insensitive)? */
+function askNamesEveryValue(ask, values) {
+  if (!ask || typeof ask !== 'string' || !Array.isArray(values) || !values.length) return false;
+  return values.every((v) => new RegExp(`(?<![A-Za-z0-9_])${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_])`, 'i').test(ask));
+}
+
+/** Does the specialist hold this tool in its own grant (the static pool, entity tools included)? Fail closed. */
+function specialistHoldsTool(agentId, toolName) {
+  try {
+    const at = require('./agentTools.js');
+    const key = typeof at.canonicalAgentId === 'function' ? at.canonicalAgentId(agentId) : agentId;
+    const pool = at.AGENT_TOOLS && at.AGENT_TOOLS[key];
+    return Array.isArray(pool) && pool.includes(toolName);
+  } catch { return false; }
+}
+
+/**
+ * WAZ (VULCAN ruling 2026-11-16, proven live 20:44Z: "Mute the alert named X" to default chat went quox -> metrics and
+ * carded). A person's direct ask rides ONE delegation hop to a specialist their words did not name, only when ALL hold:
+ *  1. the server-minted invocation (ctx.delegationInvocation, never a body) is depth 1, for this org, this specialist
+ *     and this person (initiating_user_id === ctx.userId === the registry entry's user);
+ *  2. the parent's (quox's) registry entry, found by the invocation's recorded conversation keys, is untainted and
+ *     belongs to the agent that minted the hop;
+ *  3. the specialist's own entry is untainted: the same entry when it shares the parent's key, else its own (an
+ *     aliased entry); a specialist key with no entry cannot show its taint, so it holds;
+ *  4. the call is the invocation's recorded expect_tool, is in DIRECT_REQUEST_OK_TOOLS, is inside authorized_scope when
+ *     that is a Set, and is in the specialist's own grant;
+ *  5. the person's own words ask for this act (DELEGATION_HOP_TOOL_ASK). The tool's own bounds (destructive input, the
+ *     silence duration parser and cap) still apply after this;
+ *  6. every matcher value of the silence is named in the person's own words (whole token, any case); no matcher, an
+ *     empty value, a regex or a wildcard holds (VULCAN gap iv).
+ * Returns { human, hop } or null (null keeps the card).
+ */
+function delegatedDirectAskAuthorizes(toolName, input, ctx = {}) {
+  const inv = ctx.delegationInvocation;
+  if (!inv || typeof inv !== 'object') return null;
+  if (Number(inv.depth) !== 1 || Number(ctx._delegationDepth) > 1) return null;
+  if (!Array.isArray(inv.ancestor_chain) || inv.ancestor_chain.length !== 2) return null;
+  if (Number(inv.expires_at) && Date.now() > Number(inv.expires_at)) return null;
+  const agent = String(ctx.agentId || '').trim().toLowerCase();
+  if (!agent || agent !== String(inv.child_agent || '').toLowerCase()) return null;
+  if (!ctx.orgId || String(inv.org_id || '') !== String(ctx.orgId)) return null;
+  const uid = inv.initiating_user_id ? String(inv.initiating_user_id) : '';
+  if (!uid || !ctx.userId || String(ctx.userId) !== uid) return null;
+  if (!inv.expect_tool || inv.expect_tool !== toolName) return null;
+  if (!DIRECT_REQUEST_OK_TOOLS.has(toolName)) return null;
+  const verb = DELEGATION_HOP_TOOL_ASK[toolName];
+  if (!verb) return null;
+  if (inv.authorized_scope instanceof Set && !inv.authorized_scope.has(toolName)) return null;
+  if (!specialistHoldsTool(agent, toolName)) return null;
+  // 2: every parent key that has an entry must be untainted; at least one must exist.
+  const parentKeys = Array.isArray(inv.conversation_keys) ? inv.conversation_keys.filter(Boolean).map(String) : [];
+  let parent = null;
+  for (const k of parentKeys) {
+    if (!directRequestRegistry.driverFor(k, ctx.orgId)) continue;
+    const e = directRequestRegistry.isDirectRequest(k, ctx.orgId);
+    if (!e) return null;
+    if (!parent) parent = e;
+  }
+  if (!parent || parent.userId !== uid) return null;
+  if ((parent.agentId || 'quox') !== String(inv.parent_agent || '').toLowerCase()) return null;
+  // 3: the specialist's own turn.
+  const childKey = String(ctx.conversationId || ctx.session_id || '');
+  if (!childKey) return null;
+  if (!parentKeys.includes(childKey)) {
+    const child = directRequestRegistry.isDirectRequest(childKey, ctx.orgId);
+    if (!child || child.userId !== uid) return null;
+    if (child.delegatedTo && child.delegatedTo !== agent) return null;
+  }
+  if (!verb.test(parent.ask || '')) return null;
+  // 6 (VULCAN gap iv): every matcher value of the silence is named in the person's own words; wildcards never ride.
+  if (!askNamesEveryValue(parent.ask, silenceMatcherValues(toolName, input))) return null;
+  return { human: parent, hop: { parent_agent: String(inv.parent_agent || ''), child_agent: agent, invocation_id: inv.invocation_id || null, turn_id: inv.turn_id || null, expect_tool_source: inv.expect_tool_source || null } };
+}
+
+/** Witness a direct-ask authorization: the via-delegation hop gets its own intent naming both agents. */
+function witnessDirectRequest(toolName, ctx, human) {
+  if (typeof ctx.emitEnvelope !== 'function') return;
+  try {
+    if (human.viaDelegation) {
+      const h = human.viaDelegation;
+      ctx.emitEnvelope({ intent: 'quox.approval.direct_ask_via_delegation', payload: { tool: toolName, parent_agent: h.parent_agent, child_agent: h.child_agent, invocation_id: h.invocation_id, turn_id: h.turn_id, expect_tool_source: h.expect_tool_source || null, human: human.userId, conversation: ctx.conversationId || ctx.session_id || null } });
+    } else {
+      ctx.emitEnvelope({ intent: 'quox.approval.direct_request', payload: { tool: toolName, agent: ctx.agentId || null, human: human.userId, conversation: ctx.conversationId || ctx.session_id || null } });
+    }
+  } catch { /* evidence never blocks */ }
+}
+
 function directRequestAuthorizes(toolName, input, ctx = {}) {
   if (toolName === 'quox_cli_write') return quoxCliDirectAuthorizes(input, ctx);
   if (!DIRECT_REQUEST_OK_TOOLS.has(toolName)) return null;
-  const human = directRequestRegistry.isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId);
+  let human = directRequestRegistry.isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId);
   if (!human) return null;
   // Only the human's OWN turn rides their say-so: /api/v1/tools/execute takes a
   // body-supplied session_id, so another member or an agent that learned the
@@ -577,15 +837,227 @@ function directRequestAuthorizes(toolName, input, ctx = {}) {
   const humanAgent = human.agentId || 'quox';
   const delegated = Number(ctx._delegationDepth) > 0 || !!(agent && agent !== humanAgent);
   if (delegated) {
-    const verb = DELEGATED_TOOL_ASK[toolName];
-    if (!verb || !agent || !verb.test(human.ask || '')) return null;
-    if (human.delegatedTo && agent !== human.delegatedTo) return null;
-    let names = [agent];
-    try { const a = require('./entityAssistantLoader').getAssistant(agent); names = [agent, a?.identity?.name, a?.identity?.shortName]; } catch { /* id alone */ }
-    if (!directRequestRegistry.askNamesAgent(human.ask, directRequestRegistry.specialistNames(agent, names))) return null;
+    const namedRides = (() => {
+      const verb = DELEGATED_TOOL_ASK[toolName];
+      if (!verb || !agent || !verb.test(human.ask || '')) return false;
+      if (human.delegatedTo && agent !== human.delegatedTo) return false;
+      let names = [agent];
+      try { const a = require('./entityAssistantLoader').getAssistant(agent); names = [agent, a?.identity?.name, a?.identity?.shortName]; } catch { /* id alone */ }
+      return directRequestRegistry.askNamesAgent(human.ask, directRequestRegistry.specialistNames(agent, names));
+    })();
+    if (!namedRides) {
+      // WAZ: the one other way a delegated hop rides: every VULCAN condition on the server-minted invocation.
+      const via = delegatedDirectAskAuthorizes(toolName, input, ctx);
+      if (!via) return null;
+      human = { ...via.human, viaDelegation: via.hop };
+    }
   }
   if (isDestructiveForDirectRequest(toolName, input)) return null;
   return human;
+}
+
+/**
+ * Proof case actions/action-delete (2026-10-19), owner rule feedback-direct-user-action-is-authorization-2026-10-02:
+ * the human's direct, explicit ask for a NATIVE destructive tool is the authorization, so the quox#1290 destructive
+ * default gate (referenceMonitor) does not raise a card for it. Same floor as quox_cli_write (quoxCliDirectAuthorizes)
+ * and the same act check (lib/quoxCli/directIntent.js askMatchesLeaf), with the tool's removal verb + thing as the leaf:
+ *  - a verified human is driving this conversation, untainted, and this call is THEIR turn (same userId);
+ *  - not a system/agent actor, not a delegated hop (depth or another agent), not an aliased specialist entry;
+ *  - one sentence of their ask, not a question (polite "could you ..." excepted), names the thing (action_delete:
+ *    "action", delete_workflow: "workflow") AND carries an unnegated removal word, with no retraction after it.
+ * Returns { userId, orgId, agentId, ask } or null (null keeps the card). Connector tools never reach this: only the
+ * native path injects it.
+ */
+const DESTRUCTIVE_NOUN_ALIASES = { notesq: ['note'], brain: ['memory'], repo: ['repository'] };
+const DESTRUCTIVE_NEG = /\b(?:don'?t|do\s+not|never|no|not|stop|avoid|without)\b/i;
+const DESTRUCTIVE_POLITE_ASK = /^\s*(?:(?:please|pls|hey|hi|quox)[,\s]+)*(?:can|could|would|will)\s+you\b|^\s*please\b/i;
+function destructiveLeaf(toolName, input) {
+  const { DESTRUCTIVE_VERBS } = require('./referenceMonitor.js');
+  const verbs = new Set(DESTRUCTIVE_VERBS.split('|'));
+  const parts = String(toolName || '').toLowerCase().split('_').filter(Boolean);
+  const i = parts.findIndex((p) => verbs.has(p));
+  if (i >= 0) return { verb: parts[i], noun: parts[i + 1] || parts[i - 1] || null };
+  const m = input && typeof input.action === 'string' ? input.action.toLowerCase().match(/^\s*([a-z]+)/) : null;
+  if (!m || !verbs.has(m[1])) return null;
+  const rest = parts.filter((p) => !['manage', 'action', 'tool', 'tools'].includes(p));
+  return { verb: m[1], noun: rest[rest.length - 1] || null };
+}
+function destructiveAskNames(ask, leaf) {
+  const { askMatchesLeaf, ACTION_WORDS, askViews } = require('./quoxCli/directIntent.js');
+  const nouns = [leaf.noun, ...(DESTRUCTIVE_NOUN_ALIASES[leaf.noun] || [])];
+  const verbWords = [leaf.verb, ...(ACTION_WORDS[leaf.verb] || [])].filter((w) => /^[a-z]+$/.test(w));
+  const verbRe = new RegExp(`\\b(?:${verbWords.map((w) => w.replace(/e$/, '')).join('|')})\\w*`, 'gi');
+  const view = askViews(ask);
+  const text = view.text;
+  const parts = text.split(/([.!?;])(?=\s|$)/);
+  let end = -1; let off = 0;
+  for (let k = 0; k < parts.length; k += 2) {
+    const sent = parts[k]; const at = off;
+    off += sent.length + (parts[k + 1] || '').length;
+    if (parts[k + 1] === '?' && !DESTRUCTIVE_POLITE_ASK.test(sent)) continue; // a question is never the ask
+    if (!nouns.some((n) => askMatchesLeaf(sent, { leaf: { path: [n, leaf.verb] } }, []))) continue; // thing + verb, same sentence
+    for (const m of sent.matchAll(verbRe)) {
+      if (!negatedIn(view, at, at + m.index, DESTRUCTIVE_NEG)) end = Math.max(end, at + m.index + m[0].length);
+    }
+  }
+  if (end < 0) return false;
+  return !retractedFrom(view, end);
+}
+// VULCAN 2026-11-11: askMatchesLeaf only checks that the thing and an action word appear, so "Don't delete the
+// nightly workflow" authorized workflow delete with no card. The same per-sentence rule as destructiveAskNames:
+// one sentence names the leaf (askMatchesLeaf on that sentence) and carries an action word with no negator earlier
+// in that sentence, and nothing after the last such word retracts it.
+function cliAskUnnegated(message, built, argv) {
+  const { askMatchesLeaf, leafVerbWords, askViews } = require('./quoxCli/directIntent.js');
+  const verbWords = leafVerbWords(built, argv).filter((w) => /^[a-z]+(?: [a-z]+)*$/.test(w));
+  if (!verbWords.length) return false;
+  const verbRe = new RegExp(`\\b(?:${verbWords.map((w) => w.replace(/e$/, '').replace(/ /g, '\\s+')).join('|')})\\w*`, 'gi');
+  const view = askViews(message);
+  const text = view.text;
+  const parts = text.split(/([.!?;])(?=\s|$)/);
+  let end = -1; let off = 0;
+  for (let k = 0; k < parts.length; k += 2) {
+    const sent = parts[k]; const at = off;
+    off += sent.length + (parts[k + 1] || '').length;
+    if (!askMatchesLeaf(sent, built, argv)) continue;
+    for (const m of sent.matchAll(verbRe)) {
+      if (!negatedIn(view, at, at + m.index, DESTRUCTIVE_NEG)) end = Math.max(end, at + m.index + m[0].length);
+    }
+  }
+  if (end < 0) return false;
+  return !retractedFrom(view, end);
+}
+/**
+ * THE direct-human floor (one predicate, shared): is THIS call the verified human's own turn, with the agent
+ * they are talking to, and nothing in between? destructiveDirectAuthorizes, settingsDirectAuthorizes and the
+ * email_read InboxQ mailbox fallback (agentTools.js, VULCAN FND_01M6Q5V0Q5C0DYB6EMK8ZAMPPR) all consume it, so
+ * a hardening here reaches every caller. `human` is directRequestRegistry.isDirectRequest(...) for the ctx's
+ * conversation (untainted, unexpired). Refuses: no/other/system user; a non-human actorType; a delegated hop
+ * (depth, or an aliased specialist entry: delegatedTo); an agent other than the one the human is talking to
+ * (a turn with no agent recorded talked to quox). With requireAuthenticatedTurn, the ctx must also PROVE the
+ * caller holds the human's turn: a per-turn credential (turnId, signed claim on tools/execute) or the user's
+ * own access JWT whose subject is ctx.userId. A service-key caller (body-supplied session/user/org on
+ * /api/v1/tools/execute) has neither. Returns { agent, humanAgent } or null.
+ */
+function directHumanFloor(ctx = {}, human, { requireAuthenticatedTurn = false } = {}) {
+  if (!human) return null;
+  if (!ctx.userId || String(ctx.userId) !== human.userId || String(ctx.userId).toLowerCase() === 'system') return null;
+  if (ctx.actorType && !['user', 'human'].includes(String(ctx.actorType).toLowerCase())) return null;
+  if (Number(ctx._delegationDepth) > 0 || human.delegatedTo) return null;
+  const agent = String(ctx.agentId || '').trim().toLowerCase();
+  const humanAgent = human.agentId || 'quox';
+  if (agent && agent !== humanAgent) return null;
+  if (requireAuthenticatedTurn && !ctxProvesHumanTurn(ctx)) return null;
+  return { agent, humanAgent };
+}
+function ctxProvesHumanTurn(ctx = {}) {
+  if (ctx.turnId) return true;
+  if (!ctx.token || typeof ctx.token !== 'string') return false;
+  try {
+    const r = require('../utils/wsAuth.js').verifyToken(ctx.token);
+    return !!(r && r.valid && r.payload && r.payload.sub && String(r.payload.sub) === String(ctx.userId));
+  } catch { return false; }
+}
+function destructiveDirectAuthorizes(toolName, input, ctx = {}) {
+  const human = directRequestRegistry.isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId);
+  if (!human || !human.ask) return null;
+  const floor = directHumanFloor(ctx, human);
+  if (!floor) return null;
+  const { agent, humanAgent } = floor;
+  try {
+    const leaf = destructiveLeaf(toolName, input);
+    if (!leaf || !leaf.noun) return null;
+    if (!destructiveAskNames(human.ask, leaf)) return null;
+  } catch { return null; }
+  return { userId: human.userId, orgId: human.orgId, agentId: agent || humanAgent, ask: human.ask };
+}
+
+/**
+ * Owner rule (never double-approve): the human's OWN message this turn that directly asks for THIS exact settings
+ * change IS the authorization, so no card. Same floor as destructiveDirectAuthorizes (directRequestRegistry: a
+ * verified human, untainted, same user, the agent they are talking to, no delegated hop, not a system/agent actor;
+ * the ask is the user's message text, never tool output or model text), plus one sentence of the ask that is not a
+ * question (polite excepted), carries an unnegated change verb, no retraction after it, and names BOTH the key
+ * (or a plain-words alias) AND the value. For RESEARCH_TRUSTED_DOMAINS the value is a whole list, so every token
+ * that is not already on the built-in default list must be named. An ask for key A never releases key B, nor
+ * value X value Y. Returns { userId, orgId, agentId, ask } or null (null keeps the card).
+ */
+const SETTINGS_KEY_ALIASES = {
+  RESEARCH_TRUSTED_DOMAINS: ['trusted research domains', 'trusted research domain', 'trusted research list', 'research trusted domains', 'trusted domains'],
+  RESEARCH_SEARXNG_URL: ['searxng url', 'searxng base url'],
+};
+const SETTINGS_CHANGE_VERB = /\b(?:set|change|update|add|allow|trust|remove|delete|drop|enable|disable|turn|switch|make|configure|use|put|point)\w*/gi;
+const escRe = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function sentenceMentions(sentLower, needle) {
+  const n = String(needle).toLowerCase();
+  if (!n) return false;
+  return new RegExp(`(?:^|[^a-z0-9_.@/-])${escRe(n)}(?=$|[^a-z0-9_@-]|\\.(?:$|\\s))`, 'i').test(sentLower);
+}
+function settingsDirectAuthorizes(input, ctx = {}) {
+  const human = directRequestRegistry.isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId);
+  if (!human || !human.ask) return null;
+  const floor = directHumanFloor(ctx, human);
+  if (!floor) return null;
+  const { agent, humanAgent } = floor;
+  try {
+    const key = String(input && input.key == null ? '' : input.key).trim().toUpperCase();
+    const value = String(input && input.value == null ? '' : input.value).trim();
+    if (!key || !value) return null;
+    const names = [key, key.replace(/_/g, ' '), ...(SETTINGS_KEY_ALIASES[key] || [])];
+    let needed;
+    if (key === 'RESEARCH_TRUSTED_DOMAINS') {
+      const defaults = new Set(require('./researchTrustedDefaults.js').DEFAULT_TRUSTED_SETTING.split(','));
+      needed = value.toLowerCase().split(/[\s,]+/).filter(Boolean).filter((t) => !defaults.has(t));
+      // a list made only of default tokens can narrow but never widen the default, so the ask need only name the key
+    } else {
+      needed = [value];
+    }
+    const view = require('./quoxCli/directIntent.js').askViews(human.ask);
+    const text = view.text;
+    const parts = text.split(/([.!?;])(?=\s|$)/);
+    let end = -1; let off = 0;
+    for (let k = 0; k < parts.length; k += 2) {
+      const sent = parts[k]; const at = off;
+      off += sent.length + (parts[k + 1] || '').length;
+      if (parts[k + 1] === '?' && !DESTRUCTIVE_POLITE_ASK.test(sent)) continue;
+      const lower = sent.toLowerCase();
+      if (!names.some((n) => sentenceMentions(lower, n))) continue;
+      if (!needed.every((v) => sentenceMentions(lower, v))) continue;
+      for (const m of sent.matchAll(SETTINGS_CHANGE_VERB)) {
+        if (!negatedIn(view, at, at + m.index, DESTRUCTIVE_NEG)) end = Math.max(end, at + m.index + m[0].length);
+      }
+    }
+    if (end < 0) return null;
+    if (retractedFrom(view, end)) return null;
+  } catch { return null; }
+  return { userId: human.userId, orgId: human.orgId, agentId: agent || humanAgent, ask: human.ask };
+}
+/** True when this settings_set must file a card: not SAFE and not directly asked for by the human this turn. */
+function settingsWriteNeedsCard(toolName, input, ctx = {}) {
+  if (!isSensitiveSettingsWrite(toolName, input)) return false;
+  return !settingsDirectAuthorizes(input, ctx);
+}
+
+// FND_01M8FKHKJWDT29QJSQM7VT7D93 (VULCAN): Browser-Q's Act writes act on a live page (click, type, fill_form incl. its
+// submit, select), so every agent call files a card, on every origin (no allowlisted-origin carve-out) and never on a
+// direct ask (not in DIRECT_REQUEST_OK_TOOLS). Enforced at the executeTool choke (lib/agentTools.js), where every agent
+// tool call passes, like settings_set; the card binds the resolved target (lib/browserApprovalTarget.js). The one
+// unheld caller is the person-only CLI Act route: ctx.actPlaneOnBehalfOf is set only by server.js toolsExec from
+// lib/browserActPersonRoute.js's Symbol run marker (never from input), with the server-chosen agent browser-q.
+const BROWSER_ACT_WRITE_TOOLS = new Set(['browser_click', 'browser_type', 'browser_fill_form', 'browser_select']);
+// VULCAN follow-up: browser_replay (saved or inline sequence) and browser_objective_execute (a planned objective) run
+// steps that click, type and fill, so they are held the same way, always (a card for every agent run), with the same
+// person-run exemption. Their reads (browser_sequence_list, browser_objective_get) stay free.
+// Follow-up 2: browser_objective_run (create + plan + start in one call) and browser_download (clicks a download link
+// by selector or text) act on the page too.
+const BROWSER_ACT_RUN_TOOLS = new Set(['browser_replay', 'browser_objective_execute', 'browser_objective_run', 'browser_download']);
+function isActPlanePersonRun(ctx = {}) {
+  return !!(ctx && ctx.actPlaneOnBehalfOf && ctx.actPlaneOnBehalfOf.user_id
+    && String(ctx.agentId ?? '').trim().toLowerCase() === 'browser-q');
+}
+/** True when this Browser-Q Act write must file a card: every caller except the verified person on the Act route. */
+function browserActWriteNeedsCard(toolName, ctx = {}) {
+  return (BROWSER_ACT_WRITE_TOOLS.has(toolName) || BROWSER_ACT_RUN_TOOLS.has(toolName)) && !isActPlanePersonRun(ctx);
 }
 
 /**
@@ -692,10 +1164,73 @@ function buildAgentGateProposal(toolName, input, ctx) {
   }
   const agentLabel = (ctx.agentId || 'agent').toUpperCase();
 
+  // APPROVALS 2026-10-26: a governed loop tool's card names the loop (title + id), what happens, who asked.
+  const loopDescribe = require('./loopApprovalDescribe.js').LOOP_TOOL_DESCRIBERS[toolName];
+  if (loopDescribe) return loopDescribe(input, ctx);
+
+  // WAZ P4: ARGUS's Wazuh writes name the host or agent (name and id) and the command in plain words.
+  const wazuhDescribe = require('./wazuhApprovalDescribe.js').WAZUH_DESCRIBERS[toolName];
+  if (wazuhDescribe) return wazuhDescribe(input, ctx);
+
+  // QUOXON 2026-11-05: system_admin and the pool lease/release name the operation, host or VM in plain words,
+  // and say whether they only read (access), never the generic "approve unknown".
+  const systemDescribe = require('./systemApprovalDescribe.js').SYSTEM_DESCRIBERS[toolName];
+  if (systemDescribe) return systemDescribe(input, ctx);
+
+  // QINTEL proposals loop piece 4 (VULCAN 2026-11-27): a chat-filed decision request names the proposal title, the verb
+  // and the bound revision in plain words, and what a yes does; it refuses a binding that is no longer current.
+  if (toolName === 'proposals_request_decision') {
+    return require('./proposalsDecisionRequestTool.js').describeDecisionRequest(input, ctx);
+  }
+
+  // AQ-9H LADON P1a: each commitment by id, its `what` and the target state; never the verbatim quote.
+  if (toolName === 'commitments_request_transition') {
+    return require('./commitments/tools.js').describeTransitionProposal(input, ctx);
+  }
+
+  // QLLAMA P4: the push-token card names the host (create) or the token id (revoke) and says the token is shown once.
+  if (toolName === 'llama_token_create' || toolName === 'llama_token_revoke') {
+    return require('./qllamaTokenTools.js').describeTokenProposal(toolName, input, ctx);
+  }
+
+  // QLLAMA P6: the model lifecycle card names the action, the model, the host label and the fit check in plain words.
+  // QLLAMA P8: + llama_bench (host label, model, workload and the fit line).
+  if (['llama_warm', 'llama_unload', 'llama_pin', 'llama_pull', 'llama_rm', 'llama_bench'].includes(toolName)) {
+    return require('./qllamaLifecycleTools.js').describeLifecycleProposal(toolName, input, ctx);
+  }
+
+  // LUCID-INTELLIGENCE LI-4: the insight by its headline, the verdict and the note; refuses an insight the person cannot see.
+  if (toolName === 'lucid_insight_feedback_request') {
+    return require('./lucid/agentTools.js').describeFeedbackProposal(input, ctx);
+  }
+
+  // LUCID-INTELLIGENCE LI-4: each Herald switch in plain words with its new value; refuses an update it cannot describe.
+  if (toolName === 'lucid_settings') {
+    return require('./lucid/agentTools.js').describeSettingsProposal(input, ctx);
+  }
+
+  // CO-P4: the exact text to be published, where, when, the frozen payload hash and why it asks.
+  if (toolName === 'content_queue') {
+    return require('./contentq/queue.js').describeQueueProposal(input, ctx);
+  }
+
   // QUOXON-ASK lane J: the exact command line, what the leaf does and who it runs as,
   // planned by the same code that executes it (lib/quoxCliTools.js planCall).
   if (toolName === 'quox_cli_write') {
     return require('./quoxCliTools.js').describeProposal(input, ctx);
+  }
+
+  // settings_set on a security-sensitive key: the exact key and the exact new value, so no human approves blind.
+  if (isSensitiveSettingsWrite(toolName, input)) {
+    const k = escapeCalendarQMarkdown(String(input.key).trim());
+    const v = escapeCalendarQMarkdown(String(input.value == null ? '' : input.value).slice(0, 1500));
+    return {
+      targetId: String(input.key).trim(),
+      reason: '',
+      title: `${agentLabel} proposes: change setting ${k}`,
+      bodyMd: `**${agentLabel}** proposes to set the org setting \`${k}\` (not on the safe-to-change-without-asking list) to:\n\n> ${v}\n\n` +
+        `Approving releases exactly this key and this value, nothing else. Deny it if you did not ask for this change.`,
+    };
   }
 
   // contacts_dial / contacts_send (CONTACTSQ P1): name the person (display name looked up
@@ -724,10 +1259,12 @@ function buildAgentGateProposal(toolName, input, ctx) {
     const store = require('./contactsq/store.js');
     const policy = require('./contactsq/policy.js');
     const purpose = typeof input.purpose === 'string' && input.purpose ? input.purpose : 'service';
-    const nameOf = (id) => {
-      try { const row = store.getContactRow(ctx.orgId, id); if (row) return escapeCalendarQMarkdown(row.display_name); } catch { /* card still renders */ }
+    // Plain display name (org-scoped lookup) for the what/target every surface reads; escaped for the markdown body.
+    const plainNameOf = (id) => {
+      try { const row = store.getContactRow(ctx.orgId, id); if (row && row.display_name) return String(row.display_name).replace(/\s+/g, ' ').trim().slice(0, 80); } catch { /* card still renders */ }
       return 'an unknown contact';
     };
+    const nameOf = (id) => escapeCalendarQMarkdown(plainNameOf(id));
     const clip = (v) => escapeCalendarQMarkdown(String(v || '').replace(/\s+/g, ' ').slice(0, 160));
     const items = Array.isArray(input.items) ? input.items : [];
     const lines = items.map((it, i) => {
@@ -751,13 +1288,52 @@ function buildAgentGateProposal(toolName, input, ctx) {
       (exLines.length ? `Excluded (will not be contacted):\n${exLines.join('\n')}\n\n` : '') +
       `The agent never sees a number or address; the contact book releases each one for a single use, and policy is checked again for every person at the moment of approval. ` +
       `Approving releases only the ${n} listed above. A standing grant (Settings, ContactsQ) can pre-approve a batch only when every person is allowed and it fits the daily cap.`;
-    return { targetId: `batch of ${n}`, reason: typeof input.reason === 'string' ? input.reason : '', title: `${agentLabel} proposes: ${isDial ? 'call' : 'message'} ${n} ${n === 1 ? 'person' : 'people'}`, bodyMd };
+    // QUOXON 2026-11-08 (HIGH, transcript review): the what/target name WHO, so dashboard, TUI and Discord all show
+    // the recipients (never a contact id, number or address), and the excluded people say why in plain words.
+    const names = items.map((it) => plainNameOf(it && it.contact_id));
+    const exText = excluded.map((d) => {
+      const r = Array.isArray(d.reasons) ? d.reasons : [];
+      const why = r.some((x) => x === 'do_not_call' || x === 'dnc') ? 'do-not-call' : `refused by policy${r.length ? `: ${r.join(', ')}` : ''}`;
+      return `Excluded (${why}): ${plainNameOf(d.contact_id)}`;
+    });
+    const verbN = `${isDial ? 'call' : 'message'} ${n} ${n === 1 ? 'person' : 'people'}`;
+    const target = names.join(', ');
+    const what = { action: isDial ? 'call contacts' : 'message contacts', target, summary: `${verbN}: ${target}${exText.length ? `. ${exText.join('. ')}` : ''}` };
+    return { targetId: target || `batch of ${n}`, reason: typeof input.reason === 'string' ? input.reason : '', title: `${agentLabel} proposes: ${verbN}`, bodyMd, what };
+  }
+  // QUOXON owner decision (6): the inbox_block card names the sender or domain, what one approval does, and the
+  // honest limit (no provider-side mail rule yet), with the count of stored mail it would screen right now.
+  if (toolName === 'inbox_block') {
+    const scope = input.scope === 'domain' ? 'domain' : 'sender';
+    const raw = scope === 'domain' ? (input.domain || (input.fromAddr ? String(input.fromAddr).split('@')[1] : '')) : input.fromAddr;
+    const who = escapeCalendarQMarkdown(String(raw || 'an unnamed sender').trim().toLowerCase());
+    let stored = null;
+    try {
+      stored = require('./inboxq/store.js').searchMessages(ctx.orgId, {
+        accountId: input.accountId, from: scope === 'sender' ? raw : null, fromDomain: scope === 'domain' ? raw : null, limit: 1,
+      }).total;
+    } catch { /* card still renders */ }
+    const bodyMd = `**${agentLabel}** proposes to block the ${scope} **${who}** in InboxQ.\n\n` +
+      `One approval screens their stored mail inside Quox${stored != null ? ` (${stored} stored now)` : ''}, ` +
+      `best-effort moves it to Junk on the mail server${scope === 'sender' ? '' : ' (sender blocks only)'}, and auto-screens everything they send in future. ` +
+      `No provider-side mail rule is installed yet, so other mail clients can still receive them.\n\n` +
+      `Confirm to block, or deny and nothing changes.`;
+    return { targetId: String(raw || 'unknown sender'), reason: '', title: `${agentLabel} proposes: block ${scope} ${who}`, bodyMd };
+  }
+  if (toolName === 'contacts_add') {
+    const nm = escapeCalendarQMarkdown(String(input.name || 'an unnamed contact'));
+    const ids = [input.phone ? 'a phone number' : null, input.email ? 'an email address' : null].filter(Boolean);
+    const bodyMd = `**${agentLabel}** proposes to add **${nm}** to the address book` +
+      `${input.relationship ? ` as ${escapeCalendarQMarkdown(String(input.relationship))}` : ''}${ids.length ? `, with ${ids.join(' and ')}` : ''}.\n\n` +
+      `Adding a contact reaches no one. Confirm this proposal to create it, or deny it.`;
+    return { targetId: String(input.name || 'new contact'), reason: '', title: `${agentLabel} proposes: add contact ${nm}`, bodyMd };
   }
   if (toolName === 'contacts_dial' || toolName === 'contacts_send') {
     let who = 'an unknown contact';
+    let plainWho = null; // the display name for what/target (never the contact id, number or address)
     try {
       const row = require('./contactsq/store.js').getContactRow(ctx.orgId, input.contact_id);
-      if (row) who = escapeCalendarQMarkdown(row.display_name);
+      if (row) { who = escapeCalendarQMarkdown(row.display_name); plainWho = String(row.display_name || '').replace(/\s+/g, ' ').trim().slice(0, 80) || null; }
     } catch { /* card still renders */ }
     const channel = toolName === 'contacts_dial' ? 'voice' : String(input.channel || 'unknown');
     const purpose = typeof input.purpose === 'string' && input.purpose ? input.purpose : 'service';
@@ -777,11 +1353,26 @@ function buildAgentGateProposal(toolName, input, ctx) {
         else if (res.decision === 'deny') policyMd = `- Policy: would refuse this (${res.reasons.join(', ')})\n`;
       }
     } catch { /* card still renders */ }
+    // A scheduled send is approved NOW and delivered by the server later: say exactly when, so nobody waits to approve again.
+    let whenMd = '';
+    if (toolName === 'contacts_send' && input.send_at) {
+      try {
+        const sendTime = require('./contactsq/sendTime.js');
+        const { resolveDisplayTz } = require('./contactsq/scheduledSends.js');
+        const tz = resolveDisplayTz(ctx.orgId, input.timezone);
+        const at = sendTime.parseSendAt(String(input.send_at), { tz });
+        whenMd = at.ok
+          ? `- Scheduled: **${sendTime.describeSendAt(at.ms, tz)}**. You approve it now; the server sends it then and tells you the outcome. There is no second approval.\n`
+          : `- Scheduled: send time not understood (${escapeCalendarQMarkdown(String(input.send_at).slice(0, 40))}); it will be refused.\n`;
+      } catch { /* card still renders */ }
+    }
     const bodyMd = `**${agentLabel}** proposes to ${verb} **${who}**.\n\n` +
-      `- Contact: ${who}\n- Channel: ${escapeCalendarQMarkdown(channel)}\n- Purpose: ${escapeCalendarQMarkdown(purpose)}\n${policyMd}\n` +
+      `- Contact: ${who}\n- Channel: ${escapeCalendarQMarkdown(channel)}\n- Purpose: ${escapeCalendarQMarkdown(purpose)}\n${whenMd}${policyMd}\n` +
       `The agent never sees the number or address; the contact book releases it for this one use only. ` +
       `Confirm this proposal to proceed, or deny it. A standing grant (Settings, ContactsQ) can pre-approve calls like this.`;
-    return { targetId, reason: typeof input.reason === 'string' ? input.reason : '', title, bodyMd };
+    const what = { action: toolName === 'contacts_dial' ? 'call contact' : `send ${channel} message`, target: plainWho || 'an unknown contact',
+      summary: `${toolName === 'contacts_dial' ? 'call' : `${channel} message to`} ${plainWho || 'an unknown contact'}` };
+    return { targetId: plainWho || targetId, reason: typeof input.reason === 'string' ? input.reason : '', title, bodyMd, what };
   }
 
   // bob_mark_build_outcome (DEVSUITE-HUB Phase 4) has its own input shape
@@ -839,12 +1430,12 @@ function buildAgentGateProposal(toolName, input, ctx) {
   // agent cited from the turn record, so the human confirming can evaluate
   // whether the loop actually warrants stopping.
   if (toolName === 'loop_halt') {
-    const targetId = input.session_id || 'unknown session';
+    const targetId = input.objective_id || input.session_id || 'unknown loop';
     const reason = input.reason || '';
     const title = `${agentLabel} proposes: halt loop ${targetId}`;
     const bodyMd = `**${agentLabel}** proposes to **halt** the running loop \`${targetId}\`.\n\n` +
       (reason ? `Reason given: ${reason}\n\n` : '') +
-      `This delivers a governed, witnessed signed kill to the host; the loop stops and does not resume. ` +
+      `On approval the whole loop ends as halted (not just one turn), its witnessed turns are kept, and the halt is attributed to you. ` +
       `Confirm this proposal to halt the loop, or deny it to let the loop continue.`;
     return { targetId, reason, title, bodyMd };
   }
@@ -968,9 +1559,15 @@ function buildAgentGateProposal(toolName, input, ctx) {
     const command = String(input.command || '');
     const preview = command.length > 1200 ? command.slice(0, 1200) + '…' : command;
     const via = toolName === 'remote_ssh' ? 'direct SSH via a vault key' : 'bastion SSH';
+    const _ts = Number(input.timeout_seconds);
+    const timeoutLine = Number.isInteger(_ts) && _ts > 0
+      ? `runs up to ${_ts >= 60 ? `${Math.floor(_ts / 60)} min${_ts % 60 ? ` ${_ts % 60} s` : ''}` : `${_ts} s`}, then it is stopped and the output so far is kept`
+      : '';
     const title = `${agentLabel} proposes: run a shell command on ${host}`;
     const bodyMd = `**${agentLabel}** proposes to run a shell command on ${multiHosts ? `**${multiHosts.length} target${multiHosts.length === 1 ? '' : 's'}**:\n\n${(hostNames ? Object.entries(hostNames).sort((a, b) => (a[1] + a[0]).localeCompare(b[1] + b[0])).map(([n, id]) => `- \`${n} \u2192 ${id}\``) : multiHosts.map((h) => `- \`${h}\``)).join('\n')}\n\n${hostNames && Object.keys(hostNames).length > multiHosts.length ? `(${Object.keys(hostNames).length} names collapsed to ${multiHosts.length} target${multiHosts.length === 1 ? '' : 's'}) ` : ''}the SAME command on each, in ONE call` : `\`${host}\``} (${via}).\n\n` +
       `**Command:**\n\n\`\`\`\n${preview || '(empty)'}\n\`\`\`\n\n` +
+      // quoxbastion#40: timeout_seconds is fingerprinted, so the approver sees it. Absent = line absent.
+      (timeoutLine ? `**Time limit:** ${timeoutLine}.\n\n` : '') +
       `This command is NOT on the read-only allowlist, so it is held for approval. ` +
       `Confirm to run exactly this on ${multiHosts ? 'exactly these hosts' : `\`${host}\``}, or deny to stop it.`;
     return { targetId: multiHosts ? multiHosts.join(',') : host, reason: preview.slice(0, 200), title, bodyMd };
@@ -990,31 +1587,169 @@ function buildAgentGateProposal(toolName, input, ctx) {
     return { targetId: input.credential_id || 'db', reason: preview.slice(0, 200), title, bodyMd };
   }
 
+  // NQ-KUMA P2: Uptime Kuma monitor writes. Names the monitor, what changes and the risk tier so
+  // nobody approves blind. The monitor name comes from lib/uptimeKuma/kumaMonitors.js via the trusted
+  // ctx._kuma (never from tool input); a changed field's VALUE is shown, a credential never exists here.
+  if (toolName.startsWith('kuma_monitor_')) {
+    const k = (ctx && ctx._kuma) || {};
+    const verb = toolName.slice('kuma_monitor_'.length);
+    const esc = (v) => escapeCalendarQMarkdown(String(v == null ? '' : v).slice(0, 300));
+    const mon = input.monitor || {};
+    // Never a bare id: resolve to the name (and URL) or say loudly that it could not be looked up.
+    const tl = verb === 'add' ? null : targetLabel({ noun: 'Uptime Kuma monitor', id: input.id, name: k.monitorName, detail: k.monitorUrl, lookupFailed: k.lookupFailed || !k.monitorName });
+    const prod = !!k.prodLooking;
+    const risk = (tl && !tl.resolved) ? 'HIGH' : (k.risk || 'HIGH');
+    const subject = verb === 'add'
+      ? `new monitor \`${esc(mon.name)}\` (${esc(mon.type)})`
+      : esc(tl.label);
+    const detail = verb === 'add'
+      ? Object.entries(mon).map(([f, v]) => `- ${f}: ${esc(Array.isArray(v) ? v.join(', ') : v)}`).join('\n')
+      : verb === 'edit'
+        ? Object.entries(input.changes || {}).map(([f, v]) => `- ${f} -> ${esc(Array.isArray(v) ? v.join(', ') : v)}`).join('\n')
+        : '';
+    const by = ctx && ctx.requestedBy ? ` Requested by ${esc(ctx.requestedBy)}.` : '';
+    const warn = (tl && !tl.resolved ? `**WARNING: ${esc(tl.label)}.** Do not approve without checking which monitor this is.\n\n` : '')
+      + (prod ? '**WARNING: this looks like a PRODUCTION monitor (its name is not proof/test). Deleting it permanently removes its history.**\n\n' : '');
+    const title = `${agentLabel} proposes: ${verb} ${subject.replace(/`/g, '')}`;
+    const bodyMd = `**${agentLabel}** proposes to **${verb}** ${subject} in Uptime Kuma.\n\n` +
+      `Risk: **${risk}**${prod ? ' (production-looking target)' : ''}.${by}\n\n` + warn + (detail ? `${detail}\n\n` : '') +
+      `Confirm this proposal to apply the change, or deny it to reject the proposal.`;
+    const out = { targetId: tl ? tl.label : String(mon.name || 'new monitor'), reason: verb, title, bodyMd, risk: prod ? `${risk} (production-looking target)` : risk };
+    if (tl) out.what = { action: `${verb} Uptime Kuma monitor`, target: tl.label, summary: `${verb} ${tl.label}${prod ? ' [PRODUCTION-LOOKING]' : ''}` };
+    return out;
+  }
+
+  // NQ-KUMA P8: maintenance windows and public status-page notices. The card shows the exact window
+  // (monitors silenced, start, end) or the exact public text, never a blind approval.
+  if (toolName.startsWith('kuma_maintenance_') || toolName.startsWith('kuma_status_incident_')) {
+    const k = (ctx && ctx._kuma) || {};
+    const esc = (v) => escapeCalendarQMarkdown(String(v == null ? '' : v).slice(0, 600));
+    const by = ctx && ctx.requestedBy ? ` Requested by ${esc(ctx.requestedBy)}.` : '';
+    let title; let subject; let detail = ''; let targetId;
+    if (toolName === 'kuma_maintenance_open') {
+      const ids = Array.isArray(input.monitor_ids) ? input.monitor_ids : [];
+      title = `${agentLabel} proposes: open Uptime Kuma maintenance window "${esc(input.title)}"`;
+      subject = `a maintenance window \`${esc(input.title)}\``;
+      detail = `- silences ${ids.length} monitor${ids.length === 1 ? '' : 's'} (ids: ${esc(ids.slice(0, 30).join(', '))}${ids.length > 30 ? ', ...' : ''})\n- ${input.duration_minutes ? `for ${esc(input.duration_minutes)} minutes from approval` : `from ${esc(input.start)} to ${esc(input.end)} (UTC)`}\n\nMonitors in a window do not alert.`;
+      targetId = String(input.title || 'window');
+    } else if (toolName === 'kuma_maintenance_end') {
+      title = `${agentLabel} proposes: end Uptime Kuma maintenance window ${esc(input.id)}`;
+      subject = `maintenance window ${esc(input.id)}${k.windowTitle ? ` \`${esc(k.windowTitle)}\`` : ''}`;
+      targetId = String(input.id);
+    } else if (toolName === 'kuma_status_incident_publish') {
+      title = `${agentLabel} proposes: post a PUBLIC incident notice on status page ${esc(input.slug)}`;
+      subject = `this notice on the PUBLIC status page \`${esc(input.slug)}\``;
+      detail = `**${esc(input.title)}** (${esc(input.style)})\n\n> ${esc(input.content)}\n\nCustomers will read exactly this text.`;
+      targetId = String(input.incident_id || input.slug);
+    } else {
+      title = `${agentLabel} proposes: mark the incident on status page ${esc(input.slug)} resolved (unpin it)`;
+      subject = `the pinned incident on status page \`${esc(input.slug)}\``;
+      targetId = String(input.slug);
+    }
+    const verb = toolName.split('_').slice(2).join(' ');
+    const bodyMd = `**${agentLabel}** proposes to **${verb}** ${subject} in Uptime Kuma.\n\n` +
+      `Risk: **${k.risk || 'MEDIUM'}**.${by}\n\n` + (detail ? `${detail}\n\n` : '') +
+      `Confirm this proposal to apply the change, or deny it to reject the proposal.`;
+    return { targetId, reason: verb, title, bodyMd };
+  }
+
+  // WAZ-1: Wazuh indexer credential install. Plain words, names the host. The password never exists here.
+  if (toolName === 'wazuh_indexer_credential_install') {
+    const host = escapeCalendarQMarkdown(String(input.host || 'the Wazuh host').slice(0, 200));
+    const by = ctx && ctx.requestedBy ? ` Requested by ${escapeCalendarQMarkdown(String(ctx.requestedBy).slice(0, 200))}.` : '';
+    const title = `${agentLabel} proposes: put the Wazuh indexer password file on ${host}`;
+    const bodyMd = `**${agentLabel}** proposes to write the Wazuh indexer login to **${host}**, in the file \`/etc/quox/wazuh-indexer.curlrc\`. Only the root account on that host can read it.\n\n` +
+      `The login comes from the Wazuh credential saved in your vault. It is not shown here and is not written to any log. Nothing else on the host changes, and it will then check that the indexer accepts the login.${by}\n\n` +
+      `Confirm to install it, or deny to stop.`;
+    return { targetId: String(input.host || 'wazuh'), reason: 'install indexer credential file', title, bodyMd, what: { action: 'install Wazuh indexer password file', target: String(input.host || 'wazuh'), summary: `install Wazuh indexer password file on ${String(input.host || 'wazuh')}` } };
+  }
+
+  // WAZ-6: Wazuh alert hook install. Plain words: the hook, the host, ossec.conf (backed up), the restart, where alerts go.
+  // The hook secret does not exist yet when this card is built (it is made on the approved resume).
+  if (toolName === 'wazuh_hooks_install') {
+    const e = (v, fb) => escapeCalendarQMarkdown(String(v == null || v === '' ? fb : v).slice(0, 300));
+    const host = e(input.host, 'the Wazuh host');
+    const url = e(input.collector_url, 'the Quox collector');
+    const level = Number.isInteger(input.level) ? input.level : 7;
+    const label = e(input.label, 'wazuh');
+    const by = ctx && ctx.requestedBy ? ` Requested by ${escapeCalendarQMarkdown(String(ctx.requestedBy).slice(0, 200))}.` : '';
+    const title = `${agentLabel} proposes: send Wazuh alerts from ${host} to Quox`;
+    const bodyMd = `**${agentLabel}** proposes to connect the Wazuh manager on **${host}** to Quox alert intake. If you confirm, this:\n\n` +
+      `- creates a Quox alert hook labelled \`${label}\` (or gives the existing one a new secret),\n` +
+      `- installs the custom-quox integration on **${host}** (\`/var/ossec/integrations/custom-quox\`),\n` +
+      `- edits \`/var/ossec/etc/ossec.conf\` to add the custom-quox integration (the file is backed up first),\n` +
+      `- restarts wazuh-manager on **${host}**.\n\n` +
+      (String(input.collector_url || '').startsWith('http:') ? `**Plain http:** alerts and the hook secret will cross the LAN unencrypted (you allowed this with --allow-http).\n\n` : '') +
+      `Alerts at level ${level} and above will be sent to ${url}. The hook secret is made only after you confirm, goes straight to the host and is not shown here or written to any log.${by}\n\n` +
+      `Confirm to install it, or deny to stop.`;
+    const target = String(input.host || 'wazuh');
+    return { targetId: target, reason: 'install Wazuh alert hook', title, bodyMd, what: { action: 'install Wazuh alert hook', target, summary: `install the custom-quox alert hook on ${target}, edit ossec.conf and restart wazuh-manager` } };
+  }
+
   // QUOXTRUST MF-2 (T4-style non-blind card): alerts_manage's 'silence'
   // operation suppresses alerting for a given alertname. Named here so the
   // approver sees exactly what would stop alerting, not a blind generic card.
   if (toolName === 'alerts_manage') {
     const alertName = input.alert_name || '(all matching alerts)';
     const title = `${agentLabel} proposes: silence alert ${alertName}`;
-    const bodyMd = `**${agentLabel}** proposes to **silence** alerting for \`${alertName}\`.\n\n` +
+    const dur = input.duration != null && String(input.duration).trim() ? String(input.duration).trim() : '2h (default)';
+    const why = typeof input.comment === 'string' && input.comment.trim() ? input.comment.trim().slice(0, 200).replace(/[\r\n]+/g, ' ').replace(/[\\`*_[\]()<>#|~!{}]/g, (c) => `\\${c}`) : 'none given';
+    const bodyMd = `**${agentLabel}** proposes to **silence** alerting for \`${alertName}\` for **${dur}**. Reason: ${why}\n\n` +
       `Silencing suppresses alert notifications until the silence expires or is removed manually. ` +
       `Confirm this proposal to apply the silence, or deny it to reject the proposal.`;
     return { targetId: alertName, reason: alertName, title, bodyMd };
   }
 
+  // QORTEX-VNEXT P7 (live 2026-11-20): the gardener files overnight, so its cards stay open 7 days, not the
+  // default hour (both first cards were auto-cancelled at 06:14Z, an hour after filing, unseen).
+  const GARDEN_CARD_TIMEOUT_MS = require('./approvalTtl.js').approvalMaxAgeFor('brain_garden_apply');
   // ONE-BRAIN CX6 gardener: name the kind, the reason and each note, so the
   // approver sees exactly what would be archived (never note bodies).
+  // VULCAN on edff4dbda: note titles and tags are user text; C0 controls become spaces and every other hidden or bidi
+  // character is spelled <U+XXXX>, so nothing on the card is reordered or hidden (same as the InboxQ cleanup card).
+  const visibleText = (v) => String(v).replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(hiddenCharsRe(), (c) => `\u27E8U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}\u27E9`);
   if (toolName === 'brain_garden_apply') {
     const ids = Array.isArray(input.noteIds) ? input.noteIds : [];
     const titles = input.titles && typeof input.titles === 'object' ? input.titles : {};
     const kind = String(input.proposalKind || 'tidy-up');
-    const lines = ids.slice(0, 20).map((id) => `- ${escapeCalendarQMarkdown(String(titles[id] || '(untitled)').slice(0, 120))} (${String(id).slice(0, 12)})`);
+    const lines = ids.slice(0, 20).map((id) => `- ${escapeCalendarQMarkdown(visibleText(titles[id] || '(untitled)').slice(0, 120))} (${String(id).slice(0, 12)})`);
+    // QORTEX-VNEXT P7: a duplicate proposal naming a keeper MERGES, so say so.
+    if (kind === 'duplicate' && typeof input.keeperId === 'string' && input.keeperId) {
+      const t = (id) => visibleText(titles[id] || '(untitled)').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const keeperTitle = t(input.keeperId);
+      const dupTitles = ids.length === 1 ? `"${t(ids[0])}"` : `${ids.length} duplicates (${ids.slice(0, 3).map((id) => `"${t(id)}"`).join(', ')}${ids.length > 3 ? ', ...' : ''})`;
+      const title = `${agentLabel} proposes: merge into "${keeperTitle}" and archive ${dupTitles}`;
+      const bodyMd = `**${agentLabel}** proposes to **merge into** "${escapeCalendarQMarkdown(keeperTitle)}" (${String(input.keeperId).slice(0, 12)}) **and archive** ${ids.length} duplicate note${ids.length === 1 ? '' : 's'}.\n\n` +
+        `${escapeCalendarQMarkdown(String(input.reason || '').slice(0, 400))}\n\n${lines.join('\n')}\n\n` +
+        `Each duplicate's text is added to the end of "${escapeCalendarQMarkdown(keeperTitle)}" under a "Merged from" heading (skipped when that note already contains the text), then the duplicate is archived. ` +
+        `Both are normal revisions, nothing is deleted, and both notes can be restored in NotesQ. ` +
+        `If either note has changed since this was proposed, that duplicate is skipped. Confirm to merge, or deny to leave them as they are.`;
+      return { targetId: [input.keeperId, ...ids].join(',').slice(0, 200), reason: String(input.reason || ''), title: title.slice(0, 300), bodyMd, timeout_ms: GARDEN_CARD_TIMEOUT_MS };
+    }
     const title = `${agentLabel} proposes: archive ${ids.length} ${kind} note${ids.length === 1 ? '' : 's'}`;
     const bodyMd = `**${agentLabel}** proposes to **archive** ${ids.length} of your notes (${kind}).\n\n` +
       `${escapeCalendarQMarkdown(String(input.reason || '').slice(0, 400))}\n\n${lines.join('\n')}\n\n` +
       `Archiving only sets the archived flag. A revision is recorded, nothing is deleted, and each note can be restored in NotesQ. ` +
       `A note that has changed since this was proposed is skipped. Confirm to archive, or deny to leave them as they are.`;
-    return { targetId: ids.join(',').slice(0, 200) || kind, reason: String(input.reason || ''), title, bodyMd };
+    return { targetId: ids.join(',').slice(0, 200) || kind, reason: String(input.reason || ''), title, bodyMd, timeout_ms: GARDEN_CARD_TIMEOUT_MS };
+  }
+
+  // QORTEX-VNEXT P7: one card per tag batch, naming each note and the tags it
+  // would gain (never note bodies).
+  if (toolName === 'brain_tags_apply') {
+    const ids = Array.isArray(input.noteIds) ? input.noteIds : [];
+    const titles = input.titles && typeof input.titles === 'object' ? input.titles : {};
+    const tags = input.tags && typeof input.tags === 'object' ? input.tags : {};
+    const lines = ids.slice(0, 20).map((id) => {
+      const t = Array.isArray(tags[id]) ? tags[id].map((x) => visibleText(x).slice(0, 64)).join(', ') : '';
+      return `- ${escapeCalendarQMarkdown(visibleText(titles[id] || '(untitled)').slice(0, 120))} (${String(id).slice(0, 12)}): ${escapeCalendarQMarkdown(t)}`;
+    });
+    const title = `${agentLabel} proposes: add tags to ${ids.length} note${ids.length === 1 ? '' : 's'}`;
+    const bodyMd = `**${agentLabel}** proposes to **add tags** to ${ids.length} of your untagged notes, using only tags you already use.\n\n${lines.join('\n')}\n\n` +
+      `This only adds tags: no tag is removed or replaced, a revision is recorded and each note can be restored in NotesQ. ` +
+      `A note that has changed since this was proposed is skipped. Confirm to add the tags, or deny to leave the notes as they are.`;
+    return { targetId: ids.join(',').slice(0, 200) || 'tags', reason: `add tags to ${ids.length} note${ids.length === 1 ? '' : 's'}`, title, bodyMd, timeout_ms: GARDEN_CARD_TIMEOUT_MS };
   }
 
   // QUOXTRUST MF-2: backup_run / keeper_backup_create trigger a real backup
@@ -1284,7 +2019,7 @@ async function checkApproval(toolName, input, ctx = {}) {
   // own veto. Real instances are unchanged: the lookup fails safe to "locked".
   // Evaluated lazily so the hot path (ordinary tools, no resolution gate) never
   // makes the auth call.
-  let agentGateApplies = isAgentGated(toolName, ctx);
+  let agentGateApplies = isAgentGated(toolName, ctx) || settingsWriteNeedsCard(toolName, input, ctx) || browserActWriteNeedsCard(toolName, ctx);
   if (!agentGateApplies && isApprovalResolutionByAgent(toolName, ctx)) {
     const grantActive = await hasActiveSandboxApprovalGrant();
     agentGateApplies = !grantActive;
@@ -1325,6 +2060,24 @@ async function checkApproval(toolName, input, ctx = {}) {
     }
   }
 
+  // CO-P4: the ContentQ standing-grant boundary, same shape as ContactsQ above. A grant an org admin made for exactly
+  // this brand + channel + pillar covers the slot only when no always-ask rule fires (brand check not passed, a claim
+  // or price, a first publish to that channel); lib/contentq/grants.js reserves it on this input OBJECT, so no input
+  // field can name one. No grant or any error -> the card below.
+  if (agentGateApplies && toolName === 'content_queue') {
+    try {
+      const contentGrants = require('./contentq/grants.js');
+      const grant = await contentGrants.coversToolCall(ctx.orgId, input);
+      if (grant) {
+        contentGrants.reserve(input, grant);
+        console.log(`[ApprovalGate] contentq standing grant ${grant.id} covers content_queue by ${ctx.agentId} (org ${ctx.orgId})`);
+        agentGateApplies = false;
+      }
+    } catch (e) {
+      console.warn('[ApprovalGate] contentq grant lookup failed (falling back to a proposal):', e && e.message);
+    }
+  }
+
   // APPROVAL-SPAM 4/6: the human driving this conversation asked for it, no
   // new outside content has been read since, and it is neither destructive nor
   // outward: their request is the approval. Only the per-agent propose gate is
@@ -1332,10 +2085,8 @@ async function checkApproval(toolName, input, ctx = {}) {
   if (agentGateApplies && (AGENT_ALWAYS_PROPOSE_TOOLS.has(toolName) || isNotesqPropose(toolName, ctx))) {
     const human = directRequestAuthorizes(toolName, input, ctx);
     if (human) {
-      console.log(`[ApprovalGate] direct request: ${toolName} by ${ctx.agentId || '?'} authorized by human ${human.userId} driving conversation ${String(ctx.conversationId || ctx.session_id).slice(0, 40)} (org ${human.orgId})`);
-      if (typeof ctx.emitEnvelope === 'function') {
-        try { ctx.emitEnvelope({ intent: 'quox.approval.direct_request', payload: { tool: toolName, agent: ctx.agentId || null, human: human.userId, conversation: ctx.conversationId || ctx.session_id || null } }); } catch { /* evidence never blocks */ }
-      }
+      console.log(`[ApprovalGate] direct request: ${toolName} by ${ctx.agentId || '?'} authorized by human ${human.userId} driving conversation ${String(ctx.conversationId || ctx.session_id).slice(0, 40)} (org ${human.orgId})${human.viaDelegation ? ` via delegation ${human.viaDelegation.parent_agent} -> ${human.viaDelegation.child_agent} (invocation ${human.viaDelegation.invocation_id}, turn ${String(human.viaDelegation.turn_id || '').slice(0, 40)})` : ''}`);
+      witnessDirectRequest(toolName, ctx, human);
       agentGateApplies = false;
     }
   }
@@ -1362,11 +2113,19 @@ async function checkApproval(toolName, input, ctx = {}) {
           context: { agentGate: String(ctx.agentId ?? '') },
         },
         approvers: ['admin'],
-        timeout_ms: 3600000,
+        // A tool may ask for a longer window (the overnight gardener: GARDEN_CARD_TIMEOUT_MS); default 1 hour.
+        timeout_ms: proposal.timeout_ms || 3600000,
         title: proposal.title,
         bodyMd: proposal.bodyMd,
         targetId: proposal.targetId,
         reason: proposal.reason,
+        // Resolved-target cards (id-only tools): the human-readable what + risk ride with the card.
+        ...(proposal.what ? { what: proposal.what } : {}),
+        ...(proposal.risk ? { risk: proposal.risk } : {}),
+        ...(proposal.access ? { access: proposal.access } : {}),
+        // A describer's typed card data (AQ-9H: commitments carry principal_user_id). Spread first at the mint,
+        // so it can never overwrite type/toolName.
+        ...(proposal.payloadExtra && typeof proposal.payloadExtra === 'object' ? { payloadExtra: proposal.payloadExtra } : {}),
       }, ctx.orgId, ctx);
       return {
         allowed: false,
@@ -1383,13 +2142,18 @@ async function checkApproval(toolName, input, ctx = {}) {
       // chasing the wrong bug. Fail closed either way, but say what
       // actually happened.
       const surfacing = String(err.message || '').startsWith('approval_surfacing_failed');
+      // AQ-9H LADON (VULCAN 2026-11-30): auth answers 409 when it deliberately refuses to file a card (a promise card
+      // whose principal is not a current member). Say that plain reason, not the generic "assignable admin" hint.
+      const refusedToFile = /inbox mint failed: auth 409 \(([^)]+)\)/.exec(String(err.message || ''));
       return {
         allowed: false,
         requiresApproval: false,
         error: surfacing
           ? `Proposal filed in QuoxFlow but could not be surfaced to a human inbox: ${err.message}`
           : `Failed to create approval proposal: ${err.message}`,
-        reason: surfacing
+        reason: refusedToFile
+          ? `Agent-gated action blocked and not filed for approval: ${refusedToFile[1]}`
+          : surfacing
           ? 'Agent-gated action blocked; the proposal exists in QuoxFlow but no human-visible inbox item could be minted (check the org has an assignable admin). It will self-expire.'
           : 'Agent-gated action blocked; approval proposal could not be created.',
       };
@@ -1406,7 +2170,19 @@ async function checkApproval(toolName, input, ctx = {}) {
   // matching policy. Checked unconditionally, same as the agent-identity
   // gate above (ctx._entityRequiresApproval is set only by
   // entityToolLoader.js's executor wrapper, never by caller input).
-  if (ctx._entityRequiresApproval) {
+  // VULCAN fork (a): an entity tool in DIRECT_REQUEST_OK_TOOLS (alerts_silence) honours a person's own direct ask,
+  // exactly as its native twin does above: only the entity card is skipped, and org store policies below still apply.
+  // directRequestAuthorizes keeps every other caller on the card.
+  let entityDirect = false;
+  if (ctx._entityRequiresApproval && DIRECT_REQUEST_OK_TOOLS.has(toolName)) {
+    const human = directRequestAuthorizes(toolName, input, ctx);
+    if (human) {
+      console.log(`[ApprovalGate] direct request: ${toolName} (entity requiresApproval) by ${ctx.agentId || '?'} authorized by human ${human.userId} driving conversation ${String(ctx.conversationId || ctx.session_id).slice(0, 40)} (org ${human.orgId})${human.viaDelegation ? ` via delegation ${human.viaDelegation.parent_agent} -> ${human.viaDelegation.child_agent} (invocation ${human.viaDelegation.invocation_id}, turn ${String(human.viaDelegation.turn_id || '').slice(0, 40)})` : ''}`);
+      witnessDirectRequest(toolName, ctx, human);
+      entityDirect = true;
+    }
+  }
+  if (ctx._entityRequiresApproval && !entityDirect) {
     try {
       const approval = await createApprovalRequest(toolName, input, {
         // QuoxFlow /approvals requires trigger.policyId/ruleId/condition
@@ -1881,6 +2657,32 @@ function buildProxmoxPolicy(input) {
  * @returns {Promise<object>} The created approval request
  */
 async function createApprovalRequest(toolName, input, pendingApproval, orgId = null, ctx = {}) {
+  // QUOXON 2026-10-29: a PROOF turn files no approval. The engine's read cases once left a real ssh_exec card on the owner
+  // (a delegated specialist's hold); --no-holds only skipped expect_hold cases. Refuse before anything is filed or minted so
+  // the call fails and nobody is paged. The flag only ever restricts (set by the requester on its own turn).
+  {
+    const _conv = ctx?.conversationId || ctx?.session_id || ctx?.sessionId || null;
+    const _turn = _conv && orgId ? approvalTurnContext.getTurn(_conv, orgId) : null;
+    if (_turn && _turn.proofTurn === true) {
+      throw new Error(`approval_refused_proof_turn: this is a proof run, so ${toolName} was not held for approval and did not run. Nothing was filed.`);
+    }
+  }
+  // BROWSERQ-P2 S7 (PHASE2_DESIGN section 4, D2-2): a browser write's card shows its resolved target and the
+  // approval binds it. The target is described read-only under the verified org, and the input that is stored
+  // (and so approved and replayed) is pinned to the resolved ref + revision: a target that goes stale or changes
+  // after approval fails stale_ref and asks again, never re-targets. Throws (before anything is filed) when the
+  // target cannot be bound.
+  let browserTarget = null;
+  let browserTraceRef = null;
+  {
+    const bat = require('./browserApprovalTarget.js');
+    if (bat.BROWSER_TARGET_WRITES.has(toolName)) {
+      const bound = await bat.bindApprovalTarget(toolName, input, { orgId, agentId: ctx?.agentId, userId: ctx?.userId });
+      input = bound.input; // a copy: the caller's object is never mutated
+      browserTarget = bound.browser_target;
+      browserTraceRef = bound.trace_ref;
+    }
+  }
   // APPROVAL-SPAM 2/6 (owner yes 2026-10-03): the same command proposed again
   // in the same conversation (often by a delegated agent re-trying what its
   // parent already asked for) reuses the pending approval instead of minting a
@@ -1898,6 +2700,20 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
   } catch (e) {
     // A failed lookup must never block an approval from being created.
     console.warn('[ApprovalGate] dedupe lookup failed (creating a fresh approval):', e && e.message);
+  }
+  // NQ-KUMA: identical pending kuma writes join one card across routes (chat, `quox agent exec`, another session),
+  // on the policy-layer path as well as the in-tool gate (which dedupes in lib/uptimeKuma/kumaDedupe.js).
+  if (typeof toolName === 'string' && toolName.startsWith('kuma_')) {
+    try {
+      const _s = { ...input }; delete _s._approvalId; delete _s._resumeToken;
+      const dup = toolApprovalStore.findPendingDuplicateOrgWide({ org_id: orgId, tool_name: toolName, input_json: JSON.stringify(_s) });
+      if (dup) {
+        console.log(`[ApprovalGate] dedupe: ${toolName} reuses pending approval ${dup.approval_id} (org-wide)`);
+        return { id: dup.approval_id, deduplicated: true };
+      }
+    } catch (e) {
+      console.warn('[ApprovalGate] kuma dedupe lookup failed (creating a fresh approval):', e && e.message);
+    }
   }
   const request = {
     correlationId: `approval-${toolName}-${Date.now()}`,
@@ -1932,6 +2748,10 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
       suppress_inbox: true,
     },
   };
+  if (browserTarget) {
+    request.metadata.browser_target = browserTarget;
+    request.metadata.trace_ref = browserTraceRef;
+  }
 
   // BLAST-RADIUS-P1: computed blast-radius summary, attached BEFORE the
   // QuoxFlow POST so it's carried in request.metadata.reach as well as the
@@ -1989,6 +2809,17 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
   if (!whatCheck.ok) throw new Error(`approval_undescribed: ${whatCheck.error} (refused before anything was filed)`);
   request.metadata.what = what;
 
+  // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: the Bastion grant scope this card authorises, derived from
+  // EXACTLY the input persisted below (same strip, same JSON round trip), so auth can only ever sign
+  // what the stored, rendered input says. null when the tool has no provider: auth then refuses to mint.
+  let grantScope = null;
+  {
+    const _scopeInput = { ...input };
+    delete _scopeInput._approvalId;
+    delete _scopeInput._resumeToken;
+    grantScope = require('./grantScope.js').grantScopeFor(toolName, JSON.parse(JSON.stringify(_scopeInput)));
+  }
+
   const approval = await quoxflowFetch('/approvals', {
     method: 'POST',
     body: JSON.stringify(request),
@@ -2019,6 +2850,9 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
         // QUOXHAT #657 (H1): persist the gating conversation so the resume
         // recheck re-resolves THIS conversation's bound hat, not the org default.
         conversation_id: ctx?.conversationId || ctx?.session_id || null,
+        // quox#1748: which hold this is (the org policy id, or the monitor's default-gate id), so a caller-session
+        // approval only releases the same hold it was given for.
+        hold_policy_id: request.trigger && request.trigger.policyId ? String(request.trigger.policyId) : null,
       });
     }
   } catch (e) {
@@ -2057,7 +2891,12 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
           (input.node ? `\nNode: ${input.node}` : '') +
           (input.container_id ? `\nContainer: ${input.container_id}` : '') +
           (input.host ? `\nHost: ${input.host}` : '')
-        )) + buildReachMarkdown(reach),
+        )) + buildReachMarkdown(reach)
+          // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: the human sees every command and host this approval
+          // lets Bastion run (the same grant_scope the payload carries).
+          + require('./grantScope.js').renderGrantScopeMarkdown(grantScope)
+          // BROWSERQ-P2 S7: the exact element this approval runs on (ids, origin and a name digest, never page text)
+          + (browserTarget ? require('./browserApprovalTarget.js').renderBrowserTargetMarkdown(browserTarget, browserTraceRef) : ''),
         kind: 'approval',
         priority: 'high',
         aeeCorrelationId: approval.id,
@@ -2068,6 +2907,13 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
           ...(pendingApproval?.payloadExtra && typeof pendingApproval.payloadExtra === 'object' ? pendingApproval.payloadExtra : {}),
           type: 'native_tool_approval',
           toolName,
+          // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: always set AFTER the payloadExtra spread, so a
+          // caller-supplied payloadExtra.grant_scope can never stand in for the derived one
+          // (undefined drops out of the JSON body: no provider means no scope).
+          grant_scope: grantScope || undefined,
+          // Nor may payloadExtra carry the QLoop spawn rule's keys onto a collector-identified card.
+          checkpoint_type: undefined,
+          host_id: undefined,
           action: input.action,
           // QUOXON-REVIEW: the approval id rides on the card so a client that
           // approves it can poll GET /api/v1/approvals/:id/result.
@@ -2083,8 +2929,10 @@ async function createApprovalRequest(toolName, input, pendingApproval, orgId = n
           // HITL-CONTEXT: the structured block the Approvals card, `quox inbox
           // show` and notification fan-out all render from.
           ...(approvalContext ? { approval_context: approvalContext } : {}),
+          // BROWSERQ-P2 S7: the resolved browser target the approval is bound to, and the session trace
+          ...(browserTarget ? { browser_target: browserTarget, trace_ref: browserTraceRef } : {}),
         },
-      }, { authBaseUrl: AUTH_SERVICE_URL, serviceKey: INTERNAL_SERVICE_KEY });
+      }, { authBaseUrl: AUTH_SERVICE_URL, serviceKey: INTERNAL_SERVICE_KEY, grantBinding: true });
       if (!r.ok) {
         mintFailure = r.error;
       } else if (r.deduplicated) {
@@ -2164,8 +3012,8 @@ function callerSessionApprovalStatus(approvalId, toolName) {
   if (!toolApprovalStore.CALLER_SESSION_RESUME_TOOLS || !toolApprovalStore.CALLER_SESSION_RESUME_TOOLS.has(toolName)) return null;
   const row = toolApprovalStore.getByApprovalId(approvalId);
   if (!row || row.tool_name !== toolName) return { status: 'unknown', approved: false, denied: false, pending: false, expired: false, approval: {} };
-  const { APPROVAL_MAX_AGE_MS } = require('./approvalTtl.js');
-  const expired = row.created_at && (Date.now() - Number(row.created_at)) > APPROVAL_MAX_AGE_MS;
+  const { approvalMaxAgeFor } = require('./approvalTtl.js');
+  const expired = row.created_at && (Date.now() - Number(row.created_at)) > approvalMaxAgeFor(row.tool_name);
   const approved = row.status === 'pending' && !!row.caller_approved_at && !expired;
   const status = expired ? 'expired' : approved ? 'approved' : row.status === 'pending' ? 'pending' : row.status;
   return {
@@ -2176,6 +3024,48 @@ function callerSessionApprovalStatus(approvalId, toolName) {
     expired: !!expired,
     approval: { response: { approver: row.caller_approved_by || null } },
   };
+}
+
+/**
+ * quox#1748: the reference monitor's view of a caller-session approval (lane J). A policy-held
+ * quox_cli_write approved in the inbox stays pending for the caller's own turn, which carries no
+ * ctx._claimedApproval, so the monitor re-held it forever. This returns the stored row ONLY when
+ * the server-side record proves a human approved THIS caller's hold:
+ *   - the tool is a CALLER_SESSION_RESUME_TOOLS tool and the row is for this tool;
+ *   - status 'pending' with caller_approved_at, approved by a real id recorded as human
+ *     (caller_approved_is_human = 1, from the auth inbox respond descriptor);
+ *   - same org, requesting user, agent, and conversation (when the row has one), all from ctx;
+ *   - the hold that applies now (holdPolicyId) is the hold the row was minted under;
+ *   - created and approved within APPROVAL_MAX_AGE_MS.
+ * Input binding (effect_id) is checked by the monitor's existing claimedApprovalBinds; the single-use
+ * claim stays in withApprovalGate (claimForResume). Any error, missing row or mismatch -> null (hold).
+ */
+function callerSessionApprovalCandidate(toolName, input, ctx, holdPolicyId) {
+  try {
+    const approvalId = input && typeof input._approvalId === 'string' ? input._approvalId : null;
+    if (!approvalId || !holdPolicyId) return null;
+    if (!toolApprovalStore.CALLER_SESSION_RESUME_TOOLS || !toolApprovalStore.CALLER_SESSION_RESUME_TOOLS.has(toolName)) return null;
+    const c = ctx || {};
+    const row = toolApprovalStore.getByApprovalId(approvalId);
+    if (!row || row.tool_name !== toolName || row.status !== 'pending') return null;
+    if (!row.caller_approved_at || !row.caller_approved_by || row.caller_approved_by === 'approver') return null;
+    if (Number(row.caller_approved_is_human) !== 1) return null;
+    if (!row.org_id || !c.orgId || String(row.org_id) !== String(c.orgId)) return null;
+    if (!row.user_id || !c.userId || String(row.user_id) !== String(c.userId)) return null;
+    if ((row.agent_id || null) !== (c.agentId || null)) return null;
+    const conv = c.conversationId || c.session_id || null;
+    if (row.conversation_id && row.conversation_id !== conv) return null;
+    if (!row.hold_policy_id || String(row.hold_policy_id) !== String(holdPolicyId)) return null;
+    const { approvalMaxAgeFor } = require('./approvalTtl.js');
+    const now = Date.now();
+    const maxAgeMs = approvalMaxAgeFor(row.tool_name);
+    if (!row.created_at || now - Number(row.created_at) > maxAgeMs) return null;
+    if (now - Number(row.caller_approved_at) > maxAgeMs) return null;
+    return row;
+  } catch (err) {
+    console.warn(`[ApprovalGate] caller-session approval lookup failed for ${toolName} (holding): ${err && err.message}`);
+    return null;
+  }
 }
 
 async function getApprovalStatus(approvalId, orgId = null) {
@@ -2201,7 +3091,14 @@ async function getApprovalStatus(approvalId, orgId = null) {
  * @param {object} [ctx] - Execution context (agentId, orgId) — forwarded to quoxflow as X-Org-Id
  * @returns {Promise<object>} Execution result or approval-pending response
  */
-async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
+async function withApprovalGate(toolName, input, executeAction, ctx = {}, { preCardRefusal = null } = {}) {
+  // QUOXON 2026-11-20 (alwaysProposeExecuteGated): a tool's own fail-closed check (calendar_event_create's owner check)
+  // runs HERE, inside the one shared boundary, before any card is filed and before any resume runs. It can only refuse:
+  // a non-null return ends the call; null carries on through the gate unchanged.
+  if (typeof preCardRefusal === 'function') {
+    const refused = await preCardRefusal();
+    if (refused) return refused;
+  }
   // HITL approve→execute bridge: the resume handler (toolResume.js)
   // re-invokes the gated tool carrying BOTH _approvalId and the
   // crypto-random _resumeToken minted at createApprovalRequest and stored
@@ -2210,7 +3107,10 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
   // status is still executable) before allowing execution.
   if (input._approvalId && input._resumeToken) {
     const row = toolApprovalStore.verifyToken(input._approvalId, input._resumeToken);
-    if (row) {
+    // MCP-14 (FND_01M6V4Q5YK7HHVWDD1WY1KXKSY): the token runs the action ONLY while the row is claimed
+    // ('resuming', set by toolResume's claimForResume). A 'pending' row was never approved and an 'approved'
+    // row has already run, so a leaked token can neither jump the approval nor replay it.
+    if (row && row.status === 'resuming') {
       // SEC: a verified token proves this caller holds the resume secret for
       // THIS approvalId, but says nothing about whether the input it is now
       // presenting is the input that was actually approved. Bind the two.
@@ -2288,9 +3188,17 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
           toolApprovalStore.finalize(input._approvalId, 'error', JSON.stringify({ error: err && err.message }));
           throw err;
         }
+        // FND_01M8HKGYY288WJTZEFR1D4N9XY: a caller-session tool (lane J) only ever runs on this branch, so keep its
+        // outcome here, as toolResume does for inbox-resumed runs, or `quox approvals result` shows no output for what ran.
+        // Other tools keep the old record (no stored output, a re-poll is refused as already used).
+        let resultJson = null;
+        if (toolApprovalStore.CALLER_SESSION_RESUME_TOOLS && toolApprovalStore.CALLER_SESSION_RESUME_TOOLS.has(toolName)) {
+          try { resultJson = result === undefined ? null : JSON.stringify(result); } catch { resultJson = JSON.stringify({ success: !(result && result.success === false), note: 'result not serialisable' }); }
+        }
         toolApprovalStore.finalize(
           input._approvalId,
-          result && result.success === false ? 'error' : 'approved'
+          result && result.success === false ? 'error' : 'approved',
+          resultJson
         );
         return {
           ...result,
@@ -2304,6 +3212,7 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
 
       if (status.denied) {
         return {
+          outcome: require('./heldActionWording').heldOutcomeText(toolName, input._approvalId, 'denied'),
           success: false,
           error: `Action denied by ${status.approval.response?.approver || 'approver'}`,
           reason: status.approval.response?.comment || 'No reason provided',
@@ -2313,6 +3222,7 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
 
       if (status.expired) {
         return {
+          outcome: require('./heldActionWording').heldOutcomeText(toolName, input._approvalId, 'expired'),
           success: false,
           error: 'Approval request has expired',
           _approval: { id: input._approvalId, status: 'expired' },
@@ -2321,6 +3231,7 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
 
       // Still pending
       return {
+        outcome: require('./heldActionWording').heldOutcomeText(toolName, input._approvalId),
         success: false,
         pending: true,
         message: `Approval still pending. ID: ${input._approvalId}. Waiting for admin/infrastructure team approval.`,
@@ -2365,8 +3276,10 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
     } catch (regErr) {
       console.warn('[ApprovalGate] pending-approval registry record failed (non-fatal):', regErr.message);
     }
-    // Approval needed — return pending response
+    // Approval needed — return pending response. QUOXON held-not-sent: `outcome` comes FIRST and says plainly the
+    // effect has NOT happened (a held contacts_send was reported as "I sent it" when the result never said so).
     return {
+      outcome: require('./heldActionWording').heldOutcomeText(toolName, check.approvalId),
       success: false,
       pending: true,
       message: check.reason,
@@ -2391,6 +3304,7 @@ async function withApprovalGate(toolName, input, executeAction, ctx = {}) {
 
 module.exports = {
   checkApproval,
+  callerSessionApprovalCandidate,
   checkStorePolicies,
   isSafeUnderPolicyOutage,
   policiesReferenceReach,
@@ -2404,12 +3318,23 @@ module.exports = {
   isApprovalEnabled,
   DESTRUCTIVE_ACTIONS,
   isAgentGated,
+  isSensitiveSettingsWrite,
+  settingsDirectAuthorizes,
+  settingsWriteNeedsCard,
+  SAFE_SETTINGS,
   NOTESQ_PROPOSE_TOOLS,
   isApprovalResolutionByAgent,
   AGENT_GATED_TOOLS,
   AGENT_ALWAYS_PROPOSE_TOOLS,
+  BROWSER_ACT_WRITE_TOOLS,
+  BROWSER_ACT_RUN_TOOLS,
+  browserActWriteNeedsCard,
   quoxCliDirectAuthorizes,
+  destructiveDirectAuthorizes,
+  directHumanFloor,
   isDestructiveForDirectRequest,
+  directRequestAuthorizes,
+  DIRECT_REQUEST_OK_TOOLS,
   CONTACTSQ_LEASE_TOOLS,
   buildAgentGateProposal,
   appendRequestContext,

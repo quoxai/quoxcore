@@ -156,6 +156,7 @@ function ensure(db) {
       last_error TEXT,
       closed_ok INTEGER,
       resolved_at INTEGER,
+      filed_by TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (org_id, ref)
@@ -170,11 +171,26 @@ function ensure(db) {
       PRIMARY KEY (org_id, key)
     );
   `);
+  addEscalationColumns(db);
+  addCursorColumns(db);
   scrubExistingPii(db);
   _db = db;
   _gen += 1;
   _heardSubj.clear(); _heardFeed.clear(); _feedWrites.clear();
   _storm.clear();
+}
+
+/** Idempotent: columns added to aware_escalations after it first shipped (filed_by, WAZ-11). */
+function addEscalationColumns(db) {
+  const have = new Set(db.prepare('PRAGMA table_info(aware_escalations)').all().map((c) => c.name));
+  if (!have.has('filed_by')) db.exec('ALTER TABLE aware_escalations ADD COLUMN filed_by TEXT');
+}
+
+/** Idempotent: columns added to aware_cursors for the since=last re-read window (prev_seq, advanced_at). */
+function addCursorColumns(db) {
+  const have = new Set(db.prepare('PRAGMA table_info(aware_cursors)').all().map((c) => c.name));
+  if (!have.has('prev_seq')) db.exec('ALTER TABLE aware_cursors ADD COLUMN prev_seq INTEGER');
+  if (!have.has('advanced_at')) db.exec('ALTER TABLE aware_cursors ADD COLUMN advanced_at INTEGER');
 }
 
 /** One-off, idempotent: scrub phone numbers already written to subjects and the journal, in place. */
@@ -522,6 +538,57 @@ function append(ev = {}) {
   return appendInner(ev);
 }
 
+// QUOXIDENTITY AS-10(a) (VULCAN merge rule): a person's session hook may MERGE only these fields onto a
+// session row a service feed wrote. Status, feed, summary, salience and resolution stay the service's.
+// The route decides who may merge (the row's recorded owner_user_id); this only applies it.
+const MERGE_FIELDS = Object.freeze(['activity', 'ask', 'activity_at', 'session_id']);
+function mergeActivity(orgId, subject, fields = {}, { writer, ts = Date.now(), surface = '' } = {}) {
+  const db = requireDb();
+  return db.transaction(() => {
+    const existing = stmt(db, 'SELECT * FROM aware_subjects WHERE org_id = ? AND subject = ?').get(orgId, subject);
+    if (!existing || existing.resolved_at != null) throw fail('not_found', 'no open subject to merge onto');
+    const prev = parse(existing.state_json) || {};
+    const add = {};
+    for (const k of MERGE_FIELDS) if (fields[k] !== undefined) add[k] = typeof fields[k] === 'string' ? fields[k].slice(0, 300) : fields[k];
+    const who = str(writer, 120);
+    // VULCAN option A: the client never sets needs:owner. An ask present makes the row wait on its person
+    // (the same salience the old service-key hook sent for waiting); a later activity with no ask clears it.
+    // An activity stamped before the standing ask is older news: it does not touch activity or the ask.
+    const at = Number.isFinite(Number(add.activity_at)) ? Number(add.activity_at) : ts;
+    const hasAsk = typeof add.ask === 'string' && add.ask.trim() !== '';
+    const askAt = Number(prev.ask_at);
+    const older = !hasAsk && Number.isFinite(askAt) && at < askAt;
+    if (older) { delete add.activity; delete add.ask; delete add.activity_at; }
+    const state = { ...prev, ...add, merged_by: { writer: who, at: ts } };
+    const prevSal = parse(existing.salience_json);
+    let salience = prevSal;
+    if (hasAsk) {
+      state.ask_at = at;
+      salience = { needs: 'owner', gates: [subject] };
+    } else if (!older && ('activity' in add || 'ask' in add)) {
+      delete state.ask_at;
+      if ('ask' in state) state.ask = '';
+      salience = { needs: 'none' };
+    }
+    const changed = json(salience) !== (existing.salience_json || null)
+      || MERGE_FIELDS.some((k) => k !== 'activity_at' && k in add && JSON.stringify(prev[k]) !== JSON.stringify(add[k]));
+    touchFeed(db, orgId, 'session-hooks', ts, null, 'state', null);
+    let seq = existing.last_seq;
+    if (changed) {
+      seq = writeJournal(db, {
+        org_id: orgId, ts, ledger: existing.ledger, subject, kind: 'state', status: existing.status, prev_status: existing.status, held_ms: null,
+        summary: existing.summary, state_json: json(state), salience_json: json(salience), causes_json: null,
+        source_json: json({ surface: str(surface, 80), feed: 'session-hooks', writer: who }),
+      });
+      _needsGen += 1;
+    }
+    // last_heard is the service feed's liveness; a person's merge never refreshes it.
+    stmt(db, 'UPDATE aware_subjects SET state_json = ?, salience_json = ?, last_seq = ? WHERE org_id = ? AND subject = ?').run(json(state), json(salience), seq, orgId, subject);
+    if (changed && _observer) { try { _observer(orgId, seq); } catch { /* the witness never breaks a merge */ } }
+    return { seq: changed ? seq : null, journaled: changed, merged: true };
+  })();
+}
+
 // ---- witness write-back + briefings issued -----------------------------------------------
 
 function getJournalRow(seq) {
@@ -681,14 +748,38 @@ function getCursor(orgId, viewer, surface) {
   return r ? r.last_seen_seq : 0;
 }
 
-function advanceCursor(orgId, viewer, surface, seq) {
+function advanceCursor(orgId, viewer, surface, seq, { now = Date.now(), from = null, reread = false } = {}) {
   const n = Number(seq) || 0;
+  const v = String(viewer).slice(0, 120);
+  const sf = String(surface).slice(0, 40);
+  // A re-read inside the window keeps the window's start and its anchor time, so a third quick read
+  // still sees the same window, and the window closes REREAD_WINDOW_MS after the advance that opened it.
+  // ack and plain advances (from == null) never open a re-read window.
+  const prev = from == null ? null : Number(from) || 0;
   stmt(requireDb(), `
-    INSERT INTO aware_cursors (org_id, viewer, surface, last_seen_seq, updated_at) VALUES (?,?,?,?,?)
+    INSERT INTO aware_cursors (org_id, viewer, surface, last_seen_seq, updated_at, prev_seq, advanced_at) VALUES (?,?,?,?,?,?,?)
     ON CONFLICT(org_id, viewer, surface) DO UPDATE SET
-      last_seen_seq = MAX(aware_cursors.last_seen_seq, excluded.last_seen_seq), updated_at = excluded.updated_at
-  `).run(orgId, String(viewer).slice(0, 120), String(surface).slice(0, 40), n, Date.now());
+      last_seen_seq = MAX(aware_cursors.last_seen_seq, excluded.last_seen_seq), updated_at = excluded.updated_at,
+      prev_seq = CASE WHEN ? THEN aware_cursors.prev_seq ELSE excluded.prev_seq END,
+      advanced_at = CASE WHEN ? THEN aware_cursors.advanced_at ELSE excluded.advanced_at END
+  `).run(orgId, v, sf, n, now, prev, prev == null ? null : now, reread ? 1 : 0, reread ? 1 : 0);
   return getCursor(orgId, viewer, surface);
+}
+
+/**
+ * Where an advancing since=last read starts. Normally the cursor; but a repeat of that read from the
+ * same org+viewer+surface within REREAD_WINDOW_MS of the cursor's last since=last advance starts from
+ * the cursor's previous position, so a caller that reads again moments later (chat re-reading a
+ * narrower view) gets the same window plus anything newer, not an empty one.
+ */
+const REREAD_WINDOW_MS = 10 * 60 * 1000;
+function cursorForRead(orgId, viewer, surface, now = Date.now()) {
+  const r = stmt(requireDb(), 'SELECT last_seen_seq, prev_seq, advanced_at FROM aware_cursors WHERE org_id = ? AND viewer = ? AND surface = ?').get(orgId, viewer, surface);
+  if (!r) return { seq: 0, reread: false };
+  if (r.prev_seq != null && r.advanced_at != null && now >= r.advanced_at && now - r.advanced_at < REREAD_WINDOW_MS) {
+    return { seq: Math.min(r.prev_seq, r.last_seen_seq), reread: true };
+  }
+  return { seq: r.last_seen_seq, reread: false };
 }
 
 /**
@@ -733,7 +824,7 @@ const LESSON_SCOPES = ['subject', 'kind', 'area'];
 const LESSON_FIELDS = ['L0', 'urgency', 'mute', 'affects', 'measure', 'label', 'watched'];
 
 function lessonRow(r) {
-  return { id: r.id, org_id: r.org_id, scope: r.scope, target: r.target, field: r.field, value: parse(r.value_json), reason: r.reason || '', ts: r.ts, author: r.author || null };
+  return { id: r.id, org_id: r.org_id, scope: r.scope, target: r.target, field: r.field, value: parse(r.value_json), reason: r.reason || '', ts: r.ts, taught_at: Number.isFinite(r.ts) ? new Date(r.ts).toISOString() : null, author: r.author || null };
 }
 
 /** Owner corrections that survive: "that is not urgent", "call it X", "I care about this". */
@@ -752,8 +843,17 @@ function addLesson(orgId, { scope, target, field, value, reason, author, ts } = 
   return lessonRow(stmt(db, 'SELECT * FROM aware_lessons WHERE id = ?').get(id));
 }
 
+// about: what the lesson was taught on, in words (the summary LUCID holds for that subject), so a reader is never
+// handed a raw id like "hitl:01K7..." (proof lucid/chatgen-lucid-lessons-routine). Null when the subject is unknown.
+function lessonAbout(orgId, target) {
+  if (!target || !/^[\w.-]+:/.test(target)) return null;
+  const s = getSubject(orgId, target);
+  return s && s.summary ? s.summary : null;
+}
+
 function listLessons(orgId) {
-  return stmt(requireDb(), 'SELECT * FROM aware_lessons WHERE org_id = ? ORDER BY ts ASC, id ASC').all(orgId).map(lessonRow);
+  return stmt(requireDb(), 'SELECT * FROM aware_lessons WHERE org_id = ? ORDER BY ts ASC, id ASC').all(orgId)
+    .map(lessonRow).map((l) => ({ ...l, about: lessonAbout(orgId, l.target) }));
 }
 
 function deleteLesson(orgId, id) {
@@ -765,7 +865,7 @@ function _resetStorm() { _storm.clear(); }
 // ---- Herald (P3): settings, escalations, meta -------------------------------------
 
 const ESC_COLS = ['episode_since', 'urgency', 'l0', 'item_kind', 'budget_ms', 'level', 'status', 'filed_item_id', 'l1_at',
-  'l2_issued_at', 'l2_at', 'l3_issued_at', 'l3_at', 'attempts_l2', 'attempts_l3', 'owner_said', 'last_error', 'closed_ok', 'resolved_at'];
+  'l2_issued_at', 'l2_at', 'l3_issued_at', 'l3_at', 'attempts_l2', 'attempts_l3', 'owner_said', 'last_error', 'closed_ok', 'resolved_at', 'filed_by'];
 
 function getHeraldSettings(orgId) {
   const r = stmt(requireDb(), 'SELECT settings_json FROM aware_herald_settings WHERE org_id = ?').get(orgId);
@@ -841,7 +941,8 @@ module.exports = {
   ensure, isReady, getDb: requireDb, append, applySnapshot, setObserver,
   getJournalRow, setWardEntryId, addBriefing, getBriefing, setBriefingWardId, listBriefings, journalUpTo, journalWindow,
   generation, getSubject, listOpenSubjects, listJournal, journalTail, recentJournal, journalSince, latestSeq, listFeeds,
-  getCursor, advanceCursor, declareExpected, undeclareExpected, listExpected,
+  getCursor, advanceCursor, cursorForRead, REREAD_WINDOW_MS, declareExpected, undeclareExpected, listExpected,
   getHeraldSettings, setHeraldSettings, getEscalation, listEscalations, saveEscalation, deleteEscalation, getHeraldMeta, setHeraldMeta,
+  mergeActivity, MERGE_FIELDS,
   subjectHistory, addLesson, listLessons, deleteLesson, LESSON_SCOPES, LESSON_FIELDS, STORM_LIMIT, _resetStorm,
 };

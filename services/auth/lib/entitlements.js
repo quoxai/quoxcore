@@ -69,7 +69,11 @@ const GOVERNED_PLUGIN_IDS = [
     // The two catalog-drift guards record this deliberate fallback exclusion:
     // tests/license-catalog-drift.test.js DELIBERATELY_UNGOVERNED_CATALOG_IDS
     // and tests/signed-catalog.test.js KNOWN_IN_CATALOG_NOT_IN_LEGACY.
-    'core-comms', 'mikrotik-routeros', 'web-terminal',
+    // web-terminal REMOVED (DEVSUITE-TERMINAL P9b): the web terminal is a core
+    // dashboard feature, not a sellable plugin. The signed catalogue drops it
+    // at the owner's next re-sign; a leftover web-terminal entitlement is then
+    // an ungoverned id and is simply ignored.
+    'core-comms', 'mikrotik-routeros',
     'action-tracker', 'wazuh', 'quoxagent-fleet', 'prompts-library',
     'system-maintenance', 'workflow-library', 'codebase-mirror', 'opsdeck',
     'bastion-fleet', 'docker-fleet', 'quoxchat', 'browser-q', 'cogcore3d',
@@ -186,6 +190,12 @@ const GOVERNED_PLUGIN_IDS = [
     // with no valid signed catalogue served all five free. Only that fallback path changes: an installed signed
     // catalogue already governed them. tests/fallback-governed-matches-signed-catalog.test.js keeps the two in step.
     'doneengine', 'enterprise-bundle', 'inboxq', 'calendar-q', 'notesq',
+    // CO-P0 (2026-11-20, docs/BRAND_CANON_P0_CONTRACT.md): BrandQ, ContentQ and their ContentOps bundle are paid
+    // from day one (owner decision 2b: everything paid, nothing in core). Gate precedes surface, as with qlarity:
+    // the brand routes check hasPlugin('brandq'). LOCKOUT WARNING as for telegram-pro/qlarity: an install must
+    // hold the entitlement before an auth rebuild with these ids, and the SIGNED catalogue (quox.ai) must list
+    // them too, or a box running on the signed catalogue leaves them ungoverned (fail-open).
+    'brandq', 'contentq', 'contentops',
 ];
 
 /**

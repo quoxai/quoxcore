@@ -41,13 +41,14 @@ export function humanUtc(iso) {
 export function resolutionFromItem(item, requestedAction) {
   if (!item || !item.id) return null;
   const response = item.response || null;
-  const outcome = item.status === 'expired' ? 'expired' : item.status === 'cancelled' ? 'cancelled' : (outcomeOf(response) || 'resolved');
+  const outcome = item.status === 'expired' ? 'expired' : item.status === 'cancelled' ? 'cancelled' : item.status === 'withdrawn' ? 'withdrawn' : (outcomeOf(response) || 'resolved');
   const name = item.resolved_by_name || response?.responded_by_name || null;
   const at = toIso(item.resolved_at) || toIso(response?.responded_at) || null;
   const requested = String(requestedAction || '').trim().toLowerCase() || null;
-  const matches = Boolean(requested) && outcome !== 'expired' && outcome !== 'cancelled' && normalise(requested) === outcome;
+  const matches = Boolean(requested) && outcome !== 'expired' && outcome !== 'cancelled' && outcome !== 'withdrawn' && normalise(requested) === outcome;
   let message;
   if (outcome === 'expired') message = `This approval expired at ${humanUtc(at)}; nothing was approved. Ask for it again.`;
+  else if (outcome === 'withdrawn') message = `This request was withdrawn at ${humanUtc(at)}${name ? ` by ${name}` : ''}; nothing was decided and nothing ran.`;
   else if (outcome === 'cancelled') message = `This item was cancelled at ${humanUtc(at)}${name ? ` by ${name}` : ''}; there is nothing to respond to.`;
   else {
     const head = `Already ${outcome}${name ? ` by ${name}` : ''} at ${humanUtc(at)}`;

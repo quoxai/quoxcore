@@ -66,6 +66,12 @@ export const memory = {
     path: ({ id }) => `/api/memory/${id}/reinstate`,
     tags: ['live-write'],
   },
+  'memory.supersede': {
+    method: 'POST',
+    service: 'memory',
+    path: ({ id }) => `/api/memory/${id}/supersede`,
+    tags: ['live-write'],
+  },
   // QUOXMIND #1111: the core set.
   'memory.core-set': {
     method: 'GET',

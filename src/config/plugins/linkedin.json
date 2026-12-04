@@ -1,6 +1,6 @@
 {
   "name": "linkedin",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "displayName": "LinkedIn",
   "tagline": "Publish and Monitor LinkedIn from QuoxCORE",
   "description": "Post content, track engagement, and monitor your LinkedIn presence for member and organisation pages. Vault-stored access token with tracked 60-day expiry, human approval on every publish, content feed, compose-and-publish panel, and engagement analytics.",

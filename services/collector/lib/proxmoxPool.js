@@ -28,6 +28,11 @@ const LESSEE_RE = /^[\x20-\x7e]{1,80}$/;
 const TEMPLATE_DISK_GB = 20;
 const STALE_BUILD_MS = 15 * 60 * 1000;
 const FAILED_RETENTION_MS = 24 * 60 * 60 * 1000;
+// A release marks the VM recycling, then destroys it in the background; if that dies (a collector restart mid-release)
+// nothing finished it and the row stayed recycling forever (9256, 2026-10-15 to 11-28). Older than this = retry the destroy.
+const STALE_RECYCLE_MS = 30 * 60 * 1000;
+// last_error prefix of a row whose VM the pool refused to destroy (not provably its own): never retried, never destroyed.
+const REFUSED_DESTROY = 'refused destroy:';
 const APPROVAL_PAUSE_MS = 60 * 60 * 1000;
 // The control plane (auth) failed, not the VM: never a reason to fail or destroy a healthy pool VM.
 const CONTROL_PLANE_RE = /couldn't load .*permissions|auth service was slow or unreachable/i;
@@ -443,6 +448,7 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
 
   const chains = new Map();      // org -> promise tail (one pool op per org at a time)
   const activeBuilds = new Set(); // `${org}:${vmid}` being built by THIS process
+  const activeReleases = new Set(); // `${org}:${vmid}` being released by THIS process
   const paused = new Map();      // org -> { approvalId, until }
   const pendingWarms = new Set();
   const retireAttempts = new Map(); // org:vmid -> retire tries (bounded)
@@ -682,8 +688,40 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
     }
   }
 
+  /**
+   * Before any destroy: is the VM at this id still the one the pool built? Every pool VM is cloned with the name
+   * <prefix>-pool-<vmid> (stored on the row), so a different name means the id was reused (by hand, or another tool)
+   * and the pool must never purge it (VULCAN 2026-11-28, on the stale-recycling sweep). Gone = nothing to destroy.
+   * An unreadable config refuses too: fail closed, never destroy what could not be identified.
+   */
+  async function poolOwned(orgId, cfg, vmid, row) {
+    const expected = (row && row.name) || `${NAME_PREFIX}-pool-${vmid}`;
+    const r = await run(orgId, cfg, cmd.config(cfg, vmid), `identify ${vmid} before destroy`, { retry: false });
+    if (r.ok) {
+      const m = /^name:\s*(\S+)\s*$/m.exec(String(r.stdout || ''));
+      if (m && m[1] === expected) return { owned: true };
+      return { refuse: `${REFUSED_DESTROY} VM ${vmid} is named ${m ? m[1] : '(no name)'}, not ${expected}, so it is not this pool's VM any more; it was not destroyed` };
+    }
+    if (!r.pending && /does not exist|no such|not found/i.test(r.error || '')) return { gone: true };
+    return { refuse: `${REFUSED_DESTROY} could not read VM ${vmid}'s config to confirm it is the pool's (${r.pending ? `needs approval ${r.approvalId}` : String(r.error || 'unknown error').slice(0, 120)}); it was not destroyed` };
+  }
+
   async function destroyLocked(orgId, cfg, vmid, intent, extra) {
+    const row = store.getVm(orgId, vmid);
     store.updateVm(orgId, vmid, { state: 'recycling' });
+    const own = await poolOwned(orgId, cfg, vmid, row);
+    if (own.gone) {
+      store.deleteVm(orgId, vmid);
+      emitOp(intent, orgId, { vmid, ...extra, outcome: 'already_gone' }, ACTOR_AGENT);
+      log(`[ProxmoxPool] org=${orgId} vm=${vmid} already gone from the host; row removed (${intent.split('.').pop()})`);
+      return;
+    }
+    if (own.refuse) {
+      const err = new PoolError('not_pool_vm', own.refuse);
+      await failVm(orgId, cfg, vmid, err, { destroy: false });
+      emitOp(intent, orgId, { vmid, ...extra, outcome: 'refused', error: own.refuse }, ACTOR_AGENT);
+      throw err;
+    }
     await run(orgId, cfg, cmd.stop(cfg, vmid), `stop ${vmid}`); // error ignored: it may already be stopped or gone
     const d = await run(orgId, cfg, cmd.destroy(cfg, vmid), `destroy ${vmid}`);
     const gone = !d.ok && !d.pending && /does not exist|no such|not found/i.test(d.error || '');
@@ -962,7 +1000,11 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
     const row = store.getVm(orgId, vmid);
     if (!row) throw new PoolError('not_found', `${vmid} is not a pool VM`);
     if (row.state === 'building' && activeBuilds.has(`${orgId}:${vmid}`)) throw new PoolError('busy', `${vmid} is still being built`);
-    await withLock(orgId, () => destroyLocked(orgId, cfgForRow(cfg, row), vmid, intent, { lessee: row.lessee, ...extra }));
+    const key = `${orgId}:${vmid}`;
+    activeReleases.add(key);
+    try {
+      await withLock(orgId, () => destroyLocked(orgId, cfgForRow(cfg, row), vmid, intent, { lessee: row.lessee, ...extra }));
+    } finally { activeReleases.delete(key); }
     return { vmid, destroyed: true };
   }
 
@@ -986,8 +1028,9 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
     if (!row) throw new PoolError('not_found', `${vmid} is not a pool VM`);
     if (row.state === 'building' && activeBuilds.has(`${orgId}:${vmid}`)) throw new PoolError('busy', `${vmid} is still being built`);
     if (row.state !== 'recycling') store.updateVm(orgId, vmid, { state: 'recycling' });
+    activeReleases.add(`${orgId}:${vmid}`); // from now, not only once the lock is free: the sweep must not race a queued release
     const bg = release(orgId, vmid, actor).catch((e) => log(`[ProxmoxPool] org=${orgId} vm=${vmid} background release failed: ${e.message}`));
-    const tracked = bg.finally(() => pendingWarms.delete(tracked));
+    const tracked = bg.finally(() => { pendingWarms.delete(tracked); activeReleases.delete(`${orgId}:${vmid}`); });
     pendingWarms.add(tracked);
     return { vmid, state: 'recycling' };
   }
@@ -1045,12 +1088,12 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
         await withLock(orgId, () => failVm(orgId, cfgForRow(cfg, v), v.vmid, new Error('stale build (collector restarted mid-build?)'), { destroy: true }));
         out.failed += 1; out.errors.push(`vm ${v.vmid}: stale build retired`); out.noop = false;
       } else if (v.state === 'failed' && t - v._updated_ms > FAILED_RETENTION_MS) {
-        if (!String(v.last_error || '').startsWith('needs approval')) {
+        if (!String(v.last_error || '').startsWith('needs approval') && !String(v.last_error || '').startsWith(REFUSED_DESTROY)) {
           await run(orgId, cfgForRow(cfg, v), cmd.destroy(cfg, v.vmid), `retire ${v.vmid}`); // once, best effort
         }
         store.deleteVm(orgId, v.vmid);
         out.noop = false;
-      } else if (v.state === 'failed' && !String(v.last_error || '').startsWith('needs approval') && !inBackupWindow(cfg.backup_window, t)) {
+      } else if (v.state === 'failed' && !String(v.last_error || '').startsWith('needs approval') && !String(v.last_error || '').startsWith(REFUSED_DESTROY) && !inBackupWindow(cfg.backup_window, t)) {
         // Failed builds are retired (destroyed) on the next tick, never left behind. Bounded: 3 attempts, then the 24h prune.
         const key = `${orgId}:${v.vmid}`;
         const tries = retireAttempts.get(key) || 0;
@@ -1059,6 +1102,13 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
           out.noop = false;
           try { await releaseInternal(orgId, v.vmid, 'quox.proxmox.pool.reap', ACTOR_AGENT, { reason: 'retire failed build' }); retireAttempts.delete(key); out.retired = (out.retired || 0) + 1; } catch (e) { out.failed += 1; out.errors.push(`retire ${v.vmid}: ${e.message}`); }
         }
+      } else if (v.state === 'recycling' && !activeReleases.has(`${orgId}:${v.vmid}`) && t - v._updated_ms > STALE_RECYCLE_MS) {
+        // destroyLocked deletes the row, or on a failed destroy marks it failed with last_error (then the bounded retire above)
+        out.noop = false;
+        try {
+          await releaseInternal(orgId, v.vmid, 'quox.proxmox.pool.reap', ACTOR_AGENT, { reason: 'stale recycling' });
+          out.recycled = (out.recycled || 0) + 1;
+        } catch (e) { out.failed += 1; out.errors.push(`recycle ${v.vmid}: ${e.message}`); }
       } else if (v.state === 'leased' && v._lease_expires_ms && v._lease_expires_ms <= t) {
         out.noop = false;
         try {

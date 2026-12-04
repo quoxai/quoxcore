@@ -464,6 +464,78 @@ export const INTEGRATION_TYPES = {
         "category": "email",
         "docs": "https://support.microsoft.com/en-us/account-billing/create-app-passwords-d385a87e-9c48-4204-b8ba-d4f57c5b6c0e"
     },
+    "fastmail": {
+        "id": "fastmail",
+        "name": "Fastmail",
+        "description": "Connect a Fastmail mailbox over IMAP using an app password (Settings > Privacy & Security > Integrations > App passwords, with IMAP and SMTP access). Host and ports are pre-filled.",
+        "color": "#0067B9",
+        "fields": [
+            {
+                "key": "username",
+                "label": "Email Address",
+                "type": "text",
+                "required": true,
+                "placeholder": "you@fastmail.com"
+            },
+            {
+                "key": "password",
+                "label": "App Password",
+                "type": "password",
+                "required": true,
+                "placeholder": "app password from Fastmail settings"
+            },
+            {
+                "key": "imap_host",
+                "label": "IMAP Host",
+                "type": "text",
+                "required": false,
+                "placeholder": "imap.fastmail.com",
+                "default": "imap.fastmail.com"
+            },
+            {
+                "key": "imap_port",
+                "label": "IMAP Port",
+                "type": "number",
+                "required": false,
+                "placeholder": "993",
+                "default": "993"
+            },
+            {
+                "key": "smtp_host",
+                "label": "SMTP Host",
+                "type": "text",
+                "required": false,
+                "placeholder": "smtp.fastmail.com",
+                "default": "smtp.fastmail.com"
+            },
+            {
+                "key": "smtp_port",
+                "label": "SMTP Port",
+                "type": "number",
+                "required": false,
+                "placeholder": "465",
+                "default": "465"
+            },
+            {
+                "key": "smtp_secure",
+                "label": "Use TLS (SMTPS)",
+                "type": "boolean",
+                "required": false,
+                "default": true
+            },
+            {
+                "key": "from",
+                "label": "From Address",
+                "type": "text",
+                "required": false,
+                "placeholder": "Defaults to your email address"
+            }
+        ],
+        "hasLiveTest": false,
+        "testDepth": "format-only",
+        "category": "email",
+        "docs": "https://www.fastmail.help/hc/en-us/articles/360058752854-App-passwords"
+    },
     "webhook": {
         "id": "webhook",
         "name": "Generic Webhook",
@@ -912,6 +984,24 @@ export const INTEGRATION_TYPES = {
         "hasLiveTest": false,
         "testDepth": "format-only",
         "docs": "https://docs.exa.ai"
+    },
+    "brave": {
+        "id": "brave",
+        "name": "Brave Search",
+        "description": "Web search API: the default backend for Quox web search",
+        "color": "#FB542B",
+        "fields": [
+            {
+                "key": "api_key",
+                "label": "API Key",
+                "type": "password",
+                "required": true,
+                "placeholder": "Your Brave Search API key"
+            }
+        ],
+        "hasLiveTest": false,
+        "testDepth": "format-only",
+        "docs": "https://api-dashboard.search.brave.com/app/documentation/web-search/get-started"
     },
     "tavily": {
         "id": "tavily",
@@ -2450,18 +2540,39 @@ export const INTEGRATION_TYPES = {
         "color": "#FF0000",
         "fields": [
             {
-                "key": "api_key",
-                "label": "API Key",
-                "type": "password",
-                "required": true,
-                "placeholder": "Your API key"
-            },
-            {
                 "key": "access_token",
                 "label": "OAuth Access Token",
                 "type": "password",
+                "required": true,
+                "placeholder": "Google OAuth access token"
+            },
+            {
+                "key": "refresh_token",
+                "label": "OAuth Refresh Token",
+                "type": "password",
+                "required": true,
+                "placeholder": "Google OAuth refresh token"
+            },
+            {
+                "key": "client_id",
+                "label": "OAuth Client ID",
+                "type": "text",
+                "required": true,
+                "placeholder": "Google OAuth client ID"
+            },
+            {
+                "key": "client_secret",
+                "label": "OAuth Client Secret",
+                "type": "password",
+                "required": true,
+                "placeholder": "Google OAuth client secret"
+            },
+            {
+                "key": "api_key",
+                "label": "API Key",
+                "type": "password",
                 "required": false,
-                "placeholder": "Optional OAuth token"
+                "placeholder": "Optional API key for keyed public reads"
             }
         ],
         "hasLiveTest": true,
@@ -6500,6 +6611,13 @@ export const INTEGRATION_TYPES = {
                 "type": "text",
                 "required": false,
                 "placeholder": "e.g. Has 2FA, use authenticator app"
+            },
+            {
+                "key": "org_id",
+                "label": "Dashboard Org ID (optional)",
+                "type": "text",
+                "required": false,
+                "placeholder": "01J..."
             }
         ],
         "hasLiveTest": false,
@@ -7370,6 +7488,39 @@ export const INTEGRATION_TYPES = {
         "testDepth": "live",
         "category": "infra",
         "docs": "https://pve.proxmox.com/pve-docs/api-viewer/"
+    },
+    "bastion": {
+        "id": "bastion",
+        "name": "QuoxBastion",
+        "description": "Your own QuoxBastion SSH gateway, for this org's fleet",
+        "color": "#4B7BEC",
+        "fields": [
+            {
+                "key": "base_url",
+                "label": "Bastion URL",
+                "type": "url",
+                "required": true,
+                "placeholder": "https://bastion.example.com:8443"
+            },
+            {
+                "key": "api_token",
+                "label": "API Token",
+                "type": "password",
+                "required": true,
+                "placeholder": "A read-scoped Bastion API token if your Bastion supports one"
+            },
+            {
+                "key": "tls_fingerprint",
+                "label": "TLS Fingerprint (SHA-256, optional)",
+                "type": "text",
+                "required": false,
+                "placeholder": "AA:BB:CC:... (pins a self-signed or private CA certificate)"
+            }
+        ],
+        "hasLiveTest": false,
+        "testDepth": "format-only",
+        "category": "infra",
+        "docs": "https://github.com/quoxai/quoxbastion"
     },
     "fly_io": {
         "id": "fly_io",
@@ -10969,6 +11120,53 @@ export const INTEGRATION_TYPES = {
                 "type": "password",
                 "required": true,
                 "placeholder": "Your Wazuh API password"
+            },
+            {
+                "key": "indexer_transport",
+                "label": "Indexer transport",
+                "type": "select",
+                "required": false,
+                "placeholder": "auto",
+                "options": [
+                    "auto",
+                    "direct",
+                    "host"
+                ]
+            },
+            {
+                "key": "indexer_url",
+                "label": "Indexer URL",
+                "type": "url",
+                "required": false,
+                "placeholder": "https://wazuh-host:9200"
+            },
+            {
+                "key": "indexer_username",
+                "label": "Indexer Username",
+                "type": "text",
+                "required": false,
+                "placeholder": "admin"
+            },
+            {
+                "key": "indexer_password",
+                "label": "Indexer Password",
+                "type": "password",
+                "required": false,
+                "placeholder": "Your Wazuh Indexer password"
+            },
+            {
+                "key": "indexer_ca",
+                "label": "Indexer CA certificate (PEM)",
+                "type": "text",
+                "required": false,
+                "placeholder": "-----BEGIN CERTIFICATE-----"
+            },
+            {
+                "key": "indexer_insecure",
+                "label": "Skip indexer TLS verification (true/false)",
+                "type": "text",
+                "required": false,
+                "placeholder": "false"
             }
         ],
         "hasLiveTest": true,
@@ -11028,6 +11226,27 @@ export const INTEGRATION_TYPES = {
                 "type": "password",
                 "required": false,
                 "placeholder": "Optional API key for authenticated endpoints"
+            },
+            {
+                "key": "username",
+                "label": "Admin Username",
+                "type": "text",
+                "required": false,
+                "placeholder": "Uptime Kuma admin user (monitor management)"
+            },
+            {
+                "key": "password",
+                "label": "Admin Password",
+                "type": "password",
+                "required": false,
+                "placeholder": "Uptime Kuma admin password (monitor management)"
+            },
+            {
+                "key": "totp_secret",
+                "label": "2FA Secret (base32)",
+                "type": "password",
+                "required": false,
+                "placeholder": "Only if 2FA is enabled on the Kuma admin account"
             }
         ],
         "hasLiveTest": true,

@@ -43,6 +43,8 @@ const CORE_NAV_SECTIONS = [
         label: 'Communications',
         items: [
             { path: '/inbox', label: 'Inbox', icon: 'inbox', shortcut: '2' },
+            // QUOXPROPOSALS P3: proposals waiting for a person's decision (core, ungated).
+            { path: '/proposals', label: 'Proposals', icon: 'fileCheck', badge: 'NEW' },
             // MATRIX-P4a: Matrix rooms pilot — ungated, no pluginId (like /soc, /noc)
             { path: '/matrix-comms', label: 'Matrix Rooms', icon: 'messageSquare', badge: 'PILOT' },
             // QUOXCHAT-PRO: Live Support desk, works with or without Matrix
@@ -118,10 +120,9 @@ const CORE_NAV_SECTIONS = [
         id: 'work',
         label: 'Work',
         items: [
-            { path: '/cli', label: 'Quox CLI', icon: 'terminal', minRole: 'builder' },
-            // LICENSE-LAUNCH LL-7 increment 3e: /terminal's rail entry now comes from
-            // the signed web-terminal bundle's own manifest.sidebar (registered into
-            // the Official section on activation), so the static row here is removed.
+            { path: '/cli', label: 'Quox CLI', icon: 'terminal', minRole: 'builder' }, // matches the /cli route guard in routeRegistry.js
+            // DEVSUITE-TERMINAL P9: /terminal is a core route again, so its rail row is static.
+            { path: '/terminal', label: 'Terminal', icon: 'terminal', minRole: 'runner' },
             // LICENSE-LAUNCH LL-7 increment 3e: /bastion's rail entry now comes from
             // the signed bastion-fleet bundle's own manifest.sidebar (registered into
             // the Official section on activation), so the static row here is removed.
@@ -447,7 +448,7 @@ const OFFICIAL_PLUGIN_SECTION = {
     // Communications — messaging bridges (moved from Home 2026-09-21)
     'core-comms': 'communications', 'telegram-pro': 'communications', 'discord-pro': 'communications',
     // Work — fleet ops, browser
-    'web-terminal': 'work', 'bastion-fleet': 'work', 'browser-q': 'work',
+    'bastion-fleet': 'work', 'browser-q': 'work',
     // Office — the AssistantQ bundle (owner 2026-10-03: "move files, actions to
     // office section as they will be bundled")
     'files': 'office', 'action-tracker': 'office',

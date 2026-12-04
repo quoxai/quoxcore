@@ -81,6 +81,12 @@ export const setup = {
     path: ({ pluginId }) => `/api/setup/licensing/seats/${encodeURIComponent(pluginId)}/release-dead`,
     tags: ['live-write'],
   },
+  'setup.licensing.seats.release': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ pluginId }) => `/api/setup/licensing/seats/${encodeURIComponent(pluginId)}/release`,
+    tags: ['live-write'],
+  },
   'setup.status.list': {
     method: 'GET',
     service: 'auth',

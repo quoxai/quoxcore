@@ -73,6 +73,9 @@ import type { ReplayOnlyFlagsStore, ReplayOnlyResolveParams } from '../store/rep
 import { createReplayOnlyFlagsRoutes } from './routes/replay-only-flags.js';
 import type { SkillPackStore } from '../store/skill-pack-store.js';
 import { createSkillPackRoutes } from './routes/skill-packs.js';
+import type { ProposalsReader } from '../executors/lib/proposals-reader.js';
+import { ProposalDecisionService } from './services/proposal-decision-service.js';
+import { createProposalDecisionRoutes } from './routes/proposal-decisions.js';
 
 export interface AppConfig {
   workflowStore: WorkflowStore;
@@ -149,6 +152,12 @@ export interface AppConfig {
   /** DEVSUITE-SKILLS Phase 2 gap-fix: Skill Pack store. When present,
    * GET /api/skill-packs/:id/verify is functional. */
   skillPackStore?: SkillPackStore;
+  /** QUOXPROPOSALS-P1: collector proposals reader. When present (with approvalEngine),
+   * POST /api/internal/proposal-decisions is mounted. */
+  proposalsReader?: ProposalsReader;
+  /** QUOXPROPOSALS-P1: receives the ProposalDecisionService built here (sharing this app's ExecutionService),
+   * so server.ts can drive the reconcile sweep through the same apply + resume path as the route. */
+  onProposalDecisionService?: (service: ProposalDecisionService) => void;
 }
 
 export function createApp(config: AppConfig) {
@@ -255,6 +264,7 @@ export function createApp(config: AppConfig) {
   const workflowExecuteRoutes = createWorkflowExecuteRoute({
     workflowStore: config.workflowStore,
     executionService,
+    envelopeStore: config.envelopeStore,
   });
 
   const executionRoutes = createExecutionRoutes({
@@ -371,6 +381,7 @@ export function createApp(config: AppConfig) {
     app.use('/api/approvals/*', async (c, next) => {
       c.set('approvalEngine', approvalEngine);
       c.set('envelopeStore', config.envelopeStore);
+      c.set('executionStore', config.executionStore);
       await next();
     });
     app.route('/api/approvals', approvalRoutes);
@@ -484,6 +495,19 @@ export function createApp(config: AppConfig) {
 
     const budgetUsageRoutes = createBudgetUsageRoutes({ budgetStore: config.budgetStore });
     app.route('/api/v1/budget', budgetUsageRoutes);
+  }
+
+  // QUOXPROPOSALS-P1: the collector's push of a proposal decision (service key only, checked in the route).
+  if (config.approvalEngine && config.proposalsReader) {
+    const proposalDecisionService = new ProposalDecisionService({
+      approvalEngine: config.approvalEngine,
+      executionStore: config.executionStore,
+      workflowStore: config.workflowStore,
+      executionService,
+      reader: config.proposalsReader,
+    });
+    app.route('/api/internal/proposal-decisions', createProposalDecisionRoutes({ service: proposalDecisionService }));
+    config.onProposalDecisionService?.(proposalDecisionService);
   }
 
   // Mount replay-only flags CRUD route (REPLAY-ONLY .A-1a — gated on replayOnlyFlagsStore present)

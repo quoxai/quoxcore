@@ -157,6 +157,19 @@ function initInboxqStore(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_inboxq_watches_org ON inboxq_watches(org_id, active);
 
+    -- AQ-9E phase 12: a waiting-on-reply watch alerts each sent message once (a later sync never repeats it).
+    CREATE TABLE IF NOT EXISTS inboxq_watch_waiting_alerts (
+      org_id      TEXT NOT NULL,
+      watch_id    TEXT NOT NULL,
+      message_id  TEXT NOT NULL,
+      alerted_at  TEXT NOT NULL DEFAULT (datetime('now')),
+      -- claimed (a pass is alerting it), sent, retry (the alert failed; the next pass tries again) or failed
+      -- (given up after WAITING_ALERT_MAX_ATTEMPTS, never tried again: loop triad, no endless retry)
+      status      TEXT NOT NULL DEFAULT 'claimed',
+      attempts    INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (watch_id, message_id)
+    );
+
     CREATE TABLE IF NOT EXISTS inboxq_reports (
       id          TEXT PRIMARY KEY,
       org_id      TEXT NOT NULL,
@@ -263,6 +276,49 @@ function initInboxqStore(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_inboxq_moves_recent ON inboxq_moves(org_id, account_id, undone, moved_at DESC);
     CREATE INDEX IF NOT EXISTS idx_inboxq_moves_message ON inboxq_moves(org_id, message_id, undone);
+
+    -- AQ-9E-13a: move-rule bulk cleanup PREVIEW (read-only). One row per
+    -- "quox mail cleanup preview" run, freezing the match criteria (rule_json),
+    -- the resolved destination (dest_folder), the matched set of
+    -- {folder,uid} the preview found (matched_uids_json — so a later 13b apply
+    -- can replay+re-validate EXACTLY this set), the honest total count, and a
+    -- small display sample. status starts 'previewed'; 13b's apply/undo flip it.
+    -- Brand-new table: CREATE TABLE IF NOT EXISTS is the whole, safe-on-every-
+    -- startup migration. org_id NOT NULL and every read filters org_id.
+    CREATE TABLE IF NOT EXISTS inboxq_cleanup_previews (
+      id                TEXT PRIMARY KEY,
+      org_id            TEXT NOT NULL,
+      account_id        TEXT,
+      rule_json         TEXT NOT NULL,
+      dest_folder       TEXT,
+      matched_uids_json TEXT NOT NULL DEFAULT '[]',
+      count             INTEGER NOT NULL DEFAULT 0,
+      sample_json       TEXT NOT NULL DEFAULT '[]',
+      status            TEXT NOT NULL DEFAULT 'previewed',
+      created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_inboxq_cleanup_previews_org ON inboxq_cleanup_previews(org_id, account_id);
+
+    -- AQ-9E-13b: move-rule bulk cleanup RUN records (the WRITE half). One row per
+    -- human-approved APPLY of a preview. The per-message moves it performed are
+    -- the inboxq_moves rows tagged with this run's id (run_id), so UNDO reverses
+    -- EXACTLY the set this run moved. status 'applied' flips once to 'undone'.
+    -- created_at is ms-epoch (not text) so the 7-day undo bound is deterministic
+    -- and injectable in tests. org_id NOT NULL and every read filters org_id.
+    CREATE TABLE IF NOT EXISTS inboxq_cleanup_runs (
+      id          TEXT PRIMARY KEY,
+      org_id      TEXT NOT NULL,
+      account_id  TEXT NOT NULL,
+      preview_id  TEXT,
+      dest_folder TEXT,
+      status      TEXT NOT NULL DEFAULT 'applied',
+      moved       INTEGER NOT NULL DEFAULT 0,
+      failed      INTEGER NOT NULL DEFAULT 0,
+      skipped     INTEGER NOT NULL DEFAULT 0,
+      created_at  INTEGER NOT NULL,
+      undone_at   INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_inboxq_cleanup_runs_org ON inboxq_cleanup_runs(org_id, account_id, created_at DESC);
   `);
 
   // P1b idempotent migration: the live DB has ~370 pre-existing rows, so the
@@ -279,6 +335,19 @@ function initInboxqStore(db) {
   // same idempotent add-if-missing pattern — existing rows simply have NULL
   // structured_json until the next report/generate call.
   addColumnIfMissing(db, 'inboxq_reports', 'structured_json', 'TEXT');
+  // quox#1504: per-account TLS trust pin (SHA-256 of the server leaf cert,
+  // admin-set, NULL = default verification) and the account-level last
+  // connect error, so a failing mailbox is never shown as merely empty.
+  addColumnIfMissing(db, 'inboxq_accounts', 'tls_pin_sha256', 'TEXT');
+  addColumnIfMissing(db, 'inboxq_accounts', 'last_error', 'TEXT');
+  addColumnIfMissing(db, 'inboxq_accounts', 'last_error_at', 'TEXT');
+  // AQ-9E P9 (multi-folder sync, Branch 1): the resolved special-use folder
+  // mapping (role -> real IMAP path, e.g. {"sent":"Sent","archive":"Archive"}),
+  // computed by the sync worker's resolveSpecialFolders at reconcile time and
+  // persisted here so a later branch can address Sent/Archive WITHOUT a live
+  // IMAP LIST. Same idempotent add-if-missing pattern as every other migration
+  // here; existing rows have NULL (no mapping) until their next reconcile.
+  addColumnIfMissing(db, 'inboxq_accounts', 'special_folders_json', 'TEXT');
   // Selectable classifier model (cost control): opt-in, org-scoped, NULL by
   // default (deterministic-only, the safe default — see classify.js). Same
   // idempotent add-if-missing pattern as every other migration here.
@@ -301,12 +370,20 @@ function initInboxqStore(db) {
   // simply have NULL security_json / phishing_risk 0 until re-synced.
   addColumnIfMissing(db, 'inboxq_messages', 'security_json', 'TEXT');
   addColumnIfMissing(db, 'inboxq_messages', 'phishing_risk', 'INTEGER NOT NULL DEFAULT 0');
+  // INBOXQ-WATCH P1: per-watch alert channels (JSON array of WATCH_CHANNELS ids).
+  addColumnIfMissing(db, 'inboxq_watches', 'notify_json', 'TEXT');
   // INBOXQ-AGENT (P2b): distinguishes an agent-proposed batch from a
   // human-authored one in the UI/audit trail. createdBy stays the human
   // session's user id (the chatting user is still the actor of record) —
   // this column only records HOW the proposal was raised. Existing rows
   // default to 'ui' (every pre-agent proposal was human-raised in the panel).
   addColumnIfMissing(db, 'inboxq_proposals', 'created_via', "TEXT NOT NULL DEFAULT 'ui'");
+  // AQ-9E (withdraw): who took a pending proposal back, and when. Withdrawing is NOT a
+  // decision, so it never writes resolved_by/resolved_at; these columns record it instead.
+  addColumnIfMissing(db, 'inboxq_proposals', 'withdrawn_by', 'TEXT');
+  addColumnIfMissing(db, 'inboxq_proposals', 'withdrawn_at', 'TEXT');
+  // VULCAN: the optional why (sanitised and capped by the API before it gets here).
+  addColumnIfMissing(db, 'inboxq_proposals', 'withdraw_reason', 'TEXT');
   // P1 manual sort: instant, human-authoritative "Trust sender" — the ALLOW
   // mirror of `blocked` above. A dedicated column (not a reuse of
   // human_marked_ok, which recordUserMove's per-message refile signal already
@@ -370,6 +447,50 @@ function initInboxqStore(db) {
   // other migration here; existing rows simply have NULL until their next
   // move.
   addColumnIfMissing(db, 'inboxq_messages', 'uidvalidity', 'TEXT');
+  // AQ-1C (LADON Phase 1c, plan v6.2 sections 2 and 3.1.2): connection ownership. A mailbox
+  // is read only by its owner or a listed reader (lib/connectionOwnership.js); NULL owner =
+  // unclaimed, which returns nothing personal to anyone until an org admin claims it. The
+  // split migration runs ONCE, in the boot that adds the column: a row whose created_by is a
+  // real person migrates to that person; a null or non-person created_by (service, agent)
+  // stays unclaimed. Never guessed, and never re-run, so a later ownership change survives
+  // every restart.
+  const ownerColumnExisted = db.prepare(`PRAGMA table_info(inboxq_accounts)`).all().some((c) => c.name === 'owner_user_id');
+  addColumnIfMissing(db, 'inboxq_accounts', 'owner_user_id', 'TEXT');
+  addColumnIfMissing(db, 'inboxq_accounts', 'readers_json', "TEXT NOT NULL DEFAULT '[]'");
+  // AQ-9E phase 12 (VULCAN scheduler triad): the last waiting-on-reply alert pass for this mailbox, so a failing
+  // pass shows in sync-status instead of looking like nothing is waiting.
+  addColumnIfMissing(db, 'inboxq_accounts', 'waiting_alerts_json', 'TEXT');
+  if (!ownerColumnExisted) {
+    const { isRealUserId } = require('../connectionOwnership.js');
+    const rows = db.prepare(`SELECT id, created_by FROM inboxq_accounts WHERE owner_user_id IS NULL AND created_by IS NOT NULL`).all();
+    const claim = db.prepare(`UPDATE inboxq_accounts SET owner_user_id = ? WHERE id = ? AND owner_user_id IS NULL`);
+    db.transaction(() => { for (const r of rows) if (isRealUserId(r.created_by)) claim.run(r.created_by, r.id); })();
+  }
+  // AQ-9E-13b: a move performed by a bulk cleanup APPLY carries its cleanup run's
+  // id, so UNDO can reverse EXACTLY the set one run moved (a hand/agent move
+  // leaves this NULL). Same idempotent add-if-missing pattern; the live
+  // inboxq_moves table has pre-existing rows, so the column is only added.
+  addColumnIfMissing(db, 'inboxq_moves', 'run_id', 'TEXT');
+  // AQ-9E-13b: once an approved apply has run, the preview row links to its run
+  // (run_id) and its status flips to 'applied' — so a second apply of the same
+  // preview is an idempotent no-op that can name the run that already moved it.
+  addColumnIfMissing(db, 'inboxq_cleanup_previews', 'run_id', 'TEXT');
+  // AQ-9E-13 (VULCAN follow-up): a --from preview stores the distinct sender
+  // addresses it matched ({ total, addresses }) so the apply can show them to the
+  // person approving. NULL for a preview without --from and for older rows.
+  addColumnIfMissing(db, 'inboxq_cleanup_previews', 'senders_json', 'TEXT');
+  // AQ-9E-12 (waiting on reply): the threading fields a sync captures, so a sent
+  // message can be matched to the inbound reply that answers it. to_addrs = JSON
+  // array of lowercased To addresses; in_reply_to = the In-Reply-To message-id;
+  // references_json = JSON array of References message-ids. All NULL on a row
+  // synced before this column existed ("absent means no signal").
+  addColumnIfMissing(db, 'inboxq_messages', 'to_addrs', 'TEXT');
+  addColumnIfMissing(db, 'inboxq_messages', 'in_reply_to', 'TEXT');
+  addColumnIfMissing(db, 'inboxq_messages', 'references_json', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_inboxq_messages_in_reply_to ON inboxq_messages(account_id, in_reply_to)');
+  // AQ-9E-12 live miss (2026-11-23): when a folder's rows stored before the columns above were re-armed
+  // for one envelope-only re-walk that fills them (rearmThreadingBackfill). Set once; never re-arms twice.
+  addColumnIfMissing(db, 'inboxq_folder_state', 'threading_rearmed_at', 'TEXT');
 }
 
 /** See the AQ-9E P1 comment above initInboxqStore's call site. */
@@ -570,7 +691,7 @@ function _reset() {
 // Accounts
 // ---------------------------------------------------------------------------
 
-function createAccount({ orgId, credentialId, emailAddress, displayName = null, folders = ['INBOX'], createdBy = null }) {
+function createAccount({ orgId, credentialId, emailAddress, displayName = null, folders = ['INBOX'], createdBy = null, ownerUserId = undefined }) {
   if (!orgId) throw new Error('createAccount requires orgId');
   if (!credentialId) throw new Error('createAccount requires credentialId');
   if (!emailAddress) throw new Error('createAccount requires emailAddress');
@@ -578,16 +699,108 @@ function createAccount({ orgId, credentialId, emailAddress, displayName = null, 
   const id = generateId('inbacc');
   const now = new Date().toISOString();
   db.prepare(`
-    INSERT INTO inboxq_accounts (id, org_id, credential_id, email_address, display_name, folders_json, created_by, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO inboxq_accounts (id, org_id, credential_id, email_address, display_name, folders_json, created_by, owner_user_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(org_id, email_address) DO UPDATE SET
       credential_id = excluded.credential_id,
       display_name = excluded.display_name,
       folders_json = excluded.folders_json,
       updated_at = excluded.updated_at
-  `).run(id, orgId, credentialId, emailAddress, displayName, JSON.stringify(folders), createdBy, now, now);
+  `).run(id, orgId, credentialId, emailAddress, displayName, JSON.stringify(folders), createdBy, ownerUserId === undefined ? initialOwner(createdBy) : initialOwner(ownerUserId), now, now);
+  // AQ-1C: a person connecting a NEW mailbox owns it (ownerUserId when the caller names the
+  // authenticated person, else created_by when that is a person); a re-connect (ON CONFLICT) never
+  // changes owner_user_id or readers_json; a service/agent connect stays unclaimed.
   // Return the row (which may be the pre-existing one on conflict).
   return getAccountByAddress(orgId, emailAddress);
+}
+
+function initialOwner(createdBy) {
+  const { isRealUserId } = require('../connectionOwnership.js');
+  return isRealUserId(createdBy) ? createdBy : null;
+}
+
+/**
+ * AQ-1C: set a mailbox's owner and/or readers (the store half of the share / unshare / claim
+ * leaves). org-scoped: a cross-org accountId changes nothing and returns null. `undefined`
+ * leaves a field as it is; `ownerUserId: null` unclaims.
+ */
+function setAccountOwnership(orgId, accountId, { ownerUserId, readers } = {}) {
+  if (!orgId) throw new Error('setAccountOwnership requires orgId');
+  if (!accountId) throw new Error('setAccountOwnership requires accountId');
+  const db = getDb();
+  const sets = [];
+  const params = [];
+  if (ownerUserId !== undefined) { sets.push('owner_user_id = ?'); params.push(ownerUserId || null); }
+  if (readers !== undefined) {
+    if (!Array.isArray(readers) || !readers.every((r) => typeof r === 'string' && r)) throw new Error('readers must be an array of user ids');
+    sets.push('readers_json = ?'); params.push(JSON.stringify([...new Set(readers)]));
+  }
+  if (!sets.length) return getAccount(orgId, accountId);
+  sets.push('updated_at = ?'); params.push(new Date().toISOString());
+  const info = db.prepare(`UPDATE inboxq_accounts SET ${sets.join(', ')} WHERE org_id = ? AND id = ?`).run(...params, orgId, accountId);
+  if (info.changes === 0) return null;
+  return getAccount(orgId, accountId);
+}
+
+/**
+ * AQ-1C (VULCAN 1c re-review, lost unshare race): add or remove ONE reader on a FRESH read inside
+ * one transaction, never a whole-list replace built from a read taken before a slow lookup. The
+ * owner must still be expectedOwner (else null: ownership changed meanwhile, nothing written).
+ * Returns the updated row, or null when the row is gone or its owner changed.
+ */
+function changeAccountReader(orgId, id, { add = null, remove = null, expectedOwner } = {}) {
+  if (!orgId || !id) throw new Error('changeAccountReader requires orgId and id');
+  const db = getDb();
+  const { readersOf } = require('../connectionOwnership.js');
+  const ok = db.transaction(() => {
+    const row = db.prepare('SELECT owner_user_id, readers_json FROM inboxq_accounts WHERE org_id = ? AND id = ?').get(orgId, id);
+    if (!row) return false;
+    if (expectedOwner !== undefined && (row.owner_user_id || null) !== (expectedOwner || null)) return false;
+    let readers = readersOf(row);
+    if (add) readers = [...new Set([...readers, add])];
+    if (remove) readers = readers.filter((r) => r !== remove);
+    db.prepare('UPDATE inboxq_accounts SET readers_json = ?, updated_at = ? WHERE org_id = ? AND id = ?')
+      .run(JSON.stringify(readers), new Date().toISOString(), orgId, id);
+    return true;
+  })();
+  return ok ? getAccount(orgId, id) : null;
+}
+
+/** AQ-1C: ids of the mailboxes in this org the user owns or reads. Empty for no user. */
+function listReadableAccountIds(orgId, userId) {
+  if (!orgId) throw new Error('listReadableAccountIds requires orgId');
+  if (typeof userId !== 'string' || !userId) return [];
+  const { canRead } = require('../connectionOwnership.js');
+  const rows = getDb().prepare(`SELECT id, owner_user_id, readers_json FROM inboxq_accounts WHERE org_id = ? ORDER BY created_at ASC`).all(orgId);
+  return rows.filter((r) => canRead(r, userId)).map((r) => r.id);
+}
+
+const OWNED_KIND_TABLES = {
+  message: 'inboxq_messages',
+  proposal: 'inboxq_proposals',
+  folder: 'inboxq_folders',
+  rule: 'inboxq_rules',
+  watch: 'inboxq_watches',
+  move: 'inboxq_moves',
+  // AQ-9E-13 H1: a bulk-cleanup preview and run each belong to a mailbox (account_id),
+  // so apply (by previewId) and undo (by runId) can be authorized before the handler
+  // reads the row — the same door as every other InboxQ write (VULCAN 2026-11-14).
+  cleanup_preview: 'inboxq_cleanup_previews',
+  cleanup_run: 'inboxq_cleanup_runs',
+};
+
+/**
+ * AQ-1C "authorize before retrieval": the account_id a message/proposal/folder/rule/watch/move
+ * belongs to, reading ONLY that column, so a caller can check ownership before reading the
+ * row itself. Returns { found: false } when no such row exists in this org; a found row's
+ * accountId may be null (an org-wide watch).
+ */
+function accountIdOf(orgId, kind, id) {
+  const table = OWNED_KIND_TABLES[kind];
+  if (!table) throw new Error(`accountIdOf: unknown kind ${kind}`);
+  if (!orgId || id == null || id === '') return { found: false, accountId: null };
+  const row = getDb().prepare(`SELECT account_id FROM ${table} WHERE org_id = ? AND id = ?`).get(orgId, String(id));
+  return row ? { found: true, accountId: row.account_id ?? null } : { found: false, accountId: null };
 }
 
 function getAccount(orgId, accountId) {
@@ -649,6 +862,42 @@ function updateAccountFolders(orgId, accountId, folders) {
   return getAccount(orgId, accountId);
 }
 
+/**
+ * AQ-9E P9 (multi-folder sync, Branch 1): persist the resolved special-use
+ * folder mapping for an account. `mapping` is { sent, archive } where each value
+ * is a real IMAP folder path or null (see syncWorker.resolveSpecialFolders).
+ * org-scoped: the UPDATE's WHERE requires org_id + id, so a cross-org accountId
+ * is a silent no-op (returns null), never another org's account. Stored as a
+ * compact role->path object; null-valued roles are dropped so getSpecialFolder
+ * returns null for them uniformly.
+ */
+function setSpecialFolders(orgId, accountId, mapping = {}) {
+  if (!orgId) throw new Error('setSpecialFolders requires orgId');
+  if (!accountId) throw new Error('setSpecialFolders requires accountId');
+  const clean = {};
+  for (const role of ['sent', 'archive']) {
+    const p = mapping && mapping[role];
+    if (typeof p === 'string' && p.trim().length > 0) clean[role] = p;
+  }
+  const db = getDb();
+  const info = db.prepare(`UPDATE inboxq_accounts SET special_folders_json = ?, updated_at = ? WHERE org_id = ? AND id = ?`)
+    .run(JSON.stringify(clean), new Date().toISOString(), orgId, accountId);
+  if (info.changes === 0) return null;
+  return getAccount(orgId, accountId);
+}
+
+/** AQ-9E P9: the real IMAP path for a special-use `role` ('sent' | 'archive')
+ * on an account, or null when unmapped. org-scoped (WHERE org_id + id). */
+function getSpecialFolder(orgId, accountId, role) {
+  if (!orgId) throw new Error('getSpecialFolder requires orgId');
+  const db = getDb();
+  const row = db.prepare(`SELECT special_folders_json FROM inboxq_accounts WHERE org_id = ? AND id = ?`).get(orgId, accountId);
+  if (!row) return null;
+  const mapping = safeParse(row.special_folders_json, {});
+  const p = mapping && mapping[role];
+  return typeof p === 'string' && p.length > 0 ? p : null;
+}
+
 function deleteAccount(orgId, accountId) {
   const db = getDb();
   const tx = db.transaction(() => {
@@ -658,7 +907,13 @@ function deleteAccount(orgId, accountId) {
     db.prepare(`DELETE FROM inboxq_reports WHERE org_id = ? AND account_id = ?`).run(orgId, accountId);
     // codex F10: account-specific watches were leaked by delete. Remove them too
     // (org-wide watches, account_id IS NULL, are deliberately kept).
+    db.prepare(`DELETE FROM inboxq_watch_waiting_alerts WHERE org_id = ? AND watch_id IN (SELECT id FROM inboxq_watches WHERE org_id = ? AND account_id = ?)`).run(orgId, orgId, accountId);
     db.prepare(`DELETE FROM inboxq_watches WHERE org_id = ? AND account_id = ?`).run(orgId, accountId);
+    // FND_01M85CPBHD6C8D59XQDGBQ40N8: nothing the mailbox left behind outlives it (its move history, sender
+    // reputation, blocks and trust, folders, rules and cleanup records named its mail).
+    for (const t of ['inboxq_moves', 'inboxq_sender_reputation', 'inboxq_folders', 'inboxq_rules', 'inboxq_cleanup_previews', 'inboxq_cleanup_runs']) {
+      db.prepare(`DELETE FROM ${t} WHERE org_id = ? AND account_id = ?`).run(orgId, accountId);
+    }
     const info = db.prepare(`DELETE FROM inboxq_accounts WHERE org_id = ? AND id = ?`).run(orgId, accountId);
     return info.changes > 0;
   });
@@ -673,10 +928,56 @@ function hydrateAccount(row) {
     emailAddress: row.email_address,
     displayName: row.display_name,
     folders: safeParse(row.folders_json, ['INBOX']),
+    // AQ-9E P9: resolved special-use mapping (role -> real path). Defaults to an
+    // empty object when the column is NULL (pre-migration / not yet reconciled).
+    specialFolders: safeParse(row.special_folders_json, {}),
     pollEnabled: Boolean(row.poll_enabled),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    tlsPinSha256: row.tls_pin_sha256 ?? null,
+    lastError: row.last_error ?? null,
+    lastErrorAt: row.last_error_at ?? null,
+    waitingAlerts: row.waiting_alerts_json ? safeParse(row.waiting_alerts_json, null) : null,
+    // AQ-1C: NULL owner = unclaimed (readable by nobody's personal path).
+    ownerUserId: row.owner_user_id ?? null,
+    readers: safeParse(row.readers_json, []),
   };
+}
+
+/**
+ * quox#1504: set (or clear with null) the account's TLS SHA-256 pin. The pin
+ * must already be normalized (imap.normalizeTlsPin). org-scoped: a cross-org
+ * accountId changes nothing and returns null.
+ */
+function setAccountTlsPin(orgId, accountId, pin) {
+  if (!orgId) throw new Error('setAccountTlsPin requires orgId');
+  if (pin != null && !/^[0-9A-F]{64}$/.test(pin)) throw new Error('setAccountTlsPin requires a normalized SHA-256 pin');
+  const db = getDb();
+  const info = db.prepare(`UPDATE inboxq_accounts SET tls_pin_sha256 = ?, updated_at = ? WHERE org_id = ? AND id = ?`)
+    .run(pin ?? null, new Date().toISOString(), orgId, accountId);
+  if (info.changes === 0) return null;
+  return getAccount(orgId, accountId);
+}
+
+/** quox#1504: record (or clear with null) the account's last connect error.
+ * Callers pass a describeImapError() string or an error CODE, never a raw message. */
+/** AQ-9E phase 12: record the last waiting-on-reply alert pass (watches, fired, failed, error) on the account. */
+function setAccountWaitingAlerts(orgId, accountId, stats) {
+  if (!orgId) throw new Error('setAccountWaitingAlerts requires orgId');
+  const clean = {
+    at: stats && stats.at ? String(stats.at) : new Date().toISOString(),
+    watches: Number(stats && stats.watches) || 0, fired: Number(stats && stats.fired) || 0, failed: Number(stats && stats.failed) || 0,
+    ...(Number(stats && stats.retired) > 0 ? { retired: Number(stats.retired) } : {}),
+    ...(stats && stats.error ? { error: String(stats.error).slice(0, 80) } : {}),
+  };
+  getDb().prepare(`UPDATE inboxq_accounts SET waiting_alerts_json = ? WHERE org_id = ? AND id = ?`).run(JSON.stringify(clean), orgId, accountId);
+}
+
+function setAccountError(orgId, accountId, error, at = new Date().toISOString()) {
+  if (!orgId) throw new Error('setAccountError requires orgId');
+  const db = getDb();
+  db.prepare(`UPDATE inboxq_accounts SET last_error = ?, last_error_at = ? WHERE org_id = ? AND id = ?`)
+    .run(error ?? null, error ? at : null, orgId, accountId);
 }
 
 // ---------------------------------------------------------------------------
@@ -730,6 +1031,35 @@ function setBackfillDone(orgId, accountId, folder) {
     ON CONFLICT(account_id, folder) DO UPDATE SET backfill_done = 1
     WHERE inboxq_folder_state.org_id = excluded.org_id
   `).run(orgId, accountId, folder);
+}
+
+/**
+ * AQ-9E-12 live miss (2026-11-23): rows stored before the threading columns existed carry no To /
+ * In-Reply-To, and the forward sync only fetches NEW uids, so `mail waiting` saw answered mail as waiting.
+ * Once per (account, folder): if any stored row lacks To, re-open the backfill from just above the highest
+ * stored uid so the envelope-only walk re-reads them; insertMessage's dedup upsert fills the blanks
+ * (COALESCE, nothing else overwritten; INSERT OR IGNORE, so no duplicate rows). Marked on the first call
+ * either way, so it never loops. Org-scoped: no folder-state row for this org means no-op. Returns true
+ * when it re-armed.
+ */
+function rearmThreadingBackfill(orgId, accountId, folder) {
+  if (!orgId) throw new Error('rearmThreadingBackfill requires orgId');
+  const state = getFolderState(orgId, accountId, folder);
+  if (!state || state.threading_rearmed_at) return false;
+  const db = getDb();
+  const row = db.prepare(`
+    SELECT MAX(uid) AS hi, SUM(CASE WHEN to_addrs IS NULL THEN 1 ELSE 0 END) AS missing
+    FROM inboxq_messages WHERE org_id = ? AND account_id = ? AND folder = ?
+  `).get(orgId, accountId, folder);
+  const rearm = !!(row && Number(row.missing) > 0 && Number(row.hi) > 0);
+  db.prepare(`
+    UPDATE inboxq_folder_state
+    SET threading_rearmed_at = ?,
+        backfill_done = CASE WHEN ? THEN 0 ELSE backfill_done END,
+        backfill_floor_uid = CASE WHEN ? THEN ? ELSE backfill_floor_uid END
+    WHERE org_id = ? AND account_id = ? AND folder = ?
+  `).run(new Date().toISOString(), rearm ? 1 : 0, rearm ? 1 : 0, rearm ? Number(row.hi) + 1 : null, orgId, accountId, folder);
+  return rearm;
 }
 
 function upsertFolderState(orgId, accountId, folder, patch = {}) {
@@ -890,6 +1220,12 @@ function setSeenByUids(orgId, accountId, folder, { seenUids = [], unseenUids = [
  */
 function insertMessage(msg) {
   const db = getDb();
+  // The forward sync passes epoch ms but the envelope-only backfill walk passes an ISO string; store one
+  // shape (ms) so date comparisons (waiting on reply, date filters, sorts) never mix TEXT and INTEGER.
+  if (typeof msg.dateTs === 'string' && msg.dateTs.trim() !== '') {
+    const ms = Date.parse(msg.dateTs);
+    msg = { ...msg, dateTs: Number.isFinite(ms) ? ms : null };
+  }
   const id = msg.id || generateId('inbmsg');
   const hasBody = msg.bodyHtml != null || msg.bodyText != null;
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
@@ -905,6 +1241,9 @@ function insertMessage(msg) {
   // simply stores NULL, same "absent means no signal" contract as security.
   const confidence = Number.isFinite(Number(msg.confidence)) ? Number(msg.confidence) : null;
 
+  // AQ-9E-12: threading fields (see normalizeThreading). NULL when not captured.
+  const { toAddrsJson, inReplyTo, referencesJson } = normalizeThreading(msg);
+
   const messageId = msg.messageId || null;
   const labelsJsonDedup = Array.isArray(msg.labels) && msg.labels.length ? JSON.stringify(msg.labels) : null;
   if (messageId) {
@@ -917,9 +1256,12 @@ function insertMessage(msg) {
       db.prepare(`
         UPDATE inboxq_messages
         SET folder = ?, uid = ?, date_ts = COALESCE(?, date_ts), snippet = COALESCE(?, snippet),
-            labels_json = COALESCE(?, labels_json), gmail_msgid = COALESCE(?, gmail_msgid)
+            labels_json = COALESCE(?, labels_json), gmail_msgid = COALESCE(?, gmail_msgid),
+            to_addrs = COALESCE(to_addrs, ?), in_reply_to = COALESCE(in_reply_to, ?),
+            references_json = COALESCE(references_json, ?)
         WHERE id = ?
-      `).run(msg.folder, msg.uid, msg.dateTs ?? null, msg.snippet ?? null, labelsJsonDedup, msg.gmailId || null, existing.id);
+      `).run(msg.folder, msg.uid, msg.dateTs ?? null, msg.snippet ?? null, labelsJsonDedup, msg.gmailId || null,
+        toAddrsJson, inReplyTo, referencesJson, existing.id);
       return false;
     }
   }
@@ -927,8 +1269,8 @@ function insertMessage(msg) {
   const labelsJson = Array.isArray(msg.labels) && msg.labels.length ? JSON.stringify(msg.labels) : null;
   const info = db.prepare(`
     INSERT OR IGNORE INTO inboxq_messages
-      (id, org_id, account_id, folder, uid, message_id, from_addr, from_name, subject, date_ts, snippet, zone, flags_json, classified_by, classified_at, seen, body_html, body_text, body_captured_at, attachments_json, attachment_count, security_json, phishing_risk, classification_confidence, labels_json, gmail_msgid)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, org_id, account_id, folder, uid, message_id, from_addr, from_name, subject, date_ts, snippet, zone, flags_json, classified_by, classified_at, seen, body_html, body_text, body_captured_at, attachments_json, attachment_count, security_json, phishing_risk, classification_confidence, labels_json, gmail_msgid, to_addrs, in_reply_to, references_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id, msg.orgId, msg.accountId, msg.folder, msg.uid, msg.messageId || null,
     msg.fromAddr || null, msg.fromName || null, msg.subject || null,
@@ -939,17 +1281,197 @@ function insertMessage(msg) {
     attachments.length ? JSON.stringify(attachments) : null, attachments.length,
     security ? JSON.stringify(security) : null, phishingRisk, confidence,
     labelsJson, msg.gmailId || null,
+    toAddrsJson, inReplyTo, referencesJson,
   );
   return info.changes > 0;
 }
 
-function listMessages(orgId, { accountId = null, zone = null, limit = 50, offset = 0 } = {}) {
+/**
+ * AQ-9E (SEER proof fail ev_mwpkxeki_f67f52): re-anchor the stored date of FIXTURE seed mail. A seed
+ * message carries a relative age (minutesAgo), so its date must roll with the clock; without this the
+ * date froze at the first sync and every "today / this week" proof case decayed. Called by syncWorker
+ * ONLY for an account whose credential resolved to the fixture provider; a real IMAP account's dates
+ * are never passed here.
+ *
+ * rows: [{ messageId, folder, uid, dateTs }]. Match key: the stable RFC Message-ID within (org,
+ * account), the same key insertMessage dedups on, so a message the user moved to another folder is
+ * still found. A row with no Message-ID falls back to (org, account, folder, uid). Writes date_ts ONLY
+ * (zone, flags, seen, folder, uid stay as the user left them), in one transaction. Returns rows changed.
+ */
+function refreshFixtureDates(orgId, accountId, rows) {
+  if (!orgId) throw new Error('refreshFixtureDates requires orgId');
+  if (!accountId) throw new Error('refreshFixtureDates requires accountId');
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r && Number.isFinite(Number(r.dateTs)));
+  if (list.length === 0) return 0;
+  const db = getDb();
+  const byMsgId = db.prepare('UPDATE inboxq_messages SET date_ts = ? WHERE org_id = ? AND account_id = ? AND message_id = ? AND (date_ts IS NULL OR date_ts != ?)');
+  const byUid = db.prepare('UPDATE inboxq_messages SET date_ts = ? WHERE org_id = ? AND account_id = ? AND folder = ? AND uid = ? AND (date_ts IS NULL OR date_ts != ?)');
+  const run = db.transaction((items) => {
+    let changed = 0;
+    for (const r of items) {
+      const ts = Number(r.dateTs);
+      if (r.messageId) changed += byMsgId.run(ts, orgId, accountId, r.messageId, ts).changes;
+      else if (r.folder && r.uid != null) changed += byUid.run(ts, orgId, accountId, r.folder, Number(r.uid), ts).changes;
+    }
+    return changed;
+  });
+  return run(list);
+}
+
+/**
+ * AQ-9E-12: normalise a message's optional threading fields for storage.
+ * toAddrs: array of addresses (lowercased, trimmed, empties dropped);
+ * inReplyTo: one message-id string; references: array of message-id strings.
+ * Each maps to NULL when absent or empty, so a dedup re-sync's COALESCE never
+ * overwrites a captured value with nothing.
+ */
+function normalizeThreading(msg) {
+  const to = Array.isArray(msg.toAddrs)
+    ? [...new Set(msg.toAddrs.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean))]
+    : [];
+  const refs = Array.isArray(msg.references)
+    ? msg.references.map((r) => String(r || '').trim()).filter(Boolean)
+    : [];
+  const irt = msg.inReplyTo != null && String(msg.inReplyTo).trim() !== '' ? String(msg.inReplyTo).trim() : null;
+  return {
+    toAddrsJson: to.length ? JSON.stringify(to) : null,
+    inReplyTo: irt,
+    referencesJson: refs.length ? JSON.stringify(refs) : null,
+  };
+}
+
+/** AQ-9E-12: a subject with any leading Re:/Fwd:/Fw: prefixes (stacked, any case) removed. */
+function normalizeReplySubject(subject) {
+  let s = String(subject || '').trim();
+  let prev;
+  do { prev = s; s = s.replace(/^(re|fwd?|aw|sv)\s*(\[\d+\])?\s*:\s*/i, ''); } while (s !== prev);
+  return s.replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * AQ-9E-12 "waiting on reply": sent mail dated at or before `olderThanTs` that no
+ * inbound message has answered. Sent = each account's resolved \Sent special-use
+ * folder (getSpecialFolder, the same mapping `folder: "sent"` resolves through);
+ * an account with no known Sent folder contributes nothing (INBOX is never read
+ * as sent). Inbound = any other folder of the SAME org and account. A sent row is
+ * answered when an inbound row:
+ *   (a) has in_reply_to equal to its message_id, or
+ *   (b) lists its message_id in references_json, or
+ *   (c) carries NEITHER header (older rows, clients that drop them) and is from
+ *       an address in the sent row's to_addrs, dated after it, with the same
+ *       subject once Re:/Fwd: prefixes are stripped.
+ * (a)+(b) are one SQL set per account (O(inbound + sent), not a pairwise scan);
+ * (c) loads only headerless inbound rows from the candidates' recipients after
+ * the oldest candidate. Returns the newest-sent first, `limit` rows (clamped
+ * 1..200), with an honest uncapped `total` and per-row daysWaiting.
+ */
+function waitingOnReply(orgId, { accountIds, olderThanTs, limit = 50, now = Date.now() } = {}) {
+  if (!orgId) throw new Error('waitingOnReply requires orgId');
+  if (!Array.isArray(accountIds)) throw new Error('waitingOnReply requires accountIds');
+  const cutoff = Number(olderThanTs);
+  if (!Number.isFinite(cutoff)) throw new Error('waitingOnReply requires a finite olderThanTs');
+  const nLimit = Math.floor(Number(limit));
+  const safeLimit = (!Number.isFinite(nLimit) || nLimit <= 0) ? 50 : Math.min(nLimit, 200);
+  const db = getDb();
+  const waiting = [];
+  for (const accountId of [...new Set(accountIds.map(String))]) {
+    if (!getAccount(orgId, accountId)) continue;
+    const sentFolder = getSpecialFolder(orgId, accountId, 'sent');
+    if (!sentFolder) continue;
+    const candidates = db.prepare(`
+      WITH answered(mid) AS (
+        SELECT in_reply_to FROM inboxq_messages
+        WHERE org_id = ? AND account_id = ? AND folder <> ? AND in_reply_to IS NOT NULL
+        UNION
+        SELECT j.value FROM inboxq_messages r, json_each(r.references_json) j
+        WHERE r.org_id = ? AND r.account_id = ? AND r.folder <> ? AND r.references_json IS NOT NULL
+      )
+      SELECT id, org_id, account_id, folder, uid, message_id, from_addr, from_name, subject,
+             date_ts, snippet, zone, flags_json, classified_by, classified_at, seen, created_at,
+             body_captured_at, attachment_count, phishing_risk, classification_confidence,
+             to_addrs, in_reply_to, references_json
+      FROM inboxq_messages
+      WHERE org_id = ? AND account_id = ? AND folder = ? AND date_ts IS NOT NULL AND date_ts <= ?
+        AND (message_id IS NULL OR message_id NOT IN (SELECT mid FROM answered))
+    `).all(orgId, accountId, sentFolder, orgId, accountId, sentFolder, orgId, accountId, sentFolder, cutoff);
+    if (candidates.length === 0) continue;
+    // (c) the headerless fallback, bounded to the candidates' recipients.
+    const recipients = new Set();
+    let oldest = Infinity;
+    for (const c of candidates) {
+      for (const a of safeParse(c.to_addrs, [])) recipients.add(a);
+      if (c.date_ts < oldest) oldest = c.date_ts;
+    }
+    const replies = new Map(); // from_addr -> [{ dateTs, subject }]
+    if (recipients.size > 0) {
+      const rows = db.prepare(`
+        SELECT lower(from_addr) AS from_addr, subject, date_ts FROM inboxq_messages
+        WHERE org_id = ? AND account_id = ? AND folder <> ?
+          AND in_reply_to IS NULL AND references_json IS NULL
+          AND date_ts > ? AND lower(from_addr) IN (SELECT value FROM json_each(?))
+      `).all(orgId, accountId, sentFolder, oldest, JSON.stringify([...recipients]));
+      for (const r of rows) {
+        if (!replies.has(r.from_addr)) replies.set(r.from_addr, []);
+        replies.get(r.from_addr).push({ dateTs: r.date_ts, subject: normalizeReplySubject(r.subject) });
+      }
+    }
+    for (const c of candidates) {
+      const subj = normalizeReplySubject(c.subject);
+      const answered = safeParse(c.to_addrs, []).some((addr) => (replies.get(addr) || [])
+        .some((r) => r.dateTs > c.date_ts && r.subject === subj));
+      if (!answered) waiting.push(c);
+    }
+  }
+  waiting.sort((x, y) => (y.date_ts - x.date_ts) || ((y.uid || 0) - (x.uid || 0)));
+  return {
+    total: waiting.length,
+    messages: waiting.slice(0, safeLimit).map((row) => ({
+      ...hydrateMessage(row),
+      daysWaiting: Math.max(0, Math.floor((now - row.date_ts) / 86400000)),
+    })),
+  };
+}
+
+// Message list ordering. A fixed whitelist maps a UI `sort` key to a trusted
+// ORDER BY fragment (never interpolate caller text into SQL). Unknown keys fall
+// back to 'newest'. date_ts stays NULLS LAST on date sorts so un-synced rows
+// (no parsed date) sink to the bottom instead of scattering the real order.
+const MESSAGE_ORDER_BY = {
+  newest: 'date_ts DESC NULLS LAST, uid DESC',
+  oldest: 'date_ts ASC NULLS LAST, uid ASC',
+  sender: 'lower(from_name) ASC, date_ts DESC NULLS LAST',
+  unread: 'seen ASC, date_ts DESC NULLS LAST, uid DESC',
+};
+function orderByClause(sort) {
+  return MESSAGE_ORDER_BY[sort] || MESSAGE_ORDER_BY.newest;
+}
+
+/** AQ-1C: restrict a query to an explicit account id set (the readable set). An empty set
+ * matches nothing; `null`/`undefined` means no restriction (internal callers). */
+function pushAccountIdsClause(clauses, params, accountIds) {
+  if (!Array.isArray(accountIds)) return;
+  if (accountIds.length === 0) { clauses.push('1 = 0'); return; }
+  clauses.push(`account_id IN (${accountIds.map(() => '?').join(',')})`);
+  params.push(...accountIds);
+}
+
+function listMessages(orgId, { accountId = null, accountIds = null, zone = null, folder = null, excludeSpecialFolders = false, limit = 50, offset = 0, sort = 'newest' } = {}) {
   if (!orgId) throw new Error('listMessages requires orgId');
   const db = getDb();
   const clauses = ['org_id = ?'];
   const params = [orgId];
   if (accountId) { clauses.push('account_id = ?'); params.push(accountId); }
+  pushAccountIdsClause(clauses, params, accountIds);
   if (zone) { clauses.push('zone = ?'); params.push(zone); }
+  // AQ-9E-9 (folder read surface): exact-folder filter. A logical role
+  // ('sent'/'archive'/'inbox') is resolved to a real path by the route BEFORE
+  // it reaches here, so this stays a literal equality the folder index can use.
+  if (folder) { clauses.push('folder = ?'); params.push(folder); }
+  // AQ-9E-9 Branch 3 / delta 0: a zone (triage) view is incoming-only — the
+  // route opts in here (never when a folder is explicitly requested, so
+  // folder:"sent" still lists Sent mail). Same Sent/Archive denylist as
+  // countByZone, single-sourced through applyIncomingFolderExclusion.
+  if (excludeSpecialFolders) applyIncomingFolderExclusion(clauses, params, orgId, accountId);
   // codex F12: clamp to a finite positive range. A negative LIMIT is treated by
   // SQLite as "no limit" and would load the whole org's mail into memory. A
   // non-positive or non-finite request falls back to the default (50).
@@ -972,17 +1494,58 @@ function listMessages(orgId, { accountId = null, zone = null, limit = 50, offset
            labels_json, gmail_msgid
     FROM inboxq_messages
     WHERE ${clauses.join(' AND ')}
-    ORDER BY date_ts DESC NULLS LAST, uid DESC
+    ORDER BY ${orderByClause(sort)}
     LIMIT ? OFFSET ?
   `).all(...params);
   return rows.map(hydrateMessage);
 }
 
-function countByZone(orgId, accountId = null) {
+/**
+ * AQ-9E-9 Branch 3 / delta 0: the (account_id, folder) pairs that hold
+ * OUTGOING or filed-away mail — each account's resolved Sent / Archive
+ * special-use folder (Branch 1, special_folders_json). These are a DENYLIST
+ * for the incoming triage zones: everything else (INBOX, Junk, custom filing
+ * folders) is incoming and still counts. For an explicit accountId only that
+ * account's pairs are returned; for the org-wide read (accountId null) EACH
+ * account's own pairs are returned, so a differently-named Sent on one account
+ * never spills onto another.
+ */
+function specialFolderExclusions(orgId, accountId = null) {
+  const accounts = accountId ? [getAccount(orgId, accountId)].filter(Boolean) : listAccounts(orgId);
+  const pairs = [];
+  for (const acc of accounts) {
+    const sf = (acc && acc.specialFolders) || {};
+    for (const role of ['sent', 'archive']) {
+      const p = sf[role];
+      if (typeof p === 'string' && p.length > 0) pairs.push({ accountId: acc.id, folder: p });
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Append the Sent/Archive denylist to a WHERE clause list, in place. The
+ * `folder IS NULL OR ...` guard keeps un-foldered rows (never silently dropped)
+ * and the account_id/folder equality is index-friendly. Shared by every
+ * incoming-zone read so "which folders count as triage" is defined once.
+ */
+function applyIncomingFolderExclusion(clauses, params, orgId, accountId = null) {
+  for (const pair of specialFolderExclusions(orgId, accountId)) {
+    clauses.push('(folder IS NULL OR account_id <> ? OR folder <> ?)');
+    params.push(pair.accountId, pair.folder);
+  }
+}
+
+function countByZone(orgId, accountId = null, { accountIds = null } = {}) {
   const db = getDb();
   const clauses = ['org_id = ?'];
   const params = [orgId];
   if (accountId) { clauses.push('account_id = ?'); params.push(accountId); }
+  // Incoming-only: a user's Sent/Archive mail must never inflate the triage
+  // zones (focus/fyi/auto/screened). Exclude each account's resolved
+  // Sent/Archive folder; INBOX, Junk and custom filing folders still count.
+  applyIncomingFolderExclusion(clauses, params, orgId, accountId);
+  pushAccountIdsClause(clauses, params, accountIds);
   const rows = db.prepare(`
     SELECT zone, COUNT(*) AS n FROM inboxq_messages
     WHERE ${clauses.join(' AND ')}
@@ -1009,6 +1572,24 @@ function countByFolder(orgId, accountId = null) {
   const out = {};
   for (const r of rows) { if (r.folder != null) out[r.folder] = r.n; }
   return out;
+}
+
+/** AQ-9E-9 (folder read surface): per-folder stored counts as an ordered array
+ * [{folder, count}], REQUIRING accountId so the GROUP BY is bounded by the
+ * account index (idx_inboxq_messages_account) and never full-scans the whole
+ * org's mail. This is the array-shaped sibling of countByFolder (object form),
+ * the shape hSyncStatus merges into its perFolder field. */
+function countMessagesByFolder(orgId, accountId) {
+  if (!orgId) throw new Error('countMessagesByFolder requires orgId');
+  if (!accountId) throw new Error('countMessagesByFolder requires accountId');
+  const db = getDb();
+  const rows = db.prepare(`
+    SELECT folder, COUNT(*) AS n FROM inboxq_messages
+    WHERE org_id = ? AND account_id = ?
+    GROUP BY folder
+    ORDER BY folder
+  `).all(orgId, accountId);
+  return rows.filter((r) => r.folder != null).map((r) => ({ folder: r.folder, count: r.n }));
 }
 
 /** GMAIL labels-as-folders (owner 2026-10-05): the distinct Gmail labels across
@@ -1066,8 +1647,9 @@ function countMessages(orgId, accountId = null) {
 function listMessagesByFlag(orgId, { accountId = null, flag, limit = 200 } = {}) {
   if (!orgId || !flag) return [];
   const db = getDb();
-  const clauses = ['org_id = ?', "flags_json LIKE ?"];
-  const params = [orgId, `%"${flag}"%`];
+  // Exact flag value via json_each, never a LIKE pattern built from the flag.
+  const clauses = ['org_id = ?', 'EXISTS (SELECT 1 FROM json_each(inboxq_messages.flags_json) WHERE value = ?)'];
+  const params = [orgId, String(flag)];
   if (accountId) { clauses.push('account_id = ?'); params.push(accountId); }
   const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit)) || 200, 1000));
   params.push(safeLimit);
@@ -1094,7 +1676,7 @@ function listMessagesByFlag(orgId, { accountId = null, flag, limit = 200 } = {})
  * Org+account scoped like every other read here; accountId is required so a
  * search can never silently span the whole org's connected mailboxes.
  */
-function searchMessages(orgId, { accountId, from = null, fromDomain = null, subject = null, text = null, zone = null, folder = null, flag = null, label = null, limit = 50 } = {}) {
+function searchMessages(orgId, { accountId, from = null, fromDomain = null, subject = null, text = null, zone = null, folder = null, flag = null, label = null, sinceTs = null, beforeTs = null, limit = 50, sort = 'newest' } = {}) {
   if (!orgId) throw new Error('searchMessages requires orgId');
   if (!accountId) throw new Error('searchMessages requires accountId');
   const db = getDb();
@@ -1107,17 +1689,29 @@ function searchMessages(orgId, { accountId, from = null, fromDomain = null, subj
     clauses.push('EXISTS (SELECT 1 FROM json_each(inboxq_messages.labels_json) WHERE value = ?)');
     params.push(label);
   }
-  if (from) { clauses.push('lower(from_addr) LIKE ?'); params.push(`%${String(from).toLowerCase()}%`); }
-  if (fromDomain) { clauses.push('lower(from_addr) LIKE ?'); params.push(`%@${String(fromDomain).toLowerCase().replace(/^@/, '')}`); }
-  if (subject) { clauses.push('lower(subject) LIKE ?'); params.push(`%${String(subject).toLowerCase()}%`); }
+  // Caller text is matched literally: '%' and '_' are escaped so they cannot
+  // widen a search (or a proposal frozen from its matchSpec) to every message.
+  const lit = (v) => String(v).toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
+  if (from) { clauses.push("lower(from_addr) LIKE ? ESCAPE '\\'"); params.push(`%${lit(from)}%`); }
+  if (fromDomain) { clauses.push("lower(from_addr) LIKE ? ESCAPE '\\'"); params.push(`%@${lit(String(fromDomain).replace(/^@/, ''))}`); }
+  if (subject) { clauses.push("lower(subject) LIKE ? ESCAPE '\\'"); params.push(`%${lit(subject)}%`); }
   if (text) {
-    clauses.push('(lower(subject) LIKE ? OR lower(snippet) LIKE ? OR lower(from_addr) LIKE ? OR lower(from_name) LIKE ?)');
-    const t = `%${String(text).toLowerCase()}%`;
+    clauses.push("(lower(subject) LIKE ? ESCAPE '\\' OR lower(snippet) LIKE ? ESCAPE '\\' OR lower(from_addr) LIKE ? ESCAPE '\\' OR lower(from_name) LIKE ? ESCAPE '\\')");
+    const t = `%${lit(text)}%`;
     params.push(t, t, t, t);
   }
   if (zone) { clauses.push('zone = ?'); params.push(zone); }
   if (folder) { clauses.push('folder = ?'); params.push(folder); }
-  if (flag) { clauses.push('flags_json LIKE ?'); params.push(`%"${flag}"%`); }
+  if (flag) { clauses.push('EXISTS (SELECT 1 FROM json_each(inboxq_messages.flags_json) WHERE value = ?)'); params.push(String(flag)); }
+  // AQ-9E-9 Branch 3: additive date window. date_ts is indexed
+  // (idx_inboxq_messages_account / idx_inboxq_messages_org_zone both carry
+  // date_ts), so a >= / < range is index-served, never a full scan. Only a
+  // finite epoch-ms number is applied; anything else leaves the search
+  // date-unscoped, exactly as a no-date caller gets today.
+  const since = sinceTs == null ? null : Number(sinceTs);
+  if (since != null && Number.isFinite(since)) { clauses.push('date_ts >= ?'); params.push(since); }
+  const before = beforeTs == null ? null : Number(beforeTs);
+  if (before != null && Number.isFinite(before)) { clauses.push('date_ts < ?'); params.push(before); }
   const where = clauses.join(' AND ');
 
   // codex F12 pattern (listMessages): clamp to a finite positive range, hard
@@ -1135,11 +1729,67 @@ function searchMessages(orgId, { accountId, from = null, fromDomain = null, subj
            body_captured_at, attachment_count, phishing_risk, classification_confidence
     FROM inboxq_messages
     WHERE ${where}
-    ORDER BY date_ts DESC NULLS LAST, uid DESC
+    ORDER BY ${orderByClause(sort)}
     LIMIT ?
   `).all(...params, safeLimit);
 
   return { total, messages: rows.map(hydrateMessage) };
+}
+
+/**
+ * AQ-9E-13: the match engine for a bulk cleanup preview. Unlike searchMessages
+ * (which clamps to a 200-row batch bound and returns hydrated snippet rows),
+ * this freezes the FULL matched set so the preview is complete: the honest
+ * COUNT(*) as `total`, the matched {folder,uid} pairs oldest-first up to `max`
+ * (selecting ONLY folder,uid — index-served, no snippet/body), and the first
+ * `sampleLimit` matches as small display objects. The WHERE clause is the same
+ * org+account-scoped construction searchMessages uses for the cleanup subset
+ * (from substring / fromDomain exact / zone / beforeTs). The caller enforces
+ * the hard ceiling: when total <= max the `uids` set is complete.
+ */
+const CLEANUP_SENDERS_CAP = 20;
+function cleanupMatch(orgId, { accountId, from = null, fromDomain = null, zone = null, beforeTs = null, max = 5000, sampleLimit = 10 } = {}) {
+  if (!orgId) throw new Error('cleanupMatch requires orgId');
+  if (!accountId) throw new Error('cleanupMatch requires accountId');
+  const db = getDb();
+  const clauses = ['org_id = ?', 'account_id = ?'];
+  const params = [orgId, accountId];
+  // --from matches the sender address OR display name (a person names the sender: "the Harbour Gazette newsletters").
+  // The value is matched LITERALLY (%, _ and \ escaped), exactly as the apply re-check's includes() does (VULCAN).
+  const lit = (v) => String(v).toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`);
+  if (from) { const f = `%${lit(from)}%`; clauses.push("(lower(from_addr) LIKE ? ESCAPE '\\' OR lower(coalesce(from_name, '')) LIKE ? ESCAPE '\\')"); params.push(f, f); }
+  if (fromDomain) { clauses.push("lower(from_addr) LIKE ? ESCAPE '\\'"); params.push(`%@${lit(String(fromDomain).replace(/^@/, ''))}`); }
+  if (zone) { clauses.push('zone = ?'); params.push(zone); }
+  const before = beforeTs == null ? null : Number(beforeTs);
+  if (before != null && Number.isFinite(before)) { clauses.push('date_ts < ?'); params.push(before); }
+  const where = clauses.join(' AND ');
+  const order = orderByClause('oldest');
+
+  const totalRow = db.prepare(`SELECT COUNT(*) AS n FROM inboxq_messages WHERE ${where}`).get(...params);
+  const total = totalRow ? totalRow.n : 0;
+
+  const maxRows = Math.max(0, Math.floor(Number(max)) || 0);
+  const uidRows = maxRows === 0 ? [] : db.prepare(`
+    SELECT folder, uid FROM inboxq_messages WHERE ${where} ORDER BY ${order} LIMIT ?
+  `).all(...params, maxRows);
+  const uids = uidRows.map((r) => ({ folder: r.folder, uid: r.uid }));
+
+  const sLimit = Math.max(0, Math.floor(Number(sampleLimit)) || 0);
+  const sampleRows = sLimit === 0 ? [] : db.prepare(`
+    SELECT id, from_addr, subject, date_ts, folder FROM inboxq_messages WHERE ${where} ORDER BY ${order} LIMIT ?
+  `).all(...params, sLimit);
+  const sample = sampleRows.map((r) => ({ id: r.id, from: r.from_addr, subject: r.subject, date: r.date_ts, folder: r.folder }));
+
+  // A --from match can reach a sender-controlled display name, so the distinct addresses it matched are listed
+  // (capped) for the person approving: a spoofed sender stands out before anything moves.
+  let senders = null;
+  if (from) {
+    const n = db.prepare(`SELECT COUNT(DISTINCT lower(from_addr)) AS n FROM inboxq_messages WHERE ${where}`).get(...params);
+    const rows = db.prepare(`SELECT DISTINCT lower(from_addr) AS a FROM inboxq_messages WHERE ${where} ORDER BY a LIMIT ?`).all(...params, CLEANUP_SENDERS_CAP);
+    senders = { total: n ? n.n : 0, addresses: rows.map((r) => r.a) };
+  }
+
+  return { total, uids, sample, senders };
 }
 
 function getMessage(orgId, id) {
@@ -1149,11 +1799,37 @@ function getMessage(orgId, id) {
   return row ? hydrateMessage(row) : null;
 }
 
+/**
+ * AQ-9E-13b: resolve a frozen {folder,uid} pair (as stored in a cleanup
+ * preview's matchedUids) to its CURRENT message row, org+account scoped. Used
+ * at apply time to re-validate the frozen set: a null return means the message
+ * is gone (moved/deleted since the preview) and that uid is skipped, never
+ * failed. Never trusts a caller org/account.
+ */
+function getMessageByUid(orgId, accountId, folder, uid) {
+  if (!orgId) throw new Error('getMessageByUid requires orgId');
+  if (!accountId) throw new Error('getMessageByUid requires accountId');
+  if (folder == null || uid == null) return null;
+  const db = getDb();
+  const row = db.prepare(
+    `SELECT * FROM inboxq_messages WHERE org_id = ? AND account_id = ? AND folder = ? AND uid = ?`,
+  ).get(orgId, accountId, String(folder), Number(uid));
+  return row ? hydrateMessage(row) : null;
+}
+
 /** Update a stored message's zone (a user refile, or a reclassify pass). */
 function updateMessageZone(orgId, id, toZone) {
   if (!orgId) throw new Error('updateMessageZone requires orgId');
   const db = getDb();
   const info = db.prepare(`UPDATE inboxq_messages SET zone = ? WHERE org_id = ? AND id = ?`).run(toZone, orgId, id);
+  return info.changes > 0;
+}
+
+/** Set one message's read state (seen 1/0). Returns true if a row changed. */
+function setSeen(orgId, id, seen) {
+  if (!orgId) throw new Error('setSeen requires orgId');
+  const db = getDb();
+  const info = db.prepare(`UPDATE inboxq_messages SET seen = ? WHERE org_id = ? AND id = ?`).run(seen ? 1 : 0, orgId, id);
   return info.changes > 0;
 }
 
@@ -1204,6 +1880,7 @@ function hydrateMove(row) {
     toUid: row.to_uid ?? null,
     toUidvalidity: row.to_uidvalidity ?? null,
     kind: row.kind,
+    runId: row.run_id ?? null,
     movedAt: row.moved_at,
     undone: row.undone,
     undoneAt: row.undone_at ?? null,
@@ -1218,7 +1895,7 @@ function recordMove(orgId, {
   accountId, messageId, messageRef = null,
   fromFolder, fromUid = null, fromUidvalidity = null,
   toFolder, toUid = null, toUidvalidity = null,
-  kind = 'move', movedAt = Date.now(),
+  kind = 'move', runId = null, movedAt = Date.now(),
 } = {}) {
   if (!orgId) throw new Error('recordMove requires orgId');
   if (!accountId) throw new Error('recordMove requires accountId');
@@ -1229,13 +1906,13 @@ function recordMove(orgId, {
   const id = generateId('inbmove');
   db.prepare(`
     INSERT INTO inboxq_moves
-      (id, org_id, account_id, message_id, message_ref, from_folder, from_uid, from_uidvalidity, to_folder, to_uid, to_uidvalidity, kind, moved_at, undone)
-    VALUES (@id, @org_id, @account_id, @message_id, @message_ref, @from_folder, @from_uid, @from_uidvalidity, @to_folder, @to_uid, @to_uidvalidity, @kind, @moved_at, 0)
+      (id, org_id, account_id, message_id, message_ref, from_folder, from_uid, from_uidvalidity, to_folder, to_uid, to_uidvalidity, kind, run_id, moved_at, undone)
+    VALUES (@id, @org_id, @account_id, @message_id, @message_ref, @from_folder, @from_uid, @from_uidvalidity, @to_folder, @to_uid, @to_uidvalidity, @kind, @run_id, @moved_at, 0)
   `).run({
     id, org_id: orgId, account_id: accountId, message_id: messageId, message_ref: messageRef,
     from_folder: fromFolder, from_uid: fromUid == null ? null : Number(fromUid), from_uidvalidity: fromUidvalidity == null ? null : String(fromUidvalidity),
     to_folder: toFolder, to_uid: toUid == null ? null : Number(toUid), to_uidvalidity: toUidvalidity == null ? null : String(toUidvalidity),
-    kind, moved_at: Number(movedAt),
+    kind, run_id: runId == null ? null : String(runId), moved_at: Number(movedAt),
   });
   return id;
 }
@@ -1405,6 +2082,12 @@ function hydrateMessage(row) {
     // sets or a pre-migration/non-Gmail row -> [] / null rather than throwing.
     labels: row.labels_json !== undefined ? safeParse(row.labels_json, []) : [],
     gmailMsgid: row.gmail_msgid ?? null,
+    // AQ-9E-12: threading fields. Present on getMessage's full row and the
+    // waitingOnReply set; absent on lean column sets or a pre-migration row ->
+    // [] / null rather than throwing.
+    toAddrs: row.to_addrs != null ? safeParse(row.to_addrs, []) : [],
+    inReplyTo: row.in_reply_to ?? null,
+    references: row.references_json != null ? safeParse(row.references_json, []) : [],
   };
 }
 
@@ -1634,16 +2317,25 @@ function hydrateRule(row) {
 // Watches (awaited mail)
 // ---------------------------------------------------------------------------
 
-function createWatch({ orgId, accountId = null, label, match, createdBy = null }) {
+const WATCH_CHANNELS = ['hitl', 'lucid', 'telegram', 'discord', 'call', 'sms'];
+
+function normalizeNotify(notify) {
+  const kept = Array.isArray(notify)
+    ? [...new Set(notify.map((c) => String(c).toLowerCase()).filter((c) => WATCH_CHANNELS.includes(c)))]
+    : [];
+  return kept.length ? kept : ['hitl'];
+}
+
+function createWatch({ orgId, accountId = null, label, match, createdBy = null, notify }) {
   if (!orgId) throw new Error('createWatch requires orgId');
   if (!label) throw new Error('createWatch requires label');
   if (!match || typeof match !== 'object') throw new Error('createWatch requires a match object');
   const db = getDb();
   const id = generateId('inbwatch');
   db.prepare(`
-    INSERT INTO inboxq_watches (id, org_id, account_id, label, match_json, created_by)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(id, orgId, accountId, label, JSON.stringify(match), createdBy);
+    INSERT INTO inboxq_watches (id, org_id, account_id, label, match_json, created_by, notify_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, orgId, accountId, label, JSON.stringify(match), createdBy, JSON.stringify(normalizeNotify(notify)));
   return getWatch(orgId, id);
 }
 
@@ -1674,6 +2366,45 @@ function setWatchActive(orgId, id, active) {
   return info.changes > 0;
 }
 
+function deleteWatch(orgId, id) {
+  const db = getDb();
+  const info = db.prepare(`DELETE FROM inboxq_watches WHERE org_id = ? AND id = ?`).run(orgId, id);
+  if (info.changes > 0) db.prepare(`DELETE FROM inboxq_watch_waiting_alerts WHERE org_id = ? AND watch_id = ?`).run(orgId, id);
+  return info.changes > 0;
+}
+
+/** AQ-9E phase 12: claim a sent message for a waiting-on-reply alert. True when this pass should alert it: a new
+ * message, or one whose earlier alert failed and is due a retry. False when it was already sent, is being alerted,
+ * was given up on, or the watch is not in this org (another org's id is a no-op). */
+function markWaitingAlerted(orgId, watchId, messageId) {
+  if (!orgId || !watchId || !messageId) return false;
+  if (!getWatch(orgId, watchId)) return false;
+  const db = getDb();
+  const ins = db.prepare(`INSERT OR IGNORE INTO inboxq_watch_waiting_alerts (org_id, watch_id, message_id, status) VALUES (?, ?, ?, 'claimed')`)
+    .run(orgId, watchId, messageId);
+  if (ins.changes > 0) return true;
+  return db.prepare(`UPDATE inboxq_watch_waiting_alerts SET status = 'claimed' WHERE org_id = ? AND watch_id = ? AND message_id = ? AND status = 'retry'`)
+    .run(orgId, watchId, messageId).changes > 0;
+}
+
+/** The claimed alert went out. */
+function markWaitingSent(orgId, watchId, messageId) {
+  getDb().prepare(`UPDATE inboxq_watch_waiting_alerts SET status = 'sent', alerted_at = datetime('now') WHERE org_id = ? AND watch_id = ? AND message_id = ?`)
+    .run(orgId, watchId, messageId);
+}
+
+const WAITING_ALERT_MAX_ATTEMPTS = 5;
+/** The claimed alert failed: count the attempt and either hand it back for the next pass ('retry') or, at the
+ * limit, give up for good ('failed'). The pass cadence is the backoff. Returns the new status. */
+function releaseWaitingAlert(orgId, watchId, messageId, max = WAITING_ALERT_MAX_ATTEMPTS) {
+  const db = getDb();
+  db.prepare(`UPDATE inboxq_watch_waiting_alerts SET attempts = attempts + 1,
+      status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'retry' END
+    WHERE org_id = ? AND watch_id = ? AND message_id = ?`).run(max, orgId, watchId, messageId);
+  const row = db.prepare(`SELECT status FROM inboxq_watch_waiting_alerts WHERE org_id = ? AND watch_id = ? AND message_id = ?`).get(orgId, watchId, messageId);
+  return row ? row.status : null;
+}
+
 function hydrateWatch(row) {
   return {
     id: row.id,
@@ -1681,10 +2412,14 @@ function hydrateWatch(row) {
     accountId: row.account_id,
     label: row.label,
     match: safeParse(row.match_json, {}),
+    notify: normalizeNotify(safeParse(row.notify_json, ['hitl'])),
     active: Boolean(row.active),
     lastHitAt: row.last_hit_at,
     hitCount: row.hit_count,
     createdAt: row.created_at,
+    // WATCHQ external-channel wiring: the watch owner keys the per-user
+    // notification destination (telegram chat id, etc.) resolved at sync.
+    createdBy: row.created_by,
   };
 }
 
@@ -1742,7 +2477,11 @@ function hydrateReport(row) {
 // 'folder_create' (a proposal-gated version of the direct hCreateFolder
 // route), and 'rule' (reserved for the P3 rules engine — a rule proposal can
 // be RECORDED today but has no executor yet; see api.js hResolveProposal).
-const PROPOSAL_KINDS = ['file', 'block', 'draft', 'rezone', 'folder_create', 'rule'];
+// AQ-9E-13b: 'cleanup_apply' gates a human-approved bulk cleanup APPLY behind
+// the SAME proposal/approval mechanism every other write kind uses — the card
+// is filed at request, the move happens only on approve (see api.js
+// hCleanupApply + executeCleanupApplyProposal).
+const PROPOSAL_KINDS = ['file', 'block', 'draft', 'rezone', 'folder_create', 'rule', 'cleanup_apply'];
 
 function createProposal({ orgId, accountId, kind, payload, createdBy = null, createdVia = 'ui' }) {
   if (!orgId) throw new Error('createProposal requires orgId');
@@ -1762,6 +2501,176 @@ function getProposal(orgId, id) {
   return row ? hydrateProposal(row) : null;
 }
 
+// AQ-9E-13a: move-rule bulk cleanup PREVIEW records. READ-ONLY feature — these
+// store the frozen match + matched set + sample; NO move is ever performed here
+// (apply/undo is 13b). org-scoped on every read, like every other table.
+function hydrateCleanupPreview(row) {
+  return {
+    id: row.id,
+    orgId: row.org_id,
+    accountId: row.account_id,
+    rule: safeParse(row.rule_json, {}),
+    destFolder: row.dest_folder,
+    matchedUids: safeParse(row.matched_uids_json, []),
+    count: row.count,
+    sample: safeParse(row.sample_json, []),
+    status: row.status,
+    runId: row.run_id ?? null,
+    senders: row.senders_json ? safeParse(row.senders_json, null) : null,
+    createdAt: row.created_at,
+  };
+}
+
+function createCleanupPreview({ orgId, accountId = null, rule, destFolder = null, matchedUids = [], count = 0, sample = [], senders = null }) {
+  if (!orgId) throw new Error('createCleanupPreview requires orgId');
+  const db = getDb();
+  const id = generateId('inbclean');
+  db.prepare(`
+    INSERT INTO inboxq_cleanup_previews (id, org_id, account_id, rule_json, dest_folder, matched_uids_json, count, sample_json, senders_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id, orgId, accountId, JSON.stringify(rule || {}), destFolder,
+    JSON.stringify(Array.isArray(matchedUids) ? matchedUids : []),
+    Number.isFinite(Number(count)) ? Number(count) : 0,
+    JSON.stringify(Array.isArray(sample) ? sample : []),
+    senders && Array.isArray(senders.addresses) ? JSON.stringify(senders) : null,
+  );
+  return getCleanupPreview(orgId, id);
+}
+
+function getCleanupPreview(orgId, id) {
+  if (!orgId) throw new Error('getCleanupPreview requires orgId');
+  const db = getDb();
+  const row = db.prepare(`SELECT * FROM inboxq_cleanup_previews WHERE org_id = ? AND id = ?`).get(orgId, id);
+  return row ? hydrateCleanupPreview(row) : null;
+}
+
+/**
+ * AQ-9E-13b: move a preview between its lifecycle states (previewed ->
+ * pending_apply -> applied, or pending_apply -> previewed when an apply is
+ * denied). expectedStatus makes the transition atomic: a stale/racing caller
+ * changes 0 rows and learns the move did not happen. run_id is set only when
+ * COALESCE lets an 'applied' transition link its run. Org-scoped.
+ */
+function setCleanupPreviewStatus(orgId, id, status, { expectedStatus = null, runId = null } = {}) {
+  if (!orgId) throw new Error('setCleanupPreviewStatus requires orgId');
+  if (!['previewed', 'pending_apply', 'applied'].includes(status)) {
+    throw new Error(`setCleanupPreviewStatus invalid status: ${status}`);
+  }
+  const db = getDb();
+  const extra = expectedStatus ? ' AND status = ?' : '';
+  const params = [status, runId == null ? null : String(runId), orgId, id];
+  if (expectedStatus) params.push(expectedStatus);
+  const info = db.prepare(`
+    UPDATE inboxq_cleanup_previews SET status = ?, run_id = COALESCE(?, run_id)
+    WHERE org_id = ? AND id = ?${extra}
+  `).run(...params);
+  return info.changes > 0;
+}
+
+// AQ-9E-13b: move-rule bulk cleanup RUN records (the WRITE half). A run is the
+// receipt of one human-approved apply; the per-message moves it performed are
+// the inboxq_moves rows carrying its run_id. Org-scoped on every read/write.
+function hydrateCleanupRun(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    orgId: row.org_id,
+    accountId: row.account_id,
+    previewId: row.preview_id ?? null,
+    destFolder: row.dest_folder ?? null,
+    status: row.status,
+    moved: row.moved,
+    failed: row.failed,
+    skipped: row.skipped,
+    createdAt: row.created_at,
+    undoneAt: row.undone_at ?? null,
+  };
+}
+
+function createCleanupRun({ orgId, accountId, previewId = null, destFolder = null, createdAt = Date.now() }) {
+  if (!orgId) throw new Error('createCleanupRun requires orgId');
+  if (!accountId) throw new Error('createCleanupRun requires accountId');
+  const db = getDb();
+  const id = generateId('inbrun');
+  db.prepare(`
+    INSERT INTO inboxq_cleanup_runs (id, org_id, account_id, preview_id, dest_folder, status, created_at)
+    VALUES (?, ?, ?, ?, ?, 'applied', ?)
+  `).run(id, orgId, accountId, previewId, destFolder, Number(createdAt));
+  return getCleanupRun(orgId, id);
+}
+
+function getCleanupRun(orgId, runId) {
+  if (!orgId) throw new Error('getCleanupRun requires orgId');
+  const db = getDb();
+  return hydrateCleanupRun(db.prepare(`SELECT * FROM inboxq_cleanup_runs WHERE org_id = ? AND id = ?`).get(orgId, runId));
+}
+
+/**
+ * Persist a run's final per-message accounting (moved/failed/skipped counts).
+ * AQ-9E-13 L1 (partial-result honesty): an optional `status` lets the caller
+ * record whether the apply was clean ('applied'), moved some but not all
+ * ('partial'), or moved nothing while failing ('failed') — so the run never
+ * reads as a clean success when it was not. Omitting status leaves it as is.
+ */
+function setCleanupRunCounts(orgId, runId, { moved = 0, failed = 0, skipped = 0, status = null } = {}) {
+  if (!orgId) throw new Error('setCleanupRunCounts requires orgId');
+  const db = getDb();
+  const sets = ['moved = ?', 'failed = ?', 'skipped = ?'];
+  const params = [Number(moved) || 0, Number(failed) || 0, Number(skipped) || 0];
+  if (status != null) {
+    if (!['applied', 'partial', 'failed'].includes(status)) throw new Error(`setCleanupRunCounts invalid status: ${status}`);
+    sets.push('status = ?');
+    params.push(status);
+  }
+  params.push(orgId, runId);
+  const info = db.prepare(`UPDATE inboxq_cleanup_runs SET ${sets.join(', ')} WHERE org_id = ? AND id = ?`).run(...params);
+  return info.changes > 0;
+}
+
+/**
+ * AQ-9E-13 L1 (partial-undo honesty): set a run's status directly — used by undo
+ * to mark a run 'undo_partial' when some reversals failed, so the run is NOT
+ * reported as fully 'undone' and a later retry can reverse only what is still
+ * forward (listRunMoves already excludes undone moves). Org-scoped.
+ */
+function setCleanupRunStatus(orgId, runId, status) {
+  if (!orgId) throw new Error('setCleanupRunStatus requires orgId');
+  if (!['applied', 'partial', 'failed', 'undone', 'undo_partial'].includes(status)) {
+    throw new Error(`setCleanupRunStatus invalid status: ${status}`);
+  }
+  const db = getDb();
+  const info = db.prepare(`UPDATE inboxq_cleanup_runs SET status = ? WHERE org_id = ? AND id = ?`).run(status, orgId, runId);
+  return info.changes > 0;
+}
+
+/**
+ * Flip a run to 'undone' exactly once, org-scoped. Allowed from 'applied' (a
+ * clean undo) OR 'undo_partial' (AQ-9E-13 L1: a retry that reverses the last
+ * still-forward moves completes the undo). A run already 'undone' changes 0 rows.
+ */
+function setCleanupRunUndone(orgId, runId, undoneAt = Date.now()) {
+  if (!orgId) throw new Error('setCleanupRunUndone requires orgId');
+  const db = getDb();
+  const info = db.prepare(`
+    UPDATE inboxq_cleanup_runs SET status = 'undone', undone_at = ? WHERE org_id = ? AND id = ? AND status IN ('applied', 'undo_partial')
+  `).run(Number(undoneAt), orgId, runId);
+  return info.changes > 0;
+}
+
+/** The moves one cleanup run performed (its undo set). undone=0 by default so a
+ * re-run undo only ever reverses what is still forward. Org-scoped. */
+function listRunMoves(orgId, runId, { includeUndone = false } = {}) {
+  if (!orgId) throw new Error('listRunMoves requires orgId');
+  if (!runId) return [];
+  const db = getDb();
+  const extra = includeUndone ? '' : ' AND undone = 0';
+  const rows = db.prepare(`
+    SELECT * FROM inboxq_moves WHERE org_id = ? AND run_id = ?${extra} ORDER BY moved_at ASC
+  `).all(orgId, String(runId));
+  return rows.map(hydrateMove);
+}
+
 function listProposals(orgId, { status = null, accountId = null } = {}) {
   const db = getDb();
   const clauses = ['org_id = ?'];
@@ -1774,9 +2683,13 @@ function listProposals(orgId, { status = null, accountId = null } = {}) {
   return rows.map(hydrateProposal);
 }
 
+// Every status a proposal can hold. 'withdrawn' (AQ-9E) is terminal and is NOT a decision:
+// it is reachable only through withdrawProposal, never setProposalStatus.
+const PROPOSAL_STATUSES = ['proposed', 'approved', 'denied', 'applied', 'failed', 'withdrawn'];
+
 function setProposalStatus(orgId, id, status, { approvalItemId = null, expectedStatus = null, resolvedBy = null } = {}) {
   if (!['proposed', 'approved', 'denied', 'applied', 'failed'].includes(status)) {
-    throw new Error(`setProposalStatus invalid status: ${status}`);
+    throw new Error(`setProposalStatus invalid status: ${status}${status === 'withdrawn' ? ' (use withdrawProposal)' : ''}`);
   }
   const db = getDb();
   const resolvedAt = ['approved', 'denied', 'applied', 'failed'].includes(status) ? new Date().toISOString() : null;
@@ -1793,6 +2706,52 @@ function setProposalStatus(orgId, id, status, { approvalItemId = null, expectedS
     WHERE org_id = ? AND id = ?${extra}
   `).run(...params);
   return info.changes > 0;
+}
+
+/**
+ * AQ-9E: take back a still-pending proposal without deciding it. Atomic CAS from 'proposed'
+ * only (a decided, failed or already withdrawn proposal changes 0 rows, so the caller answers
+ * 409). Records who withdrew it and when; resolved_by/resolved_at stay empty because nobody
+ * approved or denied anything. Org-scoped.
+ */
+function withdrawProposal(orgId, id, { withdrawnBy = null, reason = null } = {}) {
+  if (!orgId) throw new Error('withdrawProposal requires orgId');
+  const db = getDb();
+  const info = db.prepare(`
+    UPDATE inboxq_proposals
+    SET status = 'withdrawn', withdrawn_by = ?, withdrawn_at = ?, withdraw_reason = ?
+    WHERE org_id = ? AND id = ? AND status = 'proposed'
+  `).run(withdrawnBy, new Date().toISOString(), reason, orgId, id);
+  return info.changes > 0;
+}
+
+/**
+ * quox#1514: link a draft proposal to the held email_send that will send it. The
+ * Approvals inbox item id goes in approval_item_id (what `quox mail proposals` shows);
+ * the QuoxFlow approval id (the toolApprovalStore key a resume/deny finalizes) rides in
+ * payload.sendApprovalId so the finalize listener can find the draft again.
+ */
+function attachProposalSendApproval(orgId, id, { approvalItemId = null, sendApprovalId = null } = {}) {
+  const db = getDb();
+  const info = db.prepare(`
+    UPDATE inboxq_proposals
+    SET approval_item_id = COALESCE(?, approval_item_id),
+        payload_json = json_set(payload_json, '$.sendApprovalId', ?)
+    WHERE org_id = ? AND id = ?
+  `).run(approvalItemId, sendApprovalId, orgId, id);
+  return info.changes > 0;
+}
+
+/** quox#1514: the draft proposal (in THIS org only) whose send is held as approval `sendApprovalId`. */
+function findProposalBySendApproval(orgId, sendApprovalId) {
+  if (!orgId || !sendApprovalId) return null;
+  const db = getDb();
+  const row = db.prepare(`
+    SELECT * FROM inboxq_proposals
+    WHERE org_id = ? AND kind = 'draft' AND json_extract(payload_json, '$.sendApprovalId') = ?
+    LIMIT 1
+  `).get(orgId, sendApprovalId);
+  return row ? hydrateProposal(row) : null;
 }
 
 function hydrateProposal(row) {
@@ -1812,6 +2771,9 @@ function hydrateProposal(row) {
     createdAt: row.created_at,
     resolvedAt: row.resolved_at,
     resolvedBy: row.resolved_by,
+    withdrawnBy: row.withdrawn_by || null,
+    withdrawnAt: row.withdrawn_at || null,
+    withdrawReason: row.withdraw_reason || null,
   };
 }
 
@@ -2224,15 +3186,24 @@ module.exports = {
   getDb,
   _useTestDb,
   _reset,
+  refreshFixtureDates,
   generateId,
   // accounts
   createAccount,
+  setAccountOwnership,
+  changeAccountReader,
+  listReadableAccountIds,
+  accountIdOf,
   getAccount,
+  setAccountTlsPin,
+  setAccountError,
   getAccountByAddress,
   listAccounts,
   listAllPollableAccounts,
   setAccountPoll,
   updateAccountFolders,
+  setSpecialFolders,
+  getSpecialFolder,
   deleteAccount,
   // folder state
   getFolderState,
@@ -2245,19 +3216,26 @@ module.exports = {
   getFolderUidState,
   deleteMessagesByUids,
   setSeenByUids,
+  setSeen,
   markReconciled,
   // messages
   insertMessage,
   listMessages,
   searchMessages,
+  waitingOnReply,
+  normalizeReplySubject,
+  cleanupMatch,
   getMessage,
+  getMessageByUid,
   updateMessageZone,
   updateMessageFolder,
   recordMove,
   getMove,
   listRecentMoves,
   markMoveUndone,
+  listRunMoves,
   countByFolder,
+  countMessagesByFolder,
   listLabels,
   listFolderStates,
   listMessagesMissingBody,
@@ -2285,16 +3263,36 @@ module.exports = {
   getWatch,
   listWatches,
   recordWatchHit,
+  markWaitingAlerted,
+  setAccountWaitingAlerts,
+  markWaitingSent,
+  releaseWaitingAlert,
   setWatchActive,
+  deleteWatch,
+  WATCH_CHANNELS,
   // reports
   saveReport,
   getReport,
   getLatestReport,
   // proposals
   createProposal,
+  attachProposalSendApproval,
+  findProposalBySendApproval,
   getProposal,
   listProposals,
   setProposalStatus,
+  withdrawProposal,
+  PROPOSAL_STATUSES,
+  // cleanup previews (AQ-9E-13a: read-only move-rule bulk cleanup preview)
+  createCleanupPreview,
+  getCleanupPreview,
+  setCleanupPreviewStatus,
+  // cleanup runs (AQ-9E-13b: human-approved APPLY + 7-day UNDO)
+  createCleanupRun,
+  getCleanupRun,
+  setCleanupRunCounts,
+  setCleanupRunStatus,
+  setCleanupRunUndone,
   // settings
   getSettings,
   setSettings,
@@ -2314,6 +3312,7 @@ module.exports = {
   // P1 manual sort: trust sender (the ALLOW mirror of block)
   markSenderTrusted,
   restoreSenderMessages,
+  rearmThreadingBackfill,
   // P3 physical filing engine
   zoneToFolder,
   FILING_FOLDERS,

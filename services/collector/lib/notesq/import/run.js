@@ -164,6 +164,29 @@ function createImportService({ notesqCall, uploadAttachment, audit, now = () => 
       return view(j);
     },
     /**
+     * QORTEX 2026-11-14: look a job up by what a person actually sees. A full id behaves exactly like get(); otherwise
+     * `batch-<hex>` or a hex prefix of at least 8 characters is matched ONLY among this org+user's jobs (memory and the
+     * persisted store). -> { status: 200, job_id, job } | { status: 409, candidates } | { status: 400 | 404, error }
+     */
+    resolve(idOrShort, { orgId, userId }) {
+      const raw = String(idOrShort || '').trim().toLowerCase();
+      const exact = this.get(raw, { orgId, userId });
+      if (exact) return { status: 200, job_id: raw, job: exact };
+      const prefix = raw.replace(/^batch-/, '');
+      // Not shaped like a job id at all: the same plain not-found as before. A hex id that is just too short: say so.
+      if (!/^[0-9a-f][0-9a-f-]*$/.test(prefix) || prefix.length > 36) return { status: 404, error: 'not_found' };
+      if (prefix.replace(/-/g, '').length < 8) return { status: 400, error: 'id_too_short', message: 'Give the job id, its batch-xxxxxxxx tag, or at least its first 8 characters.' };
+      sweep();
+      const found = new Map();
+      for (const [id, j] of jobs) if (id.startsWith(prefix) && j.orgId === orgId && j.userId === (userId || null)) found.set(id, j.createdAt);
+      if (jobStore && typeof jobStore.findByPrefix === 'function') for (const r of jobStore.findByPrefix(prefix, { orgId, userId })) if (!found.has(r.id)) found.set(r.id, r.createdAt);
+      if (found.size === 0) return { status: 404, error: 'not_found' };
+      if (found.size > 1) return { status: 409, error: 'ambiguous', candidates: [...found].map(([id, at]) => ({ job_id: id, created_at: new Date(at).toISOString() })) };
+      const [id] = [...found.keys()];
+      const job = this.get(id, { orgId, userId });
+      return job ? { status: 200, job_id: id, job } : { status: 404, error: 'not_found' };
+    },
+    /**
      * Undo a batch: soft-delete every live note stamped with this batch_id
      * (found by its batch tag, then matched on the exact batch_id property so a
      * hand-applied tag never deletes anything). Revisions are kept; each note is

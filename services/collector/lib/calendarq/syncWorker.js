@@ -29,7 +29,9 @@
 
 const crypto = require('crypto');
 const store = require('./store');
-const { resolveGoogleCredential, getAccessToken, listEventsWindow, normalizeEvent } = require('./providers/google');
+const { normalizeEvent } = require('./providers/google');
+// AQ-9H LADON-P1B: google, or the gated fixture provider for a scratch-org fixture connection.
+const { providerForConnection } = require('./providers');
 
 const BACKOFF_MINUTES = [1, 5, 15, 30, 60, 120, 240];
 const RETIRE_AFTER = 8;
@@ -198,15 +200,17 @@ async function runSyncLocked(orgId, connectionId, { fetchImpl = fetch, nowMs = D
   }
 
   let cred;
+  let provider;
   try {
-    cred = await resolveGoogleCredential(orgId, connection.credentialRef, { agentId, fetchImpl });
+    provider = providerForConnection(orgId, connection);
+    cred = await provider.resolveCredential(orgId, connection.credentialRef, { agentId, fetchImpl });
   } catch (e) {
     return recordSyncFailure({ orgId, connectionId, errorCode: e.code || 'credential_resolve_failed', nowMs });
   }
 
   let accessToken;
   try {
-    accessToken = await getAccessToken(cred, { fetchImpl, nowMs });
+    accessToken = await provider.getAccessToken(cred, { fetchImpl, nowMs });
   } catch (e) {
     if (e.code === 'reauth_required') {
       // Human action required — surface it on the connection itself, never
@@ -226,7 +230,7 @@ async function runSyncLocked(orgId, connectionId, { fetchImpl = fetch, nowMs = D
 
   let rawEvents;
   try {
-    rawEvents = await listEventsWindow({ accessToken, calendarId: connection.resourceId, timeMinIso, timeMaxIso, fetchImpl });
+    rawEvents = await provider.listEventsWindow({ accessToken, calendarId: connection.resourceId, timeMinIso, timeMaxIso, fetchImpl, nowMs });
   } catch (e) {
     // A partial page set must never be published as if it were complete.
     try { store.markGenerationFailed(orgId, generation.id, { reason: e.code || 'fetch_failed' }); } catch { /* non-fatal */ }

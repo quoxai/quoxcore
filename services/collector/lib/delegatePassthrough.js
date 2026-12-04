@@ -29,6 +29,17 @@
  */
 
 const FRAME_MAX = 240;
+// A capped frame line ends cleanly (live 2026-11-06: a 240-char slice stored "...CVE-2024-53150). The signed"):
+// at the last sentence end within the cap, else at the last word with an ellipsis, never mid-word.
+function capFrame(line) {
+  if (line.length <= FRAME_MAX) return line;
+  const head = line.slice(0, FRAME_MAX);
+  let end = -1; const re = /[.!?](?=\s|$)/g; let m;
+  while ((m = re.exec(head))) end = m.index;
+  if (end >= 40) return head.slice(0, end + 1);
+  const sp = head.lastIndexOf(' ', FRAME_MAX - 1);
+  return (sp >= 40 ? head.slice(0, sp) : head.slice(0, FRAME_MAX - 1)).trimEnd() + '\u2026';
+}
 const LIST_MIN_LINES = 5;
 // A GFM separator row: cells of dashes with optional alignment colons, at least one pipe.
 const TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$/;
@@ -52,11 +63,56 @@ function recapsShown(line, shown) {
   }
   return hits >= 2;
 }
-const rejectFrame = (line, shown = '') => FRAME_REJECT_RE.test(line) || FRAME_BACKREF_RE.test(line) || recapsShown(line, shown);
+// Live 2026-11-12 (lucid/chatgen-lucid-brief, receipt ev_mwcuozg1_f6622d): LUCID's answer opened with its verdict,
+// "Nothing new needs you" (brief.items = 0), and the frame line added "There are three items in the brief, all older
+// failed runs": the three were lucid_situation's open items, also in the answer, re-attributed to the brief. Matching
+// a count to "the same thing" across wordings is not decidable here, so the rule is structural: when the shown answer
+// OPENS with a counted verdict (the first sentence of its first prose line states a count, digits or words, including
+// no / nothing / none / zero), a frame that states a count is dropped, since it can only repeat that verdict or
+// re-attribute a count. Frames with no count, and any frame after an answer that opens with a table, a list or a
+// lead-in ("Here are the 5 containers:"), are untouched, so a legitimate "4 VMs, 2 nodes." under a table still shows.
+const COUNT_WORDS = 'zero|none|nothing|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|'
+  + 'sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred';
+// A whole number (not a percentage, decimal, clock time or part of an identifier like hyp-02), a count word ("one"
+// not after "the/this/that/which/each/any/every/no", where it is a pronoun), or "no <noun>".
+const COUNT_RE = new RegExp(`(?<![\\w.:%-])\\d+(?:,\\d{3})*(?![\\w%-]|[.:]\\d)|(?<!\\b(?:the|this|that|which|each|any|every|no)\\s+)\\b(?:${COUNT_WORDS})\\b|\\bno\\s+(?!longer\\b|doubt\\b)[a-z]`, 'i');
+const statesCount = (text) => COUNT_RE.test(String(text || '').replace(/[*_`]/g, ''));
+function opensWithCountedVerdict(shown) {
+  const first = String(shown || '').split('\n').map((l) => l.trim()).find(Boolean);
+  if (!first || FRAME_REJECT_RE.test(first) || /^#/.test(first)) return false;
+  const m = /[.!?](?=\s|$)/.exec(first);
+  const sentence = (m ? first.slice(0, m.index + 1) : first).trim();
+  if (/:\s*$/.test(sentence)) return false; // a lead-in to a list or table, not a verdict
+  return statesCount(sentence);
+}
+const restatesVerdictCount = (line, shown) => statesCount(line) && opensWithCountedVerdict(shown);
+const rejectFrame = (line, shown = '') => FRAME_REJECT_RE.test(line) || FRAME_BACKREF_RE.test(line) || recapsShown(line, shown)
+  || restatesVerdictCount(line, shown);
+
+// Tool calls that are routing or governance plumbing, not part of the answer: a turn that only made
+// these before delegating still has the specialist's answer as its whole answer.
+const NOT_OWN_WORK_RE = /^(?:delegate_to_agent|more_tools|hat_[a-z_]+|quox_command_lookup)$/;
 
 const ANSWER_GUIDANCE = 'This specialist answer has already been shown to the user verbatim, in full. '
   + 'Reply with at most ONE short framing line (for example what it is, or a count). '
-  + 'Do not repeat, reformat, summarise or re-list it, and do not point back at it ("see above"); anything past one line is cut.';
+  + 'Do not repeat, reformat, summarise or re-list it, and do not point back at it ("see above"); anything past one line is cut. '
+  + 'If other parts of the request are still not done, do them now with your tools before you answer: a new tool call re-opens your reply. '
+  + 'After that work, report only what that work added (for example the items you created); never restate or re-summarise the specialist answer.';
+
+// ev_mw82xgh3_4d26e1 (2026-11-08): the user saw a delegated answer three times: quox's handoff narration ("I'll
+// hand the note to our notes specialist first, ..."), the specialist's answer, then a second quox summary of it.
+// (1) Narration before delegate_to_agent: a turn's opening text that starts like a plan ("I'll ...", "Let me ...")
+//     is held until the next event decides it. A delegate_to_agent call drops it (droppedNarration() keeps it for
+//     the trace); any other tool call, a second line, NARRATION_MAX chars or the end of text releases it unchanged.
+//     Any other opening streams at once, so a normal answer gains no latency.
+// (2) A second summary after a passthrough is steered by ANSWER_GUIDANCE only: no model line is ever cut by
+//     similarity, since a line reusing the answer's words can still carry a new fact (QUOXON review 2026-11-08).
+const NARRATION_MAX = 600;
+const NARRATION_STARTS = ["i'll ", 'i will ', "i'm going to ", 'i am going to ', 'let me ', "first, i'll ", "first i'll ",
+  "i'm handing ", "i'm passing ", "i'm asking ", "i'm delegating ", 'handing ', 'passing '];
+const leadKey = (t) => t.trimStart().toLowerCase().replace(/\u2019/g, "'");
+const isNarrationStart = (t) => { const k = leadKey(t); return NARRATION_STARTS.some((s) => k.startsWith(s)); };
+const mayBeNarrationStart = (t) => { const k = leadKey(t); return !k || NARRATION_STARTS.some((s) => s.startsWith(k)); };
 
 // quox#1044 honesty: in a PARTIAL turn (a delegation breached), the outer text must not claim
 // completeness. The rule rides on the breach tool result; rewriteCompleteness enforces it.
@@ -151,7 +207,7 @@ function agentDisplayName(id) {
   return id;
 }
 /** executeTool hook. True only when a live outer turn took the progress event. */
-function forwardDelegateProgress(toolName, input, ctx = {}) {
+function forwardDelegateProgress(toolName, input, ctx = {}, result) {
   const orgId = ctx && ctx.orgId;
   const conv = ctx && (ctx.session_id || ctx.conversationId);
   const agent = norm(ctx && ctx.agentId);
@@ -162,7 +218,20 @@ function forwardDelegateProgress(toolName, input, ctx = {}) {
   const raw = [i.view, i.action, i.host, i.node, i.name].find((v) => typeof v === 'string' && v);
   const ev = { agent_id: agent, agent_name: agentDisplayName(agent), tool: toolName.slice(0, 64) };
   if (raw && PROGRESS_DETAIL_RE.test(raw)) ev.detail = raw;
+  // on completion (a result was passed): the outcome rides the event, a failure never blank
+  if (arguments.length >= 4) {
+    const cte = require('./conversationToolEvents.js');
+    const failed = cte.classifyToolStatus(result) !== 'ok' || !!cte.approvalFromResult(result);
+    ev.status = failed ? 'failed' : 'ok';
+    if (failed) ev.error = cte.failureReason(result);
+  }
   try { return entry.progress(ev) === true; } catch { return false; }
+}
+
+// "only becomes available on your next message", "from your next message", "on the next turn", "send me the rest / say go ahead".
+const DEFERS_RE = /\b(?:on|from|in|until|with) (?:your|the) next (?:message|turn|reply)\b|\bonly becomes available\b|\bavailable from the next\b|\bsay [\u201c"']?go ahead\b/i;
+function defersToLaterMessage(text) {
+  return typeof text === 'string' && DEFERS_RE.test(text);
 }
 
 /** delegate_to_agent hook: publish a list/table answer; mark the result only if it was shown. */
@@ -171,6 +240,10 @@ function passthroughDelegateResult(result, ctx = {}) {
   // A held approval rides on this result: leave it exactly as the approval path expects.
   if (result.pending || result.needs_approval || result.approvalId || result.approval_id || result._approval) return result;
   if (!isListOrTable(result.response)) return result;
+  // SEER ev_mwldz1on_16c907: auditus's table answer said the seal check "only becomes available on your next message";
+  // shown verbatim, it contradicted the outer turn's own ward_verify runs below it. An answer that defers part of the ask
+  // to a later message is not a final answer: the outer model gets it as a normal result and finishes the ask.
+  if (defersToLaterMessage(result.response)) return result;
   const shown = publish({
     orgId: ctx.orgId, conversationId: ctx.session_id || ctx.conversationId, agentId: ctx.agentId,
     depth: ctx._delegationDepth || 0, text: result.response,
@@ -194,6 +267,25 @@ function createPassthroughGate() {
   let frame = '';
   let shown = '';
   let suppressed = 0;
+  // QUOXON 2026-11-04: the turn's own tool calls (not delegation or governance meta). A specialist's
+  // answer is the WHOLE answer only when the turn did no work of its own; otherwise passing it
+  // through and cutting the outer text dropped the parent's own parts (SEO ev_mw2os8x8_329e8d).
+  let ownWork = false;
+  // ev_mw82xgh3_4d26e1: the opening narration hold (a dropped handoff line goes to the trace, never the answer).
+  let leadState = 'pending'; // pending | holding | done
+  let lead = '';
+  let narrationDropped = '';
+  const narrationListeners = [];
+  function onNarrationDropped(fn) { if (typeof fn === 'function') narrationListeners.push(fn); }
+  function dropLead() {
+    const t = lead;
+    lead = ''; leadState = 'done';
+    if (!t) return;
+    narrationDropped += t; suppressed += t.length;
+    for (const fn of narrationListeners) { try { fn(t); } catch { /* trace only */ } }
+  }
+  // The held opening is ordinary model text after all: it takes the normal open-phase path.
+  function releaseLead() { const t = lead; lead = ''; leadState = 'done'; return t ? openText(t) : ''; }
 
   const record = (s) => { if (s) shown += s; return s; };
   const sep = () => (shown && !/\n\n$/.test(shown) ? (shown.endsWith('\n') ? '\n' : '\n\n') : '');
@@ -202,6 +294,9 @@ function createPassthroughGate() {
 
   function show(text) {
     if (closed || !emitRaw || typeof text !== 'string' || !text) return false;
+    if (ownWork) return false;
+    // Opening text still held while a delegation answers is its handoff narration: dropped.
+    if (leadState !== 'done') dropLead();
     // A line or frame line still buffered is released first.
     const pending = releaseLine() + releaseFrame();
     if (pending) emitRaw(pending);
@@ -220,7 +315,7 @@ function createPassthroughGate() {
     frame = '';
     phase = 'done';
     if (!line || rejectFrame(line, shown)) { suppressed += line.length; return ''; }
-    return record(`\n\n${partial() ? rewriteLine(line.slice(0, FRAME_MAX)) : line.slice(0, FRAME_MAX)}`);
+    return record(`\n\n${partial() ? rewriteLine(capFrame(line)) : capFrame(line)}`);
   }
 
   // Partial turn: model text is released a line at a time, with completeness claims rewritten.
@@ -233,13 +328,8 @@ function createPassthroughGate() {
     lineBuf = '';
     return record(t);
   }
-  function filter(delta) {
-    if (typeof delta !== 'string' || !delta) return '';
-    // The late specialist answer was shown and the turn asked to stop: nothing the outer model
-    // writes after that (a re-derivation of the same answer) reaches the user.
-    if (lateEnded) { suppressed += delta.length; return ''; }
-    if (phase === 'open') {
-      if (!partial()) return record(delta);
+  function openText(delta) {
+    if (partial()) {
       rewrote = true;
       lineBuf += delta;
       const cut = lineBuf.lastIndexOf('\n');
@@ -247,6 +337,27 @@ function createPassthroughGate() {
       const done = lineBuf.slice(0, cut + 1);
       lineBuf = lineBuf.slice(cut + 1);
       return record(rewriteCompleteness(done));
+    }
+    return record(delta);
+  }
+  function filter(delta) {
+    if (typeof delta !== 'string' || !delta) return '';
+    // The late specialist answer was shown and the turn asked to stop: nothing the outer model
+    // writes after that (a re-derivation of the same answer) reaches the user.
+    if (lateEnded) { suppressed += delta.length; return ''; }
+    if (phase === 'open') {
+      if (leadState !== 'done') {
+        lead += delta;
+        if (leadState === 'pending') {
+          if (isNarrationStart(lead)) leadState = 'holding';
+          else if (!mayBeNarrationStart(lead)) return releaseLead();
+          else return '';
+        }
+        // A second line of content, or a long opening, is an answer, not a handoff line.
+        if (/\n\s*\S/.test(lead.trimStart()) || lead.length > NARRATION_MAX) return releaseLead();
+        return '';
+      }
+      return openText(delta);
     }
     if (phase === 'done') { suppressed += delta.length; return ''; }
     let out = '';
@@ -261,12 +372,12 @@ function createPassthroughGate() {
         const line = frame.trim();
         frame = '';
         phase = 'done';
-        if (line && !rejectFrame(line, shown)) out += record(`\n\n${partial() ? rewriteLine(line.slice(0, FRAME_MAX)) : line.slice(0, FRAME_MAX)}\n`);
+        if (line && !rejectFrame(line, shown)) out += record(`\n\n${partial() ? rewriteLine(capFrame(line)) : capFrame(line)}\n`);
         else suppressed += line.length;
         continue;
       }
       frame += ch;
-      if (frame.length >= FRAME_MAX) out += releaseFrame();
+      if (frame.length > FRAME_MAX) out += releaseFrame(); // one past the cap, so capFrame sees the overflow and cuts cleanly
     }
     return out;
   }
@@ -274,11 +385,19 @@ function createPassthroughGate() {
   /** End of model text: release a buffered line or an unterminated frame line. */
   function flush() {
     if (lateEnded) { suppressed += lineBuf.length + frame.length; lineBuf = ''; frame = ''; return ''; }
-    return releaseLine() + releaseFrame();
+    return (leadState !== 'done' ? releaseLead() : '') + releaseLine() + releaseFrame();
   }
 
   /** A new tool call after a passthrough is new work: its later text is not cut. */
-  function onToolStarted() {
+  function onToolStarted(toolName) {
+    if (typeof toolName === 'string' && !NOT_OWN_WORK_RE.test(toolName)) ownWork = true;
+    if (leadState !== 'done') {
+      if (toolName === 'delegate_to_agent' && lead.trim()) dropLead();
+      else {
+        const held = releaseLead() + releaseLine();
+        if (held && emitRaw) { try { emitRaw(held); } catch { /* client write only */ } }
+      }
+    }
     if (lateEnded) return;
     if (phase === 'open') {
       const held = releaseLine();
@@ -292,7 +411,7 @@ function createPassthroughGate() {
   }
 
   /** The answer to store: what the user was shown, when a passthrough happened. */
-  function composeFinal(modelText) { return used || rewrote ? shown : modelText; }
+  function composeFinal(modelText) { return used || rewrote || narrationDropped ? shown : modelText; }
 
   /** Non-streamed clients: run the whole final model text through the same one-frame-line rule. */
   function composeBatch(modelText) {
@@ -442,11 +561,11 @@ function createPassthroughGate() {
   return {
     attach, show, filter, flush, onToolStarted, composeFinal, composeBatch, close,
     noteBreach, partialFlag, awaitLate, commit, onStop, onLate, stopRequested: () => lateEnded, breached: () => breaches.length > 0, lateWaiting: () => [...lates.values()].some((l) => l.state === 'waiting' || l.state === 'held'),
-    used: () => used, shownText: () => shown, suppressedChars: () => suppressed,
+    used: () => used, shownText: () => shown, suppressedChars: () => suppressed, droppedNarration: () => narrationDropped, onNarrationDropped,
   };
 }
 
 module.exports = {
-  isListOrTable, rewriteCompleteness, PARTIAL_WORDING_RULE, registerLiveTurn, publish, notifyBreach, forwardDelegateProgress, passthroughDelegateResult, createPassthroughGate,
+  isListOrTable, defersToLaterMessage, rewriteCompleteness, PARTIAL_WORDING_RULE, registerLiveTurn, publish, notifyBreach, forwardDelegateProgress, passthroughDelegateResult, createPassthroughGate,
   ANSWER_GUIDANCE, FRAME_MAX,
 };

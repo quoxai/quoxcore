@@ -258,3 +258,63 @@ export function applyToolAwareAssignment(parsedTasks, { agentTools, toolAgents, 
 
   return parsedTasks
 }
+
+// ---- Objective-aware agent list (owner 2026-10-26: each step must land on an agent that HOLDS the tool) ----
+// The decompose prompt used to list nine fixed agents with their first twelve tools, so the planner could not see that
+// quox holds x_post or that seer / xtwitter / notesq / imagesq exist. These helpers surface, per objective, the tools its
+// words call for and the agents that hold them.
+
+const TOOL_STOP = new Set(['get', 'list', 'read', 'show', 'status', 'query', 'search', 'info', 'run', 'exec', 'all', 'new', 'tool', 'tools', 'check', 'view', 'set', 'add', 'update', 'delete', 'create', 'the', 'and'])
+// Words an ask uses -> tool-name tokens they call for (the ask says "tweet", the tool says "x_post").
+const SYNONYMS = {
+  tweet: ['x'], tweets: ['x'], twitter: ['x'], retweet: ['x', 'repost'],
+  picture: ['image'], pictures: ['image'], photo: ['image'], hero: ['image'], illustration: ['image'], graphic: ['image'], artwork: ['image'],
+  article: ['blog', 'draft'], blog: ['blog'], post: ['blog'], publish: ['blog'], dailies: ['quoxseo'], seo: ['quoxseo'], ranking: ['quoxseo'], rankings: ['quoxseo'], keywords: ['quoxseo'],
+  draft: ['draft', 'notesq'], notes: ['notesq'], note: ['notesq'], save: ['notesq'],
+  email: ['inbox'], mail: ['inbox'], calendar: ['calendar'], meeting: ['calendar'],
+}
+const AGENT_BLURB = { seer: 'SEO analysis, rankings and search data', xtwitter: 'posting to X (always files an approval card)', imagesq: 'image generation', notesq: 'notes and saved drafts', quox: 'general purpose, orchestrator' }
+
+function wordsOf(text) { return String(text || '').toLowerCase().match(/[a-z][a-z0-9-]{1,}/g) || [] }
+
+/** The tool-name tokens this objective text calls for. */
+export function wantedTokens(text) {
+  const words = wordsOf(text)
+  const out = new Set()
+  for (const w of words) {
+    out.add(w.replace(/(?:ing|ed|es|s)$/, ''))
+    out.add(w)
+    for (const t of SYNONYMS[w] || []) out.add(t)
+  }
+  if (/\bx\b/i.test(String(text))) out.add('x')
+  return out
+}
+
+/** Tools (of one agent) whose name tokens match what the objective calls for, in the agent's own order. */
+export function relevantToolsFor(toolNames, wanted) {
+  return (toolNames || []).filter(tool => String(tool).toLowerCase().split('_').some(tok => !TOOL_STOP.has(tok) && (tok.length > 1 ? wanted.has(tok) || wanted.has(tok.replace(/(?:ing|ed|es|s)$/, '')) : wanted.has(tok))))
+}
+
+/**
+ * The agent list for a prompt: the defaults plus any agent that holds a tool the objective calls for, each showing the
+ * relevant tools first. `extraCap` bounds how many non-default agents are added.
+ */
+export function buildObjectiveAgentList(text, defaultAgents, agentTools = {}, { maxToolsPerAgent = 12, extraCap = 6 } = {}) {
+  const wanted = wantedTokens(text)
+  const defaults = Array.isArray(defaultAgents) ? defaultAgents : []
+  const known = new Set(defaults.map(a => a.agentId))
+  const extra = Object.keys(agentTools)
+    .filter(id => !known.has(id))
+    .map(id => ({ id, rel: relevantToolsFor(agentTools[id], wanted).filter(t => !/^(memory|skill|session|entity|knowledge)_/.test(t)) }))
+    .filter(x => x.rel.length > 0)
+    .sort((a, b) => b.rel.length - a.rel.length || a.id.localeCompare(b.id))
+    .slice(0, extraCap)
+    .map(x => ({ agentId: x.id, description: AGENT_BLURB[x.id] || 'specialist' }))
+  const ordered = {}
+  for (const a of [...defaults, ...extra]) {
+    const all = agentTools[a.agentId] || []
+    const rel = relevantToolsFor(all, wanted)
+    ordered[a.agentId] = [...rel, ...all.filter(t => !rel.includes(t))]
+  }
+  return buildAgentListWithTools([...defaults, ...extra], ordered, { maxToolsPerAgent })
+}

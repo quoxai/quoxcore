@@ -17,6 +17,7 @@ const cors = require('cors')
 const jwt = require('jsonwebtoken')
 const crypto = require('crypto')
 const { ContainerOrchestrator } = require('./orchestrator')
+const { createRequireAuth } = require('./jwtAuth')
 
 // Version resolution: QUOXCORE_VERSION build arg → canonical /app/VERSION file
 // → '0.0.0'. Prevents silently reporting the placeholder when the build arg is
@@ -166,29 +167,8 @@ function auditLog(action, details) {
 // ============================================================================
 // Authentication Middleware
 // ============================================================================
-function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization
-
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    auditLog('auth_failed', { reason: 'missing_token', ip: req.ip, path: req.path })
-    return res.status(401).json({ error: 'Authentication required' })
-  }
-
-  const token = authHeader.substring(7)
-
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET, {
-      algorithms: ['HS256'],
-      maxAge: '1h'
-    })
-
-    req.user = decoded
-    next()
-  } catch (err) {
-    auditLog('auth_failed', { reason: err.message, ip: req.ip, path: req.path })
-    return res.status(401).json({ error: 'Invalid or expired token' })
-  }
-}
+// VULCAN FND_01M7EBKGGYABCE0T6SWBGS5XJN: the check lives in jwtAuth.js so it is testable.
+const requireAuth = createRequireAuth({ secret: JWT_SECRET, auditLog })
 
 // ============================================================================
 // Admin Role Middleware

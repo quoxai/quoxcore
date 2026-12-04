@@ -8,7 +8,7 @@ import { selectBestAgent } from './agentSelector.js'
 import { inferDomainFromTitle } from './agentScorer.js'
 import { scorePriority } from './priorityScorer.js'
 import { isPluginLicensed } from './licenseGate.js'
-import { fetchAgentCapabilities, buildAgentListWithTools, applyToolAwareAssignment, STATIC_CAPABILITY_SNAPSHOT } from './agentCapabilities.js'
+import { fetchAgentCapabilities, buildAgentListWithTools, buildObjectiveAgentList, applyToolAwareAssignment, STATIC_CAPABILITY_SNAPSHOT } from './agentCapabilities.js'
 import { canExecuteResource, recordResourceFailure, recordResourceSuccess, CircuitBreakerOpenError } from './resourceBreaker.js'
 
 const COLLECTOR_URL = process.env.COLLECTOR_URL || 'http://collector:9848'
@@ -124,6 +124,11 @@ Rules:
 - First task should have depends_on: []
 - CRITICAL: Tasks that need information from earlier tasks MUST declare depends_on. For example, if task 0 gathers installation details and task 2 performs the installation, task 2 MUST have depends_on: [0]. Verification/health-check tasks MUST depend on the tasks they verify.
 - For ordered operations (install, configure, verify), use a sequential chain: each step depends on the previous one. Do NOT make installation and verification tasks independent.
+- Give each step to the agent that HOLDS the tool it needs (see the tool lists), and name that tool in required_tools. An agent cannot use a tool it does not hold, so never give an agent a step that needs a tool only another agent has.
+- Keep an outward step (publish, submit, post, send) as its OWN task, so it can wait for the human's approval without holding up the rest. Hand-offs between agents go through depends_on: the later task receives the earlier task's result.
+- If a data source a step needs may be unavailable (no SEO data, an empty report), that step must not fail the run: its prompt says to fall back to a sensible choice (or the topic the user gave) and to say what it did.
+- Make the FINAL step a report back to the user: one short answer with the links, ids and approval card ids that earlier steps produced, plus anything that did not happen. It depends on every other step.
+- Do not plan fallback or "if something goes wrong" steps: the engine runs any fallback the user asked for (such as saving the draft) by itself.
 - Each task prompt MUST be self-contained BUT assume it will receive results from its dependency tasks at execution time. Reference what information you expect from prior tasks (e.g., "Using the IP address and installation method from the prior task...").
 
 STRICT SERIALIZATION OVERRIDE:
@@ -253,7 +258,10 @@ export function getTopologyPromptSuffix(manifest) {
 export function buildDecomposePrompt(title, description, teamManifest, taskMinutes = 30, capabilities = null) {
   const caps = capabilities || STATIC_CAPABILITY_SNAPSHOT
   const agentList = teamManifest ? buildTeamAgentList(teamManifest) : DEFAULT_AGENT_LIST
-  const agents = buildAgentListWithTools(agentList, caps.agentTools)
+  // A team keeps its own roster; otherwise the list follows the objective: the agents that hold the tools its words call for.
+  const agents = teamManifest
+    ? buildAgentListWithTools(agentList, caps.agentTools)
+    : buildObjectiveAgentList(`${title || ''} ${description || ''}`, agentList, caps.agentTools)
   const topologySuffix = teamManifest ? getTopologyPromptSuffix(teamManifest) : ''
   return DECOMPOSE_TEMPLATE
     .replace('{title}', title || '')
@@ -691,6 +699,16 @@ export async function decomposeObjective(objective) {
     `Decomposed into ${parsedTasks.length} task(s)`,
     JSON.stringify(parsedTasks.map(t => t.title))
   )
+
+  // OBJECTIVES (2026-10-25): a decomposed plan waits on a human, so it files an
+  // approval card (checkpoint + inbox) rather than sitting invisibly. Best
+  // effort: the reaper backfills a plan whose card could not be raised.
+  try {
+    const { filePlanApprovalCheckpoint } = await import('./dagGates.js')
+    await filePlanApprovalCheckpoint(objective.id)
+  } catch (err) {
+    console.warn(`[Decomposer] plan approval card failed for ${objective.id}: ${err.message} (reaper backfills)`)
+  }
 
   const decompEnvelope = createTaskEnvelope({
     type: 'event', from: `agent.${orchestratorId}`, to: 'service.tasks',

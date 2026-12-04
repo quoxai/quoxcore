@@ -152,7 +152,7 @@ function createTurnRegistry({ now = () => Date.now(), tombstoneTtlMs = 10 * 60 *
 
   const wasUsed = ({ orgId, turnId }) => { sweep(); const k = keyOf(orgId, turnId); return recent.has(k) || entries.has(k); };
 
-  return { register, lookup, hasRunning, runningTurn, wasUsed, runningConversations, recentSize: () => recent.size, interrupt, enqueueSteer, hasSteer, drainSteer, finish, size: () => entries.size };
+  return { register, lookup, hasRunning, runningTurn, wasUsed, runningConversations, recentSize: () => recent.size, runningCount: () => running, interrupt, enqueueSteer, hasSteer, drainSteer, finish, size: () => entries.size };
 }
 
 module.exports = { createTurnRegistry };

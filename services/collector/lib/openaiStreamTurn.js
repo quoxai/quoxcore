@@ -55,22 +55,32 @@ function createGovernedStreamHooks({ turnStream, bridge, orgId, watchApproval, p
   // quox#1044: a specialist's list/table answer is shown verbatim (lib/delegatePassthrough.js);
   // the model's own text then goes through the gate (one framing line, the rest cut).
   const gate = passthrough && typeof passthrough.filter === 'function' ? passthrough : null;
-  if (gate) gate.attach(emitDelta);
+  // QUOXON stream-contract: model text passes the claim gate (lib/responseContract/streamClaimGate.js) before it is
+  // emitted. Held approvals seen this turn are fed to it too (an approval.requested carries no tool result).
+  const heldForGate = [];
+  const claimGate = require('./responseContract/streamClaimGate.js').createStreamClaimGate({
+    emit: emitDelta, toolResults: () => evidenceItems.concat(heldForGate),
+  });
+  if (gate) gate.attach((content) => { claimGate.flush(); emitDelta(content); });
 
   function onTextDelta(content) {
     if (closed || typeof content !== 'string' || !content) return;
-    emitDelta(gate ? gate.filter(content) : content);
+    claimGate.push(gate ? gate.filter(content) : content);
   }
 
-  // noteDelta: server-authored text (a grounding note) bypasses the gate; it is not model text.
-  /** End of model text: release a buffered framing line. */
-  function flush() { if (gate) emitDelta(gate.flush()); }
+  // noteDelta: server-authored text (a grounding note) bypasses both gates; it is not model text. Held model text
+  // is released first so the note keeps its place after it.
+  function noteDelta(content) { claimGate.flush(); emitDelta(content); }
+  /** End of model text: release a buffered framing line, then any held sentence. */
+  function flush() { if (gate) claimGate.push(gate.flush()); claimGate.flush(); }
 
   function onResolved(ev, outcome) {
     if (closed) return;
     const decision = DECISION[outcome.status] || outcome.status;
     emit('approval.resolved', { call_id: ev.call_id, inbox_item_id: ev.inbox_item_id || null, approval_id: ev.approval_id, decision });
+    try { const qe = require('./quoxEvents.js').quoxEventFor('approval.resolved', { call_id: ev.call_id, tool: ev.tool, decision }); if (qe) emit('quox_event', qe); } catch { /* reporting only */ }
     let outcomeLine = decision === 'denied' ? 'denied by approver' : decision === 'expired' ? 'approval expired, not run' : decision;
+    if (decision === 'denied' || decision === 'expired') heldForGate.push({ tool: ev.tool, text: JSON.stringify({ success: false, _approval: { id: ev.approval_id, status: decision } }), ok: false });
     if (outcome.status === 'approved' || outcome.status === 'error') {
       const result = outcome.status === 'error' ? { success: false, ...(outcome.result || {}) } : (outcome.result || { success: true });
       const status = classifyToolStatus(result);
@@ -78,6 +88,7 @@ function createGovernedStreamHooks({ turnStream, bridge, orgId, watchApproval, p
       emit('tool.finished', {
         call_id: ev.call_id, tool: ev.tool, status, result_summary: resultSummary,
         duration_ms: null, envelope_id: null, receipt: null, approval_id: ev.approval_id,
+          ...require('./toolInputIds.js').inputIdsField(ev.input),
       });
       outcomeLine = `approved, ${status} (${resultSummary})`;
       addEvidence(result, ev.tool);
@@ -87,7 +98,8 @@ function createGovernedStreamHooks({ turnStream, bridge, orgId, watchApproval, p
   }
 
   function onEvent(ev) {
-    if (gate && ev && ev.type === 'tool.started') gate.onToolStarted();
+    claimGate.flush(); // text before a tool event stays before it
+    if (gate && ev && ev.type === 'tool.started') gate.onToolStarted(ev.tool);
     forward(ev);
     if (!ev || !ev.type) return;
     if (ev.type === 'tool.finished') {
@@ -96,6 +108,7 @@ function createGovernedStreamHooks({ turnStream, bridge, orgId, watchApproval, p
     } else if (ev.type === 'approval.requested') {
       record(ev.call_id, ev.tool, ev.input, 'held for approval');
       addEvidence({ approval_id: ev.approval_id, inbox_item_id: ev.inbox_item_id || null, tool: ev.tool });
+      if (ev.tool) heldForGate.push({ tool: ev.tool, text: JSON.stringify({ pending: true, approvalId: ev.approval_id || null, _approval: { id: ev.approval_id || null, status: 'pending' } }), ok: false });
       if (ev.approval_id && orgId && !closed) {
         unwatchers.push(watch({ approvalId: ev.approval_id, orgId }, (outcome) => onResolved(ev, outcome)));
       }
@@ -107,12 +120,13 @@ function createGovernedStreamHooks({ turnStream, bridge, orgId, watchApproval, p
   function activitySummary() { return activityLog.summary(); }
 
   function close() {
+    try { claimGate.flush(); } catch { /* best-effort */ }
     closed = true;
     if (gate) gate.close();
     for (const u of unwatchers.splice(0)) { try { u(); } catch { /* ignore */ } }
   }
 
-  return { onTextDelta, noteDelta: emitDelta, flush, onEvent, drainNotes, activitySummary, evidenceText: () => evidence.join('\n'), evidenceItems: () => evidenceItems.slice(), deltaCount: () => deltas, streamedText: () => streamed, close };
+  return { onTextDelta, noteDelta, flush, correctFinal: (text) => require('./responseContract/streamClaimGate.js').correctStreamText(text, evidenceItems.concat(heldForGate)), onEvent, drainNotes, activitySummary, evidenceText: () => evidence.join('\n'), evidenceItems: () => evidenceItems.slice(), deltaCount: () => deltas, streamedText: () => streamed, close };
 }
 
 module.exports = { createGovernedStreamHooks, ACTIVITY_MAX_CHARS };

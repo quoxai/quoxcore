@@ -1,0 +1,70 @@
+{
+  "seed": "scratch-voice-week",
+  "version": 1,
+  "status": "ready",
+  "description": "A week of fictional QuoxVoice calls for a small bike shop (Harbour Bikes), for scratch-org proof runs of the voice call reads. Every number is from the Ofcom drama ranges (07700 900xxx, 01632 960xxx), so none can ring a real person. Start times are minutes before the moment the seed is loaded.",
+  "timezone": "Europe/London",
+  "calls": [
+    {
+      "id": "hb-01",
+      "direction": "inbound",
+      "peer": "+447700900111",
+      "minutes_ago": 95,
+      "duration_s": 140,
+      "summary": "Sam asked whether the winter tyre order has arrived; told it lands Friday and the shop will ring when it is in.",
+      "transcript": [
+        { "role": "user", "text": "Hi, it's Sam. Have my winter tyres come in yet?" },
+        { "role": "assistant", "text": "Not yet, Sam. The order lands on Friday, and the shop will ring you as soon as it is in." },
+        { "role": "user", "text": "Great, thanks." }
+      ]
+    },
+    {
+      "id": "hb-02",
+      "direction": "inbound",
+      "peer": "+441632960222",
+      "minutes_ago": 410,
+      "duration_s": 95,
+      "summary": "A caller asked for Saturday opening hours; told 9am to 4pm.",
+      "transcript": [
+        { "role": "user", "text": "What time are you open on Saturday?" },
+        { "role": "assistant", "text": "Saturday is 9am to 4pm." }
+      ]
+    },
+    {
+      "id": "hb-03",
+      "direction": "inbound",
+      "peer": "+447700900333",
+      "minutes_ago": 1500,
+      "duration_s": 20,
+      "summary": "Short call, the caller hung up before speaking to anyone.",
+      "transcript": [
+        { "role": "assistant", "text": "Harbour Bikes, Robin speaking. How can I help?" }
+      ]
+    },
+    {
+      "id": "hb-04",
+      "direction": "outbound",
+      "peer": "+447700900111",
+      "minutes_ago": 2900,
+      "duration_s": 75,
+      "summary": "Called Sam back to confirm the service booking for Thursday morning.",
+      "transcript": [
+        { "role": "assistant", "text": "Hi Sam, it's Harbour Bikes confirming your bike service on Thursday morning." },
+        { "role": "user", "text": "Yes, that's right, I'll drop it in at nine." }
+      ]
+    },
+    {
+      "id": "hb-05",
+      "direction": "inbound",
+      "peer": "+441632960444",
+      "minutes_ago": 5800,
+      "duration_s": 180,
+      "summary": "Jordan asked about a quote for a cargo bike for deliveries; promised a written quote by Friday.",
+      "transcript": [
+        { "role": "user", "text": "I run a small café and want a cargo bike for local deliveries. Can I get a quote?" },
+        { "role": "assistant", "text": "Of course. I'll put a written quote together and send it to you by Friday." },
+        { "role": "user", "text": "Perfect." }
+      ]
+    }
+  ]
+}

@@ -139,6 +139,7 @@ QuoxFlow's expression engine interpolates \`\${...}\` syntax. **Do NOT emit \`{{
 Correct:
 - \`message: "\${nodes.n3.output.report}"\`     (read another node's output)
 - \`message: "\${input.report}"\`                (read this node's immediate input — usually the upstream node's output)
+- \`message: "quox.ai answered \${nodes.c1.output.status}"\`  (a \`call\` step with id c1: its output is \`{ status, statusText, headers, data }\`, so this delivers "quox.ai answered 200")
 - \`title: "Daily report — \${Date().toString()}"\`  (with built-ins)
 
 Wrong (these all render literally):

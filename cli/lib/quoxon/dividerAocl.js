@@ -153,13 +153,14 @@ export function chainCells(d, now, { still = false } = {}) {
  * Cells without `rgb` take the rule's own colour; `label: true` takes the label's own colour.
  * `still` (a slow redraw): no blink and no katakana, but every lit dot and the end colours stay.
  */
-export function dividerFrame({ cols, label, d, now, mono = false, reduced = false, still = false, seed = 0 }) {
+export function dividerFrame({ cols, label, extra = null, d, now, mono = false, reduced = false, still = false, seed = 0 }) {
   if (mono || reduced || !d || cols < MIN_COLS || !label || !dividerLive(d, now)) return null;
   const lab = ` ${label} `;
   const lw = stringWidth(lab);
   const chain = chainCells(d, now, { still });
   const cw = chain.cells.length;
-  const left = cols - lw - 1 - cw;
+  const ew = extra ? stringWidth(` ${extra.text} `) : 0;
+  const left = cols - lw - 1 - cw - ew;
   if (left < 4) return null;
   // the newest lit layer names itself to the left of the chain, in its colour, while it is new
   const tag = chain.newest && now - chain.newestAt < TAG_MS ? ` ${chain.newest} ${LAYER_NAMES[chain.newest] || ''} ` : '';
@@ -184,7 +185,7 @@ export function dividerFrame({ cols, label, d, now, mono = false, reduced = fals
       }
     } else labelCells = [{ t: lab, label: true }];
   }
-  return { cells: [...leftCells, ...chain.cells, ...labelCells, { t: '─' }] };
+  return { cells: [...leftCells, ...chain.cells, ...labelCells, ...(extra ? [{ t: ` ${extra.text} `, hex: extra.hex, bold: true }] : []), { t: '─' }] };
 }
 
 /** Plain text of a frame (tests and pty proofs). */

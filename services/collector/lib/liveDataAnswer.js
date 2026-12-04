@@ -106,7 +106,11 @@ function renderFleet(result, registry) {
     // FLEET-UNHEALTHY: active hosts whose reporting agent (or registry health) says degraded/unhealthy are not healthy too.
     const sick = (Array.isArray(result.not_healthy) ? result.not_healthy : []).filter((h) => h && !down.some((d) => d.id === h.host));
     const sickLines = sick.length ? [`Not healthy while still reachable (${sick.length}):`, ...sick.slice(0, MAX_LISTED).map((h) => `- ${h.host}: ${h.status} (${h.source})`)] : [];
-    return [`${result.registry_total} host${result.registry_total === 1 ? '' : 's'} registered: ${parts.join(', ')}; ${rep}.`, ...names, ...more, ...sickLines].join('\n');
+    // fleet/fleet-health-buckets: the QuoxAgent health summary, labelled so it is never read as the registry's counts
+    const ah = result.agent_health;
+    const ahLine = ah && [ah.healthy, ah.degraded, ah.critical].some(Number.isFinite)
+      ? [`Agent health (${ah.reporting} reporting): ${ah.healthy ?? '?'} healthy, ${ah.degraded ?? '?'} degraded, ${ah.critical ?? '?'} critical.`] : [];
+    return [`${result.registry_total} host${result.registry_total === 1 ? '' : 's'} registered: ${parts.join(', ')}; ${rep}.`, ...ahLine, ...names, ...more, ...sickLines].join('\n');
   }
   const hosts = Array.isArray(result.hosts) ? result.hosts : null;
   if (!hosts) {

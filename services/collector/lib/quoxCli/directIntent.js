@@ -46,6 +46,37 @@ const LEAF_THINGS = {
   'plan add': ['stream'],
 };
 
+// VULCAN 2026-11-11: every direct-ask, negation and retraction matcher reads the human's text through this one
+// normaliser first. Phone keyboards send a curly apostrophe ("Don\u2019t."), and pasted text carries non-breaking and
+// zero-width spaces; the matchers are written for ASCII, so without this a curly "Don\u2019t." was not a retraction
+// and a delete ran with no card. Apostrophe lookalikes become ', curly double quotes become ", unicode spaces
+// become a space, zero-width characters are removed. No other rule changes.
+const ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/;
+function normalizeKeepZeroWidth(text) {
+  return String(text == null ? '' : text)
+    .replace(/[\u2018\u2019\u201B\u02BC\uFF07`\u00B4]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, ' ');
+}
+function normalizeAskText(text) {
+  return normalizeKeepZeroWidth(text).replace(new RegExp(ZERO_WIDTH.source, 'g'), '');
+}
+// VULCAN 2026-11-11 (2): a zero-width character can sit inside a word ("de\u200Blete") or stand in for the space
+// ("do\u200Bnot", which a person reads as "do not"). The ask itself is matched on the stripped text; negation and
+// retraction are checked on BOTH views, and a match in either keeps the card. Returns the stripped `text`, the
+// `spaced` view (zero-width characters as spaces) and `toSpaced(i)`, mapping an offset in `text` into `spaced`.
+function askViews(raw) {
+  const n = normalizeKeepZeroWidth(raw);
+  let text = ''; let spaced = ''; const map = [];
+  for (let k = 0; k < n.length; k++) {
+    const ch = n[k];
+    if (ZERO_WIDTH.test(ch)) { spaced += ' '; continue; }
+    map.push(spaced.length); text += ch; spaced += ch;
+  }
+  map.push(spaced.length);
+  return { text, spaced, toSpaced: (i) => map[Math.max(0, Math.min(i, map.length - 1))] };
+}
+
 function stem(w) {
   if (w.length > 4 && w.endsWith('ies')) return `${w.slice(0, -3)}y`;
   if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) return w.slice(0, -1);
@@ -55,7 +86,7 @@ const words = (text) => String(text || '').toLowerCase().split(/[^a-z0-9]+/).fil
 
 function askMatchesLeaf(message, built, argv = []) {
   if (!message || !built || !built.leaf || !Array.isArray(built.leaf.path)) return false;
-  const said = new Set(words(message));
+  const said = new Set(words(normalizeAskText(message)));
   const path = built.leaf.path.map((p) => String(p).toLowerCase());
   // trust-c1 LOW (FND_01M4Z0E4W5263W9MNKMW263W9M): require the DEEPEST thing segment (the noun
   // immediately above the verb), not ANY segment. A broad group word shared by many leaves (e.g.
@@ -69,6 +100,18 @@ function askMatchesLeaf(message, built, argv = []) {
   const specificSeg = positionalVerb ? last : (path.length >= 2 ? path[path.length - 2] : (path[0] || ''));
   const specificThings = [...specificSeg.split('-'), ...(LEAF_THINGS[path.join(' ')] || [])].map(stem);
   if (!specificThings.some((t) => said.has(t))) return false;
+  for (const w of leafVerbWords(built, argv)) if (said.has(stem(w))) return true;
+  return false;
+}
+
+// The plain words that ask for this leaf's action: its verb (or a positional verb, #913) and the flags the call
+// sets, each widened by ACTION_WORDS. Shared by askMatchesLeaf and the gate's per-sentence negation check.
+function leafVerbWords(built, argv = []) {
+  if (!built || !built.leaf || !Array.isArray(built.leaf.path)) return [];
+  const path = built.leaf.path.map((p) => String(p).toLowerCase());
+  const last = path[path.length - 1];
+  const positionals = argv.includes('--') ? argv.slice(argv.indexOf('--') + 1) : [];
+  const positionalVerb = ACTION_WORDS[last] ? null : positionals.find((a) => typeof a === 'string' && ACTION_WORDS[a.toLowerCase()]);
   const verbs = new Set(positionalVerb ? [positionalVerb.toLowerCase()] : last.split('-'));
   for (const a of argv) {
     if (typeof a === 'string' && a.startsWith('--')) {
@@ -76,10 +119,9 @@ function askMatchesLeaf(message, built, argv = []) {
       if (!IGNORED_FLAGS.has(name)) verbs.add(name);
     }
   }
-  for (const v of verbs) {
-    for (const w of [v, ...(ACTION_WORDS[v] || [])]) if (said.has(stem(w))) return true;
-  }
-  return false;
+  const out = new Set();
+  for (const v of verbs) for (const w of [v, ...(ACTION_WORDS[v] || [])]) out.add(w);
+  return [...out];
 }
 
 // approvals-glitch (2026-10-15): "1 works for me too, do that" answers the agent's own proposal
@@ -99,4 +141,4 @@ function confirmedAsk(message, lastAssistantText) {
   return `${a.slice(0, 1200)}\n${m}`.slice(-2000);
 }
 
-module.exports = { askMatchesLeaf, ACTION_WORDS, isAffirmation, confirmedAsk };
+module.exports = { askMatchesLeaf, ACTION_WORDS, isAffirmation, confirmedAsk, normalizeAskText, askViews, leafVerbWords };

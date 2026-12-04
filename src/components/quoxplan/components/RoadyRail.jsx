@@ -34,8 +34,8 @@ function buildRoadyContext(roadmapId, streamId) {
   }
   lines.push(
     '',
-    'Tool guidance: use `quoxplan_roadmaps` / `quoxplan_streams` / `quoxplan_stream_brief` for QuoxPlan\'s own product roadmaps (this demo corpus). ' +
-      'Use `roadmap_list` / `roadmap_show` / `roadmap_stats` only if the user asks about the LIVE Quox strategic roadmap — a separate, unrelated dataset. Do not mix the two up.',
+    'Tool guidance: for priorities, what next, what is blocked or what changed, call `quoxplan_brief` first (its totals are the whole roadmap); use `quoxplan_roadmaps` / `quoxplan_streams` / `quoxplan_search` / `quoxplan_stream_brief` to read roadmaps and streams (the strategic roadmap is roadmap id quox-strategic), ' +
+      'and `quoxplan_add_note` / `quoxplan_set_status` / `quoxplan_tick_phase` for governed writes. The old roadmap_* tools no longer exist; from a terminal the same actions are `quox plan`.',
     'You are ROADY, embedded in the QuoxPlan rail. Answer questions about the roadmap/stream currently in view when possible.'
   );
   return lines.join('\n');

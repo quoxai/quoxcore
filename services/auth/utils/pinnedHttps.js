@@ -36,7 +36,7 @@ export function fingerprintMatches(expected, actual) {
  * @returns {Promise<{status:number, body:string}>}
  * @throws {PinError} tls_fingerprint_mismatch | timeout | network_error
  */
-export function pinnedGet(url, headers, fingerprint, { timeoutMs = 15000, maxBytes = 1024 * 1024 } = {}) {
+export function pinnedGet(url, headers, fingerprint, { timeoutMs = 15000, maxBytes = 1024 * 1024, lookup } = {}) {
     const target = new URL(url);
     // maxCachedSessions:0 = a fresh full handshake every time. A resumed TLS
     // session carries no certificate, which would make a correct pin look wrong.
@@ -66,6 +66,8 @@ export function pinnedGet(url, headers, fingerprint, { timeoutMs = 15000, maxByt
             headers,
             agent,
             timeout: timeoutMs,
+            // HYPERION-NEXT P12: the org Proxmox egress policy's pinned DNS answer (no second resolution).
+            ...(lookup ? { lookup } : {}),
         }, (resp) => {
             let buf = '';
             resp.setEncoding('utf8');
@@ -78,6 +80,41 @@ export function pinnedGet(url, headers, fingerprint, { timeoutMs = 15000, maxByt
             agent.destroy();
             reject(e instanceof PinError ? e : new PinError('network_error', `Request failed: ${e.code || e.message}`));
         });
+        req.end();
+    });
+}
+
+/**
+ * HYPERION-NEXT P12 (FND_01M84BENW7502ADPTHA2A33C5G): a VERIFYING HTTPS GET (normal CA checks) that connects
+ * through an injected `lookup` (the org Proxmox egress policy's pinned answer), for a Proxmox test with no
+ * tls_fingerprint. Never follows redirects (the caller sees the 3xx status). Never returns or logs headers.
+ * A TLS verification failure rejects with the original error (its code is kept, so the caller can say
+ * "self-signed").
+ * @returns {Promise<{status:number, body:string}>}
+ */
+export function verifiedGet(url, headers, { timeoutMs = 15000, maxBytes = 1024 * 1024, lookup } = {}) {
+    const target = new URL(url);
+    const agent = new https.Agent({ keepAlive: false });
+    return new Promise((resolve, reject) => {
+        const req = https.request({
+            method: 'GET',
+            protocol: target.protocol,
+            hostname: target.hostname,
+            port: target.port || 443,
+            path: `${target.pathname}${target.search}`,
+            headers,
+            agent,
+            timeout: timeoutMs,
+            ...(lookup ? { lookup } : {}),
+        }, (resp) => {
+            let buf = '';
+            resp.setEncoding('utf8');
+            resp.on('data', (c) => { buf += c; if (buf.length > maxBytes) req.destroy(new PinError('network_error', 'Response too large')); });
+            resp.on('end', () => { agent.destroy(); resolve({ status: resp.statusCode, body: buf }); });
+            resp.on('error', (e) => { agent.destroy(); reject(e); });
+        });
+        req.on('timeout', () => req.destroy(new PinError('timeout', `No answer within ${timeoutMs}ms`)));
+        req.on('error', (e) => { agent.destroy(); reject(e); });
         req.end();
     });
 }

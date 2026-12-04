@@ -1,6 +1,6 @@
 {
   "name": "x",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "displayName": "Quox X Publisher",
   "tagline": "Governed X Publishing from QuoxCORE",
   "description": "Draft posts and threads to X (Twitter) through owner approval: HITL-gated publishing enforced in the collector, a hard org posting budget, image media attachments, and a live account-health check over vault OAuth 1.0a credentials.",

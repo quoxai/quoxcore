@@ -1,7 +1,7 @@
 {
   "catalog": {
     "version": 1,
-    "generated_at": "2026-10-07T13:41:20.934Z",
+    "generated_at": "2026-11-24T11:02:52.911Z",
     "classification": {
       "status": "ratified",
       "ratified_on": "2026-08-30",
@@ -11,11 +11,11 @@
     "sources": [
       {
         "path": "api/data/product-catalog.json",
-        "sha256": "583fc5d571b259fb90f631dad44137a278f081734df1a331e078262e7d1612f4"
+        "sha256": "65e48c82d4f3e8ec3414afb1268df1c38f310a1b929f8e8f1018120c0bc1fdde"
       },
       {
         "path": "api/config/pluginCatalog.js",
-        "sha256": "189a37af0216d744df70c478377b659aea51a1c722e7e6e3ea6e68937488f32f"
+        "sha256": "6ca38ea4137688d515e7511bb9705b321690d10a11b0630bdcdfb7ed4be25f84"
       }
     ],
     "products": [
@@ -193,6 +193,24 @@
           "additional_org_price_id_configured": false,
           "per_org_pricing": false
         }
+      },
+      {
+        "id": "brandq",
+        "slug": null,
+        "name": "BrandQ",
+        "tier": "tier_b",
+        "tier_source": "plugin-catalog",
+        "price": null,
+        "price_model": null,
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "brandq"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": null
       },
       {
         "id": "browser-q",
@@ -386,6 +404,42 @@
           "additional_org_price_id_configured": false,
           "per_org_pricing": false
         }
+      },
+      {
+        "id": "contentops",
+        "slug": null,
+        "name": "ContentOps",
+        "tier": "tier_b",
+        "tier_source": "plugin-catalog",
+        "price": null,
+        "price_model": null,
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "contentops"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": null
+      },
+      {
+        "id": "contentq",
+        "slug": null,
+        "name": "ContentQ",
+        "tier": "tier_b",
+        "tier_source": "plugin-catalog",
+        "price": null,
+        "price_model": null,
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "contentq"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": null
       },
       {
         "id": "core-comms",
@@ -1027,7 +1081,7 @@
       {
         "id": "quox-brain2",
         "slug": "quox-brain2",
-        "name": "Brain2",
+        "name": "Qortex",
         "tier": "premium",
         "tier_source": "product-catalog",
         "price": 29,
@@ -1076,12 +1130,12 @@
       },
       {
         "id": "quox-security",
-        "slug": "quox-security",
-        "name": "QUOX-SECURITY",
+        "slug": null,
+        "name": "QuoxSecurity",
         "tier": "standard",
-        "tier_source": "product-catalog",
-        "price": 99,
-        "price_model": "one-time",
+        "tier_source": "plugin-catalog",
+        "price": null,
+        "price_model": null,
         "category": "core-gated",
         "enforcement_point": "server-gate",
         "sellable": true,
@@ -1090,14 +1144,7 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": {
-          "source": "api/data/product-catalog.json#quox-security",
-          "price_id_field": "stripe_price_id",
-          "price_id_configured": false,
-          "additional_org_price_id_field": null,
-          "additional_org_price_id_configured": false,
-          "per_org_pricing": false
-        }
+        "stripe": null
       },
       {
         "id": "quoxagent-fleet",
@@ -1242,11 +1289,11 @@
         "name": "QuoxGPU",
         "tier": "pro",
         "tier_source": "product-catalog",
-        "price": 89,
-        "price_model": "reservation",
+        "price": 0,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
-        "sellable": true,
+        "sellable": false,
         "grants": [
           "quoxgpu"
         ],
@@ -1606,31 +1653,6 @@
         }
       },
       {
-        "id": "web-terminal",
-        "slug": "web-terminal",
-        "name": "Web Terminal",
-        "tier": "premium",
-        "tier_source": "product-catalog",
-        "price": 20,
-        "price_model": "one-time",
-        "category": "strip",
-        "enforcement_point": "bundle-delivery",
-        "sellable": true,
-        "grants": [
-          "web-terminal"
-        ],
-        "artefacts": [],
-        "backend_image": null,
-        "stripe": {
-          "source": "api/data/product-catalog.json#web-terminal",
-          "price_id_field": "stripe_price_id",
-          "price_id_configured": false,
-          "additional_org_price_id_field": null,
-          "additional_org_price_id_configured": false,
-          "per_org_pricing": false
-        }
-      },
-      {
         "id": "workflow-library",
         "slug": "workflow-library",
         "name": "Workflow Library",
@@ -1700,5 +1722,5 @@
       }
     ]
   },
-  "sig": "ED25519:fDt4ntbWXCChLurwucB6KWXyA1aKg3HvGOtGTOQzhvzfecwhouzfi/xJ9w4TpbZqX2NsJn7Wg7cnvyHLgZazBQ=="
+  "sig": "ED25519:KR6dWOrDrSTWkLnOmCtSCz/gXP7cMeM0nLaeZBEKV0F4+NKGjKiozK+jhCmSbBLnjlDlRHt4sAHWzVAOn3K/Cg=="
 }

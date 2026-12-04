@@ -22,7 +22,7 @@ const { deriveActorType } = require('../utils/httpAuth.js');
 
 const router = Router({ mergeParams: true });
 
-let deps = { voltDb: null, voltStatements: null, voltEmitter: null, resolveRequestOrgId: null, auditOp: null };
+let deps = { voltDb: null, voltStatements: null, voltEmitter: null, resolveRequestOrgId: null, auditOp: null, resolveRun: null };
 
 function init(injected) {
   deps = { ...deps, ...injected };
@@ -38,11 +38,10 @@ function actorOf(req) {
   return { actorId, actorType, actorLabel: req.user?.email || actorId };
 }
 
-function postAcceptance(req, res) {
+function postAcceptanceFor(req, res, runId) {
   try {
     const orgId = resolveOrgId(req);
     if (!orgId || orgId === 'default') return res.status(403).json({ error: 'org_id required' });
-    const { runId } = req.params;
     const { verdict, reason } = req.body || {};
     const actor = actorOf(req);
 
@@ -60,7 +59,8 @@ function postAcceptance(req, res) {
     // AEE envelope on the TARGET run's corr, so the attestation appears in
     // the same correlation trail as the action it judges.
     if (typeof deps.auditOp === 'function') {
-      const target = deps.voltDb.prepare('SELECT corr FROM volt_runs WHERE run_id = ?').get(runId);
+      // VULCAN 2026-11-23 (defense in depth): the target's corr only from a run in the caller's org.
+      const target = deps.voltDb.prepare('SELECT corr FROM volt_runs WHERE run_id = ? AND org_id = ?').get(runId, orgId);
       deps.auditOp('evidence.acceptance.recorded', {
         org_id: orgId,
         run_id: runId,
@@ -79,11 +79,11 @@ function postAcceptance(req, res) {
   }
 }
 
-function getAcceptance(req, res) {
+function getAcceptanceFor(req, res, runId) {
   try {
     const orgId = resolveOrgId(req);
     if (!orgId || orgId === 'default') return res.status(403).json({ error: 'org_id required' });
-    const { runId } = req.params;
+    
     const history = getAcceptanceVerdicts(deps.voltDb, orgId, runId);
     if (!history.length) return res.status(404).json({ error: `no acceptance verdicts for run ${runId}` });
     return res.json({ run_id: runId, latest: history[0], history });
@@ -91,6 +91,27 @@ function getAcceptance(req, res) {
     return res.status(500).json({ error: String(e?.message || e) });
   }
 }
+
+// ROADY 2026-11-23: resolve the id the user holds (an engine execution id or a corr, as `quox run list` prints) to its
+// VOLT run, org-scoped, the way every other /volt/runs route does (quox#1013, server.js resolveVoltRunForOrg). Without
+// an injected resolver (unit harness) the id is used as given, as before. An id that resolves to nothing is a 404.
+function withResolvedRun(handler) {
+  return (req, res) => {
+    if (typeof deps.resolveRun !== 'function') return handler(req, res, req.params.runId);
+    const orgId = resolveOrgId(req);
+    if (!orgId || orgId === 'default') return handler(req, res, req.params.runId);
+    return Promise.resolve()
+      .then(() => deps.resolveRun(req.params.runId, orgId))
+      .then((r) => {
+        const run = r && r.run;
+        if (!run || !run.run_id) return res.status(404).json({ error: `run not found: ${req.params.runId}` });
+        return handler(req, res, run.run_id);
+      })
+      .catch((e) => res.status(500).json({ error: `could not resolve run ${req.params.runId}: ${String(e && e.message || e).slice(0, 200)}` }));
+  };
+}
+const postAcceptance = withResolvedRun(postAcceptanceFor);
+const getAcceptance = withResolvedRun(getAcceptanceFor);
 
 router.post('/', postAcceptance);
 router.get('/', getAcceptance);

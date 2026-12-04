@@ -16,7 +16,7 @@ import { capInline, checkShape, shapeOutput, shapeRecord } from '../toolOutputSh
  * missing or empty file fails closed, never falling back to a stored session or the
  * service key.
  */
-function readTurnToken(env) {
+export function readTurnToken(env) {
   if (env.QUOX_AUTH_TOKEN) return env.QUOX_AUTH_TOKEN;
   if (!env.QUOX_AUTH_TOKEN_FILE) return '';
   let token = '';
@@ -26,6 +26,21 @@ function readTurnToken(env) {
 }
 
 const failedOf = (data) => !!((data && data.success === false) || (data && data.result && data.result.success === false));
+
+// QORTEX 2026-11-14: keys --text-arg may set from stdin. Mirrors TEXT_ARG_KEYS in services/collector/lib/cliToolsBashGuard.js
+// (the guard on the model path); identity, org, scope and approval keys are never on either list.
+const TEXT_ARG_KEYS = ['task', 'message', 'note', 'text', 'title', 'query', 'body', 'description', 'markdown', 'content', 'prompt', 'question', 'comment', 'source_quote',
+  // QINTEL 2026-11-24 (ev_mwuufbg7_28f1ee): the intel and lens write tools carry the person's words in these keys.
+  'statement', 'reason', 'why', 'falsifier', 'excerpt', 'value', 'name', 'notes'];
+// QINTEL quox#1949: the person's text may sit one level down (quoxlens_panel's artifact.content), so --text-arg also takes
+// <parent>.<text key> for these parents. Mirrors TEXT_ARG_PARENTS in services/collector/lib/cliToolsBashGuard.js.
+const TEXT_ARG_PARENTS = ['artifact'];
+// QINTEL scratch 2026-11-27 (qi-investigate-close-held-scratch): quox_cli_write carries the person's words as a flag value or
+// one positional, so for that tool ONLY --text-arg may also be args.<text key> or positional.<n> (0 to 19). path, the leaf
+// words, never comes from stdin. Mirrors CLI_WRITE_TEXT_ARG in services/collector/lib/cliToolsBashGuard.js.
+const CLI_WRITE_TOOL = 'quox_cli_write';
+const CLI_WRITE_TEXT_ARG_RE = /^(?:args\.([A-Za-z_]+)|positional\.(1[0-9]|[0-9]))$/;
+const TEXT_ARG_MAX_BYTES = 32 * 1024;
 
 export function registerToolCommands(program, ctx) {
   const { client, auth } = ctx;
@@ -158,6 +173,12 @@ export function registerToolCommands(program, ctx) {
     // #620: docs/muscle-memory reach for --input; accept it as an alias for
     // --args so the documented form works. --args still wins if both given.
     .option('--input <json>', 'alias for --args (tool arguments as a JSON string)')
+    // QORTEX 2026-11-13: arguments on stdin, so an apostrophe in the text cannot break shell quoting. On the model path
+    // the Bash guard accepts it only as one quoted heredoc: --args-stdin <<'JSON' ... JSON.
+    .option('--args-stdin', 'read the tool arguments (JSON) from stdin, e.g. a quoted heredoc: <<\'JSON\' ... JSON')
+    // QORTEX 2026-11-14: ONE plain-text field from stdin (a task, a note), so free text never sits in JSON on stdin, where
+    // Claude Code's own Bash check refuses an unquoted {". Allowlisted, non-privileged keys only; never overrides --args.
+    .option('--text-arg <key>', `set one text field from stdin as plain text (${TEXT_ARG_KEYS.join(', ')}, or artifact.<one of those>; for quox_cli_write also args.<one of those> or positional.<n>); other keys stay in --args`)
     .option('--reason <text>', 'why you are running this; shown on the approval card if the call is held for a human')
     // #970: governed shaping of a large result (the receipt records the shape). Grammar:
     // a.b, a[0], list[field=value], list[field~text], list[*].field, list[*].{a,b}, list[field=value].name, count(list).
@@ -167,9 +188,72 @@ export function registerToolCommands(program, ctx) {
     .action(async (name, options) => {
       // Prefer whichever was explicitly given; --args carries the '{}' default
       // so it is always defined, hence check --input first.
-      const usedInput = options.input !== undefined && (options.args === undefined || options.args === '{}');
-      const raw = usedInput ? options.input : options.args;
-      const input = parseJSON(raw, usedInput ? '--input' : '--args');
+      let input;
+      if (options.textArg !== undefined) {
+        // Stdin is read only here (and for --args-stdin), never parsed as JSON, capped, and may set one allowlisted key.
+        if (options.argsStdin || options.input !== undefined) {
+          throw new Error('Pass the tool arguments one way: --text-arg goes with --args, not with --args-stdin or --input.');
+        }
+        const path = String(options.textArg);
+        const cliWrite = name === CLI_WRITE_TOOL ? path.match(CLI_WRITE_TEXT_ARG_RE) : null;
+        if (cliWrite && cliWrite[1] !== undefined && !TEXT_ARG_KEYS.includes(cliWrite[1])) {
+          throw new Error(`--text-arg ${path}: "${cliWrite[1]}" cannot come from stdin (args.<one of ${TEXT_ARG_KEYS.join(', ')}>, or positional.<n>).`);
+        }
+        const parts = path.split('.');
+        const parent = parts.length === 2 ? parts[0] : null;
+        const key = parts[parts.length - 1];
+        if (!cliWrite && (parts.length > 2 || (parent !== null && !TEXT_ARG_PARENTS.includes(parent)) || !TEXT_ARG_KEYS.includes(key))) {
+          throw new Error(`--text-arg takes one of ${TEXT_ARG_KEYS.join(', ')} (or ${TEXT_ARG_PARENTS.map((p) => `${p}.<one of those>`).join(', ')}); "${path}" cannot come from stdin.`);
+        }
+        input = parseJSON(options.args === undefined ? '{}' : options.args, '--args');
+        if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('--args must be a JSON object when used with --text-arg.');
+        let holder = input;
+        if (cliWrite && cliWrite[2] !== undefined) {
+          holder = Object.prototype.hasOwnProperty.call(input, 'positional') ? input.positional : [];
+          if (!Array.isArray(holder)) throw new Error(`--text-arg ${path}: "positional" in --args must be a JSON array.`);
+          if (Number(cliWrite[2]) > holder.length) throw new Error(`--text-arg ${path}: positional has ${holder.length} item(s) in --args, so the text can go at index ${holder.length} at most.`);
+        } else if (parent !== null) {
+          if (Object.prototype.hasOwnProperty.call(input, parent)) {
+            holder = input[parent];
+            if (holder === null || typeof holder !== 'object' || Array.isArray(holder)) {
+              throw new Error(`--text-arg ${path}: "${parent}" in --args must be a JSON object.`);
+            }
+          } else {
+            holder = {};
+          }
+        }
+        if (!Array.isArray(holder) && Object.prototype.hasOwnProperty.call(holder, key)) {
+          throw new Error(`--text-arg ${path}: "${path}" is already set in --args; set it one way only.`);
+        }
+        const src = ctx.stdin || process.stdin;
+        let buf = '';
+        for await (const chunk of src) {
+          buf += chunk;
+          if (Buffer.byteLength(buf, 'utf8') > TEXT_ARG_MAX_BYTES) throw new Error('--text-arg: the text on stdin is too long (over 32 KB).');
+        }
+        const text = buf.endsWith('\n') ? buf.slice(0, -1) : buf; // the heredoc adds one trailing newline
+        if (!text.trim()) throw new Error(`--text-arg ${path} read nothing: put the text on stdin (a quoted heredoc).`);
+        if (Array.isArray(holder)) {
+          const pos = holder.slice();
+          pos.splice(Number(key), 0, text);
+          input = { ...input, positional: pos };
+        } else {
+          input = parent === null ? { ...input, [key]: text } : { ...input, [parent]: { ...holder, [key]: text } };
+        }
+      } else if (options.argsStdin) {
+        if (options.input !== undefined || (options.args !== undefined && options.args !== '{}')) {
+          throw new Error('Pass the tool arguments one way: use one of --args or --args-stdin, not both.');
+        }
+        const src = ctx.stdin || process.stdin;
+        let buf = '';
+        for await (const chunk of src) buf += chunk;
+        if (!buf.trim()) throw new Error('--args-stdin read nothing: put the JSON arguments on stdin (for example a quoted heredoc).');
+        input = parseJSON(buf.trim(), '--args-stdin');
+      } else {
+        const usedInput = options.input !== undefined && (options.args === undefined || options.args === '{}');
+        const raw = usedInput ? options.input : options.args;
+        input = parseJSON(raw, usedInput ? '--input' : '--args');
+      }
       const shape = { select: options.select, summary: !!options.summary, limit: options.limit };
       // A malformed shape fails BEFORE the tool runs: nothing executes, nothing to receipt.
       const shapeErr = checkShape(shape);
@@ -192,13 +276,15 @@ export function registerToolCommands(program, ctx) {
       try { modelPath = !!readTurnToken(process.env); } catch { modelPath = false; }
       if (modelPath && data && !held && !failedOf(data)) {
         const wrapped = shown && shown.result !== undefined;
-        const capped = capInline(wrapped ? shown.result : shown);
+        const capped = capInline(wrapped ? shown.result : shown, { tool: name });
         if (capped.capped) shown = wrapped ? { ...shown, result: capped.value } : capped.value;
       }
       // quox#1031 (same class as #999): a refused or failed call must exit non-zero, or a script reads
       // success on failure. A HELD (pending) call awaits a human, so it stays 0.
       const failed = failedOf(data);
       if (failed && !(data && data.pending)) process.exitCode = 1;
+      // A held call exits 0 (chat relies on it) but must not read as a success: say so on stderr.
+      { const heldId = data && data.pending && (data.approvalId || (data._approval && data._approval.id)); if (heldId) console.error(`HELD, not run: approval ${heldId}`); }
 
       if (program.opts().output === 'json') {
         console.log(JSON.stringify(shown, null, 2));
@@ -224,6 +310,34 @@ export function registerToolCommands(program, ctx) {
         body: { tool_id: toolId },
       });
       printSuccess('Tool installed.');
+    });
+
+  // CLI-COV 2026-11-05: `tool list` shows the org's own tool definitions, never catalog installations, so
+  // an install had no CLI read-back and no undo. These read and soft-disable the tool_installations row.
+  tool
+    .command('installed')
+    .description('List catalog tools installed in this organization (what `tool install` added)')
+    .action(async () => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('tools.installed');
+      const data = await client.get(ep.path, { service: ep.service });
+      formatOutput({
+        columns: ['tool_id', 'name', 'category', 'enabled', 'installed_at'],
+        headers: ['Tool ID', 'Name', 'Category', 'Enabled', 'Installed'],
+        rows: (data && data.installations) || [],
+      }, { format: program.opts().output });
+    });
+
+  tool
+    .command('uninstall')
+    .description('Disable a catalog tool installed with `tool install` (soft: the row is kept, marked disabled)')
+    .argument('<toolId>', 'catalog tool_id, as `tool installed` lists it')
+    .action(async (toolId) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('tools.uninstall-from-scope', { toolId });
+      const data = await client.delete(ep.path, { service: ep.service });
+      if (data && data.removed) printSuccess(`Tool ${toolId} uninstalled (disabled for this organization).`);
+      else console.log(`Tool ${toolId} was not installed in this organization; nothing changed.`);
     });
 }
 

@@ -10,6 +10,7 @@
     "orgId": null,
     "visibility": "system"
   },
+  "family": "governance",
   "identity": {
     "name": "CONCIERGE",
     "shortName": "C",

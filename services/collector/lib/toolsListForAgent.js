@@ -41,6 +41,26 @@ function hasInternalServiceKey(req) {
 }
 
 /**
+ * VULCAN FND_01M6V4Q3HDFBWV9JY3CSCG93PW (quox#1610): the org a tools/list read is for. The route took
+ * ?org_id from every caller, and getToolsForAgentAsync reads that org's per-org DB tool assignments, so a
+ * JWT, qmcp or anonymous caller could list another org's tools. Same rule as the agent_id=all branch:
+ *   - an authenticated identity's org (req.user, set by the global auth gate) always wins;
+ *   - a query org_id is honoured only for the internal service-key caller (quoxmcp names its org);
+ *   - anyone else gets '' (the org-less list), never another org's.
+ * @returns {string} org id, or '' for none
+ */
+function toolsListOrgId(req) {
+  const own = req && req.user && (req.user.org_id || req.user.orgId);
+  if (own) return String(own);
+  if (req && req.user) return '';
+  if ((req && req.service) || hasInternalServiceKey(req)) {
+    const q = req.query && req.query.org_id;
+    return typeof q === 'string' ? q : '';
+  }
+  return '';
+}
+
+/**
  * Resolve the tool list for one agent.
  *
  * @param {object} params
@@ -69,4 +89,4 @@ async function resolveAgentToolList({ agentId, orgId, serviceAuthenticated }, de
   return getToolsForAgentAsync(id, orgId || null);
 }
 
-module.exports = { resolveAgentToolList, hasInternalServiceKey };
+module.exports = { toolsListOrgId, resolveAgentToolList, hasInternalServiceKey };

@@ -8,6 +8,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
+import { useStepUp } from '../../hooks/useStepUp.jsx'
 import { useWorkspace } from '../../contexts/WorkspaceContext'
 import { usePluginLicenseDiagnosis } from '../../hooks/usePluginLicensed'
 import PluginLicenseNotice from '../../components/plugins/PluginLicenseNotice'
@@ -490,6 +491,7 @@ function OverviewTab({ sessions, sequences, monitors, videos, loading, error, on
 
 function RunsTab({ authFetch, orgId, onNewAutomation, objectives: parentObjectives, loading: parentLoading, onRefresh }) {
   const runsNavigate = useNavigate()
+  const { stepUpFetch, stepUpModal } = useStepUp(authFetch) // BROWSERQ-P2 S7 VULCAN: approve-step needs the step-up PIN
   const objectives = parentObjectives || []
   const [expanded, setExpanded] = useState(null)
   const [approvingStep, setApprovingStep] = useState(null)
@@ -562,6 +564,7 @@ function RunsTab({ authFetch, orgId, onNewAutomation, objectives: parentObjectiv
 
   return (
     <div>
+      {stepUpModal}
       {/* Quick-capture bar */}
       <form onSubmit={handleQuickCapture} style={{
         display: 'flex', gap: 6, marginBottom: 12,
@@ -702,7 +705,7 @@ function RunsTab({ authFetch, orgId, onNewAutomation, objectives: parentObjectiv
                                 e.stopPropagation()
                                 setApprovingStep(s.id)
                                 try {
-                                  await approveStep(authFetch, obj.id, s.id, orgId)
+                                  await approveStep(authFetch, obj.id, s.id, orgId, { stepUpFetch })
                                   onRefresh?.()
                                 } catch (err) {
                                   console.error('Approve failed:', err)

@@ -92,5 +92,7 @@ export const triggers = {
     method: 'POST',
     service: 'quoxflow',
     path: ({ path }) => `/webhooks/${path}`,
+    // A webhook path may hold '/' segments (quox#1936 guard); '.' and '..' segments and ? # % are still refused.
+    pathParamsMayHoldSlash: ['path'],
   },
 };

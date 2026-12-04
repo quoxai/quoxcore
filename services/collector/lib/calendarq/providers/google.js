@@ -134,6 +134,12 @@ async function resolveGoogleCredential(orgId, credentialId, { agentId = null, fe
   const c = data?.credentials || data?.credential || null;
   if (!c) throw new CalendarProviderError('credential_resolve_failed');
 
+  // VAULT-OAUTH P6: a calendar connected by Google consent ("connect my Google Calendar"). Its refresh
+  // token and the org's OAuth app stay in auth; getAccessToken asks the broker. Nothing secret is kept.
+  if (c.oauth_provider === 'google' && c.oauth_refresh_token) {
+    return { credentialId, orgId, broker: true };
+  }
+
   if (!c.client_id || !c.client_secret || !c.refresh_token) {
     throw new CalendarProviderError('credential_incomplete');
   }
@@ -167,6 +173,18 @@ async function getAccessToken(cred, { fetchImpl = fetch, nowMs = Date.now() } = 
   const cached = _tokenCache.get(cred.credentialId);
   // 60s skew: never hand out a token that could expire mid-request.
   if (cached && cached.expiresAtMs - 60000 > nowMs) return cached.accessToken;
+
+  if (cred.broker) {
+    const { fetchBrokerAccessToken } = require('../../oauthBrokerClient');
+    let t;
+    try {
+      t = await fetchBrokerAccessToken('google_calendar', cred.orgId, cred.credentialId, { fetchImpl });
+    } catch (e) {
+      throw new CalendarProviderError(e && e.code === 'reauth_required' ? 'reauth_required' : 'token_refresh_failed');
+    }
+    _tokenCache.set(cred.credentialId, { accessToken: t.accessToken, expiresAtMs: t.expiresAtMs });
+    return t.accessToken;
+  }
 
   const body = new URLSearchParams({
     grant_type: 'refresh_token',

@@ -185,7 +185,6 @@ const WORKFLOW_DESCRIPTIONS = {
     'uptime-status': 'Report uptime and probe results',
     'vm-list': 'List virtual machines and their state',
     'web-research': 'Research a topic across the web',
-    'youtube-publish': 'Publish or schedule a YouTube video',
 }
 
 // Tool description: prefer the live catalog (passed in), then the static

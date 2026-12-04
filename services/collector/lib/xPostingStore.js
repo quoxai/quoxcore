@@ -708,7 +708,7 @@ function resolveOrgMediaTarget(orgId, originalName, mimeType, opts = {}) {
   if (!extension) {
     return {
       ok: false,
-      error: `unsupported image type: ${mimeType || 'unknown'}. X posts accept png, jpg, webp and gif only.`,
+      error: `unsupported image type: ${mimeType || 'unknown'}. X posts accept png, jpg, webp, gif and mp4 only.`,
     };
   }
 

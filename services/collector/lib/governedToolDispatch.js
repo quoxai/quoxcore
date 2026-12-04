@@ -64,13 +64,15 @@ function createRoundAbort(signal) {
 
 function buildGovernedToolCtx(req, opts) {
   const {
-    selected_agent, userId, orgId, userAccessToken, memory_context, quox_context,
+    selected_agent, userId, orgId, orgRole, userAccessToken, memory_context, quox_context,
     conversation_history, session_id, effectiveSessionId, hatManifest,
   } = opts;
   return {
     agentId: selected_agent,
     userId: userId || undefined,
     orgId: orgId || undefined,
+    // VULCAN MCP-02: the human caller's org role; viewer/runner run read tools only (lib/roleToolCap.js).
+    orgRole: orgRole || undefined,
     token: userAccessToken || undefined,
     _delegationDepth: req?.body?._delegation_depth || 0,
     memory_context: memory_context || undefined,
@@ -80,6 +82,10 @@ function buildGovernedToolCtx(req, opts) {
     conversationId: effectiveSessionId || session_id || undefined, // QUOXHAT P4
     voice_mode: req?.body?.voice_mode || 'hal',
     hatManifest: hatManifest || undefined, // QUOXHAT P2 membership gate context
+    // Q-ORCH GW-P0: the trusted invocation a verified delegation hop resolved (server.js, lib/delegationInvocation.js),
+    // and this turn's key for the shared delegation budget when it is a root turn.
+    delegationInvocation: (req && req.delegationInvocation) || undefined,
+    delegationRootKey: `DRK_${require('crypto').randomBytes(8).toString('hex')}`,
     // Z2H-R4: the provider/model this turn asked for, so a delegated specialist runs on the same one.
     llmProvider: (typeof req?.body?.provider === 'string' && req.body.provider.trim()) || undefined,
     llmModel: (typeof req?.body?.model === 'string' && req.body.model.trim()) || undefined,
@@ -96,11 +102,12 @@ function buildGovernedToolCtx(req, opts) {
  * @param {object} a.toolCtx
  * @param {object} a.deps             { executeTool, voltEmitter, storeAuditEnvelope, emitToolEvidence }
  * @param {Function} a.emitEvent
+ * @param {Function} [a.isToolAuthorized]  name -> true when this turn already offers that tool (scope-refusal fallback)
  * @returns {Promise<object>} toolResult
  */
 async function dispatchGovernedToolCall({
   callId, toolName, startedInput, input, argsError, toolCtx, deps = {}, emitEvent,
-  selectedAgent, providerLabel, voltRunId, evidenceCorrId,
+  selectedAgent, providerLabel, voltRunId, evidenceCorrId, isToolAuthorized,
 }) {
   const { executeTool, voltEmitter, storeAuditEnvelope, emitToolEvidence } = deps;
   const emit = typeof emitEvent === 'function' ? emitEvent : () => {};
@@ -131,6 +138,9 @@ async function dispatchGovernedToolCall({
   // QUOXON-ENGINE class 4 (quox#830): one plain message for the model and the UI; the raw
   // error (JSON body, stack, driver code) stays in the server log only.
   toolResult = require('./toolErrorPlain.js').plainToolResult(toolName, toolResult);
+  // QUOXON scope-refusal fallback: a scope refusal names its governed sibling (and tells the model to run it now) only
+  // when this turn already offers it; otherwise the sibling is never named. Nothing runs here, nothing is authorized.
+  toolResult = require('./scopeRefusalFallback.js').applyScopeFallback(toolResult, isToolAuthorized);
 
   // CRP-AU-4: VOLT, tool executed
   if (voltEmitter && typeof voltEmitter.emit === 'function') {
@@ -169,6 +179,10 @@ async function dispatchGovernedToolCall({
       status: classifyToolStatus(toolResult), result: toolResult,
       duration_ms: Date.now() - toolStart, envelope_id: evidenceEnvelopeId,
     });
+  }
+  // The model must be able to quote the envelope id the human sees in the TUI: hand it back as the first field.
+  if (evidenceEnvelopeId && toolResult && typeof toolResult === 'object' && !Array.isArray(toolResult) && toolResult.envelope_id == null) {
+    return { envelope_id: evidenceEnvelopeId, ...toolResult };
   }
   return toolResult;
 }

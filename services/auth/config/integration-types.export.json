@@ -135,6 +135,23 @@
                 "from"
             ]
         },
+        "fastmail": {
+            "id": "fastmail",
+            "name": "Fastmail",
+            "category": "email",
+            "hasLiveTest": false,
+            "testDepth": "format-only",
+            "fields": [
+                "username",
+                "password",
+                "imap_host",
+                "imap_port",
+                "smtp_host",
+                "smtp_port",
+                "smtp_secure",
+                "from"
+            ]
+        },
         "webhook": {
             "id": "webhook",
             "name": "Generic Webhook",
@@ -361,6 +378,16 @@
         "exa": {
             "id": "exa",
             "name": "Exa",
+            "category": "custom",
+            "hasLiveTest": false,
+            "testDepth": "format-only",
+            "fields": [
+                "api_key"
+            ]
+        },
+        "brave": {
+            "id": "brave",
+            "name": "Brave Search",
             "category": "custom",
             "hasLiveTest": false,
             "testDepth": "format-only",
@@ -1088,8 +1115,11 @@
             "hasLiveTest": true,
             "testDepth": "live",
             "fields": [
-                "api_key",
-                "access_token"
+                "access_token",
+                "refresh_token",
+                "client_id",
+                "client_secret",
+                "api_key"
             ]
         },
         "pinterest": {
@@ -2775,7 +2805,8 @@
                 "username",
                 "password",
                 "login_url",
-                "notes"
+                "notes",
+                "org_id"
             ]
         },
         "netsuite": {
@@ -3122,6 +3153,18 @@
                 "base_url",
                 "token_id",
                 "token_secret",
+                "tls_fingerprint"
+            ]
+        },
+        "bastion": {
+            "id": "bastion",
+            "name": "QuoxBastion",
+            "category": "infra",
+            "hasLiveTest": false,
+            "testDepth": "format-only",
+            "fields": [
+                "base_url",
+                "api_token",
                 "tls_fingerprint"
             ]
         },
@@ -4754,7 +4797,13 @@
             "fields": [
                 "base_url",
                 "username",
-                "password"
+                "password",
+                "indexer_transport",
+                "indexer_url",
+                "indexer_username",
+                "indexer_password",
+                "indexer_ca",
+                "indexer_insecure"
             ]
         },
         "mikrotik_routeros": {
@@ -4777,7 +4826,10 @@
             "testDepth": "live",
             "fields": [
                 "base_url",
-                "api_key"
+                "api_key",
+                "username",
+                "password",
+                "totp_secret"
             ]
         },
         "repobrain": {

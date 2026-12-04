@@ -9,11 +9,34 @@
  */
 
 import { randomUUID } from 'crypto';
-import { chainHash, genesisHash } from './crypto.js';
-import { getChain, appendEntry, getEntryBySeq } from './store.js';
+import { chainHashForEntry, PAYLOAD_HASH_RE } from './crypto.js';
+import { getChainHead, getChainHeadWardVersion, enqueueEntry, flushPendingEntries, isEntryPending } from './store.js';
 
 const VALID_KINDS = new Set(['AEE', 'AOCL', 'VOLT', 'WARD', 'EXTERNAL']);
-const WARD_VERSION = '0.1';
+// TRUST-LAYER P1 (FND_01M7XWYZJ7D9KMXW679F8MHS61): the chain-hash version new
+// entries are written under. 0.1 (pipe form) stays the default so nothing
+// changes on deploy; 0.2 (ward-canon-1 body, SPEC 4.4) is written only when the
+// governed instance setting WARD_CHAIN_HASH_VERSION resolves to '0.2'
+// (`quox trust ward-format set 0.2`, human instance admin). The collector
+// injects the resolver (initWardHooks opts.chainHashVersion); with none
+// injected, or one that throws or answers anything else, the writer uses 0.1.
+const DEFAULT_WARD_VERSION = '0.1';
+let _versionResolver = null;
+
+/** Inject (or clear, with null) the resolver for the configured chain-hash version. */
+export function setChainHashVersionResolver(fn) {
+  _versionResolver = typeof fn === 'function' ? fn : null;
+}
+
+/** The version the setting asks for: '0.2' only on an exact '0.2', anything else '0.1'. Never throws. */
+export function configuredChainHashVersion() {
+  if (!_versionResolver) return DEFAULT_WARD_VERSION;
+  try {
+    return _versionResolver() === '0.2' ? '0.2' : DEFAULT_WARD_VERSION;
+  } catch {
+    return DEFAULT_WARD_VERSION;
+  }
+}
 
 let issuerId = 'ward:default';
 let enabled = false;
@@ -56,9 +79,13 @@ export function resetWitnessStats() { counters.witnessed = 0; counters.duplicate
  *   for scoping the DISPLAYED witness count to an org. Never affects chain
  *   selection, seq assignment, or hash linkage — the chain stays global.
  *   Null means genuinely unknown — never fabricated.
+ * @param {boolean} [params.durable] - Group commit: the caller hands out a receipt (seq / hash /
+ *   ward_entry_id), so the queue (this entry included) is committed before returning. A durable
+ *   witness whose row could not be committed returns null (no receipt); the row stays queued and
+ *   a later flush writes it. Fire-and-forget callers leave this off and are committed per tick.
  * @returns {object|null} The ward entry, or null if duplicate/error
  */
-export function witness({ chainId, sourceKind, sourceId, payloadHash, sourceTs, tags, scope, orgId }) {
+export function witness({ chainId, sourceKind, sourceId, payloadHash, sourceTs, tags, scope, orgId, durable = false }) {
   if (!enabled) return null;
 
   if (!VALID_KINDS.has(sourceKind)) {
@@ -67,9 +94,19 @@ export function witness({ chainId, sourceKind, sourceId, payloadHash, sourceTs, 
     return null;
   }
 
+  // SPEC 6.1: payload_hash is exactly 64 lowercase hex. Anything else (a pipe,
+  // a prefix, uppercase) is refused: an unchecked payload_hash is what let the
+  // v0.1 delimiter-injection pair collide (vectors/trust ward-pipe-v0.1.json).
+  if (typeof payloadHash !== 'string' || !PAYLOAD_HASH_RE.test(payloadHash)) {
+    counters.errors++;
+    console.warn(`[WARD] rejected payload_hash for ${sourceKind}/${sourceId}: not 64 lowercase hex`);
+    return null;
+  }
+
   try {
-    // Get or auto-create chain
-    const chain = getChain(chainId, { autoCreate: true, scope: scope || chainId });
+    // Get or auto-create chain. getChainHead is the in-memory head when entries for this chain
+    // are queued for the next group commit (store.js), so seq/prev are assigned in call order.
+    const chain = getChainHead(chainId, { autoCreate: true, scope: scope || chainId });
     if (!chain) {
       counters.errors++;
       return null;
@@ -87,16 +124,9 @@ export function witness({ chainId, sourceKind, sourceId, payloadHash, sourceTs, 
     const wardEntryId = randomUUID();
     const witnessedAt = new Date().toISOString();
 
-    const hash = chainHash({
-      prevChainHash: prevHash,
-      chainId,
-      seq,
-      wardEntryId,
-      timestamp: witnessedAt,
-      sourceKind,
-      sourceId,
-      payloadHash
-    });
+    // A chain moves 0.1 -> 0.2 once and never back: once its head is 0.2 it
+    // stays 0.2 even if the setting is flipped back.
+    const wardVersion = configuredChainHashVersion() === '0.2' || getChainHeadWardVersion(chainId) === '0.2' ? '0.2' : '0.1';
 
     const entry = {
       ward_entry_id: wardEntryId,
@@ -107,20 +137,35 @@ export function witness({ chainId, sourceKind, sourceId, payloadHash, sourceTs, 
       source_id: sourceId,
       payload_hash: payloadHash,
       prev_chain_hash: prevHash,
-      chain_hash: hash,
+      chain_hash: null,
       issuer_id: issuerId,
-      ward_version: WARD_VERSION,
+      ward_version: wardVersion,
       source_ts: sourceTs || null,
       tags: tags || null,
       sig: null,
       org_id: orgId || null
     };
 
-    const result = appendEntry(entry);
+    entry.chain_hash = chainHashForEntry(entry);
+
+    // Group commit: the row is written in one transaction with the rest of this tick's appends.
+    const result = enqueueEntry(entry);
     if (result === null) {
-      // Duplicate — expected on retry, not an error
+      // Duplicate — expected on retry, not an error. A durable caller then looks the row up, so
+      // commit a queued twin first.
+      if (durable) flushPendingEntries({ force: true });
       counters.duplicates++;
       return null;
+    }
+    if (durable) {
+      // The returned seq / hash are read AFTER this flush, so a re-link onto a head another
+      // connection advanced is already reflected in the entry handed back.
+      flushPendingEntries({ force: true });
+      if (isEntryPending(entry)) {
+        counters.errors++;
+        console.error(`[WARD] durable witness ${sourceKind}/${sourceId} not committed; no receipt returned (kept queued)`);
+        return null;
+      }
     }
 
     counters.witnessed++;
@@ -146,8 +191,9 @@ export function witness({ chainId, sourceKind, sourceId, payloadHash, sourceTs, 
  *   envelope payload's canonical_action (covered by payload_commit), so the
  *   witness recipe is unchanged and pre-D1 receipts remain byte-comparable.
  */
-export function witnessAEE(chainId, envelopeId, envelopePayloadHash, sourceTs, orgId, tags) {
+export function witnessAEE(chainId, envelopeId, envelopePayloadHash, sourceTs, orgId, tags, { durable = false } = {}) {
   return witness({
+    durable,
     chainId,
     sourceKind: 'AEE',
     sourceId: envelopeId,
@@ -169,8 +215,9 @@ export function witnessAEE(chainId, envelopeId, envelopePayloadHash, sourceTs, o
  * @param {string} [orgId] - ORG-VIEW-SCOPE: optional, additive. Trailing
  *   param so existing callers (fewer args) are unaffected.
  */
-export function witnessAOCL(chainId, decisionId, decisionPayloadHash, sourceTs, tags, orgId) {
+export function witnessAOCL(chainId, decisionId, decisionPayloadHash, sourceTs, tags, orgId, { durable = false } = {}) {
   return witness({
+    durable,
     chainId,
     sourceKind: 'AOCL',
     sourceId: decisionId,

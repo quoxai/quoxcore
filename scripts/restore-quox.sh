@@ -17,13 +17,14 @@
 # Usage:
 #   restore-quox.sh --archive <path> [--dry-run] [--execute] [--stores a,b,c]
 #                   [--container-prefix <p>] [--backup-root <dir>]
-#                   [--no-verify] [--list]
+#                   [--identity <path>] [--no-verify] [--list]
 #
 #   --dry-run            plan and verify only (DEFAULT — no flag needed)
 #   --execute            actually restore; required for any mutation
 #   --stores a,b,c       restore only these manifest store names
 #   --container-prefix   target stack prefix (default: quox)
 #   --backup-root        where archives live and where scratch is written
+#   --identity <path>    age private key file; REQUIRED for a .tar.gz.age archive
 #   --no-verify          proceed without an archive checksum sidecar (LOUD)
 #   --list               print the archive's manifest stores and exit
 #
@@ -51,9 +52,10 @@ EXEC_SET=0
 LIST_ONLY=0
 VERIFY=1
 STORES_FILTER=""
+IDENTITY=""
 
 usage() {
-    sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -69,6 +71,8 @@ while [ $# -gt 0 ]; do
         --backup-root=*)    BACKUP_ROOT="${1#*=}"; shift ;;
         --dry-run)          DRY_SET=1; shift ;;
         --execute)          EXEC_SET=1; shift ;;
+        --identity)         IDENTITY="${2:-}"; shift 2 ;;
+        --identity=*)       IDENTITY="${1#*=}"; shift ;;
         --no-verify)        VERIFY=0; shift ;;
         --list|-l)          LIST_ONLY=1; shift ;;
         -h|--help)          usage 0 ;;
@@ -88,6 +92,21 @@ fi
 if [ -z "$ARCHIVE" ]; then
     echo "restore-quox: --archive <path> is required." >&2
     usage 2
+fi
+
+# Encrypted archives (ENQRYPT-SEC, FND_01M6XXGZ337BJ4T0GMBJ050M1P): backup-quox.sh
+# writes <ts>.tar.gz.age when age recipients are configured. Decryption streams
+# straight into tar, so no plaintext archive is ever written here either.
+ENCRYPTED=0
+case "$ARCHIVE" in *.age) ENCRYPTED=1 ;; esac
+if [ "$ENCRYPTED" = 1 ]; then
+    if [ -z "$IDENTITY" ]; then
+        echo "restore-quox: $ARCHIVE is age-encrypted. Pass --identity <path> to the private key made by" >&2
+        echo "  'age-keygen -o quox-backup.key' (kept offline). Copy it in only for the restore and delete it after." >&2
+        exit 2
+    fi
+    [ -r "$IDENTITY" ] || { echo "restore-quox: identity file not readable: $IDENTITY" >&2; exit 2; }
+    command -v age >/dev/null 2>&1 || { echo "restore-quox: $ARCHIVE is age-encrypted but the age binary is not installed (apt-get install age)." >&2; exit 2; }
 fi
 
 RESTORE_ID="$(date +%Y%m%d_%H%M%S)_$$"
@@ -198,6 +217,13 @@ read_manifest_from_archive() {
     # Pulls just manifest.json out of the tarball. Works for both the
     # <timestamp>/manifest.json layout backup-quox.sh writes and a flat one.
     local out=$1
+    if [ "$ENCRYPTED" = 1 ]; then
+        age -d -i "$IDENTITY" "$ARCHIVE" 2>/dev/null | tar -xzOf - --wildcards '*/manifest.json' > "$out" 2>/dev/null || true
+        [ -s "$out" ] && return 0
+        age -d -i "$IDENTITY" "$ARCHIVE" 2>/dev/null | tar -xzOf - manifest.json > "$out" 2>/dev/null || true
+        [ -s "$out" ] && return 0
+        return 1
+    fi
     tar -xzOf "$ARCHIVE" --wildcards '*/manifest.json' > "$out" 2>/dev/null || true
     [ -s "$out" ] && return 0
     tar -xzOf "$ARCHIVE" manifest.json > "$out" 2>/dev/null || true
@@ -318,7 +344,13 @@ verify_archive_checksum() {
 extract_archive() {
     info "Extracting archive to ${EXTRACT_DIR} ..."
     mkdir -p "$EXTRACT_DIR"
-    tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR" || die "extraction failed for $ARCHIVE"
+    if [ "$ENCRYPTED" = 1 ]; then
+        info "Decrypting with age (identity ${IDENTITY}) and extracting in one stream ..."
+        age -d -i "$IDENTITY" "$ARCHIVE" | tar -xzf - -C "$EXTRACT_DIR" \
+            || die "decryption or extraction failed for $ARCHIVE (wrong --identity, or a corrupt archive)"
+    else
+        tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR" || die "extraction failed for $ARCHIVE"
+    fi
 
     if [ -f "${EXTRACT_DIR}/manifest.json" ]; then
         RUN_DIR="$EXTRACT_DIR"
@@ -942,6 +974,15 @@ count_spec() {
         collector_aee_db) echo "envelopes aee_db envelopes" ;;
         volt_db)          echo "volt_events volt_db entries" ;;
         ward_db)          echo "ward_entries ward_db receipts" ;;
+        lucid_db)         echo "aware_journal lucid_db rows" ;;
+        lucid_world_db)   echo "world_entities lucid_world_db rows" ;;
+        reports_db)       echo "reports reports_db rows" ;;
+        proposals_db)     echo "decision_receipts proposals_db rows" ;;
+        intel_db)         echo "intel_targets intel_db rows" ;;
+        outcomes_db)      echo "outcome_measurements outcomes_db rows" ;;
+        lens_library_db)  echo "lens_library lens_library_db rows" ;;
+        commitments_db)   echo "commitments commitments_db rows" ;;
+        contentq_db)      echo "content_drafts contentq_db rows" ;;
         *)                echo "" ;;
     esac
 }

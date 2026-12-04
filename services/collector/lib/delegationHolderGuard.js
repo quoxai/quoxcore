@@ -18,11 +18,13 @@ function holdsAny(agentId, tools) {
 }
 
 function delegatesOnward(agentId) {
-  // an agent that holds delegate_to_agent (the orchestrator, the chiefs) routes; it is never the wrong holder
+  // an agent that holds delegate_to_agent (the orchestrator, the chiefs) routes; it is never the wrong holder.
+  // A canDelegateTo roster alone does not count (GW-P0, 2026-11-10): an agent without the tool cannot hand work on,
+  // so a filled roster must not exempt it from the holder check.
   if (holdsAny(agentId, ['delegate_to_agent'])) return true;
   try {
     const h = require('./entityAssistantLoader').getAssistant(agentId)?.hierarchy;
-    return !!(h && (h.role === 'orchestrator' || (Array.isArray(h.canDelegateTo) && h.canDelegateTo.length)));
+    return !!(h && h.role === 'orchestrator');
   } catch { return false; }
 }
 
@@ -135,4 +137,32 @@ async function withHolderReroute(input, ctx, inner) {
   return { ...result, rerouted: rr, routing_note: `Delegated to ${rr.to}, not ${rr.from}: ${rr.reason}. Credit ${rr.to} for this answer.` };
 }
 
-module.exports = { delegationHolderRefusal, delegationReroute, withHolderReroute, userNamedTarget, turnUserText, taskNamesTool };
+/**
+ * QUOXON journey-legal 2026-11-04 (ev_mw2nvf4t_ae6cb3): quox held and was offered compliance_read, but delegated
+ * "... using compliance_read ..." to auditus three times; auditus does not hold it, so every nested turn refused it.
+ * Narrow and separate from the unwired wrong_holder guard above: only an EXACT tool name written in the task counts
+ * (no ranker hints), only when the parent holds that tool and the target does not, and never for a target the user
+ * named. -> null (allowed) or { success:false, error_code:'parent_holds', tools, error }
+ */
+function parentHeldToolRefusal({ task = '', targetId = '', parentId = 'quox', userText = '' } = {}) {
+  const target = String(targetId || '').toLowerCase();
+  const parent = String(parentId || 'quox').toLowerCase();
+  if (!target || target === parent || userNamedTarget(target, userText)) return null;
+  let grants = {};
+  try { grants = require('./agentTools.js').AGENT_TOOLS || {}; } catch { return null; }
+  const mine = grants[parent];
+  const theirs = grants[target];
+  // a custom agent (no registry grant) or a router that delegates onward is never judged here
+  if (!Array.isArray(mine) || !Array.isArray(theirs) || delegatesOnward(target)) return null;
+  const named = [...new Set(String(task || '').match(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g) || [])];
+  const tools = named.filter((n) => n !== 'delegate_to_agent' && mine.includes(n) && !theirs.includes(n));
+  if (!tools.length) return null;
+  return {
+    success: false,
+    error_code: 'parent_holds',
+    tools,
+    error: `Not delegated: ${target} does not hold ${tools.join(', ')}, and you do, so nothing ran. Run ${tools.join(', ')} yourself on this turn.`,
+  };
+}
+
+module.exports = { delegatesOnward, delegationHolderRefusal, delegationReroute, withHolderReroute, userNamedTarget, turnUserText, taskNamesTool, parentHeldToolRefusal };

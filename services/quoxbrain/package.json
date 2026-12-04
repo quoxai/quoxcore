@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test --import ./test/testEnvScrubSetup.mjs test/",
+    "test": "node --test --import ./test/testEnvScrubSetup.mjs test/*.test.js",
     "eval": "node eval/runNodebrain.mjs",
     "eval:served": "node eval/served.mjs",
     "ingest": "node readers/run.mjs"

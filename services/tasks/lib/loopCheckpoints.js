@@ -385,7 +385,7 @@ export async function denyLoopCheckpoint(db, objective, opts = {}) {
  * @returns {Promise<{halted: boolean, interrupted: boolean, message?: string}>}
  */
 export async function haltLoopObjective(db, objective, opts = {}) {
-  const { reviewerId, notes } = opts
+  const { reviewerId, notes, reviewerName } = opts
   const interruptFn = opts.interruptFn !== undefined ? opts.interruptFn : defaultDenyInterrupt
 
   if (objective.execution_mode !== 'loop') {
@@ -410,7 +410,9 @@ export async function haltLoopObjective(db, objective, opts = {}) {
   }
 
   const detail = notes ? `: ${notes}` : ''
-  const message = `Loop halted on demand by ${reviewerId || 'a human'}${detail}`.replace(/\s+/g, ' ').trim()
+  // The id stays (audit); the display name rides beside it so the clean reason can say who, in words.
+  const who = reviewerName ? ` (${String(reviewerName).replace(/[()\r\n]+/g, ' ').trim().slice(0, 80)})` : ''
+  const message = `Loop halted on demand by ${reviewerId || 'a human'}${reviewerId ? who : ''}${detail}`.replace(/\s+/g, ' ').trim()
 
   db.prepare(`
     UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ?

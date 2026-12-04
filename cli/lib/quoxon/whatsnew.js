@@ -109,7 +109,7 @@ export function listWhatsNew(arg = '', entries = ENTRIES) {
 // Startup preference: quoxon.whatsNewStartup = 'on' | 'off' (default on). Both live in the synced profile settings.
 export const startupEnabled = (settings) => String(settings?.whatsNewStartup || 'on').toLowerCase() !== 'off';
 
-const activeCommands = (registry) => registry.filter(e => e.kind === 'command' && e.status === 'active');
+const activeCommands = (registry) => registry.filter(e => e.kind === 'command' && e.status === 'active' && !e.dyn);
 
 /**
  * Commands the user has not been shown, newest first (registry is oldest first, so reversed). With no record yet

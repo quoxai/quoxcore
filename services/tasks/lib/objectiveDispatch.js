@@ -30,6 +30,8 @@ import { getTeamContext, buildTeamContextBlock } from './teamLoader.js'
 import { buildDependencyResultsBlock } from './dagUtils.js'
 import { dispatchLoopObjective } from './loopDispatch.js'
 import { checkSafetyGate } from './safetyGate.js'
+import { notifyObjectiveFinished } from './objectiveNotify.js'
+import { objectiveNeedsStaging, planNextStage, holdForGates, afterStageSettled, settlePlanCheckpoints } from './dagGates.js'
 
 /**
  * Dispatch an objective's tasks for execution via QuoxFlow.
@@ -114,6 +116,41 @@ export async function dispatchObjective(objectiveId, options = {}) {
     return { success: false, error }
   }
 
+  // OBJECTIVES (2026-10-25): a step with no agent can never run. Fail loud and
+  // named now instead of stalling or being silently skipped by the engine.
+  const unassigned = tasks.filter(t => t.kind !== 'human' && !(t.agent_id && String(t.agent_id).trim()))
+  if (unassigned.length > 0) {
+    const error = `Cannot dispatch: ${unassigned.map(t => `step "${t.title}"`).join(', ')} ha${unassigned.length === 1 ? 's' : 've'} no agent assigned`
+    db.prepare(`
+      UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ?
+      WHERE id = ?
+    `).run(error.slice(0, 2000), objective.id)
+    emitProgress(objective.id, { type: 'objective_failed', message: error })
+    notifyObjectiveFinished(objective.id).catch(() => {})
+    return { success: false, error }
+  }
+
+  // The plan is being acted on: close its approval card whoever approved it.
+  if (objective.status === 'decomposed') settlePlanCheckpoints(objective.id, 'approved')
+
+  // OBJECTIVES (2026-10-25): gated DAGs run in stages (see dagGates.js).
+  const staged = objectiveNeedsStaging(objective, tasks)
+  let stageTasks = tasks
+  if (staged) {
+    const plan = planNextStage(db, objective, tasks)
+    if (plan.runnable.length === 0) {
+      if (plan.needGate.length === 0) {
+        const error = 'No runnable step: nothing is ready to run'
+        db.prepare("UPDATE objectives SET status = 'failed', completed_at = datetime('now'), error_message = ? WHERE id = ?").run(error, objective.id)
+        emitProgress(objective.id, { type: 'objective_failed', message: error })
+        return { success: false, error }
+      }
+      const held = await holdForGates(objective.id, { needGate: plan.needGate, fetchImpl: options.fetchImpl })
+      return { success: true, gated: true, ...held }
+    }
+    stageTasks = plan.runnable
+  }
+
   // MACHINERY-4a: read-side of the shared-context write wiring (see
   // quoxflowBridge.js pollExecutionStatus). Fetched once per dispatch so
   // every member task prompt in a team objective can see prior teammates'
@@ -126,9 +163,9 @@ export async function dispatchObjective(objectiveId, options = {}) {
   }
 
   // Convert task ID-based depends_on back to index-based for the converter
-  const taskIdToIndex = new Map(tasks.map((t, i) => [t.id, i]))
+  const taskIdToIndex = new Map(stageTasks.map((t, i) => [t.id, i]))
   const taskById = new Map(tasks.map(t => [t.id, t]))
-  const tasksForConverter = tasks.map(t => {
+  const tasksForConverter = stageTasks.map(t => {
     const depIds = JSON.parse(t.depends_on || '[]')
     const depIndices = depIds.map(id => taskIdToIndex.get(id)).filter(i => i !== undefined)
 
@@ -167,6 +204,7 @@ export async function dispatchObjective(objectiveId, options = {}) {
     `).run(String(result.error || 'QuoxFlow execution failed').slice(0, 2000), objective.id)
 
     emitProgress(objective.id, { type: 'objective_failed', message: result.error })
+    notifyObjectiveFinished(objective.id).catch(() => {})
     return { success: false, error: result.error }
   }
 
@@ -186,15 +224,27 @@ export async function dispatchObjective(objectiveId, options = {}) {
   // Fire-and-forget: poll QuoxFlow and sync task statuses back.
   // TRUST-GATE 1.2: tracked so the reaper knows this objective already
   // has an in-process poller attached and won't try to reconcile it.
-  const taskIds = tasks.map(t => t.id)
-  trackPoll(objective.id, pollExecutionStatus(result.executionId, objective.id, taskIds, {
+  const taskIds = stageTasks.map(t => t.id)
+  if (staged) {
+    // The stage is in flight: mark it so the reconciler re-polls ONLY these
+    // tasks after a restart (not the not-yet-run remainder of the plan).
+    const mark = db.prepare("UPDATE tasks SET status = 'running' WHERE id = ? AND status = 'pending'")
+    for (const id of taskIds) mark.run(id)
+  }
+  const pollPromise = pollExecutionStatus(result.executionId, objective.id, taskIds, {
     maxPollMs: options.pollOptions?.maxPollMs ?? (objective.max_duration_ms || 900000),
     pollInterval: options.pollOptions?.pollInterval,
     orgId: objective.org_id,
     quoxflowUrl: options.quoxflowUrl,
   }).catch(err => {
     console.error(`[ObjectiveDispatch] Execution poll error for ${objective.id}:`, err.message)
-  }))
+  })
+  trackPoll(objective.id, pollPromise)
+  if (staged) {
+    pollPromise
+      .then(() => afterStageSettled(objective.id, options))
+      .catch(err => console.error(`[ObjectiveDispatch] Stage follow-up error for ${objective.id}:`, err.message))
+  }
 
   return { success: true, workflowId: result.workflowId, executionId: result.executionId }
 }

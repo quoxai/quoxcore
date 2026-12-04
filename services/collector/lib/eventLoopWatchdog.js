@@ -154,10 +154,18 @@ function create(opts = {}) {
     r.lastAt = now();
   }
 
+  // COLLECTOR-RES P0b: background jobs that overlapped the block (lib/jobs/jobRunner.js), so a timer-caused block
+  // is named instead of "likely a timer". Same heuristic standard as request suspects: overlap, not proof.
+  function jobsFor(blockStart) {
+    if (typeof opts.jobsDuring !== 'function') return [];
+    try { return opts.jobsDuring(blockStart, now()) || []; } catch { return []; }
+  }
+
   function onBlock(ms) {
     const blockStart = now() - ms;
     const top = topInflight(5, blockStart);
     const suspects = suspectsFor(blockStart);
+    const jobs = jobsFor(blockStart);
     totalBlocks++;
     win.blocks++;
     if (ms > win.maxMs) win.maxMs = ms;
@@ -167,7 +175,15 @@ function create(opts = {}) {
       `; waiting (long-poll): ${top.waiting}; ` +
       (suspects.length
         ? `suspects (requests that started/finished during the block, not proof): ${suspects.slice(0, 5).join(', ')}`
-        : 'suspects: no request started during the block (likely a timer/background job or a request already in flight)'));
+        : (jobs.length
+          ? 'suspects: no request started during the block'
+          : 'suspects: no request started during the block (likely a timer/background job or a request already in flight)')) +
+      (jobs.length ? `; jobs running during the block: ${jobs.slice(0, 5).join(', ')}` : ''));
+    if (typeof opts.onBlockRecord === 'function') {
+      try {
+        opts.onBlockRecord({ at: blockStart, ms, in_flight: top.list, suspects: suspects.slice(0, 5), jobs: jobs.slice(0, 5) });
+      } catch { /* persisting the block must never break the watchdog */ }
+    }
   }
 
   function tick() {

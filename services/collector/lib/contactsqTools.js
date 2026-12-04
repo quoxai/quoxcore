@@ -17,6 +17,9 @@
 const crypto = require('node:crypto');
 const grants = require('./contactsq/grants.js');
 const { RELATIONSHIPS } = require('./contactsq/policy.js');
+const { classifyDelivery, policyReasonText } = require('./contactsq/deliveryReasons.js');
+const sendTime = require('./contactsq/sendTime.js');
+const { resolveDisplayTz } = require('./contactsq/scheduledSends.js');
 
 let _svc = null;
 // P1 send runtime, injected at boot (agentTools.js) so this file never imports agentTools:
@@ -27,6 +30,8 @@ const sendNotificationImpl = (input) => (_sendRuntime && _sendRuntime.sendNotifi
   ? _sendRuntime.sendNotification(input) : require('./notificationService').sendNotification(input));
 const gate = (...a) => require('./approvalGate').withApprovalGate(...a);
 function setContactsqToolsService(svc) { _svc = svc && typeof svc === 'object' ? svc : null; }
+/** The same in-process service the contacts_* tools call (Ladon prep reads resolve and timeline through it). */
+function getContactsqToolsService() { return _svc; }
 
 // A context-lease reason that is really an ask for a raw identifier (owner decision 2026-10-15).
 const IDENTIFIER_ASK_RE = /\b(?:(?:phone|mobile|cell|telephone|contact)\s+(?:number|no\.?|details)|e-?mail\s+address(?:es)?|(?:her|his|their|the)\s+(?:e-?mail|number)(?=\s*(?:$|[.,;:?!)]|(?:and|or|for|so|to|please|is)\b))|number\s+to\s+give|what\s+(?:is|'s)\s+\w+\s+(?:number|e-?mail))/i;
@@ -40,7 +45,7 @@ function baseCtx(ctx) {
 
 // Models write "Service" or "service message"; take the obvious variant, never guess a different purpose.
 // -> { purpose } (undefined = the service default) or { error } naming the valid purposes.
-const VALID_PURPOSES = ['service', 'transactional', 'marketing', 'research'];
+const VALID_PURPOSES = ['service', 'transactional', 'marketing', 'research', 'personal'];
 function normalisePurpose(raw) {
   if (typeof raw !== 'string') return { purpose: raw };
   const p = raw.trim().toLowerCase().replace(/[\s_-]+(message|messages|contact|purpose)$/, '');
@@ -55,12 +60,43 @@ function failure(res) {
   const extra = {};
   if (res.json && typeof res.json.message === 'string') extra.message = res.json.message;
   for (const [k, v] of Object.entries(res.json || {})) if (k.startsWith('valid_') && Array.isArray(v)) extra[k] = v;
+  // A refusal says why in plain English as well as by code (the model and the incident card both read this).
+  const codes = res.json && Array.isArray(res.json.reasons) ? res.json.reasons.filter((x) => typeof x === 'string') : [];
+  if (codes.length) extra.reasons = codes;
+  if (res.json && typeof res.json.reason === 'string' && res.json.reason) extra.reason = res.json.reason;
+  else if (codes.length) extra.reason = policyReasonText(codes);
   return { success: false, status: res.status, error: e, ...extra };
 }
 
 // The approval resume path re-invokes a gated tool with these control fields; they are
 // stripped from the approval fingerprint by the gate. Nothing else is accepted.
 const CONTROL_FIELDS = ['_approvalId', '_resumeToken', '_reason'];
+
+/**
+ * One-sentence verdict for contacts_best_channel, so the model leads with the chosen channel instead of
+ * listing every allowed channel as equal (SEER ev_mw6h4vdt_7acd46). Built only from the policy answer.
+ */
+function bestChannelVerdict(purpose, r) {
+  const alts = Array.isArray(r.alternatives) ? r.alternatives : [];
+  const why = (a) => `${a.channel} ${a.decision === 'approval_required' ? 'needs human approval' : 'is not allowed'} (${(a.reasons || []).join(', ')})`;
+  const blocked = alts.filter((a) => a.decision !== 'allow').map(why);
+  // Quiet hours gate an agent only. When the person behind the ask would get a different channel, lead with
+  // theirs: they are the one reaching out (second-day 2026-11-15 05:06Z); the agent's own channel follows.
+  const fp = r.for_person;
+  const differs = fp && fp.channel && fp.channel !== r.channel;
+  if (differs && r.channel) {
+    const others = alts.filter((a) => a.decision === 'allow' && a.channel !== r.channel && a.channel !== fp.channel).map((a) => a.channel);
+    return [`For you (a person) reaching them yourself, the best channel for a ${purpose} message is ${fp.channel}. Recommend ${fp.channel} first.`,
+      blocked.length ? `If I reach them myself, use ${r.channel}: ${blocked.join('; ')}.` : `If I reach them myself, use ${r.channel}.`,
+      others.length ? `Also allowed: ${others.join(', ')}.` : ''].filter(Boolean).join(' ');
+  }
+  const person = differs ? `For you (a person) reaching them yourself, ${fp.channel} is allowed right now; quiet hours only gate an agent.` : '';
+  if (!r.channel) return [`No channel is allowed for a ${purpose} message right now${blocked.length ? `: ${blocked.join('; ')}` : ''}.`, person].filter(Boolean).join(' ');
+  const also = alts.filter((a) => a.decision === 'allow').map((a) => a.channel);
+  return [`The best channel for a ${purpose} message is ${r.channel}. Recommend ${r.channel} first.`,
+    also.length ? `Also allowed: ${also.join(', ')}.` : '',
+    blocked.length ? `Not first because: ${blocked.join('; ')}.` : ''].filter(Boolean).join(' ');
+}
 
 const CONTACTSQ_TOOLS = {
   contacts_resolve: {
@@ -86,7 +122,7 @@ const CONTACTSQ_TOOLS = {
 
   contacts_find: {
     name: 'contacts_find',
-    description: 'Find contacts in this org by name (case-insensitive substring) and/or by relationship. For "who are my customers" (or suppliers, partners...) pass relationship with no q. Returns Cards (no raw phone/email, only masked summaries). Give q or relationship: for HOW MANY contacts, use contacts_count, not this. Read-only.',
+    description: 'Find contacts in this org by name (case-insensitive substring) and/or by relationship. For "who are my customers" (or suppliers, partners...) pass relationship with no q. Returns Cards (no raw phone/email, only masked summaries). With neither, it lists the first page, sorted by name. For HOW MANY contacts, use contacts_count, not this. Read-only.',
     input_schema: {
       type: 'object',
       properties: {
@@ -99,7 +135,6 @@ const CONTACTSQ_TOOLS = {
       const c = baseCtx(ctx);
       if (!_svc) return { success: false, error: 'contactsq_unavailable' };
       const hasQ = typeof input.q === 'string' && input.q.trim() !== '';
-      if (!hasQ && !input.relationship) return { success: false, error: 'q or relationship is required' };
       const res = await _svc.listContacts(c, { q: hasQ ? input.q : undefined, relationship: input.relationship, limit: input.limit });
       if (res.status !== 200) return failure(res);
       return { success: true, count: res.json.contacts.length, contacts: res.json.contacts };
@@ -123,7 +158,11 @@ const CONTACTSQ_TOOLS = {
       if (!_svc) return { success: false, error: 'contactsq_unavailable' };
       const res = await _svc.search(c, { q: input.q, org_hint: input.org_hint, limit: input.limit });
       if (res.status !== 200) return failure(res);
-      return { success: true, ...res.json };
+      // An organisation card does not list its people. Chat once read a bare org hit as "nobody on file" (CONTACTS-Q 2026-11-17).
+      const candidates = (res.json.candidates || []).map((cand) => (cand.kind === 'organisation'
+        ? { ...cand, people_hint: `This is an organisation; its card does not list people. To see who works here, run via quox_cli: contacts list --works-at ${cand.id} --status active` }
+        : cand));
+      return { success: true, ...res.json, candidates };
     },
   },
 
@@ -134,7 +173,7 @@ const CONTACTSQ_TOOLS = {
       type: 'object',
       properties: {
         contact_id: { type: 'string' },
-        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research'], description: 'Default service.' },
+        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research', 'personal'], description: 'Default service. Use personal for the owner\'s own message to someone they know (no consent record needed).' },
         reason: { type: 'string', description: 'Why this call, in one or two sentences. The human approver and the call agent read it.' },
       },
       required: ['contact_id', 'reason'],
@@ -163,7 +202,7 @@ const CONTACTSQ_TOOLS = {
     // the choke must not double-claim. Reviewed into the w-t3 selfLedgers inventory.
     externalEffect: true,
     selfLedgers: true,
-    description: 'Send an email or SMS to a known contact. You never see the address or number: a single-use lease is minted and redeemed in-process and the message goes through the normal notification path. Held for human approval unless this agent has a standing grant. Refused for bounced addresses and do-not-call numbers. Purpose (optional): service, transactional, marketing or research; omit it for service.',
+    description: 'Send an email or SMS to a known contact, now or at a later time (send_at). You never see the address or number: a single-use lease is minted and redeemed in-process and the message goes through the normal notification path. Held for human approval unless this agent has a standing grant (a scheduled send always needs the human). Refused for bounced addresses and do-not-call numbers. A failure always carries a plain-English reason: relay it exactly. A card that has been approved is resolved: never tell the user to approve again, and never say it will be approved at the send time. Purpose (optional): service, transactional, marketing, research or personal (the owner\'s own message to someone they know); omit it for service.',
     input_schema: {
       type: 'object',
       properties: {
@@ -171,7 +210,9 @@ const CONTACTSQ_TOOLS = {
         channel: { type: 'string', enum: ['email', 'sms'] },
         title: { type: 'string', description: 'Subject (email).' },
         message: { type: 'string' },
-        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research'], description: 'Default service.' },
+        send_at: { type: 'string', description: 'Optional. Send LATER instead of now: ISO 8601 with a UTC offset (2026-10-25T10:00:00+00:00) or a bare local time (2026-10-25T10:00) read in `timezone`. The human approves NOW and the server delivers at that time; nobody approves again at send time. Quiet hours defer the send to the end of the window.' },
+        timezone: { type: 'string', description: 'IANA zone for a bare send_at. Default Europe/London (the owner). Use time_now first to know the current date and UK offset.' },
+        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research', 'personal'], description: 'Default service. Use personal for the owner\'s own message to someone they know (no consent record needed).' },
         reason: { type: 'string', description: 'Why you are contacting them, for the approver.' },
       },
       required: ['contact_id', 'channel', 'message', 'reason'],
@@ -181,44 +222,31 @@ const CONTACTSQ_TOOLS = {
       if (!_svc) return { success: false, error: 'contactsq_unavailable' };
       if (typeof input.contact_id !== 'string' || !input.contact_id) return { success: false, error: 'contact_id is required' };
       if (typeof input.message !== 'string' || !input.message.trim()) return { success: false, error: 'message is required' };
+      // A bad purpose or send time is refused here, before an approval card is raised for a send that could only fail.
+      const { error: purposeError0 } = normalisePurpose(input.purpose);
+      if (purposeError0) return { success: false, error: purposeError0 };
+      if (input.send_at !== undefined && input.send_at !== null && !input._approvalId) {
+        const chk = sendTime.parseSendAt(input.send_at, { tz: resolveDisplayTz(c.orgId, input.timezone) });
+        if (!chk.ok) return { success: false, error: chk.error, reason: chk.message, reason_code: chk.error };
+      }
       return gate('contacts_send', input, async () => {
+        if (input.send_at !== undefined && input.send_at !== null) {
+          // Approved NOW; the durable server-side scheduler delivers at send_at (no browser timer, no second approval).
+          const sres = await _svc.scheduleSend(c, { contact_id: input.contact_id, channel: input.channel, purpose: normalisePurpose(input.purpose).purpose, title: input.title,
+            message: input.message, reason: input.reason, send_at: input.send_at, timezone: input.timezone, approvalId: input._approvalId || null });
+          if (sres.status !== 200 && sres.status !== 201) return failure(sres);
+          const job = sres.json.job;
+          return { success: true, status: 'scheduled', job_id: job.id, send_at: job.send_at, when: job.when,
+            message: `Approved and scheduled: ${job.when}. The approval is already given; nobody needs to approve again. The server delivers it at that time and the owner is notified of the outcome. List or cancel with: quox contacts scheduled list|cancel.` };
+        }
         const grantId = grants.takeReservation(input, c.orgId, c.agentId);
         // External effect: no dispatch without durable intent (same contract as send_notification).
         const lg = _sendRuntime && _sendRuntime.getLedger ? _sendRuntime.getLedger() : null;
         if (!lg || !lg.db) {
           return { success: false, error: 'execution_ledger_unavailable', detail: 'contacts_send is an external effect and cannot run without durable intent (fail-closed)' };
         }
-        const deliver = async ({ value, channel }) => {
-          let intentId;
-          try {
-            intentId = lg.ledger.claim(lg.db, {
-              orgId: c.orgId, tool: `contacts_send:${channel}`,
-              actionDigest: lg.ledger.actionDigest({ contact_id: input.contact_id, channel, title: input.title, m: crypto.createHash('sha256').update(String(input.message)).digest('hex') }),
-              corr: ctx.corr || ctx.session_id || null,
-            });
-            lg.ledger.markDispatched(lg.db, intentId);
-          } catch (e) {
-            console.error('[contactsq] contacts_send ledger write failed; failing closed:', e && e.message);
-            return { success: false, error: 'execution_ledger_unavailable' };
-          }
-          try {
-            lg.ledger.recordObligation(lg.db, intentId, {
-              orgId: c.orgId, tool: `contacts_send:${channel}`, corr: ctx.corr || ctx.session_id || null,
-              ctx: { agentId: c.agentId, userId: c.userId, orgId: c.orgId, evidenceSource: 'contacts_send' }, actionCommit: null,
-            });
-          } catch (e) { console.warn('[contactsq] obligation record failed:', e && e.message); }
-          try {
-            const result = await sendNotificationImpl({ channel, recipient: value, title: input.title || 'Message', message: input.message, priority: 'normal', orgId: c.orgId });
-            const ok = result?.success !== false;
-            try { lg.ledger.resolve(lg.db, intentId, ok, ok ? null : new Error('send failed')); } catch { /* reconcile covers it */ }
-            if (ok) { try { lg.ledger.markObligationDelivered(lg.db, intentId, null); } catch { /* stays owed */ } }
-            return { success: ok };
-          } catch (e) {
-            try { lg.ledger.resolve(lg.db, intentId, false, e); } catch { /* reconcile covers it */ }
-            return { success: false };
-          }
-        };
-        const res = await _svc.sendLease(c, { contact_id: input.contact_id, channel: input.channel, purpose: input.purpose, reason: input.reason, grantId, deliver });
+        const deliver = makeDeliverer(lg, c, { corr: ctx.corr || ctx.session_id || null, evidenceSource: 'contacts_send', label: 'contacts_send', contact_id: input.contact_id, title: input.title, message: input.message });
+        const res = await _svc.sendLease(c, { contact_id: input.contact_id, channel: input.channel, purpose: normalisePurpose(input.purpose).purpose, reason: input.reason, grantId, deliver });
         if (res.status !== 200) return failure(res);
         return { success: res.json.status === 'sent', ...res.json };
       }, ctx);
@@ -226,12 +254,12 @@ const CONTACTSQ_TOOLS = {
   },
   contacts_best_channel: {
     name: 'contacts_best_channel',
-    description: 'Ask which channel (voice, email or sms) you may use to reach a known contact for a purpose. Evaluates the reachability policy (consent, do-not-call/market flags, suppressions, quiet hours) and returns the first channel that is allowed, plus every alternative with its decision and reason codes. channel is null when none is allowed; read the reasons (for example quiet_hours means a human must approve). Never returns a number or address. Read-only. Purpose (optional): service, transactional, marketing or research; omit it for service.',
+    description: 'Ask which channel (voice, email or sms) you may use to reach a known contact for a purpose. Evaluates the reachability policy (consent, do-not-call/market flags, suppressions, quiet hours) and returns the first channel that is allowed, plus every alternative with its decision and reason codes. channel is null when none is allowed; read the reasons (for example quiet_hours means a human must approve). recommendation is the verdict in one sentence: lead your answer with it (name the best channel first, then the alternatives); never present every allowed channel as equal. Never returns a number or address. Read-only. Purpose (optional): service, transactional, marketing or research; omit it for service.',
     input_schema: {
       type: 'object',
       properties: {
         contact_id: { type: 'string' },
-        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research'], description: 'Default service.' },
+        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research', 'personal'], description: 'Default service. Use personal for the owner\'s own message to someone they know (no consent record needed).' },
       },
       required: ['contact_id'],
     },
@@ -243,7 +271,7 @@ const CONTACTSQ_TOOLS = {
       if (purposeError) return { success: false, error: purposeError };
       const res = await _svc.bestChannel(c, { contact_id: input.contact_id, purpose });
       if (res.status !== 200) return failure(res);
-      return { success: true, ...res.json };
+      return { success: true, ...res.json, recommendation: bestChannelVerdict(purpose || 'service', res.json) };
     },
   },
 
@@ -272,7 +300,7 @@ const CONTACTSQ_TOOLS = {
 
   contacts_timeline: {
     name: 'contacts_timeline',
-    description: 'Recent interaction history with a known contact: which surface (voice, inboxq, calendarq, notesq, actionq, corecomms), direction, when, outcome code and a reference id. No summaries or message content (those wait for governed context leases). Read-only. Use it to see when you last spoke to someone and how it went.',
+    description: 'Recent interaction history with a known contact: which surface (voice, inboxq, calendarq, notesq, actionq, corecomms), direction, when, outcome code and a reference id. No summaries or message content (those wait for governed context leases). Read-only. Use it to see when you last spoke to someone and how it went. open_handoffs lists handoff notes still open on the contact even when they are older than the page you asked for; mention them when you describe recent history. If open_handoffs has an error, say you could not check handoff notes; never say there are none.',
     input_schema: {
       type: 'object',
       properties: {
@@ -287,7 +315,12 @@ const CONTACTSQ_TOOLS = {
       if (typeof input.contact_id !== 'string' || !input.contact_id) return { success: false, error: 'contact_id is required' };
       const res = await _svc.timeline(c, { id: input.contact_id, limit: input.limit });
       if (res.status !== 200) return failure(res);
-      return { success: true, count: res.json.timeline.length, timeline: res.json.timeline };
+      const ho = await _svc.handoffs(c, { id: input.contact_id });
+      // A failed handoffs read is not "none open": say it could not be checked (SEER review of 9c0b038f9).
+      const open_handoffs = ho.status === 200 && Array.isArray(ho.json?.handoffs)
+        ? { count: ho.json.handoffs.length, handoffs: ho.json.handoffs }
+        : { count: null, error: `could not read handoffs (${ho.status}${ho.json && ho.json.error ? `: ${ho.json.error}` : ho.status === 200 ? ': no handoffs list in the reply' : ''})` };
+      return { success: true, count: res.json.timeline.length, timeline: res.json.timeline, open_handoffs };
     },
   },
 
@@ -328,7 +361,7 @@ const CONTACTSQ_TOOLS = {
       type: 'object',
       properties: {
         contact_id: { type: 'string' },
-        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research'], description: 'Default service.' },
+        purpose: { type: 'string', enum: ['service', 'transactional', 'marketing', 'research', 'personal'], description: 'Default service. Use personal for the owner\'s own message to someone they know (no consent record needed).' },
         reason: { type: 'string', description: 'Why you need this context, in one or two sentences. The human approver reads it.' },
       },
       required: ['contact_id', 'reason'],
@@ -400,7 +433,7 @@ CONTACTSQ_TOOLS.contacts_brief = {
 // Owner 2026-10-14: a dedicated count tool, so "how many contacts" binds to a named read instead of a brief or a page.
 CONTACTSQ_TOOLS.contacts_count = {
   name: 'contacts_count',
-  description: 'How many contacts are in the address book: the total number of contacts (people and organisations), plus counts by kind, status and relationship. Use it for any how many / count / number of / total contacts question; a page of search results is not the total. Optional kind narrows to person or organisation. Counts only, no personal data. Read-only.',
+  description: 'How many contacts are in the address book: the total number of contacts (people and organisations), plus counts by kind, status and relationship. total leaves out archived and merged contacts; by_status still lists them, and outside_total says how many, so by_status minus outside_total is the total (total_note says it in words). Use it for any how many / count / number of / total contacts question; a page of search results is not the total. Optional kind narrows to person or organisation. Counts only, no personal data. Read-only.',
   input_schema: {
     type: 'object',
     properties: {
@@ -439,7 +472,7 @@ CONTACTSQ_TOOLS.contacts_handoff = {
 
 CONTACTSQ_TOOLS.contacts_handoffs = {
   name: 'contacts_handoffs',
-  description: 'Check whether a contact has open handoff notes from earlier sessions. You see that one exists and its age, never the note text (humans read that). Read-only.',
+  description: 'Check whether a contact has open handoff notes from earlier sessions. You see that one exists and its age, never the note text (humans read that). Read-only. This is only the read: agents CAN leave a handoff note. contacts_handoff writes one; if you do not hold it, call delegate_to_agent to contactsq (which holds contacts_handoff) with the note. Never answer that no tool can leave one.',
   input_schema: { type: 'object', properties: { contact_id: { type: 'string' } }, required: ['contact_id'] },
   execute: async (input, ctx) => {
     const c = baseCtx(ctx);
@@ -456,7 +489,7 @@ CONTACTSQ_TOOLS.contacts_handoffs = {
 // ask, leases.mint (via the service) for every item, so policy is re-checked per item at mint. Nothing
 // here decides approval or policy on its own: the pre-check below only narrows what is PROPOSED.
 const MAX_BATCH = 10;
-const PURPOSE_ENUM = ['service', 'transactional', 'marketing', 'research'];
+const PURPOSE_ENUM = ['service', 'transactional', 'marketing', 'research', 'personal'];
 
 /** Advisory per-item policy decision (read only). Codes only, never a value. */
 function batchPrecheck(orgId, kind, input) {
@@ -506,38 +539,58 @@ function validateBatch(kind, input) {
   return null;
 }
 
-/** The delivery closure for ONE send item: durable intent first, then the normal notification path. */
-function makeBatchDeliver(c, ctx, lg, item) {
+/**
+ * The ONE delivery closure for a send: durable intent first, then the normal notification path.
+ * Used by contacts_send, contacts_send_batch, the scheduled-send tick and `quox contacts send`.
+ * A failure carries { reason_code, reason } (plain English, no number or address) so it can be told, not guessed.
+ */
+const withCode = (cl) => ({ reason_code: cl.code, reason: cl.reason });
+
+function makeDeliverer(lg, c, { corr, evidenceSource, label, contact_id, title, message }) {
   return async ({ value, channel }) => {
     let intentId;
     try {
       intentId = lg.ledger.claim(lg.db, {
         orgId: c.orgId, tool: `contacts_send:${channel}`,
-        actionDigest: lg.ledger.actionDigest({ contact_id: item.contact_id, channel, title: item.title, m: crypto.createHash('sha256').update(String(item.message)).digest('hex') }),
-        corr: ctx.corr || ctx.session_id || null,
+        actionDigest: lg.ledger.actionDigest({ contact_id, channel, title, m: crypto.createHash('sha256').update(String(message)).digest('hex') }),
+        corr: corr || null,
       });
       lg.ledger.markDispatched(lg.db, intentId);
     } catch (e) {
-      console.error('[contactsq] contacts_send_batch ledger write failed; failing closed:', e && e.message);
-      return { success: false, error: 'execution_ledger_unavailable' };
+      console.error(`[contactsq] ${label} ledger write failed; failing closed:`, e && e.message);
+      return { success: false, error: 'execution_ledger_unavailable', ...withCode(classifyDelivery(channel, { error: 'execution_ledger_unavailable' })) };
     }
     try {
       lg.ledger.recordObligation(lg.db, intentId, {
-        orgId: c.orgId, tool: `contacts_send:${channel}`, corr: ctx.corr || ctx.session_id || null,
-        ctx: { agentId: c.agentId, userId: c.userId, orgId: c.orgId, evidenceSource: 'contacts_send_batch' }, actionCommit: null,
+        orgId: c.orgId, tool: `contacts_send:${channel}`, corr: corr || null,
+        ctx: { agentId: c.agentId, userId: c.userId, orgId: c.orgId, evidenceSource }, actionCommit: null,
       });
     } catch (e) { console.warn('[contactsq] obligation record failed:', e && e.message); }
     try {
-      const result = await sendNotificationImpl({ channel, recipient: value, title: item.title || 'Message', message: item.message, priority: 'normal', orgId: c.orgId });
+      const result = await sendNotificationImpl({ channel, recipient: value, title: title || 'Message', message, priority: 'normal', orgId: c.orgId });
       const ok = result?.success !== false;
       try { lg.ledger.resolve(lg.db, intentId, ok, ok ? null : new Error('send failed')); } catch { /* reconcile covers it */ }
-      if (ok) { try { lg.ledger.markObligationDelivered(lg.db, intentId, null); } catch { /* stays owed */ } }
-      return { success: ok };
+      if (ok) { try { lg.ledger.markObligationDelivered(lg.db, intentId, null); } catch { /* stays owed */ } return { success: true }; }
+      return { success: false, ...withCode(classifyDelivery(channel, result)) };
     } catch (e) {
       try { lg.ledger.resolve(lg.db, intentId, false, e); } catch { /* reconcile covers it */ }
-      return { success: false };
+      return { success: false, ...withCode(classifyDelivery(channel, null, e)) };
     }
   };
+}
+
+function makeBatchDeliver(c, ctx, lg, item) {
+  return makeDeliverer(lg, c, { corr: ctx.corr || ctx.session_id || null, evidenceSource: 'contacts_send_batch', label: 'contacts_send_batch', contact_id: item.contact_id, title: item.title, message: item.message });
+}
+
+/** Wired at boot (server.js) into the scheduled-send tick and `quox contacts send`: same closure, same ledger. */
+function buildSendDeliver({ ctx, contact_id, channel, title, message, corr }) {
+  const lg = _sendRuntime && _sendRuntime.getLedger ? _sendRuntime.getLedger() : null;
+  const c = { orgId: ctx.orgId, userId: ctx.userId || null, agentId: ctx.agentId || 'contactsq' };
+  if (!lg || !lg.db) {
+    return async () => ({ success: false, error: 'execution_ledger_unavailable', ...withCode(classifyDelivery(channel, { error: 'execution_ledger_unavailable' })) });
+  }
+  return makeDeliverer(lg, c, { corr, evidenceSource: 'contacts_send', label: 'contacts_send', contact_id, title, message });
 }
 
 const itemFailure = (it, res) => ({
@@ -552,8 +605,8 @@ function batchTool(kind) {
     name,
     ...(kind === 'send' ? { externalEffect: true, selfLedgers: true } : {}),
     description: kind === 'dial'
-      ? `Ask the phone bridge to call up to ${MAX_BATCH} known contacts with ONE human approval (instead of one per person). Items refused by policy (for example do-not-call) are shown to the approver and excluded. On approval a lease is minted per person and policy is re-checked for each at that moment. You never see a number. Give each person a plain-language reason. Standing grants cover a batch only when every person is policy-allowed and the batch fits the daily cap.`
-      : `Send an email or SMS to up to ${MAX_BATCH} known contacts with ONE human approval (instead of one per person). Items refused by policy are shown to the approver and excluded. On approval a single-use lease is minted per person (policy re-checked for each) and each message goes through the normal notification path. You never see an address or number. Standing grants cover a batch only when every person is policy-allowed and the batch fits the daily cap.`,
+      ? `Ask the phone bridge to call up to ${MAX_BATCH} known contacts with ONE human approval (instead of one per person). Items refused by policy (for example do-not-call) are shown to the approver and excluded. On approval a lease is minted per person and policy is re-checked for each at that moment. You never see a number. Give each person a plain-language reason. Standing grants cover a batch only when every person is policy-allowed and the batch fits the daily cap. A batch of one is fine: when the person asks to line calls up under one approval, propose it even if only one person matches. Nothing is dialled until a human approves, so the approval card is where they confirm; do not ask in chat first.`
+      : `Send an email or SMS to up to ${MAX_BATCH} known contacts with ONE human approval (instead of one per person). Items refused by policy are shown to the approver and excluded. On approval a single-use lease is minted per person (policy re-checked for each) and each message goes through the normal notification path. You never see an address or number. Standing grants cover a batch only when every person is policy-allowed and the batch fits the daily cap. A batch of one is fine: when the person asks for messages under one approval, propose it even if only one person matches. Nothing is sent until a human approves, so the approval card is where they confirm; do not ask in chat first.`,
     input_schema: {
       type: 'object',
       properties: {
@@ -611,9 +664,17 @@ function batchTool(kind) {
           }
         }
         const ok = items.filter((i) => i.status === 'queued' || i.status === 'sent').length;
+        // quox#1646: a policy refusal at the approve-time re-check is the system working, not an error.
+        // A run with nothing queued counts as completed only when every other item was refused by policy.
+        const refusedItems = items.filter((i) => i.status === 'denied');
+        const refused = refusedItems.length;
+        const broken = items.length - ok - refused;
+        const codes = [...new Set(refusedItems.flatMap((i) => i.reasons || []))];
+        const summary = `${ok} ${kind === 'dial' ? 'queued' : 'sent'}, ${refused} refused by policy${codes.length ? ` (${codes.join(', ')})` : ''}${broken ? `, ${broken} failed` : ''}`;
         return {
-          success: ok > 0, succeeded: ok, failed: items.length - ok, items,
-          ...(kind === 'dial' ? { note: 'queued calls are picked up by the phone bridge within seconds' } : {}),
+          success: ok > 0 || (broken === 0 && refused > 0), succeeded: ok, failed: items.length - ok, refused, summary, items,
+          ...(ok === 0 && broken > 0 ? { error: 'no_items_queued' } : {}),
+          ...(kind === 'dial' && ok > 0 ? { note: 'queued calls are picked up by the phone bridge within seconds' } : {}),
           ...(excluded.length ? { excluded_items: excluded.map((d) => ({ contact_id: d.contact_id, status: 'denied', reasons: d.reasons })) } : {}),
         };
       }, { ...ctx, _contactsqBatchExcluded: excluded });
@@ -653,4 +714,80 @@ for (const tool of Object.values(CONTACTSQ_TOOLS)) {
   };
 }
 
-module.exports = { CONTACTSQ_TOOLS, setContactsqToolsService, setContactsqSendRuntime, _internal: { baseCtx } };
+// CONTACTSQ conversation tools (owner 2026-10-25): kept apart from CONTACTSQ_TOOLS and merged beside it in agentTools.js.
+const CONTACTSQ_CONVO_TOOLS = {
+  contacts_list: {
+    name: 'contacts_list',
+    description: 'List the address book: every contact, name order, one page at a time (default 50, max 100). For "list my contacts" / "show all my contacts" use this, not a name search. Returns Cards (masked summaries only), total (how many match in all) and next_offset (pass it as offset for the next page; null when this is the last page). status: omit for people and organisations in use plus unknown-caller candidates, candidate for unknown callers waiting for review, archived for removed ones, all for every one including archived. Read-only.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Page size, max 100, default 50.' },
+        offset: { type: 'number', description: 'Skip this many (paging). Default 0.' },
+        status: { type: 'string', enum: ['active', 'candidate', 'archived', 'all'], description: 'Default: active plus candidates, not archived.' },
+        relationship: { type: 'string', enum: RELATIONSHIPS, description: 'Only contacts whose primary relationship is this.' },
+      },
+    },
+    execute: async (input, ctx) => {
+      const c = baseCtx(ctx);
+      if (!_svc) return { success: false, error: 'contactsq_unavailable' };
+      const limit = input.limit === undefined ? 50 : input.limit;
+      const res = await _svc.listContacts(c, { status: input.status, relationship: input.relationship, limit, offset: input.offset });
+      if (res.status !== 200) return failure(res);
+      const n = res.json.contacts.length;
+      const next = res.json.offset + n;
+      return { success: true, count: n, total: res.json.total, offset: res.json.offset, next_offset: next < res.json.total ? next : null, contacts: res.json.contacts };
+    },
+  },
+
+  contacts_add: {
+    name: 'contacts_add',
+    description: 'Add a person (or organisation) to the address book. Use it when the user asks you to add, save or create a contact ("add Sam Lee to my contacts: +44 20 7946 0123"); this is the write, there is no other route and you never tell the user to run a command instead. Give the name as the user said it, plus phone and/or email if they gave them, and relationship if said (wife, customer...). Search first with contacts_search so you do not create a duplicate; an identifier that already belongs to another contact is refused. The user asking in their own conversation is the authorization; an agent acting unprompted files an approval card. Returns the new Card (masked).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Full name as said, e.g. "Cristina example". For an organisation, its name. (Or give given and family.)' },
+        given: { type: 'string', description: 'First name, if you have the parts instead of name.' },
+        family: { type: 'string', description: 'Last name, if you have the parts instead of name.' },
+        kind: { type: 'string', enum: ['person', 'organisation'], description: 'Default person.' },
+        phone: { type: 'string', description: 'Phone number as given, any format (e.g. +44 77 1565 2024).' },
+        email: { type: 'string' },
+        relationship: { type: 'string', description: 'Primary relationship if the user said one, lowercase, as said (wife, customer, supplier, personal...).' },
+        organisation: { type: 'string', description: 'Their organisation, if said (people only).' },
+        job_title: { type: 'string', description: 'Their role at the organisation.' },
+        notes: { type: 'string' },
+      },
+    },
+    execute: async (input, ctx) => {
+      const c = baseCtx(ctx);
+      if (!_svc) return { success: false, error: 'contactsq_unavailable' };
+      // Models send given/family (the CLI's own flags) as often as name: accept both, never bounce a clear ask.
+      const parts = [input.given, input.family].filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+      if (!(typeof input.name === 'string' && input.name.trim()) && parts.length) input = { ...input, name: parts.join(' ') };
+      if (typeof input.name !== 'string' || !input.name.trim()) return { success: false, error: 'name is required: give the person\'s full name (or given and family)' };
+      const rel = typeof input.relationship === 'string' ? input.relationship.trim().toLowerCase() : undefined;
+      return gate('contacts_add', input, async () => {
+        const identifiers = [];
+        if (typeof input.phone === 'string' && input.phone.trim()) identifiers.push({ channel: 'phone', value: input.phone.trim(), is_primary: true });
+        if (typeof input.email === 'string' && input.email.trim()) identifiers.push({ channel: 'email', value: input.email.trim(), is_primary: true });
+        const body = { display_name: input.name.trim() };
+        if (input.kind) body.kind = input.kind;
+        if (rel) body.relationship_primary = rel;
+        if (input.notes) body.notes = input.notes;
+        if (identifiers.length) body.identifiers = identifiers;
+        if (input.organisation) body.organisation = { name: input.organisation, ...(input.job_title ? { role: input.job_title } : {}) };
+        const res = await _svc.createContact(c, body);
+        if (res.status !== 201) {
+          const f = failure(res);
+          // The service says invalid_value; say which identifier so the model can ask the user for a correct one.
+          if (f.error === 'invalid_value') f.message = `The ${identifiers.length > 1 ? 'phone number or email' : (identifiers[0] || {}).channel === 'email' ? 'email address' : 'phone number'} given is not a valid one (use full international format, for example +44 7911 123456). Nothing was created: ask the user to check it.`;
+          if (f.error === 'identifier_in_use') f.message = 'That number or email already belongs to another contact: search for them with contacts_search instead of adding a duplicate.';
+          return f;
+        }
+        return { success: true, contact: res.json.contact };
+      }, ctx);
+    },
+  },
+};
+
+module.exports = { CONTACTSQ_TOOLS, CONTACTSQ_CONVO_TOOLS, setContactsqToolsService, getContactsqToolsService, setContactsqSendRuntime, buildSendDeliver, _internal: { baseCtx, bestChannelVerdict } };

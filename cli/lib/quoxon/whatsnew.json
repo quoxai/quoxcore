@@ -699,5 +699,818 @@
   "title": "One rule above the composer",
   "text": "Under an approval card the composer no longer draws a blank line and a second rule: the card's closing rule is the only one.",
   "since": "0.3.1"
+ },
+ {
+  "id": "install-claude-code-codex",
+  "date": "2026-10-19T19:30:00Z",
+  "title": "Install Claude Code and Codex from Quox",
+  "text": "Quox works best with both Claude and OpenAI models. If this server has no Claude Code or Codex, Quox offers to install it the moment you need it (a y/N card), or run quox provider install claude-code. It is the vendor's own npm package, downloaded to your server.",
+  "since": "0.3.1",
+  "shell": "quox provider install claude-code"
+ },
+ {
+  "id": "polish8-card-lists",
+  "date": "2026-10-19T19:40:00Z",
+  "title": "Approval cards keep list lines, ask loosening takes --recommend",
+  "text": "A walk card now shows a file list one item per line under WHY, and text with HTML escapes shows as plain characters. A session can add its advice to a test-edit approval with --recommend y or n.",
+  "since": "0.3.1",
+  "shell": "quox ask loosening --help"
+ },
+ {
+  "id": "polish8-exec-entities",
+  "date": "2026-10-19T20:00:00Z",
+  "title": "Approval cards show commands as typed",
+  "text": "An approval for a command no longer shows HTML escapes like > in the command, reason or request lines.",
+  "since": "0.3.1",
+  "shell": "quox ask loosening --help"
+ },
+ {
+  "id": "restart-min-gap",
+  "date": "2026-10-19T20:10:00Z",
+  "title": "At most one auto-restart offer every 15 minutes",
+  "text": "The window no longer offers a restart within 15 minutes of starting; the newest settled build is offered once after that, and /restart still works any time.",
+  "since": "0.3.1",
+  "try": "/restart"
+ },
+ {
+  "id": "named-offer-one-readonly",
+  "date": "2026-10-19T20:20:00Z",
+  "title": "Only one complete read-only command is offered from an answer",
+  "text": "When an answer merely mentions a command, the window no longer offers a write like /broadcast or one missing its required text; it offers nothing unless there is exactly one safe command.",
+  "since": "0.3.1"
+ },
+ {
+  "id": "fun-commands-try-these",
+  "date": "2026-10-19T20:30:00Z",
+  "title": "Ask Quox for fun commands and get a real list",
+  "text": "Ask for fun or cool commands, or what Quox can do, and the answer is a hand-picked set (the dragon verbs, /challenge, /spawn, /crystallize and more), each with a one-line reason to try it. /help ends with a short Try these block.",
+  "since": "0.3.1",
+  "try": "/help"
+ },
+ {
+  "id": "q-shortcut",
+  "date": "2026-10-19T20:30:00Z",
+  "title": "A short q command for quox",
+  "text": "Run quox shortcut add to make q start quox. It never replaces a q you already have, and quox shortcut remove undoes it.",
+  "since": "0.3.1",
+  "shell": "quox shortcut add --help"
+ },
+ {
+  "id": "note-notesq",
+  "date": "2026-10-19T20:30:00Z",
+  "title": "/note saves a NotesQ note",
+  "text": "/note <text> now creates a NotesQ note and /notes lists them. The developer observer note moved to /devnote (// text still works).",
+  "since": "0.3.0",
+  "try": "/note buy milk"
+ },
+ {
+  "id": "findings-reconcile",
+  "date": "2026-10-19T21:15:00Z",
+  "title": "Fixed security findings stop raising alarms",
+  "text": "quox engagement reconcile checks each open finding against its linked issue and fix commit. A finding whose fix is on main or in the running build now reads \"fix deployed, awaiting verification\" in /sitrep instead of an alarm. It is closed only when the issue is closed AND the fix is deployed, a critical never closes on its own, and quox engagement reconciliations shows the audit trail.",
+  "since": "0.3.1",
+  "shell": "quox engagement reconcile --dry-run"
+ },
+ {
+  "id": "walk-recheck",
+  "date": "2026-10-19T22:40:00Z",
+  "title": "The walkthrough ends by re-checking the server",
+  "text": "After your last answer the approvals walkthrough fetches the list fresh and ends with \"Nothing else is currently waiting for you.\", or tells you how many new ones arrived, or that it could not re-check. No need to run /approvals again.",
+  "since": "0.3.1",
+  "try": "/walkthrough"
+ },
+ {
+  "id": "slash-plugins",
+  "date": "2026-10-19T23:55:00Z",
+  "title": "/plugins lists your installed extensions",
+  "text": "/plugins (also /extensions, /addons, /apps) shows the plugins your org has installed with their state and version, and a mistyped slash command now suggests the nearest real one.",
+  "since": "0.3.1",
+  "try": "/plugins"
+ },
+ {
+  "id": "qpe-rows",
+  "date": "2026-10-19T23:59:00Z",
+  "title": "The proof engine rows are coloured, lined up and three deep",
+  "text": "The QPE rows now read as three rows on one grid: the score coloured by health with its sparkline, 24 h change and release-proven jobs; what got fixed and broke, the last run and who ran it, the next run; coverage coloured by ratio with the weakest area named. Narrow windows drop whole items rather than cutting words. Status rows can now send coloured cells (quox rows contract).",
+  "since": "0.3.1",
+  "try": "/qpe rows 3"
+ },
+ {
+  "id": "qpe-content",
+  "date": "2026-10-20T03:30:00Z",
+  "title": "A fourth QPE line: your cli.quox.ai content",
+  "text": "The proof engine lines now add, not just respread: the newest broken case by name, what the newest release is waiting on, the next run (and why today's was deferred), and a fourth line for cli.quox.ai content: pages backed by proof, guides, things to try, journeys and command pages. One call draws all four. /qpe 4 (or unset) shows them all.",
+  "since": "0.3.1",
+  "try": "/qpe 4"
+ },
+ {
+  "id": "slash-todo",
+  "date": "2026-10-20T10:00:00Z",
+  "title": "/todo adds Action Tracker items, /todos moves them",
+  "text": "/todo <text> adds an item and confirms with its id. /todos lists every item by column as td1 (to do), do1 (doing), dn1 (done); then /todo move do2 done, /todo td3 doing. From a shell: quox actions add \"<text>\" [--due tomorrow], quox actions move <id> done, quox actions list (every page).",
+  "since": "0.3.1",
+  "try": "/todos"
+ },
+ {
+  "id": "approve-says-who",
+  "date": "2026-10-23T12:00:00Z",
+  "title": "Approving or denying says who, what and where",
+  "text": "After you answer a card, the confirmation now reads: You approved VULCAN-SEC to run a shell command on web01. Denials use the same shape. Anything the card did not say is left out.",
+  "since": "0.3.1",
+  "try": "/approvals"
+ },
+ {
+  "id": "bar-approvals",
+  "date": "2026-10-23T12:00:00Z",
+  "title": "The line above the input says what is waiting",
+  "text": "The divider above the input box now always shows your approvals: ✔ nothing waiting, ⏸ 5 approvals waiting, or approvals ? when the inbox cannot be read or you are signed out (never a false zero). On narrow windows the model name goes first, the approvals note stays whole.",
+  "since": "0.3.1",
+  "try": "/approvals"
+ },
+ {
+  "id": "done-cmd",
+  "date": "2026-10-23T14:00:00Z",
+  "title": "/done marks Action Tracker items done",
+  "text": "Type /done td1,td2 (ids from /todos) to mark several items done at once; /todo move td1,td2 done takes lists too.",
+  "since": "0.3.1",
+  "try": "/done"
+ },
+ {
+  "id": "server-chip",
+  "date": "2026-10-23T20:00:00Z",
+  "title": "The status line names the server you are on",
+  "text": "If the machine Quox runs on is a registered server, the status line now shows it, for example server dev01 (fleet), and the remote instance when your profile talks to another one.",
+  "since": "0.3.1",
+  "shell": "quox fleet hosts"
+ },
+ {
+  "id": "evidence-bundle",
+  "date": "2026-10-23T19:10:00Z",
+  "title": "/evidence exports this conversation as a signed bundle",
+  "text": "/evidence writes every envelope, WARD receipt and VOLT run of this conversation to ~/quox-evidence/ as a signed zip and prints how to check it offline (quox evidence verify <file>). /proof now lists the envelope ids of the conversation, newest first. /ward, /envelope, /envelopes, /aee and /volt point at the same evidence.",
+  "since": "0.3.1",
+  "try": "/evidence"
+ },
+ {
+  "id": "server-go",
+  "date": "2026-10-23T21:00:00Z",
+  "title": "Open a Quox window on any dev server",
+  "text": "quox server list shows your registered dev servers and which are reachable; quox server go <name> opens Quox on one. The status line now shows the server purpose (for example main dev). /server lists them in the app.",
+  "since": "0.3.1",
+  "try": "/server"
+ },
+ {
+  "id": "dragon-companion",
+  "date": "2026-10-23T21:00:00Z",
+  "title": "Dragon companions: your attached agent's dragon greets you",
+  "text": "Dragon companions: your attached agent's dragon greets you. /dragon companion on|greeting|off.",
+  "since": "0.3.1",
+  "try": "/dragon companion status"
+ },
+ {
+  "id": "stop-cmd",
+  "date": "2026-10-23T21:00:00Z",
+  "title": "/stop and /cancel stop the running turn",
+  "text": "Type /stop (or /cancel) to stop the current turn, same as Esc. /clear now cancels a running turn too, and a stopped turn no longer leaves the status line animating.",
+  "since": "0.3.1",
+  "try": "/stop"
+ },
+ {
+  "id": "approvals-ux",
+  "date": "2026-10-23T22:00:00Z",
+  "title": "Approvals: readable rows, full content, walkthrough covers them",
+  "text": "/approvals rows now show what each approval says (the start of an X post), /approvals N shows the full content, a bare y after a list asks which one instead of going to chat, and /walkthrough walks plain approvals as cards.",
+  "since": "0.3.1",
+  "try": "/walkthrough"
+ },
+ {
+  "id": "dragon-transient",
+  "date": "2026-10-23T23:00:00Z",
+  "title": "The dragon comes and goes",
+  "text": "The dragon companion no longer stays on screen. It appears when you attach, at key moments (a new approval, a failed turn, a long task finishing) and when you type /dragon, then leaves after a few seconds or on your next keypress.",
+  "since": "0.3.1",
+  "try": "/dragon"
+ },
+ {
+  "id": "resume-attach-coherent",
+  "date": "2026-10-24T01:00:00Z",
+  "title": "Resume keeps the right agent",
+  "text": "Resuming a conversation now attaches you to the agent it was with, so the footer and your next turn agree. After a restart, if the saved attachment and conversation differ, you get one warning and a fresh conversation. Resumed titles never show painted screen characters.",
+  "since": "0.3.1",
+  "try": "/resume"
+ },
+ {
+  "id": "dragon-smooth",
+  "date": "2026-10-24T03:30:00Z",
+  "title": "Companion dragons animate smoothly, and bigger",
+  "text": "Lucid, Hyperion and Seer now play through frames drawn off the main thread, so they move as smoothly as the Quox dragon and no longer stutter the screen. They are larger, stay for 10 seconds (a keypress in the first 2 seconds will not send them away), every typed /attach greets, and /dragon companion calls the dragon too.",
+  "since": "0.3.1",
+  "try": "/dragon"
+ },
+ {
+  "id": "say-last-target",
+  "date": "2026-10-24T19:00:00Z",
+  "title": "/say remembers who you were talking to",
+  "text": "If the first word of a /say is not a slot (a URL, a path, plain text), Quox offers to send the whole message to the slot you last said something to. A URL is never taken as a slot name.",
+  "since": "0.3.1",
+  "try": "/say"
+ },
+ {
+  "id": "full-envelope-ids",
+  "date": "2026-10-25T08:00:00Z",
+  "title": "/proof and tool lines show the whole envelope id",
+  "text": "Envelope ids, WARD seqs and bundle paths now wrap instead of being cut off, even in a narrow window. /proof puts the full id on its own line to copy, with the quox aee get and quox evidence verify commands, and the model can quote the id too.",
+  "since": "0.3.1",
+  "try": "/proof"
+ },
+ {
+  "id": "contacts-from-chat",
+  "date": "2026-10-25T09:00:00Z",
+  "title": "Add and list contacts by just asking",
+  "text": "Ask Quox to add Sam Lee to your contacts with a number and it does, through the same approval rules as the CLI; ask to list your contacts and it pages through all of them. /contact new now builds a valid quox contacts add command (--mobile and --tel become --phone, multi-word names are quoted) and refuses flags the command does not have. quox contacts list pages with --offset.",
+  "since": "0.3.1",
+  "try": "/contact new"
+ },
+ {
+  "id": "contacts-send-at",
+  "date": "2026-10-25T09:00:00Z",
+  "title": "Schedule an SMS for a time, and see why a send failed",
+  "text": "quox contacts send now takes --at (10am, 14:30 or a full ISO time, read in Europe/London unless you pass --tz) and the server delivers it then, even if you close the terminal. The answer states the exact time, and quox contacts scheduled list or cancel manages the queue. A failed send now says why in plain words.",
+  "since": "0.3.1",
+  "shell": "quox contacts send <contact> --channel sms --at 10am \"hello\""
+ },
+ {
+  "id": "attach-agent-first",
+  "date": "2026-10-25T12:00:00Z",
+  "title": "/attach seer now picks the agent first",
+  "text": "When a name is both an agent and a slot, /attach <name> attaches the agent and tells you the slot exists. Use /attach slot:<name> for the slot or /attach agent:<name> to be explicit. A name that is only a slot still attaches the slot.",
+  "since": "0.3.1",
+  "try": "/attach slot:seer"
+ },
+ {
+  "id": "dragons-sentinel-drago",
+  "date": "2026-10-25T19:00:00Z",
+  "title": "Two new dragons: Sentinel (Warden) and Drago",
+  "text": "Two new dragons: Sentinel (Warden) and Drago. Attach Warden or the security lead and they greet you, wait with you at approvals and show when something needs attention. Sentinel shows its shield icon on smaller terminals.",
+  "since": "0.3.1",
+  "try": "/attach sentinel"
+ },
+ {
+  "id": "dragons-cipher",
+  "date": "2026-10-25T21:00:00Z",
+  "title": "New dragon: Cipher",
+  "text": "New dragon: Cipher, the network operations dragon. Attach cipher and it greets you, listens while you work, waits with you at approvals and shows when something needs attention.",
+  "since": "0.3.1",
+  "try": "/attach cipher"
+ },
+ {
+  "id": "objective-offer",
+  "date": "2026-10-25T22:00:00Z",
+  "title": "Ask for something your agent cannot do, get an objective",
+  "text": "Ask an attached agent for a multi-step job it has no tools for and Quox now offers (y or n) to make it an objective that runs until done. You approve the plan, then each step.",
+  "since": "0.3.1",
+  "try": "/attach seer"
+ },
+ {
+  "id": "dragon-jobs",
+  "date": "2026-10-25T23:00:00Z",
+  "title": "Dragons now report real state",
+  "text": "Each companion dragon has one job and says it from a live read: Sentinel the WARD state of your last answer, Cipher route health, Seer the plan, Hyperion the fleet, Drago open security findings, Lucid recovery. If a read fails it says it could not check.",
+  "since": "0.3.1",
+  "try": "/attach cipher"
+ },
+ {
+  "id": "dragon-summons",
+  "date": "2026-10-25T23:30:00Z",
+  "title": "Dragons turn up when your work finishes",
+  "text": "With the dragon companion on, a finished or failed objective or loop calls Seer for a few seconds with the real result, even with no agent attached. Never while you are typing, and each dragon waits a minute before it can be called again.",
+  "since": "0.3.1",
+  "try": "/dragon companion status"
+ },
+ {
+  "id": "loop-card",
+  "date": "2026-10-26T00:00:00Z",
+  "title": "Watch a loop as it runs",
+  "text": "A loop you start from chat now shows a live card that updates in place: turns, receipts witnessed, and the last lines of its output. Milestones and errors land as chat lines under it, and a finished loop prints its proof command.",
+  "since": "0.3.1",
+  "try": "/loop list"
+ },
+ {
+  "id": "loop-offer",
+  "date": "2026-10-26T01:00:00Z",
+  "title": "Ask for a loop and Quox offers one",
+  "text": "Say \"keep checking until it is green\" or \"run it as a loop\" and Quox offers to create a loop with a tool list worked out from your goal (read-only unless the goal writes a file or runs a command). You see exactly which tools it may use and approve it before it starts. A fixed cadence like \"every 15 minutes\" is offered as a schedule instead.",
+  "since": "0.3.1",
+  "try": "/loop list"
+ },
+ {
+  "id": "dragon-fit",
+  "date": "2026-10-26T01:00:00Z",
+  "title": "Dragons fit your window, or tell you why not",
+  "text": "/dragon fire and /dragon-fly now size to your real window and say how many rows they need when it is too small. /detach brings the Q dragon back to greet you when dragons are on.",
+  "since": "0.3.1",
+  "try": "/dragon-fly"
+ },
+ {
+  "id": "restart-waits-server",
+  "date": "2026-10-26T02:10:00Z",
+  "title": "Auto restart waits for Quox to come back",
+  "text": "When a new version lands while the Quox server is restarting, the window now waits for the server before it restarts, and picks its slot back up once the server answers.",
+  "since": "0.3.1",
+  "try": "/restart"
+ },
+ {
+  "id": "keep-going-plain-words",
+  "date": "2026-10-26T04:00:00Z",
+  "title": "Ask for a watch in plain words",
+  "text": "Say \"keep an eye on quox.ai for the next 10 minutes\" or \"watch the build until it is green\" and Quox offers to keep going for you, no need to say loop. One key to start it, one to just answer once.",
+  "since": "0.3.1",
+  "try": "/watch quox.ai for downtime"
+ },
+ {
+  "id": "objective-offer-reports-back",
+  "date": "2026-10-26T05:30:00Z",
+  "title": "Objectives report back in the chat",
+  "text": "Say a long multi-step ask to an advisory agent and Quox offers to run it as an objective. The plan routes each step to an agent that holds the tool, a fallback like \"if something goes wrong, save the draft\" is honoured, and when it ends the chat tells you what happened and where things are.",
+  "since": "0.3.1",
+  "try": "/attach seer"
+ },
+ {
+  "id": "loop-card-polish",
+  "date": "2026-10-26T13:00:00Z",
+  "title": "The loop card keeps its own count",
+  "text": "The card now counts the loop's own turns (turn 2 of 5, not the message count), shows the whole runway, fills a receipts bar as each one is witnessed, and says a milestone once. With an empty composer, press Down to reach its keys. A finished loop calls its dragon.",
+  "since": "0.3.1",
+  "try": "/loop list"
+ },
+ {
+  "id": "org-picker",
+  "date": "2026-10-26T16:30:00Z",
+  "title": "Switch org in one keystroke",
+  "text": "Type /org for a list of your orgs, arrow to one and press Enter: this window moves there at once and the status bar follows. Press d instead to also make it your default. /org hampshire switches straight away when only one org matches, and quox org switch with no argument gives a numbered list.",
+  "since": "0.3.1",
+  "try": "/org"
+ },
+ {
+  "id": "quoxcli-0-4-0",
+  "date": "2026-10-26T18:00:00Z",
+  "title": "quoxon extensions, an inbox bar, history and mouse editing",
+  "text": "Add and manage extensions with quox ext add, quox ext remove and quox ext list, or /ext in the window. /inbox and a notification bar show what is waiting. Up and Ctrl+R search your history. /mouse turns on optional mouse editing. Plan approval cards now list their steps, and live loop cards no longer freeze the window.",
+  "since": "0.4.0",
+  "try": "/ext",
+  "shell": "quox ext list"
+ },
+ {
+  "id": "dragons-vulcan-quoxperticus",
+  "date": "2026-10-27T09:00:00Z",
+  "title": "Two new dragons: Vulcan and Quoxperticus",
+  "text": "Two new dragons: Vulcan, the forge dragon, and Quoxperticus, the fleet conductor. Attach either agent and the dragon greets you, listens while you work, waits with you at approvals and shows when something needs attention.",
+  "since": "0.3.1",
+  "try": "/attach vulcan"
+ },
+ {
+  "id": "quoxon-2026-10-27-honest-window",
+  "date": "2026-10-27T12:30:00Z",
+  "title": "A calmer, more honest window",
+  "text": "When your model hits a usage limit, the window offers a working one (y/N). Auto-restart waits at least 30 minutes between restarts and only when you are idle; inside that time a new version shows a quiet line and Enter restarts. The status bar no longer says nothing is waiting while items are open or a source can't be read. /say and /observe reach your slots in your other orgs (name@org picks one). /approvals opens faster, and a refused loop shows why instead of fake progress.",
+  "since": "0.4.0",
+  "try": "/approvals"
+ },
+ {
+  "id": "quoxon-2026-10-27-delete-confirm",
+  "date": "2026-10-27T16:30:00Z",
+  "title": "Deletes need the name typed",
+  "text": "An approval that deletes something (delete_*, remove_*, purge_*, destroy_*, drop_*, wipe_*) now leads with DELETES and the object, and a single y no longer approves it: y asks you to type the name, Esc or n goes back, n on the card still denies. Bulk approve (/yestoall, /approve all) skips deletes and tells you how many are left to confirm one by one.",
+  "since": "0.4.0",
+  "try": "/approvals"
+ },
+ {
+  "id": "quoxon-2026-10-28-approval-burst",
+  "date": "2026-10-28T00:30:00Z",
+  "title": "A burst of approvals is one card",
+  "text": "When one agent asks to run the same tool several times within 5 minutes (say nine wire_alerts), you get ONE card: 'VIGIL wants to run wire_alerts on 9 items'. y approves all, n denies all, p walks them one by one, Tab puts it away. Deletes and risky asks are never in the batch; they keep their own card and confirm. The inbox arrival line collapses the same way.",
+  "since": "0.4.0",
+  "try": "/approvals"
+ },
+ {
+  "id": "quoxon-2026-10-28-burst-across-polls",
+  "date": "2026-10-28T04:00:00Z",
+  "title": "Pack installs on many hosts are one card",
+  "text": "DevSuite pack installs filed a few seconds apart for different hosts used to arrive as one card each. They now merge into ONE card (y approves all, n denies all, p picks), and the card says who asked in plain words ('DevSuite (skill-pack sync)') instead of an internal key. Restart, deploy and other disruptive asks still never batch.",
+  "since": "0.4.0",
+  "try": "/approvals"
+ },
+ {
+  "id": "quoxon-2026-10-28-afk-quiet-cards",
+  "date": "2026-10-28T06:45:00Z",
+  "title": "Away means quiet",
+  "text": "After /afk or /sleep, new approvals no longer open a card or arm y/n (a stray key cannot answer one). They are only counted: \"⏸ N approvals waiting · /back to review\". /back, or any message you type, opens them as before. Nothing is ever answered for you.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-28-agent-profile-offer",
+  "date": "2026-10-28T15:00:00Z",
+  "title": "Opened as an agent? Quox offers your own login",
+  "text": "Starting quox on an agent profile while you have a signed-in human profile now asks once (y/N) to restart as you. Typing \"attach to hitl slot\" offers /slot hitl instead of going to the model.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-28-secret-paste-guard",
+  "date": "2026-10-28T17:00:00Z",
+  "title": "Pasted credentials are caught",
+  "text": "A message that looks like bank details, a PIN, a password, a card number or an API key now asks \"Don't send it?\" (y keeps it out, n sends anyway). Nothing is sent or saved on y, and history and transcripts store [REDACTED:kind] in place of the value either way.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-28-do-not-disturb",
+  "date": "2026-10-28T18:00:00Z",
+  "title": "Sleep means sleep: /donotdisturb and /morningreport",
+  "text": "/donotdisturb (or /dnd, optionally until 07:30) collects everything quietly: no notices, approval cards, bells or dragon. The status line shows \"🌙 do not disturb · N waiting · /morningreport\". /morningreport groups what came in (incidents first, repeats as ×N) and offers to turn it off. /afk and /sleep imply it, saying you are going to sleep offers it, and a restarted window restores it.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-provider-test-json",
+  "date": "2026-10-29T12:00:00Z",
+  "title": "quox provider test --json says why",
+  "text": "quox provider test --json now prints every provider's result (ok, error, reason code) and a summary, instead of nothing, and still exits 1 when one fails.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-connect-server-install",
+  "date": "2026-10-29T13:00:00Z",
+  "title": "quox connect and quox server install",
+  "text": "quox connect links this machine to a Quox server. quox server install sets up a new server on this machine: checks, download, start, owner account and a one-time sign-in link. Try quox server install --dry-run first. The sign-in link is not printed into piped or --json output unless you pass --print-login-link.",
+  "since": "0.4.0",
+  "shell": "quox server install --dry-run"
+ },
+ {
+  "id": "quoxon-2026-10-29-morningreport-fallback",
+  "date": "2026-10-29T14:00:00Z",
+  "title": "/morningreport shows the digest when nothing was held",
+  "text": "With do not disturb off, /morningreport now says nothing was held and shows the same While you were away digest as /away, so you no longer need a second command.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-never-answered-offer",
+  "date": "2026-10-29T15:00:00Z",
+  "title": "A server that never answered now offers to connect elsewhere",
+  "text": "If this machine has never reached the server a profile points at, Quox now asks whether to connect to a different one instead of waiting on a restart that is not happening. Say y, type the address, and it checks the server, shows its certificate and signs you in.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-approval-outcome",
+  "date": "2026-10-29T16:00:00Z",
+  "title": "You now see whether an approved action worked",
+  "text": "After you approve a request from another session, Quox follows up with one line saying whether it finished or failed and why. The failed-to-execute notice now carries the approval id, so quox inbox show <id> opens it.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-deck-lazy-offer",
+  "date": "2026-10-29T17:00:00Z",
+  "title": "/deck now offers to install what it needs",
+  "text": "If quoxdeck is missing, or its audio headers (libasound2-dev) are, /deck on asks once whether to install them, shows the exact commands, and runs them with your own sudo prompt. Say n and it prints the commands to run later.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-connect-no-terminal",
+  "date": "2026-10-29T08:50:36Z",
+  "title": "quox connect can run with no terminal",
+  "text": "quox connect now takes --email, --password-stdin and --fingerprint <sha256>, so a script or chat can connect and sign in with no prompts. quox server status shows the certificate fingerprint to compare, a certificate Quox does not trust now says so in plain words with the fix, and the same email on a different server no longer trips the same-user warning.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxcli-2026-10-29-tls-trust-hint",
+  "date": "2026-10-29T09:26:52Z",
+  "title": "A certificate Quox does not trust now says so on login",
+  "text": "If a server uses a certificate this machine does not trust yet, quox login now says so in plain words and prints the exact quox connect command to trust it (it shows the fingerprint and asks y/N; --trust-cert or --fingerprint for no terminal), instead of just \"fetch failed\".",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-gripe-queue",
+  "date": "2026-10-29T09:46:49Z",
+  "title": "/gripe no longer loses a gripe when Quox is slow",
+  "text": "If /gripe! times out or the server errors, the gripe is saved on your machine and filed when Quox answers again, without making a duplicate issue if the first try had actually gone through. /gripes shows what is waiting and what was filed.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-gripe-paste-lines",
+  "date": "2026-10-29T10:10:00Z",
+  "title": "/gripe keeps the lines of what you paste",
+  "text": "A multi-line paste into /gripe now reaches the issue with its lines intact instead of one run-on line, and the confirm says how many more lines will be filed.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-advice-independent",
+  "date": "2026-10-29T11:00:00Z",
+  "title": "Test-edit approvals no longer echo the asker as advice",
+  "text": "On a test-edit approval card, ADVICE now cites the diff when it is known, or says there is no independent view, instead of repeating the asker's own recommendation; the starred recommended-by line stays.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-resume-no-duplicate",
+  "date": "2026-10-29T12:00:00Z",
+  "title": "quox claude --resume no longer starts a second copy",
+  "text": "Resuming a named session now finds its tmux session whatever the capitals and attaches to it, and refuses with the pid and the attach command when that conversation is already running anywhere. --force starts a second copy on purpose.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-sleep-one-step",
+  "date": "2026-10-29T09:00:00Z",
+  "title": "/sleep is one step",
+  "text": "/sleep (or /afk going to bed) sets you asleep with do not disturb on in one command. A bare /dnd now only ever turns it on; /dnd off ends it. Plain /afk offers do not disturb with one y/N.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-roster-sessions",
+  "date": "2026-10-29T17:30:00Z",
+  "title": "/roster shows attached agents and duplicate sessions",
+  "text": "/roster now lists the live agent attaches in your org and every claude --resume process on this box, grouped by name. A conversation running more than once is flagged with each pid. The same attach list is quox agent attaches.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-29-announce-everything",
+  "date": "2026-10-29T20:00:00Z",
+  "title": "Quox announces what it does",
+  "text": "Memory saves, approvals, slot messages, connect and vault create now print one Quox line saying what happened, success or failure, and the chat transcript shows the same line for what a turn did (a saved memory, an approval, a delegation). Silent under --json and --quiet.",
+  "since": "0.4.0",
+  "shell": "quox memory create --type fact --content hello"
+ },
+ {
+  "id": "quoxon-2026-10-29-walkthrough-command",
+  "date": "2026-10-29T22:30:00Z",
+  "title": "The walkthrough shows the command",
+  "text": "Each approval card in the walkthrough now shows the exact command in full, never cut off, and the host it runs on. When the reason was guessed from the command rather than stated by the asker, it is labelled so.",
+  "since": "0.4.0",
+  "try": "/walkthrough"
+ },
+ {
+  "id": "quoxon-2026-10-29-chat-quox-lines",
+  "date": "2026-10-29T22:31:00Z",
+  "title": "quox chat prints what Quox did",
+  "text": "quox chat, streaming or --no-stream, now prints one Quox line on stderr for what a turn did (a saved memory, an approval, a delegation). Silent under --json and --quiet.",
+  "since": "0.4.0",
+  "shell": "quox chat --no-stream \"remember that the proof tag is QA-1036\""
+ },
+ {
+  "id": "quoxon-2026-10-30-inbox-unread-quiet-noreply",
+  "date": "2026-10-30T07:00:00Z",
+  "title": "Undo a read, quieter no-reply, honest timeouts",
+  "text": "/inbox unread N puts an item back as unread. The no reply from a slot notice is dim and skipped when that slot spoke in the last 10 minutes. An approved action whose result timed out is titled no result in time (it may still have run) instead of FAILED.",
+  "since": "0.4.0",
+  "try": "/inbox unread 1"
+ },
+ {
+  "id": "quoxon-2026-10-30-reattach-deploy-line",
+  "date": "2026-10-30T08:00:00Z",
+  "title": "A slot reattach during a deploy says so",
+  "text": "When QuoxCORE is being redeployed, a slow slot reattach now says it is restarting and reconnecting, instead of suggesting a stale URL or QUOX_COLLECTOR_URL. A URL that never answered still gets the full diagnostic.",
+  "since": "0.4.0",
+  "try": "/slot"
+ },
+ {
+  "id": "quoxon-2026-10-30-inbox-unread-cli",
+  "date": "2026-10-30T08:27:43Z",
+  "title": "Mark unread from a shell, read items whole",
+  "text": "quox inbox unread <id> undoes a mark-as-read from a shell, and /inbox unread all flips back every read item. /inbox N now shows the full body of every item (it missed the stored body before), the sender and subject for mail, and the actions that apply.",
+  "since": "0.4.0",
+  "try": "/inbox 1",
+  "shell": "quox inbox unread <id>"
+ },
+ {
+  "id": "quoxon-2026-10-30-presence-owner-level",
+  "date": "2026-10-30T08:56:21Z",
+  "title": "Good morning waits for you; /back agrees across windows",
+  "text": "LUCID no longer says good morning at 08:00 while you are asleep or away: it waits until you are back. If another window already marked you present, /back reports that same away span instead of its own.",
+  "since": "0.4.0",
+  "try": "/back"
+ },
+ {
+  "id": "quoxon-2026-10-30-tui-mail",
+  "date": "2026-10-30T09:30:00Z",
+  "title": "Read your email in the terminal: /mail",
+  "text": "/mail lists your newest triaged email (sender, subject, age, zone) and /mail N opens one with its body excerpt and why it was triaged that way. Read only: nothing is sent, moved or deleted. With no mailbox connected it names the connect command. /inbox now points at /mail.",
+  "since": "0.4.0",
+  "try": "/mail"
+ },
+ {
+  "id": "quoxon-2026-10-30-dnd-survives-restart",
+  "date": "2026-10-30T10:40:24Z",
+  "title": "Do not disturb now survives restarts",
+  "text": "Do not disturb is saved on the server for you, not just in one window, so an auto-restart no longer drops it, even when the server is slow to answer at that moment: the window keeps retrying until it can read it.",
+  "since": "0.4.0",
+  "try": "/dnd"
+ },
+ {
+  "id": "quoxon-2026-10-30-reply-address",
+  "date": "2026-10-30T11:00:00Z",
+  "title": "Messages from slot holders now show their reply address",
+  "text": "A message from a session that holds a slot no longer says (no reply address): the TUI looks up the slot the sender holds, so Tab or /r replies to it. It says so only when the sender truly holds no slot.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-30-approval-row-background",
+  "date": "2026-10-30T12:00:00Z",
+  "title": "Approval rows flag background work",
+  "text": "/approvals rows now say when a command runs in the background, including screen, tmux and docker detached runs.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-30-confirm-target-once",
+  "date": "2026-10-30T22:00:00Z",
+  "title": "Approval confirmations name the hosts once",
+  "text": "The line after you approve a multi-host command no longer repeats the host list twice.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-10-30-away-retry",
+  "date": "2026-10-30T22:10:00Z",
+  "title": "While you were away retries a slow source",
+  "text": "If a source times out right after sign-in, the digest asks it once more before it says it cannot see it.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-06-approval-popup-dedupe",
+  "date": "2026-11-06T17:40:00Z",
+  "title": "An approval you answered does not pop up again",
+  "text": "Approving or denying on the inline prompt now stops the same approval opening a second later as a new walkthrough card.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-07-resend-held-turn",
+  "date": "2026-11-07T12:40:00Z",
+  "title": "A message sent during a restart is not lost",
+  "text": "If the server already received your message before the connection dropped, Quox now shows that answer instead of failing, and if it cannot, your message comes back to the composer.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-07-actions-list-fits",
+  "date": "2026-11-07T12:30:00Z",
+  "title": "quox actions list fits your screen",
+  "text": "The list now fits the terminal or the Quox pane: short ids (done, move, get and delete accept them), long titles end in an ellipsis instead of wrapping, and the Due column only shows when an item has a due date. --json keeps the full ids.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-07-offload-lease-warn",
+  "date": "2026-11-07T13:20:00Z",
+  "title": "Offload warns before a worker lease runs out",
+  "text": "quox offload status and the new quox offload leases list every offload worker with EXPIRED, EXPIRING or OK, and every offload command warns when a lease ends within 12 hours, naming the command a human runs to renew it.",
+  "since": "0.4.0",
+  "shell": "quox offload leases"
+ },
+ {
+  "id": "quoxon-2026-11-07-select-dot-whole-result",
+  "date": "2026-11-07T13:50:00Z",
+  "title": "quox tool exec --select . returns the whole result",
+  "text": "A dot means the whole result, as in jq, so --select . (and count(.)) no longer fails with \"bad path\". Every other --select path works as before.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-08-walk-revalidate",
+  "date": "2026-11-08T04:55:00Z",
+  "title": "A stopped walkthrough only lists what is still waiting",
+  "text": "When a walkthrough stops, the TUI asks the server again before listing what is still waiting, so questions answered from another window drop off the list. A held list is re-checked the same way before its first card. If the server cannot be reached, the list says it may be out of date.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-10-dragons-quiet-and-four-new",
+  "date": "2026-11-10T16:00:00Z",
+  "title": "Dragons stay quiet, and four new companions",
+  "text": "A companion dragon only shows a caption when something real happens: an approval waiting, a failed step, a status check that found a problem. Arriving, idling and working show no label. Janus has the original look back, and Archivist, Architect, Roady and Weaver now have their own dragons.",
+  "since": "0.4.0",
+  "try": "/attach agent:janus"
+ },
+ {
+  "id": "quoxon-2026-11-11-select-to-copy",
+  "date": "2026-11-11T12:00:00Z",
+  "title": "Drag to copy, Claude Code style",
+  "text": "With /mouse on, drag over any text in the window and it is copied when you let go, with a note saying how many characters. Wrapped lines come back joined, frames and gutters are left out, and a command that spilled over several lines pastes as the one line it was. /mouse off gives your terminal's own selection back.",
+  "since": "0.4.0",
+  "try": "/mouse on"
+ },
+ {
+  "id": "quoxon-2026-11-11-qpe-proof-progress",
+  "date": "2026-11-11T13:30:00Z",
+  "title": "The QPE rows are a proof progress scoreboard",
+  "text": "The proof engine rows now show each key number as x of y and a percentage, so you see the progress and the work left: cases passing now, proof-integrity cases, areas fully proven, areas release-proven, chat tools and CLI commands reproduced. The unexplained single score is gone, fixed and broke now read improved and regressed, and a number the board does not have shows a dash. /qpe detail shows the rest.",
+  "since": "0.4.0",
+  "try": "/qpe detail"
+ },
+ {
+  "id": "quoxon-2026-11-11-scroll-view-highlight",
+  "date": "2026-11-11T15:00:00Z",
+  "title": "With mouse on, the wheel scrolls and you can see what you select",
+  "text": "With /mouse on, the plain wheel scrolls back through the conversation in Quox's own view, and a drag shows the selected text highlighted as you move. Let go and it is copied, with the character count shown. Esc or any key takes you back to live, and your screen is exactly as you left it.",
+  "since": "0.4.0",
+  "try": "/mouse on"
+ },
+ {
+  "id": "quoxon-2026-11-11-dragon-truecolor",
+  "date": "2026-11-11T20:00:00Z",
+  "title": "Dragons keep their true colours and play smoothly",
+  "text": "Companion dragons are now drawn in full truecolor, the same colours dragonlab shows, even when your terminal says 256color (NO_COLOR still turns colour off). Each dragon draws a loop once in the background and then plays it at the full frame rate, so the heavy dragons no longer stutter after their first pass.",
+  "since": "0.4.0",
+  "try": "/dragon companion status"
+ },
+ {
+  "id": "quoxon-2026-11-11-copy-notice-live",
+  "date": "2026-11-11T20:30:00Z",
+  "title": "You can see when something was copied",
+  "text": "After you drag to copy, the status line says \"Copied N characters\" for a few seconds. A copy made while scrolled back shows in the bottom line there, and again on the live screen when you go back.",
+  "since": "0.4.0",
+  "try": "/mouse on"
+ },
+ {
+  "id": "quoxon-2026-11-11-slash-tidy",
+  "date": "2026-11-11T20:30:00Z",
+  "title": "Slash lists put what you typed first, and every subcommand is listed",
+  "text": "Typing /y now puts /yestoall first: every command whose name starts with what you typed comes before looser matches, your most-used first, then A to Z (/yestoall itself still needs /yes, so a stray Enter cannot approve everything). The menus after a command now list every word it understands, with other spellings named, so /inbox shows list and unread, /hat shows list, /agents shows show and tools. /help <command> lists the subcommands and the other names it answers to.",
+  "since": "0.4.0",
+  "try": "/help inbox"
+ },
+ {
+  "id": "quoxon-2026-11-11-dragon-size",
+  "date": "2026-11-11T21:30:00Z",
+  "title": "Companion dragons use the room your window has",
+  "text": "In a tall, wide window the companion dragon now draws up to dragonlab's large size (120 by 36), so the detail comes back. A short window keeps the old size, and the dragon always leaves room for the rest of the screen.",
+  "since": "0.4.0",
+  "try": "/dragon companion status"
+ },
+ {
+  "id": "quoxon-2026-11-11-slot-messages-readable",
+  "date": "2026-11-11T20:30:00Z",
+  "title": "Slot messages are easier to read",
+  "text": "Messages from other sessions keep their paragraphs and line breaks, show bold as bold, code and commands in their own colour, lists with tidy indents, and a long single paragraph is split one sentence per line the same way Discord shows it. Commands, ids and links stand out, and nothing another session sends can change your terminal.",
+  "since": "0.4.0",
+  "shell": "quox slot say --help"
+ },
+ {
+  "id": "quoxon-2026-11-11-run-requests-edit-and-result",
+  "date": "2026-11-11T00:15:00Z",
+  "title": "Run requests: edit before you run, and the result goes back",
+  "text": "When a session asks you to run a command, the card now offers e to edit it first: what you send is what runs, and the session is told it was edited. After it runs, the exit code and the last of the output (secrets redacted) go back to the session that asked, so you never copy and paste a result again. n tells them you declined. A second request waits for the first instead of replacing it, do not disturb holds them until you are back, and anything that touches keys or a .env file, uses an ssh key, sends a file out, or stops a service shows a danger banner and needs run typed. /yestoall never runs one. Sessions send them with quox run-request send.",
+  "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-11-11-run-requests-background",
+  "date": "2026-11-11T14:00:00Z",
+  "title": "Run requests run in the background unless you press r",
+  "text": "When a session asks you to run a command, y now runs it in the background: no terminal and no input, so a password prompt can never hang it, and this window stays yours. A line shows it running, a notice gives the exit code and the last lines when it ends, and the result goes back to the session that asked. r runs it here instead, with the terminal handed over, for a password or a prompt. A run that stops because it needed one says so. Sessions that know their command needs your terminal send it with --interactive, and the card puts r first. A second request waits behind the open card, and the status bar says so.",
+  "since": "0.4.0",
+  "try": "/runs"
+ },
+ {
+  "id": "quoxon-2026-11-12-sessions-resume-by-name",
+  "date": "2026-11-12T18:56:46Z",
+  "title": "Close a session, come back to it by name",
+  "text": "/sessions now says plainly which sessions are working, idle or waiting, and lists the ones you closed in an Off group. /sessions attach <name> brings a closed one back with its whole conversation, in the folder it was working in, after a y/N. /sessions peek <name> shows what a live one is doing without touching it, and /sessions kill <name> ends it while keeping the conversation. /say and /poke take a session or agent name too.",
+  "since": "0.4.0",
+  "try": "/sessions"
+ },
+ {
+  "id": "quoxon-2026-11-13-sessions-ask-in-words",
+  "date": "2026-11-13T00:40:00Z",
+  "title": "Ask about a session in plain words, and always see the way back",
+  "text": "Type what is vulcan doing and Quoxon offers to show its screen (y shows it, read only); type go into vulcan and it offers to take you in, asking first. Neither goes to the model, and a word that is not one of your sessions is answered as before. Inside a session the bottom bar says how to get back: Ctrl-b d, or /session exit where quoxpert is installed. If the server is slow, /sessions still lists this machine's sessions and the ones you closed, and says what it could not read.",
+  "since": "0.4.0",
+  "try": "/sessions"
+ },
+ {
+  "id": "quoxon-2026-11-13-agent-window-go-in",
+  "date": "2026-11-13T01:45:00Z",
+  "title": "From an agent window, go into a session in one step",
+  "text": "If this window is signed in as an agent, go into X (or /sessions attach X, or /sessions kill X) now offers to restart the window as you and then go in, instead of refusing. Going in still asks its own yes or no once you are you.",
+  "since": "0.4.0",
+  "try": "/sessions"
+ },
+ {
+  "id": "quoxon-2026-11-14-sessions-by-number",
+  "date": "2026-11-14T00:56:16Z",
+  "title": "Pick a session by its number",
+  "text": "/sessions and quox sessions now number each session you can act on. /sessions attach 3, peek 3 or kill 3 works on that row, and plain /sessions attach with no name shows the list and asks which one. A number never goes with --yes, so a script can never stop the wrong row: use the name for that. If the list changed since you looked, it tells you the new name before asking.",
+  "since": "0.4.0",
+  "try": "/sessions attach"
+ },
+ {
+  "id": "quoxon-2026-11-16-one-prompt-at-a-time",
+  "date": "2026-11-16T00:30:00Z",
+  "title": "One yes or no question at a time",
+  "text": "An approval card and a question such as an org switch are never on screen together any more. Whichever came first takes your keys; the other waits and shows when it is answered, and a card that comes up is armed only after it is on screen, so a y typed for one can never answer the other. A delete or a high-risk approval always asks for your PIN for that item, even inside a live /authenticate window, and tools that end in remove or delete (wazuh_agent_remove) now ask you to type the name first.",
+  "since": "0.4.0",
+  "try": "/approvals"
+ },
+ {
+  "id": "quoxon-2026-11-16-approval-recorded",
+  "date": "2026-11-16T00:31:00Z",
+  "title": "Approved means the server has it",
+  "text": "After you approve a tool, the Quox CLI reads the approval back and only says approved once the server shows your decision recorded. If the server still has it pending, or cannot be read, it says NOT recorded, gives the quox approvals result command to check, and offers to check again. Checking again never re-sends anything: if the item is still open the card comes back to answer, and if your inbox closed it without the decision reaching the runner it says to ask the agent to file it again.",
+  "since": "0.4.0",
+  "try": "/approvals"
+ },
+ {
+  "id": "quoxon-2026-11-16-idle-window-still",
+  "date": "2026-11-16T00:19:53Z",
+  "title": "A window left open goes still",
+  "text": "After a minute with no typing, or when you switch away from the terminal, Quox CLI stops animating the running list and checks it once a minute instead of every few seconds, so a window left open overnight no longer keeps a CPU core busy. Any key brings it straight back.",
+  "since": "0.4.0"
  }
 ]

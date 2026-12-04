@@ -5,11 +5,149 @@
 import { missingReasonWarning } from '../core/callerSource.js';
 import chalk from 'chalk';
 import tls from 'node:tls';
-import { X509Certificate, createHash } from 'node:crypto';
+import { X509Certificate, createHash, createPublicKey, publicEncrypt, constants as cryptoConstants } from 'node:crypto';
 import { formatOutput, formatDetail, printSuccess, printWarning, printInfo } from '../core/output.js';
 import { events, printEvent, line as glyphLine } from '../core/quoxglyph.js';
 import { parseJSON } from './helpers.js';
+import { QuoxUserError } from '../core/errors.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { registerFleetRecipeCommands } from './fleetRecipe.js';
+
+/** HYPERION-NEXT P10: one `quox fleet hw` summary row. */
+function formatHwRow(h) {
+  const c = h.components || {};
+  return {
+    host: h.host,
+    overall: h.overall,
+    fans: c.fans || '-', psu: c.psu || '-', memory: c.memory || '-', cpu: c.cpu || '-',
+    raid: c.raid || '-', disks: c.disks || '-', temps: c.temps || '-',
+    findings: h.findings ?? 0,
+    checked: h.checked_at ? h.checked_at.replace('T', ' ').slice(0, 16) : '-',
+  };
+}
+
+/**
+ * When a finding was seen. Event findings carry the earliest and latest REAL dated event (an undated "Pre-Init"
+ * SEL entry has none); a run over several days shows both ends, and no date is said plainly, never invented.
+ */
+function hwWhen(f) {
+  const first = f.first_seen ? f.first_seen.slice(0, 10) : null;
+  const last = f.last_seen ? f.last_seen.slice(0, 10) : null;
+  if (first && last && last !== first) return `  (first ${first}, last ${last})`;
+  if (first) return `  (since ${first})`;
+  if (f.basis === 'events' && !/date not recorded/.test(f.title || '')) return '  (date not recorded by the BMC)';
+  return '';
+}
+
+/** HYPERION-NEXT P10: `quox fleet hw <host>`: every finding with what it means and what to do. */
+function printHwHost(r, baseline) {
+  console.log(`${r.host || '?'}  ${String(r.overall || 'unknown').toUpperCase()}  ${r.model || ''}  checked ${r.checked_at || '-'}`);
+  const c = r.components || {};
+  console.log(Object.keys(c).map((k) => `${k} ${c[k]}`).join('  '));
+  if (r.dimms) console.log(`memory: ${r.dimms.count} modules, ${r.dimms.total_gb} GB${baseline ? ` (baseline ${baseline.count} modules, ${baseline.total_gb} GB)` : ''}`);
+  if (r.power_restore_policy) console.log(`power restore policy: ${r.power_restore_policy}`);
+  const findings = r.findings || [];
+  if (!findings.length) console.log('\nNo findings.');
+  for (const f of findings) {
+    console.log(`\n[${f.severity}] ${f.component}: ${f.title}${hwWhen(f)}`);
+    console.log(`  What it means: ${f.meaning}`);
+    console.log(`  What to do: ${f.action}`);
+    for (const e of (f.evidence || []).slice(0, 3)) console.log(`  evidence: ${e}`);
+  }
+  for (const g of r.gaps || []) printWarning(`not checked: ${g}`);
+}
+
+const utcStamp = (iso) => `${String(iso || '').slice(0, 10)} ${String(iso || '').slice(11, 16)} UTC`;
+
+/** HYPERION-NEXT P11: `quox fleet hw report` human output. Only hosts with something to say are printed. */
+function printHwWeekly(data) {
+  if (data.no_fleet_for_org) {
+    // the route's message ends with an instruction meant for chat; a person gets its first sentence
+    const said = String(data.message || 'No fleet hosts are registered to this organisation.').split(/(?<=\.)\s/)[0];
+    console.log(glyphLine('bastion', 'fleet hardware report', { result: 'no fleet hosts in this org', max: 100, status: 'ok' }));
+    console.log(said);
+    return;
+  }
+  const hosts = data.hosts || [];
+  const loud = hosts.some((h) => (h.open_faults || []).length || (h.got_worse || []).length || (h.new_this_week || []).length);
+  console.log(glyphLine('bastion', 'fleet hardware report', { result: data.verdict || '-', max: 100, status: loud ? 'warn' : 'ok' }));
+  const cov = data.coverage || {};
+  if (hosts.length && !cov.full_week) {
+    printWarning(`This is not the full window since ${String(data.since || '').slice(0, 10)}: some hosts have no report that old, so each is compared with its oldest report (see the host notes).`);
+  }
+  for (const h of hosts) {
+    const open = h.open_faults || []; const fresh = h.new_this_week || []; const gone = h.resolved_this_week || []; const worse = h.got_worse || [];
+    const flap = h.flapping || []; const calm = h.recovered_flapping || [];
+    if (!open.length && !fresh.length && !gone.length && !worse.length && !flap.length && !calm.length) continue;
+    console.log(`\n${h.host}  ${String(h.overall || 'unknown').toUpperCase()}${h.model ? `  ${h.model}` : ''}`);
+    for (const f of open) console.log(`  open [${f.severity}] ${f.title}`);
+    for (const f of fresh) console.log(`  new [${f.severity}] ${f.title}${f.first_seen ? `  (first seen ${f.first_seen.slice(0, 10)})` : ''}`);
+    for (const f of flap) console.log(`  flapping [${f.severity}] ${f.title || f.key}: failed and recovered, ${f.faults_24h} faults in the last 24 h`);
+    for (const f of calm) console.log(`  recovered [${f.severity}] ${f.title || f.key}: ${f.faults_24h} faults in the last 24 h, quiet since ${utcStamp(f.quiet_since)}`);
+    for (const f of gone) console.log(`  resolved: ${f.title || f.key}`);
+    for (const w of worse) console.log(`  got worse: ${w.what}: ${w.before} -> ${w.now}`);
+    if (h.baseline_note) console.log(`  (${h.baseline_note})`);
+  }
+  const partLine = (p) => `  ${p.host}  ${p.part}${p.part_number ? ` (${p.part_number})` : ''}  priority ${p.priority}${p.flapping ? '  (still failing on and off)' : p.recovered_since ? `  (recovered ${utcStamp(p.recovered_since)}, confirm the fix)` : p.finding_cleared ? '  (fault cleared)' : ''}  [${(p.ids || []).join(', ')}]`;
+  const needed = (data.parts && data.parts.needed) || [];
+  const ordered = (data.parts && data.parts.ordered) || [];
+  console.log('\nParts to buy');
+  if (!needed.length) console.log('  none');
+  for (const p of needed) console.log(partLine(p));
+  console.log('\nOn order');
+  if (!ordered.length) console.log('  none');
+  for (const p of ordered) console.log(partLine(p));
+}
+
+/** HYPERION-NEXT P13 S1: `quox fleet bastion show` human output. Never a token: the collector never sends one. */
+function printBastionBinding(data) {
+  const b = data && data.binding;
+  if (!data || !data.bound || !b) {
+    console.log('No Bastion is bound to this org. Fleet commands here do not reach any Bastion.');
+    console.log('  Bind one: store it in the vault (type bastion), then run quox fleet bastion set --credential <id>');
+    return;
+  }
+  const stamp = (iso) => (iso ? `${String(iso).slice(0, 10)} ${String(iso).slice(11, 16)} UTC` : '-');
+  const t = b.last_test || {};
+  console.log(`Bastion bound to this org: ${b.base_url}`);
+  console.log(`  TLS fingerprint: ${b.tls_fingerprint || 'none pinned (the certificate must chain to a public CA)'}`);
+  console.log(`  Vault credential: ${b.credential_id}`);
+  console.log(`  Bound: ${stamp(b.bound_at)} by ${b.bound_by || '-'}`);
+  console.log(`  Last test: ${t.tested ? `${t.ok ? 'passed' : 'failed'} at ${stamp(t.at)}${t.detail ? ` (${t.detail})` : ''}` : 'not tested yet'}`);
+  console.log('  Fleet commands for this org do not use it yet; routing through it comes in a later release.');
+}
+
+/** HYPERION-NEXT P11 (scheduled delivery): `quox fleet hw report schedule` human output. */
+const HW_REPORT_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+const HW_DAY_NAMES = { mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday', fri: 'Friday', sat: 'Saturday', sun: 'Sunday' };
+const hwStamp = (iso) => (iso ? `${String(iso).slice(0, 10)} ${String(iso).slice(11, 16)} UTC` : 'never');
+/** The Telegram ping outcome of a weekly report send: sent, held, unconfigured (not sent) or failed, with the reason. */
+function printHwTelegram(t) {
+  if (!t) return;
+  const why = t.reason ? ` (${t.reason})` : '';
+  if (t.ok && t.status === 'held') printInfo('Telegram: held while you are on do-not-disturb, it arrives in the digest when you are back');
+  else if (t.ok) printInfo('Telegram: sent');
+  else if (t.status === 'unconfigured') printWarning(`Telegram: not sent, unconfigured${why}`);
+  else printWarning(`Telegram: failed${why}`);
+}
+
+function printHwSchedule(data) {
+  const s = data.schedule || {};
+  const sch = data.scheduler || {};
+  const when = `every ${HW_DAY_NAMES[s.day] || s.day} at ${String(s.hour ?? 8).padStart(2, '0')}:00 UTC`;
+  console.log(`Weekly hardware report: ${s.enabled ? `on, ${when}` : `off (would be ${when})`}`);
+  console.log(`  Last sent: ${hwStamp(s.last_sent_at)}${s.last_item_id ? `  (inbox item ${s.last_item_id})` : ''}`);
+  if (s.enabled) console.log(`  Next slot: ${hwStamp(data.next_slot_at)}`);
+  if (s.last_error) printWarning(`Last delivery failed: ${s.last_error} (${s.consecutive_failures || 0} failed attempt(s) in a row)`);
+  if (s.last_telegram_status) {
+    const line = `Last Telegram ping: ${s.last_telegram_status}${s.last_telegram_error ? ` (${s.last_telegram_error})` : ''}, ${hwStamp(s.last_telegram_at)}`;
+    if (s.last_telegram_status === 'sent' || s.last_telegram_status === 'held') console.log(`  ${line}`);
+    else printWarning(line);
+  }
+  if (s.enabled && !sch.armed) printWarning(`The collector's weekly scheduler is not armed (${sch.env_flag || 'FLEET_HW_WEEKLY'}=1 turns it on), so nothing will be delivered until it is.`);
+  if (!s.enabled) printInfo('Turn it on: quox fleet hw report set-schedule --on [--day mon] [--hour 8]');
+  printInfo('Send one now: quox fleet hw report send');
+}
 
 /**
  * Map a raw /api/v1/gpu/nodes row to the flat shape `fleet gpu`'s table
@@ -91,10 +229,33 @@ function relativeTime(iso) {
 // ---------------------------------------------------------------------------
 
 /** Default Codex model written to ~/.codex/config.toml. */
+
+/**
+ * The total and per-category counts of a fleet tools list (largest category first; a tool with no category
+ * is counted as "uncategorised"). Accepts the array or the {tools: [...]} envelope.
+ */
+export function fleetToolsSummary(data) {
+  const list = Array.isArray(data) ? data : (data && Array.isArray(data.tools) ? data.tools : []);
+  const counts = new Map();
+  for (const t of list) {
+    const c = (t && typeof t.category === 'string' && t.category.trim()) ? t.category.trim() : 'uncategorised';
+    counts.set(c, (counts.get(c) || 0) + 1);
+  }
+  const byCategory = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const total = list.length;
+  const line = total === 0 ? '0 fleet tools'
+    : `${total} fleet tool${total === 1 ? '' : 's'} in ${byCategory.length} categor${byCategory.length === 1 ? 'y' : 'ies'}: `
+      + byCategory.map(([c, n]) => `${c} ${n}`).join(', ');
+  return { total, byCategory, line };
+}
+
 export const DEFAULT_CODEX_MODEL = 'gpt-5.4';
 
 /** Tools whose input schema has a `host` field (collector reads input.host, not body.host_id). */
 const TOOLS_READING_INPUT_HOST = new Set(['ssh_exec']);
+const HW_HOST_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_-]{0,62}|\d{1,3}(?:\.\d{1,3}){3})$/; // same shape the collector's fleet hw routes accept
+const HW_PART_PRIORITIES = ['now', 'soon', 'later'];
+const HW_PART_STATUSES = ['needed', 'ordered', 'fitted', 'dropped'];
 
 /** Locates the vendored (bwrap-capable) codex binary on the host. */
 export const CODEX_VENDOR_FIND_COMMAND =
@@ -116,6 +277,8 @@ export const INSTALL_SH_FLAGS = {
   hostId: '--host-id',
   collector: '--collector',
   org: '--org-id',
+  // SDK-AGENT-ENROL: single-use token install.sh exchanges for a per-host agent key + org.
+  enrolToken: '--enrol-token',
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -319,6 +482,197 @@ export function buildEnrolCommand({ base, collector, hostId, insecureTls = false
   return `( f=$(mktemp) && trap 'rm -f "$f"' EXIT && ${curl} ${root}/install -o "$f" && sudo bash "$f"`
     + ` ${INSTALL_SH_FLAGS.hostId} ${shellSingleQuote(hostId)}`
     + ` ${INSTALL_SH_FLAGS.collector} ${shellSingleQuote(coll)} )`;
+}
+
+/**
+ * SDK-AGENT-ENROL: append the per-host enrolment credentials to a command from
+ * buildEnrolCommand. The token (single use, 15 min, bound to this host and the
+ * caller's org) is exchanged by install.sh for the host's own agent key; the
+ * org is passed too so install.sh can refuse a token from another org.
+ *
+ * SDK-ENROL-FOLLOWUPS: the token never rides in argv, where `ps` shows it to
+ * every user on the host. It is piped on stdin by the shell builtin printf (a
+ * builtin in bash, dash and zsh, so no process carries it as an argument) into
+ * `sudo ... bash "$f" ... --enrol-token -`, which install.sh reads from stdin.
+ * That works because the command runs the installer from a temp file, so its
+ * stdin is free; sudo reads any password from the terminal, not stdin. (For a
+ * `curl ... | sudo bash -s --` install, stdin is the script itself: there
+ * install.sh takes QUOX_ENROL_TOKEN from the environment instead.)
+ */
+export function withEnrolCredentials(command, { enrolToken, orgId } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(String(enrolToken || ''))) throw new Error('The instance returned a malformed enrolment token.');
+  if (!orgId || !String(orgId).trim()) throw new Error('The enrolment token came back without an org; refusing to print a command that enrols nowhere.');
+  const cmd = String(command);
+  const iSudo = cmd.lastIndexOf(' && sudo ');
+  if (!cmd.endsWith(' )') || iSudo < 0) throw new Error('internal: enrol command has an unexpected shape');
+  const head = cmd.slice(0, iSudo + ' && '.length);
+  const tail = cmd.slice(iSudo + ' && '.length, -2);
+  return `${head}printf '%s\\n' ${shellSingleQuote(enrolToken)} | ${tail}`
+    + ` ${INSTALL_SH_FLAGS.enrolToken} - ${INSTALL_SH_FLAGS.org} ${shellSingleQuote(orgId)} )`;
+}
+
+/**
+ * SDK-AGENT-ENROL: mint a single-use enrolment token for <hostId>. Only the
+ * host is sent: the collector takes the org from the caller's session and
+ * requires a human org admin.
+ */
+/**
+ * SDK-ENROL-FOLLOWUPS (VULCAN FND_01M7AWDW287D28ZZ9D7SVX0NVV): `fleet enrol --run`
+ * sends the install command as governed ssh_exec input. The collector stores that
+ * input (tool_approvals.input_json, readable by approvers) and the host runs it as
+ * a systemd-run / bash -c argv, so a token in it is exposed twice. With --run the
+ * token is therefore never in any command: this first step makes a one-time RSA
+ * key pair on the host (umask 077, root-only, the private half never leaves the
+ * host) and prints only the public half; the CLI seals the token to it
+ * (sealEnrolToken) and the install command carries only that ciphertext, which the
+ * host decrypts straight into install.sh's stdin and then deletes the key.
+ */
+// SDK-ENROL-LOWS (VULCAN LOW): the key dir removes itself after this long even when the install is denied,
+// never approved, or never sent (a systemd timer; a detached sleep where systemd-run is unavailable). It is
+// twice the 15-minute enrol token lifetime, so it never pulls the key from under an install that can still work.
+export const ENROL_KEYDIR_TTL_SECONDS = 1800;
+export const ENROL_KEYGEN_COMMAND = "sudo sh -c 'umask 077; d=$(mktemp -d -t quox-enrol.XXXXXXXXXX) || exit 1; "
+  + 'if openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$d/key.pem" 2>/dev/null '
+  + '&& openssl pkey -in "$d/key.pem" -pubout -out "$d/pub.pem" 2>/dev/null; '
+  + 'then if ! systemd-run --quiet --on-active=' + ENROL_KEYDIR_TTL_SECONDS + ' /bin/rm -rf -- "$d" </dev/null >/dev/null 2>&1; '
+  + 'then (sleep ' + ENROL_KEYDIR_TTL_SECONDS + '; rm -rf -- "$d") </dev/null >/dev/null 2>&1 & fi; '
+  + 'echo "QUOX_ENROL_KEYDIR=$d"; cat "$d/pub.pem"; else rm -rf "$d"; echo "openssl could not make the enrol key" >&2; exit 1; fi\'';
+
+const ENROL_KEYDIR_RE = /^(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)+$/;
+// The parsed dir later goes into a governed `sudo rm -rf`, so the host may only name a dir mktemp made
+// (VULCAN LOW: a host reporting /etc must never become an rm card).
+const ENROL_KEYDIR_BASENAME_RE = /^(?:tmp|quox-enrol)\.[A-Za-z0-9]{6,}$/;
+function hostReportedEnrolKeyDir(dir) {
+  return validEnrolKeyDir(dir) && ENROL_KEYDIR_BASENAME_RE.test(dir.split('/').pop());
+}
+
+function validEnrolKeyDir(dir) {
+  return typeof dir === 'string' && ENROL_KEYDIR_RE.test(dir) && !dir.split('/').some((seg) => seg === '..' || seg === '.');
+}
+
+/** Parse ENROL_KEYGEN_COMMAND's output into { keyDir, publicKeyPem }. */
+export function parseEnrolKeygen(output) {
+  const text = String(output == null ? '' : output);
+  const dir = (/^QUOX_ENROL_KEYDIR=(\S+)\s*$/m.exec(text) || [])[1];
+  const pem = (/-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(text) || [])[0];
+  if (!hostReportedEnrolKeyDir(dir)) throw new Error('The host did not report a usable one-time enrol key directory.');
+  if (!pem) throw new Error('The host did not return a public key for the one-time enrol key (is openssl installed there?).');
+  try { createPublicKey(pem); } catch { throw new Error('The host returned a public key for the one-time enrol key that does not parse.'); }
+  return { keyDir: dir, publicKeyPem: pem };
+}
+
+/** Seal the enrol token (plus the newline install.sh reads up to) to the host's one-time public key. */
+export function sealEnrolToken(enrolToken, publicKeyPem) {
+  if (!/^[0-9a-f]{64}$/.test(String(enrolToken || ''))) throw new Error('The instance returned a malformed enrolment token.');
+  return publicEncrypt(
+    { key: publicKeyPem, padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(`${enrolToken}\n`),
+  ).toString('base64');
+}
+
+/**
+ * The --run counterpart of withEnrolCredentials: the same install, but stdin is the
+ * sealed token decrypted on the host with its one-time key, which is removed after,
+ * whatever the outcome (the exit code of the install is kept).
+ */
+export function withSealedEnrolCredentials(command, { sealedToken, keyDir, orgId } = {}) {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(String(sealedToken || ''))) throw new Error('internal: malformed sealed enrolment token');
+  if (!validEnrolKeyDir(keyDir)) throw new Error('internal: bad one-time enrol key directory');
+  if (!orgId || !String(orgId).trim()) throw new Error('The enrolment token came back without an org; refusing to run a command that enrols nowhere.');
+  const cmd = String(command);
+  const iSudo = cmd.lastIndexOf(' && sudo ');
+  if (!cmd.endsWith(' )') || iSudo < 0) throw new Error('internal: enrol command has an unexpected shape');
+  const head = cmd.slice(0, iSudo + ' && '.length);
+  const tail = cmd.slice(iSudo + ' && '.length, -2);
+  const dir = shellSingleQuote(keyDir);
+  return `${head}printf '%s' '${sealedToken}' | openssl base64 -d -A`
+    + ` | openssl pkeyutl -decrypt -inkey ${shellSingleQuote(`${keyDir}/key.pem`)} -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256`
+    + ` | ${tail} ${INSTALL_SH_FLAGS.enrolToken} - ${INSTALL_SH_FLAGS.org} ${shellSingleQuote(orgId)} )`
+    + `; rc=$?; rm -rf -- ${dir}; (exit $rc)`;
+}
+
+export async function issueEnrolToken(client, hostId) {
+  const ep = resolveEndpoint('v1.agents.enroll.issue');
+  let data;
+  try {
+    data = await client.post(ep.path, { service: ep.service, body: { host_id: hostId } });
+  } catch (err) {
+    if (err && err.status === 403) {
+      throw new Error('Enrolling a host needs a human org admin session for the active org (agent and service tokens cannot mint enrolment tokens).');
+    }
+    if (err && err.status === 409) {
+      throw new Error(`${hostId} is already enrolled in a different org on this instance; revoke it there first.`);
+    }
+    throw err;
+  }
+  if (!data || !data.enrol_token || !data.org_id) {
+    throw new Error('The instance answered but returned no enrolment token or org; it may predate per-host enrolment.');
+  }
+  return { enrolToken: data.enrol_token, orgId: data.org_id, expiresAt: data.expires_at };
+}
+
+// ── fleet unenrol (SDK-FLEET-UNENROL) ───────────────────────────────────────
+
+/** Argument validation for `fleet unenrol`: the same host id rules as `fleet enrol`. */
+export function validateUnenrolArgs(hostId) {
+  return validateEnrolArgs(hostId, {}).map((e) => e.replace(
+    /Usage: quox fleet enrol <host> \[--os linux --arch amd64\|arm64\] \[--run\]/,
+    'Usage: quox fleet unenrol <host> [--yes]',
+  ));
+}
+
+/**
+ * Plain words for each error the revoke route answers, with a Next: hint.
+ * Returns null for anything else, so an unknown failure surfaces as the server said it.
+ */
+export function unenrolErrorMessage(err, hostId) {
+  const status = err && err.status;
+  const code = (err && (err.code || (err.body && err.body.error))) || '';
+  const none = 'Nothing was revoked.';
+  if (status === 404) {
+    return `There is no active enrolment credential for ${hostId} in this org. ${none}\n`
+      + `Next: run \`quox fleet agents\` to see the hosts enrolled here; ${hostId} may already be revoked, or enrolled in another org (switch with \`quox org switch\`).`;
+  }
+  if (status === 403 && code === 'org_required') {
+    return `This session has no active org, so there is no org to revoke ${hostId} from. ${none}\n`
+      + 'Next: pick the org with `quox org switch`, then re-run.';
+  }
+  if (status === 403) {
+    return `Revoking needs a human org admin: only a human org admin can revoke an enrolment credential (agent and service tokens cannot). ${none}\n`
+      + 'Next: sign in as an org admin of this org with `quox login`, then re-run.';
+  }
+  if (status === 400) {
+    return `The instance says ${hostId} is not a valid host id. ${none}\n`
+      + 'Next: copy the exact host id from `quox fleet agents`.';
+  }
+  if (status === 503) {
+    return `The instance's enrolment credential store is unavailable right now. ${none}\n`
+      + 'Next: check the collector with `quox doctor`, then re-run.';
+  }
+  return null;
+}
+
+/** POST /api/v1/agents/enroll/revoke with only the host id; the org comes from the session. */
+export async function revokeEnrolment(client, hostId) {
+  const ep = resolveEndpoint('v1.agents.enroll.revoke');
+  let data;
+  try {
+    data = await client.post(ep.path, { service: ep.service, body: { host_id: hostId } });
+  } catch (err) {
+    const msg = unenrolErrorMessage(err, hostId);
+    if (msg) {
+      const e = new Error(msg);
+      e.status = err.status;
+      if (err.exitCode !== undefined) e.exitCode = err.exitCode;
+      throw e;
+    }
+    throw err;
+  }
+  if (!data || data.ok !== true) {
+    throw new Error(`The instance answered but did not confirm the revoke for ${hostId}; treat it as not revoked.\n`
+      + `Next: run \`quox fleet unenrol ${hostId}\` again, or check \`quox fleet agents\`.`);
+  }
+  return data;
 }
 
 /** Validate a { pem, pin } pair and return the shell-safe parts (base64 only, so nothing can break out of quotes). */
@@ -596,6 +950,31 @@ export function registerFleetCommands(program, ctx) {
     });
 
   fleet
+    .command('ping [host]')
+    .description('Refresh Bastion host state by pinging every host (or one); org admin, writes a quox.fleet.ping evidence envelope')
+    .action(async (host) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.ping');
+      const data = await client.post(ep.path, { service: ep.service, body: host ? { host } : {}, timeout: 60000 });
+      const results = data.results || [];
+      const summary = data.summary || { requested: results.length, reachable: results.filter(r => r.reachable).length, unreachable: results.filter(r => !r.reachable).length };
+      if (program.opts().output === 'json') {
+        formatDetail({ success: data.success !== false, results, summary }, { format: 'json' });
+        return;
+      }
+      formatOutput({
+        columns: ['host_id', 'reachable', 'latency'],
+        headers: ['Host', 'Reachable', 'Latency'],
+        rows: results.map(r => ({
+          host_id: r.host_id,
+          reachable: r.reachable ? 'yes' : (r.error ? `no (${r.error})` : 'no'),
+          latency: typeof r.latency_ms === 'number' ? `${r.latency_ms}ms` : '-',
+        })),
+      }, { format: program.opts().output, emptyMessage: 'No hosts answered the ping.' });
+      printInfo(`${summary.reachable} of ${summary.requested} reachable, ${summary.unreachable} unreachable`);
+    });
+
+  fleet
     .command('gpu')
     .description('List the durable GPU fleet')
     .action(async () => {
@@ -610,16 +989,476 @@ export function registerFleetCommands(program, ctx) {
       }, { format: program.opts().output, emptyMessage: 'No GPU nodes enrolled yet.' });
     });
 
-  fleet
-    .command('tools')
-    .description('List available fleet tools')
+  // HYPERION-NEXT P13 S1 (quoxbastion#50): bind this org to its OWN Bastion (a vault credential of type bastion).
+  // Store only for now: nothing routes fleet reads to it until P13 S3. `test` comes in S2. set and clear are a human
+  // org admin's act (the collector refuses anyone else, and chat never runs them); the token is never printed.
+  const bastion = fleet
+    .command('bastion')
+    .description('This org\'s own Bastion: bind one from the vault, show what is bound, or clear it');
+
+  bastion
+    .command('show')
+    .description('Show the Bastion bound to this org: URL, TLS fingerprint, when and by whom, and the last test (never the token)')
+    .option('--json', 'print the raw answer as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.bastion.binding.get');
+      const data = await client.get(ep.path, { service: ep.service });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`The Bastion binding could not be read: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'bastion_show_failed', next: 'quox fleet bastion show' });
+      }
+      if (options.json || program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printBastionBinding(data);
+    });
+
+  bastion
+    .command('set')
+    .description('Bind this org to its own Bastion, from a vault credential of type bastion (human org admin). The URL and certificate are checked first.')
+    .requiredOption('--credential <id>', 'the vault credential id (quox vault list)')
+    .action(async (options) => {
+      auth.requireAuth();
+      const id = String(options.credential || '').trim();
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new QuoxUserError(`"${options.credential}" is not a vault credential id.`, { code: 'bad_args', next: 'quox vault list' });
+      const ep = resolveEndpoint('v1.fleet.bastion.binding.set');
+      const data = await client.put(ep.path, { service: ep.service, body: { credential_id: id } });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`No Bastion was bound: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'bastion_set_failed', next: 'quox fleet bastion show' });
+      }
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      const how = data.verified_by === 'pinned_fingerprint' ? 'certificate matches the pinned fingerprint' : data.verified_by === 'public_chain' ? 'certificate chains to a public CA' : 'certificate checked';
+      printEvent(glyphLine('bastion', 'org bastion bound', { result: `${(data.binding && data.binding.base_url) || '-'} (${how})`, status: 'ok' }));
+      printSuccess(`Bound this org to its own Bastion (${how.replace('certificate', 'the certificate')})`);
+      printBastionBinding(data);
+    });
+
+  // HYPERION-NEXT P13 S2: test the bound Bastion through the collector (any member of the org; it is a read). A failure
+  // is an error in plain words with a non-zero exit, never "0 hosts". The collector never sends the token.
+  bastion
+    .command('test')
+    .description('Test this org\'s own Bastion: its health check and the host count, over the pinned TLS check (records the result for show)')
+    .option('--json', 'print the raw answer as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.bastion.test');
+      let data;
+      try {
+        data = await client.post(ep.path, { service: ep.service, body: {}, timeout: 30000 });
+      } catch (err) {
+        const b = err && err.body && typeof err.body === 'object' ? err.body : null;
+        if (!b) throw err;
+        data = b;
+      }
+      if (!data || data.success === false || !data.test) {
+        throw new QuoxUserError(`The Bastion test did not run: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'bastion_test_failed', next: 'quox fleet bastion show' });
+      }
+      const t = data.test;
+      const asJson = options.json || program.opts().output === 'json';
+      if (asJson) formatDetail(data, { format: 'json' });
+      if (!t.ok) {
+        if (!asJson) printEvent(glyphLine('bastion', 'org bastion test', { result: t.error || 'failed', status: 'fail' }));
+        throw new QuoxUserError(`Bastion test failed: ${t.error || t.error_code || 'no reason given'}`, { code: t.error_code || 'bastion_test_failed', next: 'quox fleet bastion show' });
+      }
+      if (asJson) return;
+      const hosts = `${t.host_count} host${t.host_count === 1 ? '' : 's'}`;
+      const how = t.verified_by === 'pinned_fingerprint' ? 'certificate matches the pinned fingerprint' : t.verified_by === 'public_chain' ? 'certificate chains to a public CA' : 'certificate checked';
+      printEvent(glyphLine('bastion', 'org bastion test', { result: `${hosts} (${how})`, status: 'ok' }));
+      printSuccess(`Bastion test passed: ${data.base_url || 'the bound Bastion'} answered, ${hosts} in its registry (${how})`);
+      if (data.note) console.log(`  ${data.note}`);
+    });
+
+  // HYPERION-NEXT P13 S4: this org's approval-grant signing key PUBLIC key, so a human org admin can switch on their
+  // bound Bastion's approval gate. The collector takes the org from the signed-in user (no org is sent) and returns
+  // only the public key, its fingerprint and key id. An error is an error, never an empty key line.
+  bastion
+    .command('approval-key')
+    .description('Show this org\'s approval-grant public key and the YAML that switches on your Bastion\'s approval gate (human org admin)')
+    .option('--json', 'print the raw answer as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.bastion.approval_key.get');
+      let data;
+      try {
+        data = await client.get(ep.path, { service: ep.service });
+      } catch (err) {
+        const b = err && err.body && typeof err.body === 'object' ? err.body : null;
+        if (!b) throw err;
+        data = b;
+      }
+      if (!data || data.success === false || typeof data.public_key !== 'string' || !data.public_key || typeof data.fingerprint !== 'string' || !data.fingerprint) {
+        throw new QuoxUserError(`The approval key could not be read: ${(data && (data.error || data.error_code)) || 'the collector answered without a key'}`, { code: (data && data.error_code) || 'approval_key_failed', next: 'quox fleet bastion show' });
+      }
+      if (options.json || program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printEvent(glyphLine('bastion', 'org approval key', { result: data.fingerprint, status: 'ok' }));
+      console.log(`  Public key:  ${data.public_key}`);
+      console.log(`  Fingerprint: ${data.fingerprint} (sha256 of the key)`);
+      if (data.key_id) console.log(`  Key id:      ${data.key_id}`);
+      console.log('');
+      console.log('  Paste this into your Bastion config to switch its approval gate on (mode is always, risky or never):');
+      console.log('');
+      console.log(`approval:\n  mode: risky\n  trusted_public_keys:\n    - ${data.public_key}`);
+    });
+
+  bastion
+    .command('clear')
+    .description('Remove this org\'s Bastion binding (human org admin). Asks first unless --yes.')
+    .option('-y, --yes', 'skip the confirmation (required without a terminal)')
+    .action(async (options) => {
+      auth.requireAuth();
+      if (!(options.yes || program.opts().yes)) {
+        const isTTY = ctx.isTTY || (() => Boolean(process.stdin.isTTY));
+        if (!isTTY()) {
+          throw new QuoxUserError('quox fleet bastion clear needs confirmation; re-run with --yes in a non-interactive shell (quox fleet bastion clear --yes).', { code: 'confirm_required', next: 'quox fleet bastion clear --yes' });
+        }
+        const ask = ctx.ask || (async (message) => {
+          const { default: inquirer } = await import('inquirer');
+          const a = await inquirer.prompt([{ type: 'confirm', name: 'ok', message, default: false }]);
+          return a.ok;
+        });
+        const ok = await ask('Clear this org\'s Bastion binding? The vault credential itself is kept.');
+        if (!ok) { console.log('Not cleared. The binding is unchanged.'); return; }
+      }
+      const ep = resolveEndpoint('v1.fleet.bastion.binding.clear');
+      const data = await client.delete(ep.path, { service: ep.service });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`The Bastion binding was not cleared: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'bastion_clear_failed', next: 'quox fleet bastion show' });
+      }
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      if (data.cleared) printSuccess('Cleared this org\'s Bastion binding. The vault credential is kept.');
+      else printInfo('No Bastion was bound to this org, so there was nothing to clear.');
+    });
+
+  // HYPERION-NEXT P10: bare-metal hardware health (fans, power supplies, temperatures, memory, CPU, RAID, disks).
+  const hw = fleet
+    .command('hw')
+    .description('Hardware health of the bare-metal hosts (fans, PSUs, memory, CPU, RAID, disks); give a host for its findings')
+    .argument('[host]', 'one host: list its findings with what they mean and what to do')
+    .action(async (host) => {
+      auth.requireAuth();
+      const json = program.opts().output === 'json';
+      if (host) {
+        const ep = resolveEndpoint('v1.fleet.hw.get', { host });
+        const data = await client.get(ep.path, { service: ep.service });
+        if (json) { formatDetail(data, { format: 'json' }); return; }
+        printHwHost(data.report || {}, data.baseline);
+        return;
+      }
+      const ep = resolveEndpoint('v1.fleet.hw.list');
+      const data = await client.get(ep.path, { service: ep.service });
+      if (json) { formatDetail(data, { format: 'json' }); return; }
+      formatOutput({
+        columns: ['host', 'overall', 'fans', 'psu', 'memory', 'cpu', 'raid', 'disks', 'temps', 'findings', 'checked'],
+        headers: ['Host', 'Overall', 'Fans', 'PSU', 'Memory', 'CPU', 'RAID', 'Disks', 'Temps', 'Findings', 'Checked'],
+        rows: (data.hosts || []).map(formatHwRow),
+      }, { format: program.opts().output, emptyMessage: data.no_fleet_for_org ? (data.message || 'This organisation has no fleet hosts on this Quox instance.') : 'No hardware reports yet. Run: quox fleet hw refresh' });
+      const o = data.overall || {};
+      if ((data.hosts || []).length) printInfo(`${o.fault || 0} fault, ${o.warn || 0} warn, ${o.ok || 0} ok, ${o.unknown || 0} unknown. Details: quox fleet hw <host>`);
+      if (data.poller) printInfo(`Poller: ${data.poller.armed ? `on, every ${Math.round((data.poller.interval_ms || 0) / 60000)} min` : 'off (FLEET_HW_POLL=1 turns it on)'}${data.poller.state && data.poller.state.last_outcome ? `, last tick ${data.poller.state.last_outcome}` : ''}`);
+      if (data.alerts) printInfo(`Alerts: ${data.alerts.enabled ? 'on, one inbox notification per new fault' : `off (${data.alerts.env_flag || 'FLEET_HW_ALERTS'}=1 turns them on)`}`);
+    });
+
+  hw
+    .command('events')
+    .description('Hardware event log (IPMI SEL) entries across the bare-metal hosts')
+    .option('--since <window>', 'only events since this window (30m, 12h, 1d, 2w) or ISO time', '1d')
+    .option('--host <host>', 'one host only')
+    .option('--severity <level>', 'fault, warn or info')
+    .option('--limit <n>', 'most events to return (max 1000)', '200')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.hw.events');
+      const query = { since: options.since, limit: options.limit };
+      if (options.host) query.host = options.host;
+      if (options.severity) query.severity = options.severity;
+      const data = await client.get(ep.path, { service: ep.service, query });
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      formatOutput({
+        columns: ['when', 'host', 'severity', 'sensor', 'event'],
+        headers: ['When', 'Host', 'Severity', 'Sensor', 'Event'],
+        rows: (data.events || []).map((e) => ({
+          when: e.ts ? e.ts.replace('T', ' ').slice(0, 19) : (e.raw_time || '-'),
+          host: e.host,
+          severity: e.severity,
+          sensor: e.sensor || '-',
+          event: [e.event, e.direction, e.detail].filter(Boolean).join(' | '),
+        })),
+      }, { format: program.opts().output, emptyMessage: data.no_fleet_for_org ? (data.message || 'This organisation has no fleet hosts on this Quox instance.') : `No hardware events since ${options.since}.` });
+    });
+
+  // HYPERION-NEXT P11: the weekly hardware report (what needs attention, what got worse, parts to buy).
+  const report = hw
+    .command('report')
+    .description('Weekly hardware report for the bare-metal hosts: what needs attention, what is new, resolved or got worse, and the parts to buy')
+    .option('--days <n>', 'window in days, 1 to 90 (default 7)')
+    .option('--since <date>', 'start of the window (a date or ISO time) instead of --days')
+    .option('--json', 'print the raw report as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const query = {};
+      if (options.days !== undefined && options.since !== undefined) throw new QuoxUserError('Give --days or --since, not both.', { code: 'bad_args', next: 'quox fleet hw report --days 7' });
+      if (options.days !== undefined) {
+        const d = String(options.days);
+        if (!/^\d{1,3}$/.test(d) || Number(d) < 1 || Number(d) > 90) throw new QuoxUserError(`--days must be a whole number from 1 to 90, not "${d}".`, { code: 'bad_args', next: 'quox fleet hw report --days 7' });
+        query.days = String(Number(d));
+      }
+      if (options.since !== undefined) {
+        const t = Date.parse(String(options.since));
+        if (!Number.isFinite(t)) throw new QuoxUserError(`--since must be a date like 2026-11-01, not "${options.since}".`, { code: 'bad_args', next: 'quox fleet hw report --since 2026-11-01' });
+        query.since = new Date(t).toISOString();
+      }
+      const ep = resolveEndpoint('v1.fleet.hw.report');
+      const data = await client.get(ep.path, { service: ep.service, query });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`The hardware report could not be built: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'report_failed', next: 'quox fleet hw' });
+      }
+      if (options.json || program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printHwWeekly(data);
+    });
+
+  // HYPERION-NEXT P11 (scheduled delivery): the weekly report delivered to the operator org inbox on a schedule kept
+  // server-side per org (default off, Monday 08:00 UTC). The collector delivers only when FLEET_HW_WEEKLY=1 too.
+  report
+    .command('schedule')
+    .description('Show when the weekly hardware report is delivered to the inbox (on/off, day, hour UTC), when it last went and any delivery error')
+    .option('--json', 'print the raw setting as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.hw.report.schedule.get');
+      const data = await client.get(ep.path, { service: ep.service });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`The weekly report schedule could not be read: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'schedule_failed', next: 'quox fleet hw' });
+      }
+      // `report` has its own --json, so commander may hand the flag to the parent: read both.
+      if (options.json || report.opts().json || program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printHwSchedule(data);
+    });
+
+  report
+    .command('set-schedule')
+    .description('Turn the weekly hardware report delivery on or off and set its day and hour (UTC); human org admin')
+    .option('--on', 'deliver the report every week')
+    .option('--off', 'stop delivering it')
+    .option('--day <day>', 'mon, tue, wed, thu, fri, sat or sun (default mon)')
+    .option('--hour <hour>', 'hour of day in UTC, 0 to 23 (default 8)')
+    .action(async (options) => {
+      auth.requireAuth();
+      if (options.on && options.off) throw new QuoxUserError('Give --on or --off, not both.', { code: 'bad_args', next: 'quox fleet hw report set-schedule --on' });
+      const body = {};
+      if (options.on) body.enabled = true;
+      if (options.off) body.enabled = false;
+      if (options.day !== undefined) {
+        const d = String(options.day).toLowerCase();
+        if (!HW_REPORT_DAYS.includes(d)) throw new QuoxUserError(`--day must be one of ${HW_REPORT_DAYS.join(', ')}, not "${options.day}".`, { code: 'bad_args', next: 'quox fleet hw report set-schedule --day mon' });
+        body.day = d;
+      }
+      if (options.hour !== undefined) {
+        const h = String(options.hour);
+        if (!/^\d{1,2}$/.test(h) || Number(h) > 23) throw new QuoxUserError(`--hour must be a whole number from 0 to 23 (UTC), not "${h}".`, { code: 'bad_args', next: 'quox fleet hw report set-schedule --hour 8' });
+        body.hour = Number(h);
+      }
+      if (!Object.keys(body).length) throw new QuoxUserError('Nothing to change: give --on, --off, --day or --hour.', { code: 'bad_args', next: 'quox fleet hw report set-schedule --on' });
+      const ep = resolveEndpoint('v1.fleet.hw.report.schedule.set');
+      const data = await client.put(ep.path, { service: ep.service, body });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`The weekly report schedule was not changed: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'schedule_failed', next: 'quox fleet hw report schedule' });
+      }
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printSuccess('Updated the weekly hardware report schedule');
+      printHwSchedule(data);
+    });
+
+  report
+    .command('send')
+    .description('Deliver the weekly hardware report to the inbox now (does not count as the scheduled week); prints the inbox item id')
     .action(async () => {
       auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.hw.report.send');
+      const data = await client.post(ep.path, { service: ep.service, body: {} });
+      if (!data || data.success === false) {
+        throw new QuoxUserError(`The weekly hardware report was not delivered: ${(data && (data.error || data.error_code)) || 'no answer from the collector'}`, { code: (data && data.error_code) || 'send_failed', next: 'quox fleet hw report' });
+      }
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printSuccess(`Delivered the weekly hardware report to the inbox (item ${data.item_id || '-'})${data.deduplicated ? ', the same report was already there' : ''}`);
+      if (data.verdict) printInfo(data.verdict);
+      printHwTelegram(data.telegram);
+    });
+
+  hw
+    .command('refresh')
+    .description('Check the bare-metal hardware now (read-only IPMI, RAID and SMART reads) and store a fresh report')
+    .argument('[host]', 'one host only (default: every bare-metal host)')
+    .action(async (host) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.hw.refresh');
+      const data = await client.post(ep.path, { service: ep.service, body: host ? { hosts: [host] } : {}, timeout: 600000 });
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      formatOutput({
+        columns: ['host', 'overall', 'faults', 'warns', 'top'],
+        headers: ['Host', 'Overall', 'Faults', 'Warnings', 'Top finding'],
+        rows: (data.hosts || []).map((h) => ({ host: h.host, overall: h.overall, faults: h.faults ?? 0, warns: h.warns ?? 0, top: (h.findings && h.findings[0] && h.findings[0].title) || '-' })),
+      }, { format: program.opts().output, emptyMessage: 'No bare-metal host answered.' });
+      for (const u of data.unreachable || []) printWarning(`${u.host}: no hardware answer (${u.error})`);
+      printInfo(`${(data.hosts || []).length} host(s) checked, ${data.reads || 0} read(s), ${data.failures || 0} failure(s). Collection ${data.collection_id || '-'}`);
+    });
+
+  // HYPERION-NEXT P10: the hardware parts ("shopping") list, kept server-side per org. Faults on replaceable parts
+  // (fans, PSUs, RAID, disks, memory) add themselves; people add the rest and move items needed -> ordered -> fitted.
+  const parts = hw
+    .command('parts')
+    .description('Hardware parts to buy for the bare-metal hosts (open items; failed fans, PSUs, RAID batteries, disks and memory add themselves)')
+    .option('--all', 'include fitted and dropped items')
+    .option('--json', 'print the raw list as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('v1.fleet.hw.parts.list');
+      const data = await client.get(ep.path, { service: ep.service, query: options.all ? { all: '1' } : {} });
+      if (options.json || program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      const list = data.parts || [];
+      formatOutput({
+        columns: ['id', 'host', 'part', 'part_number', 'priority', 'status', 'why', 'added'],
+        headers: ['ID', 'Host', 'Part', 'Part No.', 'Priority', 'Status', 'Why', 'Added'],
+        rows: list.map((p) => ({
+          id: p.part_id, host: p.host, part: p.part, part_number: p.part_number || '-', priority: p.priority,
+          status: p.finding_cleared && ['needed', 'ordered'].includes(p.status) ? `${p.status} (fault cleared)` : p.status,
+          why: p.reason || '-', added: p.created_at ? p.created_at.slice(0, 10) : '-',
+        })),
+      }, { format: program.opts().output, emptyMessage: options.all ? 'The hardware parts list is empty.' : 'No hardware parts needed. Add one: quox fleet hw parts add --host <host> --part <text>' });
+      if (list.length) {
+        const by = (st) => list.filter((p) => p.status === st).length;
+        printInfo(`${list.length} part(s): ${by('needed')} needed, ${by('ordered')} ordered${options.all ? `, ${by('fitted')} fitted, ${by('dropped')} dropped` : ''}`);
+      }
+      for (const p of list.filter((x) => x.finding_cleared && ['needed', 'ordered'].includes(x.status))) {
+        printInfo(`${p.host}: the fault behind ${p.part_id} no longer shows. If the part is in: quox fleet hw parts set ${p.part_id} --status fitted`);
+      }
+    });
+
+  const printPart = (p) => {
+    if (!p) return;
+    console.log(`${p.part_id}  ${p.host}  ${p.part}${p.part_number ? ` (${p.part_number})` : ''}  priority ${p.priority}, ${p.status}`);
+  };
+
+  parts
+    .command('add')
+    .description('Add a part to buy for a bare-metal host')
+    .requiredOption('--host <host>', 'the host it is for')
+    .requiredOption('--part <text>', 'what to buy (up to 200 characters)')
+    .option('--part-number <pn>', 'the manufacturer part number')
+    .option('--why <text>', 'why it is needed')
+    .option('--priority <level>', 'now, soon or later (default soon)')
+    .action(async (options) => {
+      auth.requireAuth();
+      if (!HW_HOST_RE.test(String(options.host))) throw new Error(`not a safe short hostname: ${JSON.stringify(String(options.host).slice(0, 40))}`);
+      if (options.priority !== undefined && !HW_PART_PRIORITIES.includes(options.priority)) throw new Error('--priority must be now, soon or later');
+      const body = { host: options.host, part: options.part };
+      if (options.partNumber !== undefined) body.part_number = options.partNumber;
+      if (options.why !== undefined) body.reason = options.why;
+      if (options.priority !== undefined) body.priority = options.priority;
+      const ep = resolveEndpoint('v1.fleet.hw.parts.add');
+      const data = await client.post(ep.path, { service: ep.service, body });
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printSuccess('Added to the hardware parts list');
+      printPart(data.part);
+    });
+
+  parts
+    .command('set')
+    .description('Change a part on the list: mark it ordered, fitted or dropped, reprioritise it or record its part number')
+    .argument('<id>', 'the part id (HWP_...)')
+    .option('--status <status>', 'needed, ordered, fitted or dropped')
+    .option('--priority <level>', 'now, soon or later')
+    .option('--part-number <pn>', 'the manufacturer part number')
+    .option('--note <text>', 'a short note (order number, supplier)')
+    .action(async (id, options) => {
+      auth.requireAuth();
+      if (!/^HWP_[0-9A-F]{16}$/.test(String(id))) throw new Error(`not a part id (HWP_ followed by 16 hex characters): ${JSON.stringify(String(id).slice(0, 40))}`);
+      if (options.status !== undefined && !HW_PART_STATUSES.includes(options.status)) throw new Error('--status must be needed, ordered, fitted or dropped');
+      if (options.priority !== undefined && !HW_PART_PRIORITIES.includes(options.priority)) throw new Error('--priority must be now, soon or later');
+      const body = {};
+      if (options.status !== undefined) body.status = options.status;
+      if (options.priority !== undefined) body.priority = options.priority;
+      if (options.partNumber !== undefined) body.part_number = options.partNumber;
+      if (options.note !== undefined) body.note = options.note;
+      if (!Object.keys(body).length) throw new Error('nothing to change: give --status, --priority, --part-number or --note');
+      const ep = resolveEndpoint('v1.fleet.hw.parts.set', { id });
+      const data = await client.patch(ep.path, { service: ep.service, body });
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printSuccess('Updated the hardware parts list');
+      printPart(data.part);
+    });
+
+  // HYPERION-NEXT P10 slice 2: blink the chassis identify light so a person can find the server in the rack.
+  // An ACTION on the BMC, never card-free: it goes through ssh_exec, where `ipmitool chassis identify <n>` is not an
+  // allowlisted read, so the call is held for a human approval card like any other fleet write.
+  hw
+    .command('identify')
+    .description('Blink a host\'s chassis identify light so it can be found in the rack (held for approval)')
+    .argument('<host>', 'the bare-metal host')
+    .option('--seconds <n>', 'how long the light blinks, 30 to 600 seconds', '120')
+    .option('--reason <text>', 'why; shown on the approval card')
+    .option('--org <id>', 'org ID (overrides active org; required for QUOX_SERVICE_KEY automation callers unless QUOX_ORG_ID is set)')
+    .action(async (host, options) => {
+      auth.requireAuth();
+      if (!HW_HOST_RE.test(String(host))) throw new Error(`not a safe short hostname: ${JSON.stringify(String(host).slice(0, 40))}`);
+      const raw = String(options.seconds);
+      const seconds = /^\d{1,3}$/.test(raw) ? Number(raw) : NaN;
+      if (!(seconds >= 30 && seconds <= 600)) throw new Error(`--seconds must be a whole number from 30 to 600 (got ${JSON.stringify(raw.slice(0, 20))})`);
+      const body = {
+        tool_name: 'ssh_exec',
+        input: { host, command: `ipmitool chassis identify ${seconds}` },
+        reason: options.reason ? String(options.reason) : `Blink the identify light on ${host} for ${seconds} seconds so someone can find it in the rack`,
+      };
+      const orgId = auth.getOrgId(options.org || process.env.QUOX_ORG_ID);
+      if (!orgId && process.env.QUOX_SERVICE_KEY) {
+        throw new Error('QUOX_SERVICE_KEY is set but no org could be resolved. Set QUOX_ORG_ID=<org> for automation callers, or pass --org <id>.');
+      }
+      if (orgId) body.org_id = orgId;
+      const ep = resolveEndpoint('v1.tools.execute');
+      const data = await client.post(ep.path, { service: ep.service, body, timeout: 120000 });
+      if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); }
+      const heldId = data && data.pending && (data.approvalId || (data._approval && data._approval.id));
+      const failed = (data && data.success === false) || (data && data.result && data.result.success === false);
+      if (program.opts().output !== 'json') {
+        if (data && data.pending) printInfo(`Held for approval (${heldId || 'pending'}). Once approved, the identify light on ${host} blinks for ${seconds} seconds.`);
+        else if (failed) printWarning(`The identify light on ${host} could not be turned on: ${(data && (data.error || (data.result && data.result.error))) || 'the command failed'}`);
+        else console.log(`The identify light on ${host} is blinking for ${seconds} seconds.`);
+      }
+      if (heldId) console.error(`after approval run: quox approvals result ${heldId}`);
+      if (failed && !(data && data.pending)) process.exitCode = 1;
+    });
+
+  fleet
+    .command('tools')
+    .description('List available fleet tools (the total and per-category counts come first)')
+    .option('--summary', 'print only the total and the count per category')
+    .option('--limit <n>', 'show only the first n tools (the total and per-category counts are kept)')
+    .action(async (options) => {
+      auth.requireAuth();
+      // SDK-TEAM 2026-11-15 (fleet-tools-count ev_mwid2jur_8f6d0d): chat narrowed the cut list with --limit, as on the
+      // siblings, and was refused. A limited read keeps the total so a count is never taken off a cut list.
+      let limit = null;
+      if (options.limit !== undefined) {
+        const l = String(options.limit).trim();
+        if (!/^\d{1,5}$/.test(l) || Number(l) < 1) throw new QuoxUserError(`--limit must be a whole number of 1 or more, not "${options.limit}".`, { code: 'bad_args', next: 'quox fleet tools --limit 20' });
+        limit = Number(l);
+      }
       const data = await client.get(resolveEndpoint('v1.tools.list').path, { service: resolveEndpoint('v1.tools.list').service });
+      // chatgen9 fleet-tools-count: the full list (~279 rows) is cut in chat, so the total must lead the output.
+      const summary = fleetToolsSummary(data);
+      const all = Array.isArray(data) ? data : (data && Array.isArray(data.tools) ? data.tools : []);
+      if (program.opts().output === 'json') {
+        if (options.summary) { console.log(JSON.stringify({ total: summary.total, by_category: Object.fromEntries(summary.byCategory) }, null, 2)); return; }
+        if (limit !== null) {
+          const shown = all.slice(0, limit);
+          console.log(JSON.stringify({ total: summary.total, showing: shown.length, by_category: Object.fromEntries(summary.byCategory), tools: shown }, null, 2));
+          return;
+        }
+      } else {
+        console.log(summary.line);
+        if (options.summary) return;
+      }
       formatOutput({
         columns: ['name', 'description', 'category'],
         headers: ['Name', 'Description', 'Category'],
-        rows: data.tools || data,
+        rows: limit !== null ? all.slice(0, limit) : (data.tools || data),
       }, { format: program.opts().output });
     });
 
@@ -690,6 +1529,9 @@ export function registerFleetCommands(program, ctx) {
       const failed = (data && data.success === false) || (data && data.result && data.result.success === false);
       if (failed && !(data && data.pending)) process.exitCode = 1;
     });
+
+  // BASTION-JANUS P3: the governed fleet recipe library (lib/commands/fleetRecipe.js).
+  registerFleetRecipeCommands(fleet, { client, auth, program });
 
   fleet
     .command('host-update <hostId>')
@@ -1027,7 +1869,7 @@ export function registerFleetCommands(program, ctx) {
     .option('--arch <arch>', `target CPU: ${ENROL_ARCH.join('|')} (default: amd64)`)
     // NOTE: no --print flag. Printing is the default, and `--print` anywhere in argv is claimed by the
     // root headless-chat router (lib/quoxon/route.js), which would swallow this whole command.
-    .option('--run', 'run it on <host> through the governed exec path (needs <host> already reachable by the Bastion; may wait on approval)')
+    .option('--run', 'run it on <host> through the governed exec path, as two governed steps: a one-time key pair on <host>, then the install (needs <host> already reachable by the Bastion; under an approval policy that is up to 2 approvals, key pair first, then install: approve each and re-run)')
     .option('--insecure-tls', 'opt in to skipping TLS verification when fetching the installer (self-signed certs). Off by default; prints a warning')
     .option('--exec-org <id>', 'org ID for the governed exec calls (with --run)')
     .option('--wait <seconds>', 'with --run: how long to wait for the host to show up', '120')
@@ -1086,11 +1928,13 @@ export function registerFleetCommands(program, ctx) {
           );
         }
       }
-      const command = buildEnrolCommand({ base: installerBase, collector, hostId: host, insecureTls, tlsPin, binarySha256 });
-
+      // SDK-AGENT-ENROL: only now, with every check passed, mint the single-use token for the ACTIVE org (the
+      // collector takes the org from this session) and append it, so the host enrols into that org with its own key.
       if (!options.run) {
+        const enrol = await issueEnrolToken(client, host);
+        const command = withEnrolCredentials(buildEnrolCommand({ base: installerBase, collector, hostId: host, insecureTls, tlsPin, binarySha256 }), enrol);
         if (isJson) {
-          console.log(JSON.stringify({ host_id: host, os, arch, installer_url: `${installerBase}/install`, collector, insecure_tls: insecureTls, tls_pin: tlsPin ? `sha256//${tlsPin.pin}` : null, binary_sha256: binarySha256, command }, null, 2));
+          console.log(JSON.stringify({ host_id: host, os, arch, installer_url: `${installerBase}/install`, collector, insecure_tls: insecureTls, tls_pin: tlsPin ? `sha256//${tlsPin.pin}` : null, binary_sha256: binarySha256, org_id: enrol.orgId, enrol_token_expires_at: enrol.expiresAt || null, command }, null, 2));
           return;
         }
         if (!probe.collectorUrl) {
@@ -1106,23 +1950,65 @@ export function registerFleetCommands(program, ctx) {
         console.log();
         console.log(`  ${chalk.bold(command)}`);
         console.log();
+        console.log(chalk.dim(`  It enrols into org ${enrol.orgId} with its own key. The command is single use and expires in 15 minutes.`));
         console.log(chalk.dim('  Then `quox fleet agents` and `quox fleet hosts` list it once it heartbeats.'));
         console.log(chalk.dim('  The host must be able to reach ' + collector + ' (the instance\'s collector).'));
         console.log();
         return;
       }
 
-      // --run: governed ssh_exec to <host>, detached and polled.
+      // --run: the token never rides in a command (see ENROL_KEYGEN_COMMAND). First a one-time key pair on <host>,
+      // then the token is minted and sealed to its public half; only the ciphertext travels in the governed exec.
+      say(printInfo, `Preparing a one-time enrol key on ${host}...`);
+      const keygen = describeGovernedResult(await governedExec(host, ENROL_KEYGEN_COMMAND, { orgOverride: options.execOrg }));
+      if (keygen.pending) throw approvalError('Preparing the one-time enrol key', keygen);
+      if (!keygen.ok) throw new Error(`Could not prepare the one-time enrol key on ${host} (it needs openssl and sudo): ${keygen.error || keygen.text}`);
+      const { keyDir, publicKeyPem } = parseEnrolKeygen(keygen.text);
+      // SDK-ENROL-LOWS: when the enrol stops after the key pair exists and before an install that can still run,
+      // remove the key dir now over the same governed path (best effort: the key-pair step's timer is the backstop).
+      // The command names only the key dir; the token is never in it.
+      const removeKeyDir = async () => {
+        let res;
+        try { res = describeGovernedResult(await governedExec(host, `sudo rm -rf -- ${shellSingleQuote(keyDir)}`, { orgOverride: options.execOrg, timeout: 60000 })); }
+        catch (err) { res = { ok: false, pending: false, error: err.message }; }
+        if (!res.ok) {
+          say(printWarning, `Could not remove the one-time enrol key dir ${keyDir} on ${host} (${res.pending ? 'waiting on approval' : (res.error || res.text)}); it removes itself within ${ENROL_KEYDIR_TTL_SECONDS / 60} minutes.`);
+        }
+      };
+      let command;
+      try {
+        const enrol = await issueEnrolToken(client, host);
+        command = withSealedEnrolCredentials(
+          buildEnrolCommand({ base: installerBase, collector, hostId: host, insecureTls, tlsPin, binarySha256 }),
+          { sealedToken: sealEnrolToken(enrol.enrolToken, publicKeyPem), keyDir, orgId: enrol.orgId },
+        );
+      } catch (err) {
+        await removeKeyDir();
+        throw err;
+      }
+
+      // governed ssh_exec to <host>, detached and polled.
       say(printInfo, `Installing on ${host} from ${base} (detached, polled)...`);
-      const install = await runDetachedStep(host, {
-        unit: 'quoxagent-enrol',
-        command,
-        orgOverride: options.execOrg,
-      });
+      let install;
+      try {
+        install = await runDetachedStep(host, {
+          unit: 'quoxagent-enrol',
+          command,
+          orgOverride: options.execOrg,
+        });
+      } catch (err) {
+        // Waiting on approval: the approved install still needs the key, so it stays (the timer removes it otherwise).
+        if (/waiting on human approval/.test(err.message)) {
+          err.message += `\nThe one-time enrol key on ${host} removes itself within ${ENROL_KEYDIR_TTL_SECONDS / 60} minutes if the install never runs.`;
+        }
+        throw err;
+      }
       if (install.state === 'timeout') {
         throw new Error(`The install did not finish in time on ${host}. Check \`systemctl status quoxagent-enrol\` and ${install.log} on the host, then re-run.`);
       }
       if (install.state === 'failed') {
+        // The install's own trap already removed the key dir if it ran; this covers a launch that never ran.
+        await removeKeyDir();
         throw new Error(`QuoxAgent install failed on ${host} (exit ${install.exitCode}):\n${install.text}`);
       }
       say(printSuccess, '  install completed.');
@@ -1149,6 +2035,38 @@ export function registerFleetCommands(program, ctx) {
       }
       if (seen) printEvent(glyphLine('bastion', 'host enrolled', { result: `${host} -> ${collector}`, status: 'ok' }));
       else printWarning(`${host} is not listed yet (${detail}). The install succeeded; check \`quox fleet agents\` shortly.`);
+    });
+
+  fleet
+    .command('unenrol <host>')
+    .alias('unenroll')
+    .description('Revoke the per-host enrolment credential of <host> in the active org (human org admin only). Its heartbeats are refused (401) until it is enrolled again with `quox fleet enrol <host>`.')
+    .option('-y, --yes', 'skip the confirmation (required without a terminal)')
+    .action(async (hostId, options) => {
+      auth.requireAuth();
+      const errors = validateUnenrolArgs(hostId);
+      if (errors.length) throw new Error(errors.join('\n'));
+      const host = String(hostId).trim();
+      const isJson = program.opts().output === 'json';
+
+      if (!(options.yes || program.opts().yes)) {
+        const isTTY = ctx.isTTY || (() => Boolean(process.stdin.isTTY));
+        if (!isTTY()) {
+          throw new Error(`quox fleet unenrol needs confirmation; re-run with --yes in a non-interactive shell (quox fleet unenrol ${host} --yes).`);
+        }
+        const ask = ctx.ask || (async (message) => {
+          const { default: inquirer } = await import('inquirer');
+          const a = await inquirer.prompt([{ type: 'confirm', name: 'ok', message, default: false }]);
+          return a.ok;
+        });
+        const ok = await ask(`Revoke the enrolment credential for ${host}? Its heartbeats will be refused until it is enrolled again.`);
+        if (!ok) { console.log('Not unenrolled. Nothing was revoked.'); return; }
+      }
+
+      const data = await revokeEnrolment(client, host);
+      if (isJson) { console.log(JSON.stringify(data, null, 2)); return; }
+      printEvent(glyphLine('bastion', 'host unenrolled', { result: `${host} credential revoked`, status: 'ok' }));
+      console.log(`  ${host}'s heartbeats will now be refused (401) until it is enrolled again with \`quox fleet enrol ${host}\`.`);
     });
 
   fleet

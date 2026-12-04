@@ -38,11 +38,18 @@ function buildCandidateChain({ plan, policyContext } = {}) {
     }
   }
 
-  if (policyContext?.systemDefault) {
+  // QLLAMA-P1d: after a LOCAL primary the implicit system default is a cloud hop nobody chose;
+  // only an operator-declared fallback (policy fallbacks above) may leave the local provider.
+  if (policyContext?.systemDefault && !implicitCloudAfterLocal(plan, policyContext.systemDefault)) {
     push(policyContext.systemDefault.provider, policyContext.systemDefault.model, 'system_default')
   }
 
   return chain
+}
+
+function implicitCloudAfterLocal(plan, candidate) {
+  const { isLocalProvider } = require('./localProviderGuard.js')
+  return !!(plan && isLocalProvider(plan.provider, plan.preset) && !isLocalProvider(candidate?.provider, candidate?.preset))
 }
 
 const RETRYABLE_HTTP_STATUS = new Set([401, 403, 408, 425, 429])
@@ -350,6 +357,12 @@ function clearProviderCooldowns() {
   providerCooldowns.clear()
 }
 
+// QUOXON terminal login: a fresh Claude sign-in (quox provider login claude) clears that one credential's
+// cooldown, so chat stops skipping it for up to AUTH_COOLDOWN_MS after the account was replaced.
+function clearProviderCooldown(provider, credentialKind) {
+  return providerCooldowns.delete(cooldownKey(provider, credentialKind))
+}
+
 // ── Governed chat candidate list ─────────────────────────────────────────
 
 function credentialKindFor(provider, authState = {}) {
@@ -401,7 +414,7 @@ function buildGovernedChatCandidates({ plan, policyContext, authState = {} } = {
   // explicitly blocks hidden fallbacks.
   const allowHiddenFallbacks = policyContext?.policyEnabled !== false
     && policyContext?.policyEnforcement?.block_hidden_fallbacks !== false
-  if (allowHiddenFallbacks && policyContext?.systemDefault) {
+  if (allowHiddenFallbacks && policyContext?.systemDefault && !implicitCloudAfterLocal(plan, policyContext.systemDefault)) {
     push(policyContext.systemDefault.provider, policyContext.systemDefault.model, 'system_default')
   }
 
@@ -571,6 +584,7 @@ module.exports = {
   markProviderCooldown,
   getProviderCooldown,
   clearProviderCooldowns,
+  clearProviderCooldown,
   QUOTA_COOLDOWN_DEFAULT_MS,
   AUTH_COOLDOWN_MS,
 }

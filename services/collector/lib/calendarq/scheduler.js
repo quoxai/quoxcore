@@ -15,6 +15,7 @@
  * is explicitly set.
  */
 
+const { runAttributed } = require('../jobs/defaultRunner.js');
 const { runSync } = require('./syncWorker');
 const store = require('./store');
 const { sweepStuckAttempted } = require('./reconcile');
@@ -44,7 +45,7 @@ function createCalendarqScheduler(deps = {}) {
   async function tick() {
     let connections = [];
     try {
-      connections = store.listAllActiveConnections();
+      connections = runAttributed('calendarq-connections-read', () => store.listAllActiveConnections());
     } catch (e) {
       // AQ-9B audit fix 6: a store read failure must not crash the loop, but
       // silently returning the SAME shape an idle org produces hides a real
@@ -55,7 +56,7 @@ function createCalendarqScheduler(deps = {}) {
     let synced = 0;
     for (const conn of connections) {
       try {
-        const r = await runSync(conn.orgId, conn.id, { fetchImpl, nowMs: now() });
+        const r = await runAttributed('calendarq-sync', () => runSync(conn.orgId, conn.id, { fetchImpl, nowMs: now() }), { org: conn.orgId });
         if (r && r.complete) synced += 1;
       } catch {
         // runSync's own triad already recorded this failure against the
@@ -75,7 +76,7 @@ function createCalendarqScheduler(deps = {}) {
       // L2-C2: a restart sweep for anything left stuck 'attempted' by a
       // crash mid-create — durable (reconcile.js's own backoff bookkeeping
       // applies per-op) and capped, never a second unbounded loop.
-      sweepStuckAttempted({ fetchImpl, nowMs: now() }).catch(() => {});
+      runAttributed('calendarq-stuck-sweep', () => sweepStuckAttempted({ fetchImpl, nowMs: now() })).catch(() => {});
       tick().catch(() => {});
       timer = setInterval(() => { tick().catch(() => {}); }, tickMs);
       if (timer.unref) timer.unref();

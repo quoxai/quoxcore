@@ -7,7 +7,29 @@ import { formatDetail, printSuccess, printInfo } from '../core/output.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { loadResidentProfile, residentLogin, resolveResidentBaseUrl } from '../core/residentAuth.js';
 import { readStoredKit, resolveMyAttach, sessionKey, myAttachState } from './agentAttach.js';
+import { loginPrefillEmail, profileHoldingEmail, isNonDefaultProfile, sameIdentityWarning } from '../core/loginGuard.js';
 import { resolveActing } from '../core/actingAs.js';
+import { QuoxUserError } from '../core/errors.js';
+
+const PASSWORD_POLICY_HINT = 'Password policy: at least 12 characters, with an upper-case letter, a lower-case letter, a digit and a symbol.';
+
+/** whoami line for "-p/--profile given": say which agent is acting when the profile is an agent identity. */
+export function profileActingLine({ actorType, profile, user }) {
+  if (actorType === 'agent') {
+    return `  Acting as agent ${user || 'unknown'} via profile ${profile || 'unknown'} (-p/--profile given)`;
+  }
+  return '  Acting as yourself (-p/--profile given)';
+}
+
+/** Loopback in the same sense as the resident branch's urlIsDefault: not a server anyone deliberately chose. */
+function isLoopbackUrl(url) {
+  if (!url) return true;
+  try {
+    return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
 
 export function registerAuthCommands(program, ctx) {
   const { config, auth, client } = ctx;
@@ -23,7 +45,31 @@ export function registerAuthCommands(program, ctx) {
     .option('--org <orgId>', 'organization to log into')
     .option('--resident', 'authenticate as a resident agent using the on-disk Ed25519 identity, no password, no human')
     .option('--resident-profile <path>', 'path to the resident bootstrap profile (default: ~/.config/quox/resident-profile.json)')
+    .option('--url <url>', 'server to sign in to when -p names a profile that does not exist yet (it is created there)')
     .action(async (options) => {
+      // TRUST-LAYER: `-p <name>` for a profile that does not exist yet was filled in with another profile's (or
+      // the default) server url, so a password typed for one server went to another. Refuse unless --url says
+      // where; an existing profile keeps its own url (repoint it with quox connect, not login). Runs before the
+      // resident branch too: its signed challenge exchange must not go to a server the user never chose either.
+      const target = config.getActiveProfile?.() || null;
+      if (options.url) {
+        let u;
+        try { u = new URL(options.url); } catch { u = null; }
+        if (!u || !['http:', 'https:'].includes(u.protocol)) throw new QuoxUserError(`--url must be an http:// or https:// address, not "${options.url}". Nothing was sent.`, { exitCode: 2, code: 'bad_url' });
+        const wanted = options.url.replace(/\/+$/, '');
+        if (config._vivifiedProfile && target) target.url = wanted;
+        else if (target?.url && target.url.replace(/\/+$/, '') !== wanted) {
+          throw new QuoxUserError(`Profile "${config.getActiveProfileName()}" already signs in to ${target.url}, not ${wanted}. Nothing was sent. To point a profile at another server use: quox connect ${wanted} --profile <name>`, { exitCode: 2, code: 'profile_url_mismatch' });
+        }
+      } else if (config._vivifiedProfile && options.resident && isLoopbackUrl(target?.url)) {
+        // Designed zero-touch resident bootstrap (`quox -p core login --resident` on a fresh box): a loopback url
+        // is not a server anyone chose, so reset it to the local default and let resolveResidentBaseUrl use the
+        // bootstrap file's instance_url; the profile is then stamped from that file below.
+        target.url = 'http://localhost:3000';
+      } else if (config._vivifiedProfile) {
+        throw new QuoxUserError(`Profile "${config._vivifiedProfile}" does not exist, so there is no server to sign in to. Nothing was sent. Give the server: quox -p ${config._vivifiedProfile} login --url <server-url>, or set it up with: quox connect <server-url> --profile ${config._vivifiedProfile}`, { exitCode: 2, code: 'unknown_profile' });
+      }
+
       // Resident agent path: signed-challenge exchange with an Ed25519 key
       // on disk, entirely separate from the email/password flow below.
       if (options.resident) {
@@ -122,6 +168,7 @@ export function registerAuthCommands(program, ctx) {
             type: 'input',
             name: 'email',
             message: 'Email:',
+            default: loginPrefillEmail(config) || undefined,
             validate: v => v.includes('@') || 'Please enter a valid email',
           }]);
           email = ans.email;
@@ -135,6 +182,21 @@ export function registerAuthCommands(program, ctx) {
             mask: '*',
           }]);
           password = ans.password;
+        }
+      }
+
+      // Stop agent-only profiles quietly becoming another profile's (the owner's) identity.
+      if (isNonDefaultProfile(config)) {
+        const holder = profileHoldingEmail(config, email, config.getActiveProfile?.()?.url || null);
+        if (holder) {
+          const msg = sameIdentityWarning(email, holder, config.getActiveProfileName());
+          if (!process.stdin.isTTY) {
+            console.error(`Error: ${msg}\nRefusing in a non-interactive shell. Use the profile's own account, or run interactively and answer y.`);
+            process.exit(1);
+          }
+          const { default: inquirer } = await import('inquirer');
+          const ans = await inquirer.prompt([{ type: 'confirm', name: 'ok', message: msg.replace(/ y\/N$/, ''), default: false }]);
+          if (!ans.ok) { printInfo('Cancelled. Nothing was sent.'); return; }
         }
       }
 
@@ -196,6 +258,7 @@ export function registerAuthCommands(program, ctx) {
   program
     .command('whoami')
     .description('Show current user and session info')
+    .addHelpText('after', '\nAdd --json for machine output (user, email, org, role, mfa, session, profile, actor_type, host_id).')
     .action(async () => {
       auth.requireAuth();
       const data = await client.get(resolveEndpoint('auth.me.list').path, { service: resolveEndpoint('auth.me.list').service });
@@ -309,7 +372,7 @@ export function registerAuthCommands(program, ctx) {
         } else if (acting.source === 'self') {
           printInfo('  Acting as yourself (--as self)');
         } else if (acting.source === 'profile') {
-          printInfo('  Acting as yourself (-p/--profile given)');
+          printInfo(profileActingLine({ actorType, profile: info.profile, user: info.user }));
         } else if (myAttachState().state === 'ambiguous') {
           printInfo('  Acting as yourself: this session has more than one attach (ambiguous), so no agent default applies. Pick one with --as <agent>.');
         }
@@ -337,18 +400,42 @@ export function registerAuthCommands(program, ctx) {
     .command('signup')
     .description('Create a new user account')
     .requiredOption('--email <email>', 'email address')
-    .requiredOption('--password <password>', 'password')
+    .option('--password <password>', 'password (prefer --password-stdin: argv is visible in process lists)')
+    .option('--password-stdin', 'read the password from stdin (one line), no secret in argv or shell history')
     .requiredOption('--name <name>', 'display name')
     .action(async (options) => {
-      const data = await client.post(resolveEndpoint('auth.signup').path, {
-        service: resolveEndpoint('auth.signup').service,
-        body: {
-          email: options.email,
-          password: options.password,
-          display_name: options.name,
-        },
-        noAuth: true,
-      });
+      let password = options.password;
+      if (!password && options.passwordStdin) {
+        const chunks = [];
+        for await (const chunk of process.stdin) chunks.push(chunk);
+        password = Buffer.concat(chunks).toString('utf8').split('\n')[0].trim();
+        if (!password) throw new QuoxUserError('--password-stdin given but stdin was empty', { next: 'Pipe the password in, for example: printf %s "$PW" | quox signup --password-stdin ...' });
+      } else if (password) {
+        console.error('Warning: argv is visible to other users (process list) and lands in shell history, so a password given with --password is exposed. Prefer --password-stdin.');
+      }
+      if (!password) {
+        throw new QuoxUserError('A password is required. Use --password-stdin (reads one line from stdin) or --password <password>.');
+      }
+      const ep = resolveEndpoint('auth.signup');
+      try {
+        await client.post(ep.path, {
+          service: ep.service,
+          body: { email: options.email, password, display_name: options.name },
+          noAuth: true,
+        });
+      } catch (err) {
+        if (err?.status === 400 && err?.code === 'validation_error') {
+          const reason = err.body?.message || err.message;
+          const list = Array.isArray(err.body?.errors) ? err.body.errors.filter((e) => typeof e === 'string' && e !== reason) : [];
+          const detail = [reason, ...list].join('; ');
+          const aboutPassword = /password/i.test(detail);
+          throw new QuoxUserError(`Signup was rejected: ${detail}`, {
+            next: aboutPassword ? PASSWORD_POLICY_HINT : null,
+            code: 'validation_error', status: 400, body: err.body,
+          });
+        }
+        throw err;
+      }
       printSuccess(`Account created for ${options.email}. Check your email for verification.`);
     });
 

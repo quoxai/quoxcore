@@ -125,6 +125,8 @@ async function resolveCredentials({ fetchImpl, env, agentId, orgId }) {
     id: a.credential_id || a.id,
     integration_type: a.integration_type || 'unknown',
     name: a.label || null,
+    // Proof vault/vault-assignment-reach: the tool type the credential is assigned for.
+    ...(a.tool_type ? { tool_type: a.tool_type } : {}),
   }));
   return { ok: true, count: items.length, items };
 }

@@ -48,9 +48,40 @@ export function inkStdout(out, { tap = null } = {}) {
     if (cb) out.write('', cb); // nothing to send: still a barrier behind the earlier writes
     return true;
   } : null;
-  return new Proxy(out, {
+  // QUOXON scroll view (scrollView.js): while Quox draws its own view on the alternate screen, Ink's writes are held
+  // here and replayed in order on release, so the main screen receives exactly what it would have; Ink's write
+  // callbacks still fire at once (nothing waits on the view). `direct` writes straight to the terminal (the view
+  // itself, the clipboard escape). Hold first sends any frame still waiting for its sync bracket, so no half frame
+  // can land on the alternate screen.
+  let gate = null;
+  const gated = write ? (chunk, ...rest) => {
+    if (!gate) return write(chunk, ...rest);
+    const cb = rest.find(a => typeof a === 'function');
+    gate.push([chunk, rest.filter(a => typeof a !== 'function')]);
+    if (cb) setImmediate(cb);
+    return true;
+  } : null;
+  const hold = () => { if (!write) return false; if (!gate) { flush(); gate = []; } return true; };
+  const release = () => { const q = gate || []; gate = null; for (const [c, r] of q) write(c, ...r); };
+  const direct = (s) => { try { return out.write(s); } catch { return false; } };
+  // Resize: Ink repaints its last committed tree at the new width the moment 'resize' fires, which wraps every 78-wide rule for a
+  // beat (owner 2026-10-27: top rule and model label wrapped after 79 -> 58). Listeners for 'resize' run RESIZE_SETTLE_MS late, so
+  // the app (which flags its own listener `resizeFirst`) commits the new column count first and Ink paints the right width once.
+  const lateOf = new WeakMap();
+  const lateListener = (fn) => {
+    if (fn.resizeFirst) return fn;
+    if (!lateOf.has(fn)) lateOf.set(fn, (...a) => { const t = setTimeout(() => fn(...a), RESIZE_SETTLE_MS); t.unref?.(); });
+    return lateOf.get(fn);
+  };
+  const proxy = new Proxy(out, {
     get(target, prop) {
-      if (prop === 'write' && write) return write;
+      if ((prop === 'on' || prop === 'addListener' || prop === 'once') && typeof target[prop] === 'function') return (ev, fn, ...r) => { target[prop](ev, ev === 'resize' && typeof fn === 'function' ? lateListener(fn) : fn, ...r); return proxy; };
+      if ((prop === 'off' || prop === 'removeListener') && typeof target[prop] === 'function') return (ev, fn, ...r) => { target[prop](ev, ev === 'resize' && typeof fn === 'function' ? lateListener(fn) : fn, ...r); return proxy; };
+      if (prop === 'write' && gated) return gated;
+      if (prop === 'hold' && gated) return hold;
+      if (prop === 'release' && gated) return release;
+      if (prop === 'heldCount' && gated) return () => (gate ? gate.length : 0);
+      if (prop === 'direct' && gated) return direct;
       if (prop === 'rows') return Infinity;
       if (prop === 'termRows') return target.rows;
       if (prop === 'frameRows') { const n = diff?.rows(); return n == null ? null : Math.min(n, Math.max(0, (target.rows || n + 1) - 1)); }
@@ -61,7 +92,20 @@ export function inkStdout(out, { tap = null } = {}) {
     },
     set(target, prop, value) { return Reflect.set(target, prop, value, target); }
   });
+  return proxy;
 }
+const RESIZE_SETTLE_MS = 40;
+
+/**
+ * The width to print history at, read from the terminal NOW. The `cols` state lags a resize (the listener attaches after mount,
+ * and the commit is async), and a <Static> item printed at the stale width is wider than the new terminal, so the terminal
+ * breaks it mid-word. Never wider than the state either (a pinned `columns` prop wins when it is narrower).
+ */
+export function liveCols(stdout, stateCols) {
+  const n = Number(stdout?.columns);
+  return Number.isFinite(n) && n > 0 ? Math.min(stateCols, Math.max(MIN_STATIC_COLS, n - 1)) : stateCols;
+}
+const MIN_STATIC_COLS = 20;
 
 /** Real terminal height, or null when unknown (not a TTY, tests). */
 export function termRows(stdout) {
@@ -136,6 +180,26 @@ export function createLineDiff({ columns = () => null, mirror = null } = {}) {
  * the dropped-text replay); the stdout proxy line-diffs same-height frames instead. Never the alternate screen, and
  * no mouse tracking unless the user turns it on (/mouse on, QUOXON-MOUSE): native selection keeps working by default.
  */
-export function inkRenderOptions(stdout, { tap = null } = {}) {
-  return { exitOnCtrlC: false, stdout: inkStdout(stdout, { tap }) };
+export function inkRenderOptions(stdout, { tap = null, stderr = process.stderr } = {}) {
+  const out = inkStdout(stdout, { tap });
+  return { exitOnCtrlC: false, stdout: out, stderr: inkStderr(stderr, out) };
+}
+
+/**
+ * quox#2089: Ink's stderr, in order with its frames. Ink prints console.error/console.warn (Node's own warnings too) as
+ * erase frame (stdout), the text (stderr), redraw frame (stdout), inside one synchronized-update bracket. inkStdout holds
+ * that bracket's stdout writes until it closes, so a stderr write straight to the terminal overtook the erase: it landed
+ * below the old frame, the erase then removed it and only the bottom of the frame, and the top of the frame (gap, rule,
+ * prompt) was left in the scrollback once per message. When both are the same terminal, the text goes through the stdout
+ * path (held and diffed with the frame, and queued while the scroll view is open); a redirected stderr is untouched.
+ */
+export function inkStderr(err, out) {
+  if (!err || !out?.__quoxInk || !err.isTTY || !out.isTTY) return err;
+  return new Proxy(err, {
+    get(target, prop) {
+      if (prop === 'write') return (chunk, ...rest) => out.write(chunk, ...rest);
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    }
+  });
 }

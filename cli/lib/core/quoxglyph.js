@@ -30,6 +30,7 @@ export const ICONS = {
   quoxseo: '📈 QUOXSEO', reach: '💥 REACH', vulcan: '🌋 VULCAN',
   quoxvoice: '📞 QUOXVOICE', quoxsecurity: '🛡️ QUOXSECURITY', quoxpert: '🎓 QUOXPERT',
   quoxslots: '📍 QUOXSLOTS',
+  gripe: '📣 GRIPE',
   quox: 'Ⓠ QUOX'
 };
 export const BUDGETS = { VERB_MAX: 48, RESULT_MAX: 40, LINE_MAX: 120, TREE_MAX: 6, TABLE_MAX: 6 };
@@ -74,7 +75,7 @@ export function line(surface, verb, opts = {}) {
   const col = on();
   const name = brandName(iconFor(surface), col);
   const sep = col ? `${DIM}│${R}` : '│';
-  let tail = opts.result ? trunc(opts.result, BUDGETS.RESULT_MAX) : '';
+  let tail = opts.result ? trunc(opts.result, opts.max || BUDGETS.RESULT_MAX) : '';
   if (opts.ms !== undefined) {
     const d = col ? `${DIM}${opts.ms}ms${R}` : `${opts.ms}ms`;
     tail = tail ? `${tail} ${col ? DIM + '·' + R : '·'} ${d}` : d;
@@ -83,6 +84,26 @@ export function line(surface, verb, opts = {}) {
   if (s) tail += ' ' + (col && s.rgb ? `${fg(s.rgb)}${s.glyph}${R}` : s.glyph);
   const v = trunc(verb, BUDGETS.VERB_MAX);
   return tail ? `${name} ${sep} ${v} ${sep} ${tail}` : `${name} ${sep} ${v}`;
+}
+
+const GRIPE_TITLE_MAX = 50;
+const gripeTitle = (t) => trunc(String(t || '').split('\n')[0].trim(), GRIPE_TITLE_MAX);
+
+/** GRIPE-1460: `📣 GRIPE │ filed #N owner/repo │ "title" ✔` for an issue URL (the URL itself goes on the next line). */
+export function gripeFiledLine(url, title) {
+  const m = /github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)/.exec(String(url || ''));
+  const verb = m ? `filed #${m[2]} ${m[1]}` : 'filed issue';
+  return line('gripe', verb, { result: `"${gripeTitle(title)}"`, status: 'ok', max: GRIPE_TITLE_MAX + 2 });
+}
+
+/** GRIPE-1460: a gripe saved earlier and filed on retry: `📣 GRIPE │ queued gripe filed │ <url> ✔`. */
+export function gripeQueuedFiledLine(url) {
+  return line('gripe', 'queued gripe filed', { result: String(url), status: 'ok', max: 200 });
+}
+
+/** GRIPE-1460: `📣 GRIPE │ file "title" │ ✖ <exact error>`. */
+export function gripeFailedLine(title, error) {
+  return line('gripe', `file "${trunc(gripeTitle(title), 30)}"`, { result: `${STATUS.fail.glyph} ${error}`, max: 400 });
 }
 
 /** Gradient progress meter: ▰▰▰▱ done/total (or pct when total omitted). */

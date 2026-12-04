@@ -27,6 +27,17 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_DIR="${BACKUP_ROOT}/${TIMESTAMP}"
 LOG_FILE="${BACKUP_ROOT}/backup.log"
 RETENTION_DAYS=30
+# ARCHIVE ENCRYPTION (ENQRYPT-SEC, FND_01M6XXGZ337BJ4T0GMBJ050M1P, 2026-11-08).
+# The archive holds .env (MASTER_ENCRYPTION_KEY) and SSH keys, so it is
+# encrypted with age to the PUBLIC keys listed in this file, one age1... per
+# line. The private key never lives on this server. The default sits under
+# /opt/quoxcore, which the auth container bind-mounts (/opt/quoxcore:/opt/quoxcore)
+# and which its job containers inherit, so the scheduler sees the same file as
+# the host. No file means a plaintext archive with a loud warning every run
+# (no backup at all is worse); a configured file that cannot be honoured
+# (unreadable, or age not installed) fails the run instead of silently writing
+# plaintext. See docs/RESTORE_RUNBOOK.md, "Encrypted archives".
+BACKUP_AGE_RECIPIENTS="${BACKUP_AGE_RECIPIENTS:-/opt/quoxcore/.config/quox/backup-age-recipients.txt}"
 
 # SINGLE-RUN LOCK (2026-08-19).
 #
@@ -38,19 +49,43 @@ RETENTION_DAYS=30
 # for no benefit, on a box whose builds were already degrading under disk
 # pressure.
 #
-# Non-blocking on purpose: a second run should EXIT saying why, not queue up
-# behind a job that may have hours left.
+# Non-blocking for quick runs on purpose: a second quick should EXIT saying why,
+# not queue up behind a job that may have hours left. Full runs wait (see below).
 LOCK_FILE="${BACKUP_ROOT}/.backup-quox.lock"
 mkdir -p "$BACKUP_ROOT"
 # 9<> not 9>: `>` TRUNCATES on open, so a second run wiped the holder pid
 # before it could read it and the refusal message said "held by pid " with
 # nothing after it. The pid IS the diagnostic here.
 exec 9<>"$LOCK_FILE"
-if ! flock -n 9; then
+# A FULL backup must never be lost to the lock (2026-10-25 03:02 Weekly Full was
+# recorded failed after 5s because the 02:00 quick was still running, so the week
+# had no full). A full therefore WAITS for the holder, bounded: at most
+# BACKUP_FULL_LOCK_WAIT_SECS (default 2700: 45 min, so wait plus a ~70 min full stays inside the 180 min container deadline) and never past 07:30 UTC, so it
+# cannot collide with the Sunday 08:00 UTC PBS window. A quick stays non-blocking.
+# >>> lock-wait (extracted verbatim by the unit test)
+lock_wait_secs() {
+    local mode_arg=${1:-full} now=${2:-$(date -u +%s)} cap=${BACKUP_FULL_LOCK_WAIT_SECS:-2700}
+    case "$mode_arg" in --quick|-q|--list|-l) echo 0; return 0 ;; esac
+    local cutoff left
+    cutoff=$(date -u -d "@$now" +%Y-%m-%d)
+    cutoff=$(date -u -d "${cutoff} 07:30:00" +%s)
+    left=$(( cutoff - now ))
+    [ "$left" -lt 0 ] && left=0
+    [ "$left" -gt "$cap" ] && left=$cap
+    echo "$left"
+}
+# <<< lock-wait
+LOCK_WAIT=$(lock_wait_secs "${1:-full}")
+if [ "$LOCK_WAIT" -gt 0 ]; then
+    flock -w "$LOCK_WAIT" 9 && LOCK_OK=1 || LOCK_OK=0
+else
+    flock -n 9 && LOCK_OK=1 || LOCK_OK=0
+fi
+if [ "$LOCK_OK" != "1" ]; then
     holder=$(head -n1 "$LOCK_FILE" 2>/dev/null || true)
     holder=${holder:-unknown}
-    echo "backup-quox: another backup is already running (pid ${holder}); refusing to start a second." >&2
-    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) SKIPPED - lock held by pid ${holder}" >> "$LOG_FILE" 2>/dev/null || true
+    echo "backup-quox: another backup is already running (pid ${holder}); refusing to start a second (waited ${LOCK_WAIT}s)." >&2
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) SKIPPED - lock held by pid ${holder} (waited ${LOCK_WAIT}s)" >> "$LOG_FILE" 2>/dev/null || true
     exit 0
 fi
 : >"$LOCK_FILE"
@@ -103,6 +138,39 @@ record_store() {
 }
 
 # ----------------------------------------------------------------------------
+# QUICK vs FULL (daily-backup creep, 2026-10-29)
+#
+# The daily --quick run defers the biggest regenerable or ledger stores to the
+# weekly --full: quoxflow-evidence, Qdrant, and the volt + ward ledgers. A
+# deferred store is recorded with status "deferred" (and deferred_to "full") so
+# verify/restore and a human reading the manifest can tell "absent on purpose"
+# from "missing". restore-quox.sh only restores status "ok" stores, so a deferred
+# store is left untouched on restore. classify_degraded does not count it.
+# ----------------------------------------------------------------------------
+BACKUP_MODE="full"
+DEFERRED_TO_FULL=()
+# QUICK_DEFERRED_STORES: the ONE list of stores a quick run defers, as "store|docker volume|path in
+# volume" (a trailing * globs sqlite -wal/-shm). estimate_backup_data_bytes subtracts exactly these
+# in quick mode, and defer_to_full warns on any store missing here, so the two cannot drift.
+QUICK_DEFERRED_STORES=(
+    "qdrant_data|${CONTAINER_PREFIX}-qdrant-data|_data"
+    "volt_db|${CONTAINER_PREFIX}-collector-data|_data/volt.db*"
+    "ward_db|${CONTAINER_PREFIX}-collector-data|_data/ward.db*"
+    "quoxflow-evidence|${CONTAINER_PREFIX}-quoxflow-data|_data/evidence"
+)
+defer_to_full() {
+    local name=$1 kind=$2 file=$3 extra=${4:-}
+    case " ${QUICK_DEFERRED_STORES[*]} " in
+        *" ${name}|"*) ;;
+        *) warn "defer_to_full: $name is not in QUICK_DEFERRED_STORES; the quick preflight will over-estimate" ;;
+    esac
+    record_store "$name" "$kind" "$file" "deferred" "\"deferred_to\":\"full\"${extra:+,${extra}}"
+    DEFERRED_TO_FULL+=("$name")
+    info "Quick backup: $name deferred to the weekly full backup"
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # REQUIRED vs OPTIONAL components (GRIPE-710)
 #
 # A backup that skips a REQUIRED component must not report plain success: the
@@ -150,6 +218,8 @@ classify_degraded() {
             IFS='|' read -r name _ _ status _ <<< "$rec"
             if [ "$name" = "$req" ]; then found="$status"; reason="store $status"; break; fi
         done
+        # Deliberately deferred to the weekly full by a quick run: not a skip.
+        if [ "$found" = "deferred" ]; then continue; fi
         if [ -z "$found" ]; then
             for rec in ${COMPONENT_RECORDS[@]+"${COMPONENT_RECORDS[@]}"}; do
                 IFS='|' read -r name status reason <<< "$rec"
@@ -202,12 +272,19 @@ list_backups() {
                 echo "  $name  ($size)"
             fi
         done
-        # Also list .tar.gz archives
+        # Also list archives: age-encrypted (.tar.gz.age) and legacy plaintext (.tar.gz)
+        for archive in "$BACKUP_ROOT"/*.tar.gz.age; do
+            if [ -f "$archive" ]; then
+                name=$(basename "$archive")
+                size=$(du -sh "$archive" 2>/dev/null | cut -f1)
+                echo "  $name  ($size, encrypted)"
+            fi
+        done
         for archive in "$BACKUP_ROOT"/*.tar.gz; do
             if [ -f "$archive" ]; then
                 name=$(basename "$archive")
                 size=$(du -sh "$archive" 2>/dev/null | cut -f1)
-                echo "  $name  ($size)"
+                echo "  $name  ($size, UNENCRYPTED)"
             fi
         done
         echo ""
@@ -304,13 +381,34 @@ sqlite_timeout_for() {
     if [ "$t" -gt "$base" ]; then echo "$t"; else echo "$base"; fi
 }
 
+# lowprio_prefix <container>: echo the idle-I/O + low-CPU command prefix the
+# container supports (ionice -c3 nice -n 19, else nice -n 19, else nothing).
+# Probed once per container (cache filled in the main shell by lowprio_probe).
+# Heavy per-DB steps run under it so a backup cannot saturate the host disk
+# and starve live services (collector freezes, 2026-10-24).
+declare -A LOWPRIO_CACHE=()
+lowprio_probe() {
+    local c=$1 p=""
+    [ -n "${LOWPRIO_CACHE[$c]+x}" ] && return 0
+    if docker exec "$c" sh -c 'command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1' 2>/dev/null; then
+        p="ionice -c3 nice -n 19"
+    elif docker exec "$c" sh -c 'command -v nice >/dev/null 2>&1' 2>/dev/null; then
+        p="nice -n 19"
+    fi
+    LOWPRIO_CACHE[$c]=$p
+}
+lowprio_prefix() { echo "${LOWPRIO_CACHE[$1]-}"; }
+
 # sqlite_vacuum_verified <container> <db_path> <dbname>: VACUUM INTO a scratch
 # copy inside the container and quick_check it; 0 only for a verified copy.
 sqlite_vacuum_verified() {
-    local container=$1 db_path=$2 dbname=$3
+    local container=$1 db_path=$2 dbname=$3 lp
+    lowprio_probe "$container"
+    lp=$(lowprio_prefix "$container")
     docker exec "$container" rm -f "/tmp/${dbname}.bak" 2>/dev/null || true
-    docker exec "$container" timeout "$SQLITE_BACKUP_TIMEOUT" sqlite3 "$db_path" "VACUUM INTO '/tmp/${dbname}.bak'" 2>/dev/null \
-        && docker exec "$container" timeout "$(( SQLITE_BACKUP_TIMEOUT > 300 ? SQLITE_BACKUP_TIMEOUT : 300 ))" sqlite3 "/tmp/${dbname}.bak" "PRAGMA quick_check" 2>/dev/null | grep -q '^ok$'
+    # shellcheck disable=SC2086  # $lp is a deliberate word-split command prefix
+    docker exec "$container" timeout "$SQLITE_BACKUP_TIMEOUT" $lp sqlite3 "$db_path" "VACUUM INTO '/tmp/${dbname}.bak'" 2>/dev/null \
+        && docker exec "$container" timeout "$(( SQLITE_BACKUP_TIMEOUT > 300 ? SQLITE_BACKUP_TIMEOUT : 300 ))" $lp sqlite3 "/tmp/${dbname}.bak" "PRAGMA quick_check" 2>/dev/null | grep -q '^ok$'
 }
 
 backup_sqlite() {
@@ -476,7 +574,9 @@ backup_postgres() {
     pg_user=$(docker exec "$container" printenv POSTGRES_USER 2>/dev/null || echo "postgres")
 
     # pg_dump with custom format (supports pg_restore)
-    if docker exec "$container" pg_dump -U "$pg_user" --format=custom --no-owner "$database" > "$dest/${database}.pgdump" 2>/dev/null; then
+    lowprio_probe "$container"
+    # shellcheck disable=SC2086
+    if docker exec "$container" $(lowprio_prefix "$container") pg_dump -U "$pg_user" --format=custom --no-owner "$database" > "$dest/${database}.pgdump" 2>/dev/null; then
         local size
         size=$(du -sh "$dest/${database}.pgdump" | cut -f1)
         if [ -s "$dest/${database}.pgdump" ]; then
@@ -639,7 +739,9 @@ backup_databases() {
             qdrant_container="qdrant"
         fi
     fi
-    if docker inspect --format '{{.State.Running}}' "$qdrant_container" 2>/dev/null | grep -q true; then
+    if [ "$BACKUP_MODE" = "quick" ]; then
+        defer_to_full "qdrant_data" "volume" "databases/qdrant-data" "\"service\":\"qdrant\",\"path\":\"/qdrant/storage\""
+    elif docker inspect --format '{{.State.Running}}' "$qdrant_container" 2>/dev/null | grep -q true; then
         # Resolve the REAL volume from the container's /qdrant/storage mount
         # rather than guessing "${prefix}-qdrant-data". A stack whose volume
         # names differ from the container prefix (a rehearsal stack, or any
@@ -716,7 +818,9 @@ backup_databases() {
     # broken, a silently partial backup is trusted until the day it is needed.
     VOLT_MAX_BYTES=${VOLT_MAX_BYTES:-$((8 * 1024 * 1024 * 1024))}
     VOLT_SKIPPED_BYTES=0
-    if [ -n "${collector_ctr:-}" ]; then
+    if [ "$BACKUP_MODE" = "quick" ]; then
+        defer_to_full "volt_db" "sqlite" "databases/volt.db" "\"service\":\"collector\",\"path\":\"/var/lib/quox/volt.db\""
+    elif [ -n "${collector_ctr:-}" ]; then
         volt_bytes=$(docker exec "$collector_ctr" stat -c %s /var/lib/quox/volt.db 2>/dev/null || echo 0)
         if [ "${volt_bytes:-0}" -gt "$VOLT_MAX_BYTES" ]; then
             VOLT_SKIPPED_BYTES=$volt_bytes
@@ -734,7 +838,9 @@ backup_databases() {
     fi
 
     # 8. WARD DB (container SQLite — inside collector)
-    if [ -n "${collector_ctr:-}" ]; then
+    if [ "$BACKUP_MODE" = "quick" ]; then
+        defer_to_full "ward_db" "sqlite" "databases/ward.db" "\"service\":\"collector\",\"path\":\"/var/lib/quox/ward.db\""
+    elif [ -n "${collector_ctr:-}" ]; then
         backup_sqlite "ward_db" "$collector_ctr" "/var/lib/quox/ward.db" "collector"
     else
         warn "Skipping ward_db — collector container not found"
@@ -760,6 +866,40 @@ backup_databases() {
         record_store "inboxq_db" "sqlite" "databases/inboxq.db" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/inboxq.db\""
     fi
 
+    # 9b2. LUCID DBs (container SQLite, inside collector). RECOVERABLE dimension:
+    # lucid.db is LUCID's awareness journal (subjects, cursors, lessons, herald,
+    # witnessed briefings). It moved out of aee.db on 2026-10-11 and was never
+    # added here, so it had no app-level backup (found 2026-11-08, LUCID-INTELLIGENCE
+    # LI-1). lucid-world.db is the World Model (the owner's goals, initiatives,
+    # decisions and their correction history), registered in the SAME commit the
+    # store shipped (the 2026-09-01 QuoxPlan-DB gap lesson).
+    local lucid_store
+    # proposals.db (QUOXPROPOSALS P0, 2026-11-12) holds decision receipts, which are permanent records; registered in
+    # the same change the store ships. intel.db (QINTEL-R3, 2026-11-17) holds the watch-target intelligence model with
+    # its append-only states and hypothesis evidence; registered in the same change too.
+    # the same change the store ships. outcomes.db (QINTEL-R4, 2026-11-17) holds outcome measurements, their
+    # append-only readings and single verdicts; registered in the same change the store ships. lens-library.db (QINTEL
+    # phase 1, 2026-11-20) holds each org's own lenses and their append-only version history; registered in the same change.
+    for lucid_store in "lucid_db|lucid.db" "lucid_world_db|lucid-world.db" "proposals_db|proposals.db" "intel_db|intel.db" "outcomes_db|outcomes.db" "lens_library_db|lens-library.db"; do
+        local lname=${lucid_store%%|*} lfile=${lucid_store#*|}
+        if [ -n "${collector_ctr:-}" ]; then
+            backup_sqlite "$lname" "$collector_ctr" "/var/lib/quox/${lfile}" "collector"
+        else
+            warn "Skipping ${lname} — collector container not found"
+            record_store "$lname" "sqlite" "databases/${lfile}" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/${lfile}\""
+        fi
+    done
+
+    # 9b3. QuoxReports DB (container SQLite, inside collector). RECOVERABLE dimension: reports.db (QINTEL-R4,
+    # 2026-11-18) holds generated reports, which are immutable and cannot be regenerated identically once their
+    # sources move on; registered in the same change the store ships.
+    if [ -n "${collector_ctr:-}" ]; then
+        backup_sqlite "reports_db" "$collector_ctr" "/var/lib/quox/reports.db" "collector"
+    else
+        warn "Skipping reports_db — collector container not found"
+        record_store "reports_db" "sqlite" "databases/reports.db" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/reports.db\""
+    fi
+
     # 9c. Calendar-Q DB (container SQLite — inside collector). RECOVERABLE
     # dimension: holds connections, generations/occurrences, layers,
     # proposals/operations and receipts. Registered here in the SAME commit
@@ -782,6 +922,29 @@ backup_databases() {
     else
         warn "Skipping contactsq_db — collector container not found"
         record_store "contactsq_db" "sqlite" "databases/contactsq.db" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/contactsq.db\""
+    fi
+
+    # 9e. Commitments DB (container SQLite, inside collector). RECOVERABLE dimension
+    # (AQ-9H LADON P1a, plan v6.2 section 3.11): the person's promises with their verbatim
+    # source lines and transition history. REQUIRED once the bundle sells. Registered in the
+    # SAME commit the store shipped so it is never silently uncovered, same pattern as
+    # calendarq_db; test/commitmentsBackupCoverage.test.js pins file, count and manifest.
+    if [ -n "${collector_ctr:-}" ]; then
+        backup_sqlite "commitments_db" "$collector_ctr" "/var/lib/quox/commitments.db" "collector"
+    else
+        warn "Skipping commitments_db, collector container not found"
+        record_store "commitments_db" "sqlite" "databases/commitments.db" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/commitments.db\""
+    fi
+
+    # 9f. ContentQ DB (container SQLite, inside collector). RECOVERABLE dimension (stream CO,
+    # P3): on-brand drafts, every revision (generated text plus human edits) and the brand
+    # receipt for each. Registered in the SAME commit the store shipped so it is never
+    # silently uncovered, same pattern as contactsq_db.
+    if [ -n "${collector_ctr:-}" ]; then
+        backup_sqlite "contentq_db" "$collector_ctr" "/var/lib/quox/contentq.db" "collector"
+    else
+        warn "Skipping contentq_db, collector container not found"
+        record_store "contentq_db" "sqlite" "databases/contentq.db" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/contentq.db\""
     fi
 
     # 10. Wazuh DB (container SQLite — inside collector)
@@ -813,7 +976,7 @@ backup_databases() {
     # inside a conditional, so errexit killed the ENTIRE backup silently right
     # here with no error line (get_container() above already guards the same
     # docker-ps-pipe pattern this way; this call site didn't). Found running
-    # --full on a fresh trimmed install (hostnode01, 2026-09-03): the backup
+    # --full on a fresh trimmed install (host-01, 2026-09-03): the backup
     # always exited 1 immediately after wazuh_db, before git-bundles/manifest.
     # Matches the prefixed name too, so a second stack backs up ITS spatial
     # container rather than the default install's.
@@ -870,13 +1033,15 @@ backup_databases() {
         mkdir -p "$qdest"
         info "Backing up quoxplan_db (VACUUM INTO via node/better-sqlite3, WAL-safe)"
         docker exec "$quoxplan_ctr" rm -f /tmp/quoxplan.db.bak 2>/dev/null || true
-        if docker exec "$quoxplan_ctr" timeout "$quoxplan_timeout" node -e "
+        lowprio_probe "$quoxplan_ctr"
+        # shellcheck disable=SC2086
+        if docker exec "$quoxplan_ctr" timeout "$quoxplan_timeout" $(lowprio_prefix "$quoxplan_ctr") node -e "
 const Database = require('better-sqlite3');
 const db = new Database('/data/quoxplan.db', { readonly: true, fileMustExist: true });
 db.exec(\"VACUUM INTO '/tmp/quoxplan.db.bak'\");
 db.close();
 " 2>/dev/null \
-           && docker exec "$quoxplan_ctr" timeout 300 node -e "
+           && docker exec "$quoxplan_ctr" timeout 300 $(lowprio_prefix "$quoxplan_ctr") node -e "
 const Database = require('better-sqlite3');
 const db = new Database('/tmp/quoxplan.db.bak', { readonly: true, fileMustExist: true });
 const r = db.pragma('quick_check');
@@ -1075,7 +1240,7 @@ create_json_manifest() {
     total_size=$(du -sb "$BACKUP_DIR" 2>/dev/null | cut -f1)
 
     # Count records via containers (more reliable than host sqlite3)
-    local users=0 memories=0 objectives=0 tasks=0 envelopes=0 volt_entries=0 ward_entries=0
+    local users=0 memories=0 objectives=0 tasks=0 envelopes=0 volt_entries=0 ward_entries=0 lucid_rows=0 world_rows=0 commitment_rows=0
 
     local auth_ctr collector_ctr memory_ctr tasks_ctr
     auth_ctr=$(get_container "auth" 2>/dev/null) || true
@@ -1088,15 +1253,24 @@ create_json_manifest() {
     [ -n "$tasks_ctr" ] && objectives=$(docker exec "$tasks_ctr" sqlite3 /var/lib/quox/tasks.db "SELECT COUNT(*) FROM objectives" 2>/dev/null || echo 0)
     [ -n "$tasks_ctr" ] && tasks=$(docker exec "$tasks_ctr" sqlite3 /var/lib/quox/tasks.db "SELECT COUNT(*) FROM tasks" 2>/dev/null || echo 0)
     [ -n "$collector_ctr" ] && envelopes=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/aee.db "SELECT COUNT(*) FROM envelopes" 2>/dev/null || echo 0)
-    [ -n "$collector_ctr" ] && volt_entries=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/volt.db "SELECT COUNT(*) FROM volt_events" 2>/dev/null || echo 0)
-    [ -n "$collector_ctr" ] && ward_entries=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/ward.db "SELECT COUNT(*) FROM ward_entries" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && lucid_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/lucid.db "SELECT COUNT(*) FROM aware_journal" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && world_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/lucid-world.db "SELECT COUNT(*) FROM world_entities" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && proposals_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/proposals.db "SELECT COUNT(*) FROM decision_receipts" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && intel_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/intel.db "SELECT COUNT(*) FROM intel_targets" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && outcomes_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/outcomes.db "SELECT COUNT(*) FROM outcome_measurements" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && lens_library_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/lens-library.db "SELECT COUNT(*) FROM lens_library" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && commitment_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/commitments.db "SELECT COUNT(*) FROM commitments" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && contentq_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/contentq.db "SELECT COUNT(*) FROM content_drafts" 2>/dev/null || echo 0)
+    [ "$BACKUP_MODE" != "quick" ] && [ -n "$collector_ctr" ] && volt_entries=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/volt.db "SELECT COUNT(*) FROM volt_events" 2>/dev/null || echo 0)
+    [ "$BACKUP_MODE" != "quick" ] && [ -n "$collector_ctr" ] && ward_entries=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/ward.db "SELECT COUNT(*) FROM ward_entries" 2>/dev/null || echo 0)
+    [ -n "$collector_ctr" ] && reports_rows=$(docker exec "$collector_ctr" sqlite3 /var/lib/quox/reports.db "SELECT COUNT(*) FROM reports" 2>/dev/null || echo 0)
 
     # Render the store ledger first: it hashes every captured store file and
     # caches the result, so the per-component checksums below are lookups.
     build_stores_json
 
     # Compute SHA-256 for each database file
-    local auth_sha="" mem_sha="" tasks_sha="" aee_sha="" volt_sha="" ward_sha="" fb_sha=""
+    local auth_sha="" mem_sha="" tasks_sha="" aee_sha="" volt_sha="" ward_sha="" fb_sha="" lucid_sha="" world_sha="" commitments_sha="" contentq_sha=""
     auth_sha=$(sha_for "databases/auth.db")
     mem_sha=$(sha_for "databases/memory.db")
     tasks_sha=$(sha_for "databases/tasks.db")
@@ -1104,6 +1278,15 @@ create_json_manifest() {
     volt_sha=$(sha_for "databases/volt.db")
     ward_sha=$(sha_for "databases/ward.db")
     fb_sha=$(sha_for "databases/feedback.db")
+    lucid_sha=$(sha_for "databases/lucid.db")
+    world_sha=$(sha_for "databases/lucid-world.db")
+    reports_sha=$(sha_for "databases/reports.db")
+    commitments_sha=$(sha_for "databases/commitments.db")
+    contentq_sha=$(sha_for "databases/contentq.db")
+    proposals_sha=$(sha_for "databases/proposals.db")
+    intel_sha=$(sha_for "databases/intel.db")
+    outcomes_sha=$(sha_for "databases/outcomes.db")
+    lens_library_sha=$(sha_for "databases/lens-library.db")
 
     cat > "$json_manifest" <<MANIFEST_EOF
 {
@@ -1115,6 +1298,8 @@ create_json_manifest() {
   "backup_script_version": "D.1b",
   "container_prefix": "${CONTAINER_PREFIX}",
   "total_size_bytes": ${total_size:-0},
+  "mode": "${BACKUP_MODE}",
+  "deferred_to_full": $(json_str_array ${DEFERRED_TO_FULL[@]+"${DEFERRED_TO_FULL[@]}"}),
   "degraded": ${DEGRADED},
   "skipped_required": $(json_str_array ${SKIPPED_REQUIRED[@]+"${SKIPPED_REQUIRED[@]}"}),
   "degraded_reasons": $(json_str_array ${DEGRADED_REASONS[@]+"${DEGRADED_REASONS[@]}"}),
@@ -1128,7 +1313,16 @@ ${STORES_JSON}
     "aee_db": { "file": "databases/aee.db", "envelopes": $envelopes, "checksum": "$aee_sha" },
     "volt_db": { "file": "databases/volt.db", "entries": $volt_entries, "checksum": "$volt_sha", "skipped_bytes": ${VOLT_SKIPPED_BYTES:-0} },
     "ward_db": { "file": "databases/ward.db", "receipts": $ward_entries, "checksum": "$ward_sha" },
-    "feedback_db": { "file": "databases/feedback.db", "checksum": "$fb_sha" }
+    "feedback_db": { "file": "databases/feedback.db", "checksum": "$fb_sha" },
+    "lucid_db": { "file": "databases/lucid.db", "rows": ${lucid_rows:-0}, "checksum": "$lucid_sha" },
+    "lucid_world_db": { "file": "databases/lucid-world.db", "rows": ${world_rows:-0}, "checksum": "$world_sha" },
+    "reports_db": { "file": "databases/reports.db", "rows": ${reports_rows:-0}, "checksum": "$reports_sha" },
+    "proposals_db": { "file": "databases/proposals.db", "rows": ${proposals_rows:-0}, "checksum": "$proposals_sha" },
+    "intel_db": { "file": "databases/intel.db", "rows": ${intel_rows:-0}, "checksum": "$intel_sha" },
+    "outcomes_db": { "file": "databases/outcomes.db", "rows": ${outcomes_rows:-0}, "checksum": "$outcomes_sha" },
+    "lens_library_db": { "file": "databases/lens-library.db", "rows": ${lens_library_rows:-0}, "checksum": "$lens_library_sha" },
+    "commitments_db": { "file": "databases/commitments.db", "rows": ${commitment_rows:-0}, "checksum": "$commitments_sha" },
+    "contentq_db": { "file": "databases/contentq.db", "rows": ${contentq_rows:-0}, "checksum": "$contentq_sha" }
   }
 }
 MANIFEST_EOF
@@ -1168,17 +1362,46 @@ remove_backup_path() {
     [ ! -e "$target" ]
 }
 
+# >>> retention
+# KEEP_MIN_BACKUPS (2026-11-04): retention never deletes the newest N backups (by timestamp name),
+# whatever their age, so a long outage or a clock jump cannot prune the only restore points.
+KEEP_MIN_BACKUPS="${KEEP_MIN_BACKUPS:-7}"
+
+# Stems (20YYMMDD_HHMMSS) of the newest KEEP_MIN_BACKUPS backups, dir or archive.
+protected_backup_stems() {
+    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 \( -type d -name '20*' -o -type f -name '20*.tar.gz' -o -type f -name '20*.tar.gz.age' \) -printf '%f\n' 2>/dev/null \
+        | sed -E 's/\.tar\.gz(\.age)?$//' | sort -ur | head -n "$KEEP_MIN_BACKUPS"
+}
+
+# Age by the TIMESTAMP IN THE NAME (YYYYMMDD_HHMMSS), not mtime: a move/copy of the backup root
+# (2026-10-09) reset mtimes and retention then removed 0 of 54 dirs older than 30 days. Names that do
+# not parse fall back to mtime. Usage: backups_older_than <find-type: d|f> <name glob>
+backups_older_than() {
+    local cutoff_epoch p base stamp e
+    cutoff_epoch=$(( $(date +%s) - RETENTION_DAYS * 86400 ))
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        base=$(basename "$p"); stamp=${base:0:15}
+        if [[ "$stamp" =~ ^[0-9]{8}_[0-9]{6}$ ]] && e=$(date -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}:${stamp:13:2}" +%s 2>/dev/null); then :
+        else e=$(stat -c %Y "$p" 2>/dev/null) || continue; fi
+        [ "$e" -lt "$cutoff_epoch" ] && echo "$p"
+    done < <(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type "$1" -name "$2" 2>/dev/null)
+}
+
 reap_abandoned_runs() {
     info "Reaping abandoned run directories (no archive, older than $RETENTION_DAYS days)..."
-    local reaped=0 reap_failed=0
+    local reaped=0 reap_failed=0 prot
+    prot=$(protected_backup_stems)
     while IFS= read -r dir; do
         [ -n "$dir" ] || continue
         local base
         base=$(basename "$dir")
+        grep -qxF "$base" <<<"$prot" && continue
         # A dir WITH an archive is a completed run; leave it to retention.
         [ -f "${BACKUP_ROOT}/${base}.tar.gz" ] && continue
+        [ -f "${BACKUP_ROOT}/${base}.tar.gz.age" ] && continue
         if remove_backup_path "$dir"; then reaped=$((reaped + 1)); else reap_failed=$((reap_failed + 1)); fi
-    done < <(find "$BACKUP_ROOT" -maxdepth 1 -type d -name '20*' -mtime +$RETENTION_DAYS 2>/dev/null)
+    done < <(backups_older_than d '20*')
     if [ "$reaped" -gt 0 ]; then
         success "Reaped $reaped abandoned run directory(ies)"
     else
@@ -1190,27 +1413,128 @@ reap_abandoned_runs() {
 }
 
 cleanup_old_backups() {
-    info "Cleaning up backups older than $RETENTION_DAYS days..."
-    local removed=0 failed=0
+    info "Cleaning up backups older than $RETENTION_DAYS days (keeping the newest $KEEP_MIN_BACKUPS regardless of age)..."
+    local removed=0 failed=0 arch_removed=0 prot base
+    prot=$(protected_backup_stems)
     while IFS= read -r dir; do
         [ -n "$dir" ] || continue
+        base=$(basename "$dir")
+        grep -qxF "$base" <<<"$prot" && continue
         if remove_backup_path "$dir"; then removed=$((removed + 1)); else failed=$((failed + 1)); fi
-    done < <(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +$RETENTION_DAYS 2>/dev/null)
+    done < <(backups_older_than d '20*')
     # Delete each aged archive WITH its .sha256 sidecar: a sidecar left behind
     # is an integrity record for an archive that no longer exists, which reads
-    # as "we have a verified backup" when we do not.
-    find "$BACKUP_ROOT" -maxdepth 1 -name '*.tar.gz' -mtime +$RETENTION_DAYS -exec rm -f {} "{}.sha256" \; 2>/dev/null || true
+    # as "we have a verified backup" when we do not. Failures are counted, not swallowed.
+    # Encrypted (.tar.gz.age) and legacy plaintext (.tar.gz) archives age out alike.
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base=$(basename "$f"); base=${base%.age}; base=${base%.tar.gz}
+        grep -qxF "$base" <<<"$prot" && continue
+        if rm -f "$f" "$f.sha256" 2>/dev/null && [ ! -e "$f" ]; then arch_removed=$((arch_removed + 1)); else failed=$((failed + 1)); fi
+    done < <(backups_older_than f '20*.tar.gz'; backups_older_than f '20*.tar.gz.age')
     if [ "$failed" -gt 0 ]; then
-        error "Retention could NOT delete $failed backup dir(s) older than $RETENTION_DAYS days under $BACKUP_ROOT (removed $removed): disk will keep filling"
+        error "Retention could NOT delete $failed backup item(s) older than $RETENTION_DAYS days under $BACKUP_ROOT (removed $removed dir(s), $arch_removed archive(s)): disk will keep filling"
     else
-        success "Cleanup complete (removed $removed old backup dir(s))"
+        success "Cleanup complete (removed $removed old backup dir(s), $arch_removed archive(s))"
     fi
 }
 
+# Retention BEFORE the free-space precheck, in every mode (quick and full): a full disk must be able
+# to free itself. Before 2026-11-04 cleanup only ran after a successful backup, and the precheck
+# refused to start on a full disk, so the two deadlocked (52G free, need 55G, 146 dirs back to August).
+ensure_space_for_backup() {
+    reap_abandoned_runs
+    cleanup_old_backups
+    preflight_free_space
+}
+# <<< retention
+
+# >>> encryption
+# Sets BACKUP_ENCRYPT (1/0), AGE_RECIPIENT_ARGS (-r age1... pairs) and
+# BACKUP_ENCRYPT_REASON (why not encrypted). Returns non-zero ONLY when a
+# recipients file is configured but cannot be honoured; a missing file is a
+# plaintext run with a warning, never a failed backup.
+resolve_backup_encryption() {
+    local f="${BACKUP_AGE_RECIPIENTS:-/opt/quoxcore/.config/quox/backup-age-recipients.txt}" line n=0 other=0
+    AGE_RECIPIENT_ARGS=(); BACKUP_ENCRYPT=0; BACKUP_ENCRYPT_REASON=""; BACKUP_AGE_RECIPIENT_COUNT=0
+    if [ ! -e "$f" ]; then
+        BACKUP_ENCRYPT_REASON="no age recipients file at $f"
+        return 0
+    fi
+    if [ ! -r "$f" ]; then
+        error "Archive encryption is configured ($f exists) but uid $(id -u) cannot read it, so this run would be plaintext. Refusing. Fix: chmod 644 $f (it holds PUBLIC keys only)."
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"; line="${line//[[:space:]]/}"
+        [ -n "$line" ] || continue
+        if [[ "$line" =~ ^age1[0-9a-z]{58}$ ]]; then
+            AGE_RECIPIENT_ARGS+=(-r "$line"); n=$((n + 1))
+        else
+            other=$((other + 1))
+        fi
+    done < "$f"
+    if [ "$other" -gt 0 ]; then
+        warn "Ignoring $other line(s) in $f that are not age1 public keys. Only the public age1... line belongs there; a private AGE-SECRET-KEY must never be on this server."
+    fi
+    if [ "$n" -eq 0 ]; then
+        BACKUP_ENCRYPT_REASON="$f holds no age1 recipient"
+        return 0
+    fi
+    if ! command -v age >/dev/null 2>&1; then
+        error "Archive encryption is configured ($n recipient(s) in $f) but the age binary is not installed here, so this run would be plaintext. Refusing. Fix: rebuild the auth image (services/auth/Dockerfile installs age)."
+        return 1
+    fi
+    BACKUP_ENCRYPT=1
+    BACKUP_AGE_RECIPIENT_COUNT=$n
+    return 0
+}
+# <<< encryption
+
 compress_backup() {
     info "Compressing backup..."
+    if ! resolve_backup_encryption; then
+        # Never fall back to plaintext when encryption was asked for. The staged
+        # copy holds the same secrets, so it goes too: this run is failed anyway.
+        remove_backup_path "$BACKUP_DIR" || error "Could NOT remove staging dir $BACKUP_DIR"
+        error "Backup NOT archived: archive encryption is configured but cannot be honoured (see above)."
+        return 1
+    fi
     local archive="${BACKUP_ROOT}/${TIMESTAMP}.tar.gz"
-    tar -czf "$archive" -C "$BACKUP_ROOT" "$TIMESTAMP"
+    [ "$BACKUP_ENCRYPT" = 1 ] && archive="${archive}.age"
+    # Parallel gzip (daily-backup creep 2026-10-29): single-threaded gzip took 60m+ of
+    # the 3h window. pigz emits standard gzip, so restore-quox.sh's `tar -xzf` and
+    # the sha256 sidecar are unchanged. Falls back to tar -czf when pigz is absent.
+    local n=0
+    if command -v pigz >/dev/null 2>&1; then
+        n=$(nproc 2>/dev/null || echo 2)
+        [ "$n" -gt 8 ] && n=8
+        [ "$n" -lt 1 ] && n=1
+        info "Compressing with pigz -1 -p $n"
+    else
+        info "pigz not found, compressing with single-threaded tar -czf"
+    fi
+    if [ "$BACKUP_ENCRYPT" = 1 ]; then
+        # Streamed straight into age: no plaintext archive ever touches disk.
+        info "Encrypting archive with age to ${BACKUP_AGE_RECIPIENT_COUNT} recipient(s)"
+        local ok=1
+        if [ "$n" -gt 0 ]; then
+            tar -cf - -C "$BACKUP_ROOT" "$TIMESTAMP" | pigz -1 -p "$n" | age "${AGE_RECIPIENT_ARGS[@]}" -o "$archive" || ok=0
+        else
+            tar -czf - -C "$BACKUP_ROOT" "$TIMESTAMP" | age "${AGE_RECIPIENT_ARGS[@]}" -o "$archive" || ok=0
+        fi
+        if [ "$ok" = 0 ]; then
+            rm -f "$archive"
+            error "Encrypted archive FAILED (tar, gzip or age exited non-zero); no archive written"
+            return 1
+        fi
+        rm -f "${BACKUP_ROOT}/.backup-unencrypted" 2>/dev/null || true
+    elif [ "$n" -gt 0 ]; then
+        # pipefail (set above) makes a failed tar OR pigz fail this step.
+        tar -cf - -C "$BACKUP_ROOT" "$TIMESTAMP" | pigz -1 -p "$n" > "$archive"
+    else
+        tar -czf "$archive" -C "$BACKUP_ROOT" "$TIMESTAMP"
+    fi
     # Staging cleanup must never fail the backup: some staged data is docker-cp'd
     # from containers running as other uids (e.g. qdrant as root), so this uid
     # can't rm those files. The archive is already built above — a cleanup rm
@@ -1222,13 +1546,22 @@ compress_backup() {
     fi
 
     # Integrity sidecar (G2d): restore-quox.sh verifies the archive against this
-    # BEFORE extracting, and refuses to run without it unless --no-verify is
-    # passed. Written with the bare filename (cwd = BACKUP_ROOT) so a plain
-    # `sha256sum -c 20260917_020000.tar.gz.sha256` works after a copy elsewhere.
-    if (cd "$BACKUP_ROOT" && sha256sum "${TIMESTAMP}.tar.gz" > "${TIMESTAMP}.tar.gz.sha256"); then
+    # BEFORE extracting (and before decrypting), and refuses to run without it
+    # unless --no-verify is passed. Written with the bare filename (cwd = BACKUP_ROOT)
+    # so a plain `sha256sum -c 20260917_020000.tar.gz.age.sha256` works after a copy elsewhere.
+    local name
+    name=$(basename "$archive")
+    if (cd "$BACKUP_ROOT" && sha256sum "$name" > "${name}.sha256"); then
         info "Wrote checksum sidecar: ${archive}.sha256"
     else
         warn "Could not write checksum sidecar for $archive — restore will need --no-verify"
+    fi
+
+    if [ "$BACKUP_ENCRYPT" != 1 ]; then
+        # Loud on EVERY run until fixed. The marker lets a status surface show it.
+        warn "UNENCRYPTED BACKUP: $archive is plaintext and contains .env (MASTER_ENCRYPTION_KEY) and SSH keys. Reason: ${BACKUP_ENCRYPT_REASON}. Fix: on your OWN machine run 'age-keygen -o quox-backup.key', keep that key offline, and put only its public age1... line in ${BACKUP_AGE_RECIPIENTS:-/opt/quoxcore/.config/quox/backup-age-recipients.txt} (chmod 644). See docs/RESTORE_RUNBOOK.md."
+        echo "UNENCRYPTED: ${BACKUP_ENCRYPT_REASON}"
+        printf '%s UNENCRYPTED %s (%s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$BACKUP_ENCRYPT_REASON" > "${BACKUP_ROOT}/.backup-unencrypted" 2>/dev/null || true
     fi
 
     BACKUP_DIR="$archive"
@@ -1252,12 +1585,22 @@ estimate_backup_data_bytes() {
     local droot
     droot=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null | awk 'NF==1{print $1}')
     droot="${droot:-/var/lib/docker}"
-    docker run --rm -v "$droot/volumes:/v:ro" alpine:3 du -sb /v 2>/dev/null | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}'
+    # quick mode: also du the deferred stores (QUICK_DEFERRED_STORES) and subtract them; a path that
+    # cannot be measured prints nothing, so the estimate stays at the conservative full total.
+    local ex="" e
+    if [ "${BACKUP_MODE:-full}" = "quick" ]; then
+        for e in "${QUICK_DEFERRED_STORES[@]}"; do
+            IFS='|' read -r _ vol rel <<<"$e"
+            ex="$ex /v/${vol}/${rel}"
+        done
+    fi
+    docker run --rm -v "$droot/volumes:/v:ro" alpine:3 sh -c 'du -sb /v; for p in "$@"; do du -sb $p; done' _ $ex 2>/dev/null \
+        | awk '$1 ~ /^[0-9]+$/ { if (n++ == 0) t=$1; else x+=$1 } END { if (n) printf "%.0f\n", t - x }'
 }
 
 preflight_free_space() {
     local last_bytes need_bytes avail_bytes min_bytes data_bytes basis archive_need
-    last_bytes=$(find "$BACKUP_ROOT" -maxdepth 1 -name '*.tar.gz' -printf '%T@ %s\n' 2>/dev/null | sort -n | tail -1 | awk '{print $2}')
+    last_bytes=$(find "$BACKUP_ROOT" -maxdepth 1 \( -name '*.tar.gz' -o -name '*.tar.gz.age' \) -printf '%T@ %s\n' 2>/dev/null | sort -n | tail -1 | awk '{print $2}')
     # quox#1023: size the need from the data actually being archived (2x data for the raw copy + archive,
     # + 1G margin, never under 2G), and from the last archive when there is one (raw copy + compressed
     # archive ~ 2.5x it). A flat 20G floor refused every small install, first backup and every one after.
@@ -1286,16 +1629,20 @@ preflight_free_space() {
 
 run_backup() {
     local mode=${1:-full}
+    BACKUP_MODE="$mode"
 
     info "Starting $mode backup (D.1b — 26 components)..."
+
+    # Encryption config is checked BEFORE the work: a configured recipients file
+    # this run cannot honour fails now, not after hours of staging plaintext.
+    resolve_backup_encryption || { error "Backup NOT started: archive encryption is configured but cannot be honoured (see above)."; exit 1; }
 
     # Reap FIRST, not last. cleanup_old_backups sits at the end of this
     # function, which is exactly the part a failing run never reaches, so
     # abandoned directories accumulated until they held 60GB. Reclaiming space
     # before writing more of it is also the right order on a box under disk
     # pressure.
-    reap_abandoned_runs
-    preflight_free_space
+    ensure_space_for_backup
 
     mkdir -p "$BACKUP_DIR"
 
@@ -1351,11 +1698,15 @@ run_backup() {
     fi
     flow_evidence_path=${flow_evidence_path:-/var/lib/quoxflow/evidence}
     flow_evidence_path="${flow_evidence_path%/}/"
+    if [ "$BACKUP_MODE" = "quick" ]; then
+        defer_to_full "quoxflow-evidence" "dir" "quoxflow-evidence/$(basename "${flow_evidence_path%/}")" "\"service\":\"quoxflow\",\"path\":\"${flow_evidence_path}\""
+    else
     [ -n "$flow_ctr" ] && \
         backup_docker_path "quoxflow-evidence" "$flow_ctr" "$flow_evidence_path" "quoxflow" || {
         warn "Skipping quoxflow-evidence — quoxflow container not found"
         record_store "quoxflow-evidence" "dir" "quoxflow-evidence/$(basename "${flow_evidence_path%/}")" "skipped" "\"service\":\"quoxflow\",\"path\":\"${flow_evidence_path}\""
     }
+    fi
 
     # ---- QuoxAgent playbooks & configs (fixed paths) ----
     backup_component "quoxagent-playbooks" "${repos_root}/quoxagent/playbooks"

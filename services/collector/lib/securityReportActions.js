@@ -34,7 +34,8 @@
  * test/securityReportActions.test.js.
  */
 
-const PDFDocument = require('pdfkit');
+// Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
+const pdfDocument = () => require('pdfkit');
 const {
   MARGIN,
   PAGE_WIDTH,
@@ -420,6 +421,7 @@ function generateEngagementReportPdf({ engagement, targets = [], findings = [], 
 
   return new Promise((resolve, reject) => {
     const chunks = [];
+    const PDFDocument = pdfDocument();
     const doc = new PDFDocument({
       size: 'A4',
       margin: MARGIN,

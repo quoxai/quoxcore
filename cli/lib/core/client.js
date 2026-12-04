@@ -12,6 +12,7 @@
 import { resolveActing, resolveActingToken } from './actingAs.js';
 import { detectCallerSource } from './callerSource.js';
 import { QuoxApiError, QuoxNetworkError, QuoxAuthError, QuoxTransientAuthError } from './errors.js';
+import { tlsFailureSentence } from './profileTrust.js';
 import { joinServiceUrl, isLocalServiceTarget } from './config.js';
 
 const RETRY_STATUSES = new Set([429, 502, 503]);
@@ -30,14 +31,21 @@ const TLS_TRUST_CODES = new Set([
   'ERR_TLS_CERT_ALTNAME_INVALID',
 ]);
 
+function tlsConnectUrl(u) {
+  try { return new URL(u).origin; } catch { return '<url>'; }
+}
+
 export function describeNetworkError(service, baseUrl, err) {
   const code = err?.cause?.code || err?.code;
   let msg = `Could not connect to ${service} service at ${baseUrl}: ${err.message}`;
   if (code && TLS_TRUST_CODES.has(code)) {
     msg += `\n  TLS: certificate not trusted (${code}). A new QuoxCORE uses its own self-signed certificate; trust that file`
+      + `\n  Trust this server for one profile with: quox connect ${tlsConnectUrl(baseUrl)} --profile <name>`
+      + `\n  (it shows the certificate SHA256 and asks y/N; with no terminal add --fingerprint <sha256>). Or trust the file for the whole shell`
       + `\n  (on the server, by default ~/quox-install/quox/ssl/quox.crt; copy it here if the server is another machine):`
       + `\n    export NODE_EXTRA_CA_CERTS=<path to quox.crt>`
-      + `\n  Never disable TLS verification (NODE_TLS_REJECT_UNAUTHORIZED=0) instead.`;
+      + `\n  Never disable TLS verification (NODE_TLS_REJECT_UNAUTHORIZED=0) instead.`
+      + `\n  ${tlsFailureSentence(code, baseUrl)}`;
   } else if (code === 'ERR_SSL_WRONG_VERSION_NUMBER' || code === 'EPROTO') {
     // quox#532 defect 1: the profile says https:// but the service answered
     // PLAINTEXT (classic: url stamped https://localhost:3000 against plain
@@ -69,6 +77,20 @@ function generateCorrelationId() {
 }
 
 /**
+ * PROFILE-NO-FALLBACK (2026-10-29): an explicitly chosen profile (-p / --profile / QUOX_PROFILE) with no
+ * session must never borrow this box's ambient service key: a memory create ran as the SERVICE, not objeng.
+ * The implicit fallback stays for the no-profile-chosen case. Throws before any request is sent.
+ */
+function assertNoExplicitProfileFallback(config) {
+  const explicit = Boolean(config?._explicitProfile) || Boolean(String(process.env.QUOX_PROFILE || '').trim());
+  if (!explicit) return;
+  let name = null;
+  try { name = typeof config.getActiveProfileName === 'function' ? config.getActiveProfileName() : null; } catch { name = null; }
+  name = name || config._effectiveProfile || process.env.QUOX_PROFILE;
+  throw new QuoxAuthError(`Profile ${name} is signed out. Sign in: quox -p ${name} login`);
+}
+
+/**
  * HITL-CONTEXT (owner 2026-10-07): name the calling session and profile so an
  * approval this call triggers says "VULCAN (CLI) · profile moo" instead of a
  * bare agent id. Display-only on the server; never used for authorization.
@@ -84,6 +106,8 @@ export function callerContextHeaders(config, env = process.env, detectDeps = {})
     try { session = detectCallerSource(env, detectDeps).label; } catch { session = null; }
   }
   if (session) headers['X-Quox-Session'] = clean(session, 48);
+  // The proof engine marks its turns: the server then files no approval for them (a read case must never page the owner).
+  if (env.QUOX_PROOF_TURN === '1') headers['X-Quox-Proof-Turn'] = '1';
   let profile = null;
   try { profile = typeof config?.getActiveProfileName === 'function' ? config.getActiveProfileName() : null; } catch { profile = null; }
   if (profile) {
@@ -106,6 +130,9 @@ export function debugBody(body, sensitive = false) {
   return JSON.stringify(sanitized);
 }
 
+// SDK-TEAM quox#1770: a chat turn (default 285 s) plus the collector's bearer hold (60 s) plus a minute of slack.
+export const STREAM_TOKEN_MIN_MS = 285000 + 60000 + 60000;
+
 export function createClient(config, auth) {
   let refreshing = null;
   // After a failed refresh, back off instead of latching off forever. The
@@ -115,6 +142,14 @@ export function createClient(config, auth) {
   // never tried again for the rest of its life). A cooldown keeps the
   // don't-hammer-auth property without the death sentence.
   const REFRESH_RETRY_COOLDOWN_MS = 60 * 1000;
+  // quox#1375: a profile with nothing to refresh with (the collector's quox_cli hop writes only the caller's access
+  // token) must surface the route's own 401, not "Session expired... No refresh token", which hid the real cause.
+  // A token-file principal re-mints its own file and a resident re-auths by signed challenge, so both still refresh.
+  const canRefresh = () => {
+    if (process.env.QUOX_TOKEN_FILE) return true;
+    const a = typeof config.getAuth === 'function' ? config.getAuth() : null;
+    return !!(a && (a.refresh_token || a.kind === 'resident'));
+  };
   let refreshFailedAt = 0;
   const correlationId = generateCorrelationId();
 
@@ -127,6 +162,9 @@ export function createClient(config, auth) {
       timeout = 30000,
       raw = false,
       retries = MAX_RETRIES,
+      // Statuses worth a backoff retry for this call. A caller whose 429 means "stop" (a rate-limited mint)
+      // passes a set without it, so a retry never spends a second slot.
+      retryStatuses = RETRY_STATUSES,
       noAuth = false,
       noActAs = false,
       sensitive = false,
@@ -201,6 +239,7 @@ export function createClient(config, auth) {
       } else if (tokens?.access_token) {
         fetchHeaders['Authorization'] = `Bearer ${tokens.access_token}`;
       } else if (serviceKey && isLocalServiceTarget(url.href)) {
+        assertNoExplicitProfileFallback(config);
         // QUOXON-Z2H lane R: the implicit fallback is THIS box's key; never
         // offer it to another host (a remote profile with no login). A caller
         // that owns a remote key says so with QUOX_FORCE_SERVICE_KEY.
@@ -291,7 +330,7 @@ export function createClient(config, auth) {
         }
 
         const refreshCoolingDown = refreshFailedAt && (Date.now() - refreshFailedAt < REFRESH_RETRY_COOLDOWN_MS);
-        if (res.status === 401 && !noAuth && !actingAs && !refreshedThisRequest && !refreshCoolingDown && looksExpired) {
+        if (res.status === 401 && !noAuth && !actingAs && !refreshedThisRequest && !refreshCoolingDown && looksExpired && canRefresh()) {
           refreshedThisRequest = true;
           try {
             if (!refreshing) {
@@ -337,10 +376,10 @@ export function createClient(config, auth) {
         // quox#882: the server can say a failure won't clear by itself (a downstream refusing
         // connections): body retryable:false skips the backoff retries.
         let noRetry = false;
-        if (RETRY_STATUSES.has(res.status) && attempt < retries) {
+        if (retryStatuses.has(res.status) && attempt < retries) {
           try { noRetry = (await res.clone().json())?.retryable === false; } catch { /* not JSON */ }
         }
-        if (RETRY_STATUSES.has(res.status) && attempt < retries && !noRetry) {
+        if (retryStatuses.has(res.status) && attempt < retries && !noRetry) {
           const delay = RETRY_DELAYS[attempt] || 9000;
           if (isDebug) {
             console.error(`   Retrying in ${delay}ms (attempt ${attempt + 1}/${retries})...`);
@@ -529,7 +568,20 @@ export function createClient(config, auth) {
       fetchHeaders['X-Service-Key'] = streamServiceKey;
     } else if (streamTokens?.access_token) {
       fetchHeaders['Authorization'] = `Bearer ${streamTokens.access_token}`;
+      // SDK-TEAM quox#1770: the collector holds this token for the whole chat turn and cannot refresh it, so a token
+      // that would expire within a turn is refreshed BEFORE the turn starts. A failed refresh sends the old token
+      // anyway: the collector then refuses (401 token_expires_during_turn) and the 401 path below refreshes once.
+      const expAt = Number(streamTokens.expires_at) || 0;
+      if (expAt && expAt - Date.now() < STREAM_TOKEN_MIN_MS && canRefresh()) {
+        try {
+          if (!refreshing) refreshing = auth.refresh(config.getServiceUrl('auth')).finally(() => { refreshing = null; });
+          await refreshing;
+          const fresh = auth.getTokens();
+          if (fresh?.access_token) fetchHeaders['Authorization'] = `Bearer ${fresh.access_token}`;
+        } catch { /* the server decides; the 401 path retries */ }
+      }
     } else if (process.env.QUOX_SERVICE_KEY && isLocalServiceTarget(url.href)) {
+      assertNoExplicitProfileFallback(config);
       streamServiceKey = process.env.QUOX_SERVICE_KEY;
       fetchHeaders['X-Service-Key'] = streamServiceKey;
     }
@@ -575,7 +627,7 @@ export function createClient(config, auth) {
         try { looksExpired = (await res.clone().json())?.error === 'invalid_token'; } catch { /* non-JSON body */ }
       }
       const refreshCoolingDown = refreshFailedAt && (Date.now() - refreshFailedAt < REFRESH_RETRY_COOLDOWN_MS);
-      if (looksExpired && !refreshCoolingDown) {
+      if (looksExpired && !refreshCoolingDown && canRefresh()) {
         try {
           if (!refreshing) {
             refreshing = auth.refresh(config.getServiceUrl('auth')).finally(() => { refreshing = null; });

@@ -56,7 +56,9 @@ import { logger } from '../logger.js';
 import { hashSnapshot } from '../store/crystal-canonical-hash.js';
 import { verifyCrystalSignature } from '../store/crystal-signature-verify.js';
 import { enforcePrecedentCitation } from '../pipeline/precedent-gate.js';
+import { collectorFetch, CollectorUnreachableError } from './lib/collector-client.js';
 import type { PrecedentRecord, PrecedentStore } from '../store/precedent-store.js';
+import { resolveRunOrg } from './run-org.js';
 
 const log = logger.for('AgenticExecutor');
 const bqSmartLog = logger.for('BQ-SMART');
@@ -460,22 +462,35 @@ export class AgenticExecutor implements NodeExecutor {
       || (cfgAny.agentId as string | undefined)
       || config.agent_id
       || 'quox';
-    const collectorUrl = config.collector_url || process.env.COLLECTOR_URL || 'http://collector:9848';
-    const serviceKey = config.service_key || process.env.INTERNAL_SERVICE_KEY || '';
-    const screencapUrl = config.screencap_url || process.env.SCREENCAP_URL || 'http://screencap:3300';
-    const progressCallbackUrl = config.progress_callback_url || process.env.TASKS_URL || '';
+    // VULCAN FND_01M7ASM7JJ33VVRRN27XBQ7J1B: service URLs and the internal
+    // service key come from the DEPLOYMENT only. Node config is author-controlled,
+    // so honouring it would let a workflow author point these calls at a host
+    // they own and receive INTERNAL_SERVICE_KEY. Config values are ignored.
+    const ignoredServiceFields = (['collector_url', 'service_key', 'screencap_url', 'progress_callback_url'] as const)
+      .filter((f) => config[f] !== undefined && config[f] !== '');
+    if (ignoredServiceFields.length > 0) {
+      console.warn(
+        `[agentic] node ${node.id}: ignoring author-supplied ${ignoredServiceFields.join(', ')}; service URLs and key come from the deployment only`,
+      );
+    }
+    const collectorUrl = process.env.COLLECTOR_URL || 'http://collector:9848';
+    const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
+    const screencapUrl = process.env.SCREENCAP_URL || 'http://screencap:3300';
+    const progressCallbackUrl = process.env.TASKS_URL || '';
     const objectiveId = config.objective_id || '';
     const isBrowserAgent = agentId === 'browser-q';
     // Extract org_id from trigger data (passed as input from the trigger node)
     const triggerOrgId = (input && typeof input === 'object') ? (input as any).orgId || (input as any).org_id || '' : '';
-    // P8.E.2 / QF-MT #111: Resolved org_id for extraction auto-save + downstream
-    // attribution. Precedence now matches the proven budgetOrgId sibling (~:1078,
-    // `config.org_id || context.orgId || ''`): author config first, then the run's
-    // AUTHENTICATED org (context.orgId), and only then the trigger-payload org.
-    // triggerOrgId comes from client-controlled input and must never win over the
-    // authenticated context org — otherwise the ~10 downstream `agentOrgId ||
-    // 'default'` sites could be steered to (or defaulted away from) the wrong tenant.
-    const agentOrgId = config.org_id || context.orgId || triggerOrgId;
+    // P8.E.2 / QF-MT #111 + VULCAN FND_01M7AT9EQVFCK0AFBCZEWSMWJ0: resolved
+    // org_id for Crystal / extraction / downstream attribution. The run's
+    // AUTHENTICATED org (context.orgId) wins. An author config.org_id is only
+    // honoured when no authenticated org exists; if both are set and differ the
+    // node fails below (never silently pick one). triggerOrgId comes from
+    // client-controlled input and is last; it is never sent downstream
+    // directly, every outgoing org goes through agentOrgId.
+    const runOrg = resolveRunOrg(context.orgId, config.org_id);
+    const orgMismatch = !runOrg.ok;
+    const agentOrgId = (runOrg.ok ? runOrg.orgId : context.orgId) || triggerOrgId;
 
     // Browser session ID — persistent across all iterations
     const sessionId = isBrowserAgent ? `agentic_${context.correlationId}_${node.id}` : '';
@@ -497,6 +512,18 @@ export class AgenticExecutor implements NodeExecutor {
       { nodeId: node.id, objective, agentId, maxIterations },
     );
     envelopes.push(taskEnv);
+
+    if (orgMismatch) {
+      const message = `Node config org_id does not match the run's authenticated org; refusing to run against another tenant`;
+      const errorEnv = factory.error(taskEnv, Intents.NODE.FAILED, { code: 'org_mismatch', message });
+      envelopes.push(errorEnv);
+      return {
+        success: false,
+        output: { objective_met: false, iterations: 0, actions_taken: 0, action_log: [] },
+        error: { code: 'org_mismatch', message },
+        envelopes,
+      };
+    }
 
     const actionLog: Array<{
       iteration: number;
@@ -524,7 +551,7 @@ export class AgenticExecutor implements NodeExecutor {
 
     // Clean up any stale browser session before starting (fresh state)
     if (isBrowserAgent && sessionId) {
-      await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+      await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
     }
 
     // QSKL-4.B: Track skills loaded via skill_view within this session.
@@ -564,7 +591,7 @@ export class AgenticExecutor implements NodeExecutor {
           const tasksUrl = progressCallbackUrl || process.env.TASKS_URL || 'http://tasks:3104';
           const wisdomRes = await fetch(
             `${tasksUrl}/api/wisdom?q=${encodeURIComponent(targetDomain)}&limit=5`,
-            { headers: { 'x-service-key': serviceKey, 'X-Org-Id': triggerOrgId || 'default', 'X-User-Id': 'service' }, signal: AbortSignal.timeout(5000) }
+            { headers: { 'x-service-key': serviceKey, 'X-Org-Id': agentOrgId || 'default', 'X-User-Id': 'service' }, signal: AbortSignal.timeout(5000) }
           );
           if (wisdomRes.ok) {
             const data = await wisdomRes.json() as any;
@@ -1061,17 +1088,17 @@ export class AgenticExecutor implements NodeExecutor {
       // Navigate to the target URL first (extract from objective)
       const urlMatch = objective.match(/https?:\/\/[^\s,)]+/);
       if (urlMatch) {
-        await this.executeBrowserAction('navigate', { url: urlMatch[0] }, sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId);
+        await this.executeBrowserAction('navigate', { url: urlMatch[0] }, sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId);
         // Try clicking common cookie accept buttons (best-effort, don't fail if not found)
         for (const btnText of ['Accept All', 'Accept all', 'Accept', 'I agree', 'Got it', 'OK']) {
-          const clickResult = await this.executeBrowserAction('click', { text: btnText }, sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId);
+          const clickResult = await this.executeBrowserAction('click', { text: btnText }, sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId);
           if (clickResult.success) {
             await new Promise(r => setTimeout(r, 1000)); // wait for banner to dismiss
             break;
           }
         }
         // Take initial screenshot for the first observation
-        const ssResult = await this.executeBrowserAction('screenshot', {}, sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId);
+        const ssResult = await this.executeBrowserAction('screenshot', {}, sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId);
         if (ssResult.output) {
           lastObservation = this.observationRegistry.produce(
             { id: `${node.id}_init`, type: 'browser:navigate' as any, config: {} } as any, ssResult);
@@ -1082,7 +1109,8 @@ export class AgenticExecutor implements NodeExecutor {
 
     // Extract budget scope config (P8.B)
     const budgetScopeId = config.budget_scope_id || node.id;
-    const budgetOrgId = config.org_id || context.orgId || '';
+    // VULCAN FND_01M7AT9EQVFCK0AFBCZEWSMWJ0: authenticated org wins (a mismatch already failed the node above).
+    const budgetOrgId = context.orgId || config.org_id || '';
 
     // ─── QSKL-2: Pre-loop skills catalog summary for system prompt ────────
     // Build a one-liner like "Skills catalog (github: 3, security: 5): call skills_list..."
@@ -1155,7 +1183,7 @@ export class AgenticExecutor implements NodeExecutor {
             details: { iteration, exceeded: budgetResult.exceeded, scope: 'iteration', scopeId: budgetScopeId },
           });
           envelopes.push(exhaustedEnv);
-          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
           return {
             success: false,
             output: {
@@ -1204,7 +1232,7 @@ export class AgenticExecutor implements NodeExecutor {
         // ─── DONE BRANCH (copy of the main done-branch logic for autoDone) ────
         // Note: we jump straight here — no ACT phase for autoDone.
         {
-          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
 
           const promotionThreshold = config.crystal_promotion_threshold ?? {
             confidence: 0.8, consecutive_success: 3,
@@ -1315,8 +1343,8 @@ export class AgenticExecutor implements NodeExecutor {
         try {
           const cacheResult = await this.executeBrowserAction(
             'action_cache_lookup' as any,
-            { org_id: triggerOrgId, url_origin: urlOrigin, objective, observation_summary: lastObservation?.summary || '' },
-            sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId
+            { org_id: agentOrgId, url_origin: urlOrigin, objective, observation_summary: lastObservation?.summary || '' },
+            sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId
           );
           const cached = (cacheResult.output as any)?.result?.decision || (cacheResult.output as any)?.decision;
           // Reject observation-only cached actions — they cause infinite loops
@@ -1516,7 +1544,7 @@ export class AgenticExecutor implements NodeExecutor {
         // After 5 consecutive LLM failures, give up
         const consecutiveFailures = actionLog.slice(-5).filter(a => a.reasoning === 'LLM call failed').length;
         if (consecutiveFailures >= 5) {
-          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
           return {
             success: false,
             output: { objective_met: false, iterations: iteration + 1, action_log: actionLog, last_observation: lastObservation?.summary },
@@ -1947,7 +1975,7 @@ export class AgenticExecutor implements NodeExecutor {
           try {
             const wisdomResult = await this.executeBrowserAction('browser_extract_wisdom' as any,
               { action_log: actionLog, url_origin: urlOrigin },
-              sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId);
+              sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId);
             const rawWisdom = wisdomResult.output as any;
             const wisdomEntries = rawWisdom?.result?.wisdom || rawWisdom?.wisdom || rawWisdom?.result?.result?.wisdom || [];
             if (wisdomEntries.length > 0) {
@@ -1961,7 +1989,7 @@ export class AgenticExecutor implements NodeExecutor {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json', 'x-service-key': serviceKey },
                   body: JSON.stringify({
-                    org_id: triggerOrgId || 'default',
+                    org_id: agentOrgId || 'default',
                     pattern_name: w.pattern,
                     category: w.category || 'browser',
                     lesson: w.details || w.pattern,
@@ -1977,7 +2005,7 @@ export class AgenticExecutor implements NodeExecutor {
         }
 
         // Clean up browser session
-        if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+        if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
 
         // ─── P9.4: Task-time crystallisation (done branch) ───────
         // If a draft exists and confidence threshold met, promote it to a candidate Crystal.
@@ -2099,7 +2127,7 @@ export class AgenticExecutor implements NodeExecutor {
         const allSameObs = last3.every(a => a.observation === last3[0].observation);
         if (allSameAction && allSameObs) {
           // Force the agent to try 'done' with a failure explanation
-          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+          if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
           const stuckReason = `Agent stuck: repeated ${decision.action} × ${last3.length + 1} with same observation. Exiting to prevent token waste.`;
           return {
             success: false,
@@ -2123,7 +2151,7 @@ export class AgenticExecutor implements NodeExecutor {
         if (isBrowserAgent && this.isBrowserAction(decision.action)) {
           // Direct screencap call for browser actions (bypasses node executor registry)
           actResult = await this.executeBrowserAction(
-            decision.action, decision.params, sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId
+            decision.action, decision.params, sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId
           );
         } else if (decision.action === 'needs_human') {
           // HITL pause — return immediately, execution will be resumed later
@@ -2193,6 +2221,8 @@ export class AgenticExecutor implements NodeExecutor {
             // QSKL-7-FIX-A: AEE correlation ID is the live session identifier in the executor.
             // context.correlationId is set by the caller (workflow engine) for every execution.
             sessionId: context.correlationId || null,
+            // VULCAN: the person who started this run may not approve a skill the agent writes in it.
+            requestedByUserId: context.actor?.kind === 'user' ? context.actor.userId : null,
           };
           const handler =
             decision.action === 'skills_list' ? skillsListHandler :
@@ -2356,15 +2386,15 @@ export class AgenticExecutor implements NodeExecutor {
             // Cache hit didn't exist — store this successful decision
             await this.executeBrowserAction(
               'action_cache_store' as any,
-              { org_id: triggerOrgId, url_origin: urlOrigin, objective, observation_summary: lastObservation?.summary || '', decision },
-              sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId
+              { org_id: agentOrgId, url_origin: urlOrigin, objective, observation_summary: lastObservation?.summary || '', decision },
+              sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId
             );
           } else if (!actResult.success && cacheId) {
             // Cached action failed — record miss (self-heal will happen on next think)
             await this.executeBrowserAction(
               'action_cache_miss' as any,
               { cache_id: cacheId },
-              sessionId, screencapUrl, serviceKey, triggerOrgId, agentOrgId, objectiveId
+              sessionId, screencapUrl, serviceKey, agentOrgId, agentOrgId, objectiveId
             );
           } else if (actResult.success && cacheId) {
             // Cached action succeeded with a DIFFERENT decision (healed) — update cache
@@ -2407,7 +2437,7 @@ export class AgenticExecutor implements NodeExecutor {
     }
 
     // Max iterations reached — clean up browser session
-    if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey);
+    if (isBrowserAgent) await this.cleanupBrowserSession(sessionId, screencapUrl, serviceKey, agentOrgId);
 
     const errorEnv = factory.error(taskEnv, Intents.NODE.FAILED, {
       code: 'MAX_ITERATIONS',
@@ -2565,7 +2595,7 @@ Respond with ONLY valid JSON:
 
       for (const ep of endpoints) {
         try {
-          const res = await fetch(ep.url, {
+          const res = await collectorFetch(ep.url, () => ({
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -2588,7 +2618,7 @@ Respond with ONLY valid JSON:
               effective_replay_only: ctx.effectiveReplayOnly ?? false,
             }),
             signal: combineAbortSignals(AbortSignal.timeout(THINK_TIMEOUT_MS), ctx.cancellationSignal),
-          });
+          }), { signal: ctx.cancellationSignal });
 
           if (!res.ok) continue; // try next endpoint
 
@@ -2613,7 +2643,9 @@ Respond with ONLY valid JSON:
           }
 
           return parsed;
-        } catch {
+        } catch (epErr) {
+          // RUNS: the retry budget is already spent; do not wait it out again on the fallback endpoint.
+          if (epErr instanceof CollectorUnreachableError) throw epErr;
           continue; // try next endpoint
         }
       }
@@ -2771,7 +2803,7 @@ Respond with ONLY valid JSON:
 { "reasoning": "I will call X because Y. I have not yet checked Z.", "action": "...", "params": {...}, "objective_met": false, "confidence": 0.0-1.0 }${personaContent ? `\n\n## Persona\n${personaContent}` : ''}`;
 
     try {
-      const res = await fetch(`${ctx.collectorUrl}/api/internal/agents/invoke`, {
+      const res = await collectorFetch(`${ctx.collectorUrl}/api/internal/agents/invoke`, () => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2793,7 +2825,7 @@ Respond with ONLY valid JSON:
           effective_replay_only: ctx.effectiveReplayOnly ?? false,
         }),
         signal: combineAbortSignals(AbortSignal.timeout(THINK_TIMEOUT_MS), ctx.cancellationSignal),
-      });
+      }), { signal: ctx.cancellationSignal });
 
       if (!res.ok) return null;
 
@@ -2868,25 +2900,31 @@ Respond with ONLY valid JSON:
     // enable while the BQ-AGENTIC-MIGRATION follow-up stream is in flight.
     const agenticBrowserQEnabled = process.env.AGENTIC_BROWSER_Q === 'true';
 
+    // BROWSERQ verifiedOrg: no run org => refuse before any screencap call.
+    const runOrg = orgId || galleryOrgId || '';
+    if (!runOrg) {
+      return {
+        success: false, output: null, envelopes: [],
+        error: { code: 'BROWSER_ORG_REQUIRED', message: `Browser action ${action} refused: the run has no org` },
+      };
+    }
+
     // Force critical params for specific actions
     const input: Record<string, unknown> = { ...params, session_id: sessionId };
     if (action === 'login') {
       input.hitl_approved = true; // HITL is handled at objective level, not per-action
-      // QF-MT #111: prefer the real resolved org (executeBrowserAction's orgId
-      // param) over 'default'. The later `input.org_id ?? orgId` (~:2873) could
-      // never correct this, since setting 'default' here made input.org_id
-      // truthy — so login actions always reported to screencap as 'default'.
-      input.org_id = input.org_id || orgId || 'default';
     }
 
-    // P8.E.2: Inject org_id and objective_id so screencap's extraction auto-save
-    // fires with the correct context (BQ-CA-1 in screencap/server.js reads
-    // input?.org_id to link the saved extraction record to the right tenant/run).
-    if (agenticBrowserQEnabled && orgId) {
-      input.org_id = input.org_id ?? orgId;
-      if (objectiveId) {
-        input.objective_id = objectiveId;
-      }
+    // BROWSERQ verifiedOrg: screencap requires the run org on every /execute
+    // (context.orgId wins; 'default' counts as missing) and binds sessions to the
+    // org that created them. The run org is the resolved agent org (agentOrgId at
+    // every call site); a model-supplied params.org_id never picks the tenant.
+    input.org_id = runOrg;
+
+    // P8.E.2: Inject objective_id so screencap's extraction auto-save links the
+    // saved extraction record to this agentic run (BQ-CA-1 in screencap/server.js).
+    if (agenticBrowserQEnabled && objectiveId) {
+      input.objective_id = objectiveId;
     }
 
     try {
@@ -2899,6 +2937,7 @@ Respond with ONLY valid JSON:
         body: JSON.stringify({
           tool_id: toolId,
           input,
+          context: { orgId: runOrg },
         }),
         signal: AbortSignal.timeout(60000),
       });
@@ -2924,10 +2963,11 @@ Respond with ONLY valid JSON:
               tool_id: 'browser_gallery_save',
               input: {
                 image_data: innerResult.screenshot_base64,
-                org_id: galleryOrgId || 'default',
+                org_id: runOrg,
                 title: `${action}: ${innerResult.title || innerResult.url || 'Browser screenshot'}`,
                 url: innerResult.url || '',
               },
+              context: { orgId: runOrg },
             }),
             signal: AbortSignal.timeout(10000),
           });
@@ -2951,13 +2991,19 @@ Respond with ONLY valid JSON:
   /**
    * Clean up browser session after execution completes.
    */
-  private async cleanupBrowserSession(sessionId: string, screencapUrl: string, serviceKey: string): Promise<void> {
-    if (!sessionId) return;
+  private async cleanupBrowserSession(sessionId: string, screencapUrl: string, serviceKey: string, orgId: string): Promise<void> {
+    // BROWSERQ verifiedOrg: screencap sessions are bound to their creating org,
+    // so close with the same run org; with no org there is nothing to close.
+    if (!sessionId || !orgId) return;
     try {
       await fetch(`${screencapUrl}/execute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-service-key': serviceKey },
-        body: JSON.stringify({ tool_id: 'browser_session_close', input: { session_id: sessionId } }),
+        body: JSON.stringify({
+          tool_id: 'browser_session_close',
+          input: { session_id: sessionId, org_id: orgId },
+          context: { orgId },
+        }),
         signal: AbortSignal.timeout(5000),
       });
     } catch { /* best effort cleanup */ }

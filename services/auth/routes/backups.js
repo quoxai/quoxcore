@@ -51,7 +51,7 @@ import { tryLaunchDetachedBackup, isBackupContainerRunning } from '../lib/backup
 import { verifyState } from '../lib/backupVerifyState.js';
 import { verifiedStatus, integrityFailedMessage } from '../lib/backupVerifyStatus.js';
 import { notifyBackupResult } from '../services/backupScheduler.js';
-import { classifyBackupExit, parseSkippedRequired, degradedMessage, isBackupComplete, emptyArchiveMessage, hasArchive } from '../lib/backupStatus.js';
+import { classifyBackupExit, parseSkippedRequired, degradedMessage, isBackupComplete, emptyArchiveMessage, hasArchive, parseArchivePath } from '../lib/backupStatus.js';
 const BACKUP_SCRIPT = process.env.BACKUP_SCRIPT || '/app/project/scripts/backup-quox.sh';
 
 // DEFCON levels for operations
@@ -1279,8 +1279,7 @@ async function finalizeBackupRun({ backupId, orgId, operator, operatorId, startT
 
     let exitClass = classifyBackupExit(code);
     // Find the created archive
-    const archiveMatch = String(stdout || '').match(/Created archive: ([^\s]+\.tar\.gz)/);
-    const archivePath = archiveMatch ? archiveMatch[1] : null;
+    const archivePath = parseArchivePath(stdout);
     let archiveSize = 0;
     if (archivePath && existsSync(archivePath)) {
         archiveSize = (await fs.stat(archivePath)).size;

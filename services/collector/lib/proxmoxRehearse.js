@@ -41,6 +41,9 @@ const MAX_CHECKS = 10;
 const MAX_COMMAND = 2000;
 const GRANT_MINUTES = 60;
 const GRANT_POLL_SLACK = 5;
+// 2026-10-20 live (RH_F4484CA127F9BB6C): a twin's service can still be starting after systemd settles (docker
+// containers). The baseline probe is retried this many times before the twin is judged not representative.
+const BASELINE_RETRIES = 3; // must stay within GRANT_POLL_SLACK: the grant is NOT widened for them
 const OUTPUT_TAIL = 2000;
 
 class RehearseError extends Error {
@@ -189,7 +192,7 @@ function planFromParams(p, cfg) {
   const C = commandsFor(p, cfg);
   const ordered = [C.snapshot, C.clone, C.unitActive, C.journal, C.set, C.start, C.ping, C.probe, C.exec, C.stop, C.destroy, C.delsnapshot];
   const commands = [...new Set(ordered)];
-  const invocations = 11; // snapshot, clone, set, start, ping, probe x2, exec, stop, destroy, delsnapshot
+  const invocations = 11; // snapshot, clone, set, start, ping, probe x2, exec, stop, destroy, delsnapshot (baseline retries draw on the slack)
   const sha256 = crypto.createHash('sha256').update(JSON.stringify({ params: p, commands })).digest('hex');
   return { params: p, commands, invocations, max_uses: invocations + GRANT_POLL_SLACK, sha256 };
 }
@@ -224,7 +227,7 @@ async function defaultReadAgent(orgId, node, vmid) {
 function createRehearser({
   store = defaultStore, poolStore = defaultPoolStore, runTool, emit = () => {},
   grants = null, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now(), log = (m) => console.log(m),
-  pingAttempts = 60, pingIntervalMs = 5000, cloneAttempts = 180, cloneIntervalMs = 10000, earlyAttempts = 6, earlyIntervalMs = 10000, maxConcurrent = 3,
+  pingAttempts = 60, pingIntervalMs = 5000, baselineIntervalMs = 20000, cloneAttempts = 180, cloneIntervalMs = 10000, earlyAttempts = 6, earlyIntervalMs = 10000, maxConcurrent = 3,
   readVmConfig = defaultReadVmConfig, listClusterVmids = defaultListClusterVmids, readAgent = defaultReadAgent,
 } = {}) {
   if (typeof runTool !== 'function') throw new Error('createRehearser requires runTool');
@@ -442,24 +445,34 @@ function createRehearser({
         if (!parsed) throw new RehearseError('probe_failed', `${label} health probe returned no usable output`);
         return parsed;
       };
-      const probeBefore = await probe('baseline');
+      let probeBefore = await probe('baseline');
+      for (let i = 0; i < BASELINE_RETRIES && probeBefore.checks.some((c) => !c.ok); i++) {
+        await sleep(baselineIntervalMs);
+        probeBefore = await probe(`baseline retry ${i + 1}`);
+      }
       res.failed_units_before = probeBefore.failed_units; res.checks_before = probeBefore.checks;
+      const notOk = probeBefore.checks.filter((c) => !c.ok);
+      if (notOk.length) {
+        // The twin does not reproduce the live service, so no verdict about the command would mean anything.
+        res.verdict = 'not_representative';
+        res.error = `the twin does not reproduce the live service: baseline ${notOk.map((c) => `${c.type} ${c.target} = ${c.value}`).join(', ')} after ${BASELINE_RETRIES + 1} probes; the command was NOT run (rehearse with --keep-twin to inspect the twin)`;
+      } else {
+        const tc = now();
+        const raw = must(await run(orgId, tgt, C.exec, `run command in ${twin}`, { retry: false }), 'rehearsed command');
+        res.duration_s = Math.max(0, Math.round((now() - tc) / 1000));
+        const j = parseJsonObject(raw);
+        if (!j) throw new RehearseError('exec_failed', 'guest exec returned no result');
+        const exited = j.exited === undefined ? 1 : Number(j.exited);
+        res.exit_code = exited === 0 ? -1 : (Number.isInteger(j.exitcode) ? j.exitcode : -1);
+        res.output_tail = `${j['out-data'] || ''}${j['err-data'] ? `\n[stderr]\n${j['err-data']}` : ''}`.slice(-OUTPUT_TAIL);
+        if (exited === 0) res.output_tail = `[command did not finish within the guest exec timeout]\n${res.output_tail}`.slice(-OUTPUT_TAIL);
 
-      const tc = now();
-      const raw = must(await run(orgId, tgt, C.exec, `run command in ${twin}`, { retry: false }), 'rehearsed command');
-      res.duration_s = Math.max(0, Math.round((now() - tc) / 1000));
-      const j = parseJsonObject(raw);
-      if (!j) throw new RehearseError('exec_failed', 'guest exec returned no result');
-      const exited = j.exited === undefined ? 1 : Number(j.exited);
-      res.exit_code = exited === 0 ? -1 : (Number.isInteger(j.exitcode) ? j.exitcode : -1);
-      res.output_tail = `${j['out-data'] || ''}${j['err-data'] ? `\n[stderr]\n${j['err-data']}` : ''}`.slice(-OUTPUT_TAIL);
-      if (exited === 0) res.output_tail = `[command did not finish within the guest exec timeout]\n${res.output_tail}`.slice(-OUTPUT_TAIL);
-
-      const probeAfter = await probe('post');
-      res.failed_units_after = probeAfter.failed_units; res.checks_after = probeAfter.checks;
-      const d = diffProbes(probeBefore, probeAfter);
-      res.new_failed_units = d.new_failed_units; res.flipped = d.flipped; res.new_failed_count = d.new_failed_count;
-      res.verdict = res.exit_code === 0 && d.new_failed_count === 0 && !d.flipped.length ? 'pass' : 'fail';
+        const probeAfter = await probe('post');
+        res.failed_units_after = probeAfter.failed_units; res.checks_after = probeAfter.checks;
+        const d = diffProbes(probeBefore, probeAfter);
+        res.new_failed_units = d.new_failed_units; res.flipped = d.flipped; res.new_failed_count = d.new_failed_count;
+        res.verdict = res.exit_code === 0 && d.new_failed_count === 0 && !d.flipped.length ? 'pass' : 'fail';
+      }
     } catch (e) {
       res.verdict = 'error';
       res.error = e && e.message ? String(e.message).slice(0, 300) : String(e);
@@ -577,6 +590,6 @@ function getRehearser() {
 function _setRehearserForTest(r) { _default = r; }
 
 module.exports = {
-  createRehearser, getRehearser, _setRehearserForTest, RehearseError, validateChecks, validateCommand, probeScript, parseProbe, diffProbes,
+  createRehearser, getRehearser, _setRehearserForTest, RehearseError, BASELINE_RETRIES, GRANT_POLL_SLACK, validateChecks, validateCommand, probeScript, parseProbe, diffProbes,
   commandsFor, planFromParams, isolatedValue, netLines, GRANT_MINUTES,
 };

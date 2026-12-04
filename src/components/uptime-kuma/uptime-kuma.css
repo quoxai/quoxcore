@@ -1,0 +1,13 @@
+/* Uptime Kuma workspace: text-contrast overrides only (no-grey rule: #fff or rgba(255,255,255,0.75+)).
+   The shared AgentChatSidebar paints its empty hint at rgba(255,255,255,0.4) inline, and the global
+   .qx-tab is 0.8; both are lifted to #fff here without touching the globals. */
+.kuma-ws .qx-tab,
+.kuma-ws .qx-tab:hover,
+.kuma-ws .qx-empty__body,
+.kuma-ws .qx-empty__title,
+.kuma-ws .qx-table th,
+.kuma-ws .qx-table td { color: #fff; }
+.kuma-ws__hint { color: #fff; }
+.kuma-ws__loading { padding: 32px 24px; }
+.kuma-ws__public summary { list-style: none; }
+.kuma-ws__public summary::-webkit-details-marker { display: none; }

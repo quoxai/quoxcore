@@ -15,11 +15,11 @@
  *    released on every exit path.
  * Pure parts take injected tmux output / held slots / attach lookup.
  */
-import { spawn as realSpawn, spawnSync as realSpawnSync } from 'node:child_process';
+import { spawnSync as realSpawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, statSync, appendFileSync, truncateSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { slotsBySession, readAttachSafe, readHeldSlotsSafe } from './liveSessionsReport.js';
+import { slotsBySession, readAttachSafe, readHeldSlotsSafe, nativeSessionIdFor } from './liveSessionsReport.js';
 
 export const PROBE_FORMAT = '#{session_name}\t#{session_created}\t#{session_attached}\t#{session_activity}\t#{pane_pid}\t#{pane_current_command}';
 export const DEFAULT_INTERVAL_S = 60;
@@ -51,12 +51,14 @@ export function parseProbe(out) {
 /** The wrapped tmux session's bare name, as the held-slots ledger records it. */
 const bareOf = (name) => String(name).replace(/^quox-/, '');
 
-export function buildBeat({ probe, backend = null, agent = null, slot = null, held = {}, attachLookup = readAttachSafe, intervalS = DEFAULT_INTERVAL_S }) {
+export function buildBeat({ probe, backend = null, agent = null, slot = null, held = {}, attachLookup = readAttachSafe, intervalS = DEFAULT_INTERVAL_S, native = [] }) {
   const by = slotsBySession(held);
   const bare = bareOf(probe.name);
   const hit = by[probe.name] || by[bare] || by[bare.replace(/^(codex-|gemini-|tui-)/, '')] || null;
   // The pane runs claude directly, so its pid IS the attach-kit pid; the slot entry's pid is the fallback.
   const att = (probe.pid != null && attachLookup(probe.pid)) || (hit && hit.pid != null && attachLookup(hit.pid)) || null;
+  // AS-2: the Claude session UUID from `claude agents --json`, only when it knows this session.
+  const sid = nativeSessionIdFor(native, { pid: probe.pid, name: probe.name });
   return {
     name: probe.name,
     program: backend || probe.command || null,
@@ -67,12 +69,14 @@ export function buildBeat({ probe, backend = null, agent = null, slot = null, he
     slot: (hit && hit.slot) || slot || null,
     agent: (att && att.agent) || agent || null,
     interval_s: intervalS,
+    ...(sid ? { backend_session_id: sid } : {}),
   };
 }
 
-/** Live probe of one tmux session (exact match). null when it does not exist. */
+/** Live probe of one tmux session (exact match). null when it does not exist.
+ *  `=name:` (session form): tmux 3.4 answers a bare `=name` with an empty line. */
 export function probeTmux(name, spawnSync = realSpawnSync) {
-  const r = spawnSync('tmux', ['display-message', '-p', '-t', `=${name}`, PROBE_FORMAT], { encoding: 'utf8' });
+  const r = spawnSync('tmux', ['display-message', '-p', '-t', `=${name}:`, PROBE_FORMAT], { encoding: 'utf8' });
   if (!r || r.error || r.status !== 0) return null;
   const p = parseProbe(r.stdout);
   return p && p.name === name ? p : null;
@@ -81,6 +85,7 @@ export function probeTmux(name, spawnSync = realSpawnSync) {
 export async function runHeartbeatLoop({
   tmuxName, backend = null, agent = null, slot = null, intervalS = DEFAULT_INTERVAL_S,
   probe = (n) => probeTmux(n), post, end, held = () => readHeldSlotsSafe(), attachLookup = readAttachSafe,
+  native = () => [],
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {},
   maxFailures = 30, maxBackoffS = 600, graceMs = 30_000, gracePollMs = 2000, maxTicks = Infinity,
   lock = { acquire: () => true, release: () => {} },
@@ -108,7 +113,10 @@ export async function runHeartbeatLoop({
       seen = true;
       ticks += 1;
       let beat;
-      try { beat = buildBeat({ probe: p, backend, agent, slot, held: held(), attachLookup, intervalS }); } catch (e) { beat = null; log(`beat build failed: ${e.message}`); }
+      // AS-2: `claude agents --json`, best effort: a failed read is no backend id, never a missed beat.
+      let nat = [];
+      try { nat = native() || []; } catch { nat = []; }
+      try { beat = buildBeat({ probe: p, backend, agent, slot, held: held(), attachLookup, intervalS, native: nat }); } catch (e) { beat = null; log(`beat build failed: ${e.message}`); }
       try {
         if (!beat) throw new Error('no beat');
         await post(beat);
@@ -177,16 +185,19 @@ export function fileLogger(name, dir = HB_DIR()) {
  * Start the detached heartbeat child for a tmux session the wrapper launched.
  * The child is this same quox binary; it survives the wrapper exiting on detach.
  */
-export function startHeartbeat({ tmuxSession, backend, agent, slot }, { spawn = realSpawn, argv = process.argv, execPath = process.execPath } = {}) {
+// Spawned by a short-lived node that exits at once, so the heartbeat is never
+// the wrapper's child: the wrapper blocks in spawnSync(tmux) for the session's
+// life and could not reap it (ZOMBIES 2026-10-24, one defunct per wrapper).
+const DETACH_LAUNCHER = "const{spawn}=require('node:child_process');const c=spawn(process.argv[1],process.argv.slice(2),{detached:true,stdio:'ignore'});c.on('error',()=>{});c.unref();";
+
+export function startHeartbeat({ tmuxSession, backend, agent, slot }, { spawnSync = realSpawnSync, argv = process.argv, execPath = process.execPath } = {}) {
   if (!argv[1]) return false;
   const args = [argv[1], 'sessions', 'heartbeat', tmuxSession, '--loop'];
   if (backend) args.push('--backend', backend);
   if (agent) args.push('--agent', agent);
   if (slot) args.push('--slot', slot);
   try {
-    const child = spawn(execPath, args, { detached: true, stdio: 'ignore' });
-    if (child && child.on) child.on('error', () => {});
-    if (child && child.unref) child.unref();
-    return true;
+    const r = spawnSync(execPath, ['-e', DETACH_LAUNCHER, execPath, ...args], { stdio: 'ignore', timeout: 10_000 });
+    return !!r && !r.error && r.status === 0;
   } catch { return false; }
 }

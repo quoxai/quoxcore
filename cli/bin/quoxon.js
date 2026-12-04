@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 import '../lib/core/prodEnv.js'; // first: production React unless NODE_ENV is set (before anything loads React)
-import { main } from '../lib/quoxon/main.js';
+{
+  const { reexecWithProfileTrust } = await import('../lib/core/profileTrust.js');
+  const code = reexecWithProfileTrust(process.argv.slice(2), process.env);
+  if (code !== null) process.exit(code);
+}
+const { main } = await import('../lib/quoxon/main.js');
 
 main().catch((err) => {
   console.error(err?.message || err);

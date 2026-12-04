@@ -107,6 +107,21 @@ export function listActiveTree(db, { orgId, agentId }) {
 }
 
 /**
+ * Every live (active, not past its ttl) lease in an org, newest heartbeat first.
+ * Read-only: does not expire rows (the per-agent paths do that lazily); a lease
+ * past its ttl is simply not listed. expires_at is last_heartbeat_at + ttl.
+ */
+export function listActiveForOrg(db, { orgId }) {
+    return db.prepare(`
+        SELECT *, datetime(last_heartbeat_at, '+' || ttl_seconds || ' seconds') AS expires_at_sql
+        FROM agent_attach_leases
+        WHERE org_id = ? AND state = 'active'
+          AND datetime(last_heartbeat_at, '+' || ttl_seconds || ' seconds') > datetime('now')
+        ORDER BY last_heartbeat_at DESC, agent_id ASC, splinter_ordinal ASC
+    `).all(orgId);
+}
+
+/**
  * Create a lease for (org, agent). Expires stale leases first (lazy expiry,
  * with root succession), then:
  *  - no active root: creates the root (ordinal 1);
@@ -357,6 +372,7 @@ export default {
     LeaseConflictError,
     SplinterCapError,
     listActiveTree,
+    listActiveForOrg,
     createLease,
     heartbeatLease,
     releaseLease,

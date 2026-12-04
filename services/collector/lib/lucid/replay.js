@@ -78,13 +78,34 @@ function situationAt(orgId, ts, { expectedFeeds = [], tz = 'Europe/London' } = {
   return { situation: sit, text: renderSituation(sit, { now: T, tz }), spoken: renderSpoken(sit) };
 }
 
+// herald.js step summaries open with LUCID's status ("No longer needs you: <item>"); a person names the item, so
+// each step also carries its bare subject (the trailing "(the inbox item could not be closed)" note dropped too).
+const STEP_PREFIX = /^(?:No longer needs you|Already waiting in Approvals|Told you in the inbox):\s*/;
+const STEP_NOTE = /\s*\(the inbox item could not be closed\)$/;
+function stepSubject(summary) {
+  return String(summary || '').replace(STEP_PREFIX, '').replace(STEP_NOTE, '');
+}
+// The gist drops a finding's "<severity> finding (<state>): <area>:" label too: a person says "any org member can type
+// into a live session", not "high finding: Dev-sessions keys: ..." (proof lucid/chatgen-lucid-told, QUOXON's call).
+const FINDING_LABEL = /^(?:critical|high|medium|low|info)\s+finding(?:\s*\([^)]*\))?:\s*[^:]+:\s*/i;
+// A finding with no area ("high finding: <what>") loses its label too, and a finding's gist drops a trailing bracketed
+// note ("(event-loop freeze)"), which a person does not say (proof lucid/chatgen-lucid-told in scratch, 2026-11-23).
+const FINDING_LABEL_NO_AREA = /^(?:critical|high|medium|low|info)\s+finding(?:\s*\([^)]*\))?:\s*/i;
+const TRAILING_NOTE = /\s*\([^()]*\)\s*$/;
+function stepGist(subject) {
+  const s = String(subject || '');
+  if (FINDING_LABEL.test(s)) return s.replace(FINDING_LABEL, '').replace(TRAILING_NOTE, '');
+  if (FINDING_LABEL_NO_AREA.test(s)) return s.replace(FINDING_LABEL_NO_AREA, '').replace(TRAILING_NOTE, '');
+  return s;
+}
+
 /** What LUCID told the person in [from, to]: herald steps and briefings, each with its witness id. */
 function toldAt(orgId, from, to) {
   const f = Number(from) || 0;
   const t = Number(to) || Date.now();
   const steps = journal.journalWindow(orgId, f, t, { subjectLike: 'herald:%' })
     .filter((r) => r.kind !== 'heartbeat')
-    .map((r) => ({ type: 'herald_step', seq: r.seq, ts: r.ts, ref: r.subject.slice(7), status: r.status, summary: r.summary, ward_entry_id: r.ward_entry_id }));
+    .map((r) => ({ type: 'herald_step', seq: r.seq, ts: r.ts, ref: r.subject.slice(7), status: r.status, summary: r.summary, subject: stepSubject(r.summary), gist: stepGist(stepSubject(r.summary)), ward_entry_id: r.ward_entry_id }));
   const briefings = journal.listBriefings(orgId, { from: f, to: t })
     .map((b) => ({ type: 'briefing', id: b.id, ts: b.ts, viewer: b.viewer, surface: b.surface, kind: b.kind, situation_hash: b.situation_hash, ward_entry_id: b.ward_entry_id }));
   const told = [...steps, ...briefings].sort((a, b) => a.ts - b.ts);

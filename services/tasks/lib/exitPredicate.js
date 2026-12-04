@@ -27,7 +27,51 @@ const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || ''
 const KINDS = ['http', 'tool', 'assert', 'llm']
 const TIMEOUT_MS = 15_000
 
+// SEER control-watch (2026-10-19): the content match was stored as body_contains, expect_body_contains or not at all,
+// and the evaluator reads only body_contains, so an expect_body_contains watch fired on a bare 200. The alias is folded
+// into body_contains whenever a predicate is read (stored rows too), and create refuses http fields the evaluator
+// would silently ignore.
+const HTTP_FIELDS = new Set(['kind', 'url', 'expect_status', 'body_contains', 'expect_body_contains'])
+// HYPERION #29: the collector's orchestrate_objective schema is one flat object for every kind, so a model may fill
+// empty siblings. Empty other-kind fields on an http predicate are stripped; non-empty ones are refused at create.
+const OTHER_KIND_FIELDS = ['tool', 'input', 'expect']
+const isEmptyValue = (v) => v === undefined || v === null || v === '' || (typeof v === 'object' && Object.keys(v).length === 0)
+export function normalizeExitPredicate(p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p) || p.kind !== 'http') return p
+  const out = { ...p }
+  for (const k of OTHER_KIND_FIELDS) if (k in out && isEmptyValue(out[k])) delete out[k]
+  if (out.expect_body_contains !== undefined) {
+    const alias = out.expect_body_contains
+    delete out.expect_body_contains
+    if (out.body_contains === undefined) out.body_contains = alias
+  }
+  return out
+}
+
+/** Create-time check: everything the shape check covers, plus http fields the evaluator would ignore. */
 export function validateExitPredicate(p) {
+  const base = validateExitPredicateShape(p)
+  if (!base.ok || p.kind !== 'http') return base
+  const unknown = Object.keys(p).filter(k => !HTTP_FIELDS.has(k) && !(OTHER_KIND_FIELDS.includes(k) && isEmptyValue(p[k])))
+  if (p.expect_status !== undefined) {
+    const n = typeof p.expect_status === 'string' && /^\d+$/.test(p.expect_status) ? Number(p.expect_status) : p.expect_status
+    if (!Number.isInteger(n) || n < 100 || n > 599) return { ok: false, error: 'exit_predicate.expect_status must be an HTTP status code (an integer 100-599)' }
+  }
+  // t1-control-watch-loop (2026-10-20): "the loop may use only WebFetch" put tool: "WebFetch" on the http predicate.
+  // Say where a tool restriction belongs, so one retry fixes it.
+  if (unknown.includes('tool')) return { ok: false, error: `exit_predicate (http) has field tool, which only a kind=tool or kind=assert predicate uses (the tool whose result is checked). To limit which tools the loop may use, set capability_scope (for example ["WebFetch"]) and leave tool off the http predicate (url, expect_status, body_contains).` }
+  if (unknown.length) return { ok: false, error: `exit_predicate (http) has unknown field ${unknown.join(', ')}; the content match is body_contains (url, expect_status, body_contains)` }
+  if (p.body_contains !== undefined && p.expect_body_contains !== undefined && p.body_contains !== p.expect_body_contains) {
+    return { ok: false, error: 'exit_predicate has both body_contains and expect_body_contains with different values; give one content match (body_contains)' }
+  }
+  const content = p.body_contains !== undefined ? p.body_contains : p.expect_body_contains
+  if (content !== undefined && (typeof content !== 'string' || content.length === 0)) {
+    return { ok: false, error: 'exit_predicate.body_contains must be a non-empty string' }
+  }
+  return { ok: true }
+}
+
+function validateExitPredicateShape(p) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) return { ok: false, error: 'exit_predicate must be an object' }
   if (!KINDS.includes(p.kind)) return { ok: false, error: `exit_predicate.kind must be one of ${KINDS.join(', ')}` }
   if (p.kind === 'http' && (typeof p.url !== 'string' || !/^https?:\/\//i.test(p.url))) {
@@ -46,7 +90,8 @@ export function getExitPredicate(objective) {
     try { meta = JSON.parse(meta) } catch { return null }
   }
   const p = meta && meta.exit_predicate
-  return validateExitPredicate(p).ok ? p : null
+  // lenient on read (a stored row is never dropped for an extra field), but the content alias is always honoured
+  return validateExitPredicateShape(p).ok ? normalizeExitPredicate(p) : null
 }
 
 /** llm is expensive and unbounded in cost per call: only checked at result/round end. */

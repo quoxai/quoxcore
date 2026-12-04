@@ -53,4 +53,18 @@ function scopeSignalBodyToOrg(body, callerOrgId) {
   return { ...body, org_id: callerOrgId };
 }
 
-module.exports = { scopeSignalTargetToOrg, scopeSignalBodyToOrg };
+/**
+ * The upstream path for one quox-signal item, scoped to the verified caller org.
+ * quox-signal's by-id routes answer 404 for a row outside the request org
+ * (FND_01M7K5PP0N9S78363HZAN435DT), so a fetch that bypasses the proxy route
+ * (the evidence bundle's item read) must force the org the same way.
+ *
+ * @param {string} itemId - the item id, encoded as one path segment.
+ * @param {string} callerOrgId - the verified org of the authenticated caller.
+ * @returns {string} /api/v1/items/<id>?org_id=<callerOrgId>
+ */
+function signalItemEvidencePath(itemId, callerOrgId) {
+  return scopeSignalTargetToOrg(`/api/v1/items/${encodeURIComponent(itemId)}`, callerOrgId);
+}
+
+module.exports = { scopeSignalTargetToOrg, scopeSignalBodyToOrg, signalItemEvidencePath };

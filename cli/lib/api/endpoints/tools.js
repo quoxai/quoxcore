@@ -29,6 +29,19 @@ export const tools = {
     path: () => `/api/tools/install-to-scope`,
     tags: ['live-write'],
   },
+  // CLI-COV 2026-11-05: read and undo what `tool install` wrote (tool_installations, not the org's tool definitions)
+  'tools.installed': {
+    method: 'GET',
+    service: 'auth',
+    path: () => `/api/tools/installed`,
+    tags: ['live-safe'],
+  },
+  'tools.uninstall-from-scope': {
+    method: 'DELETE',
+    service: 'auth',
+    path: ({ toolId }) => `/api/tools/install-to-scope/${encodeURIComponent(toolId)}`,
+    tags: ['live-write'],
+  },
   'tools.list': {
     method: 'GET',
     service: 'auth',

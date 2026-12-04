@@ -47,6 +47,7 @@ import { RESOLVED_VERSION } from './lib/resolveVersion.js';
 
 // Routes
 import authRoutes from './routes/auth.js';
+import deployMarkersRoutes from './routes/deploy-markers.js';
 import loginLinkRoutes from './routes/loginLink.js';
 import orgsRoutes from './routes/orgs.js';
 import customRolesRoutes from './routes/customRoles.js';
@@ -75,7 +76,8 @@ import toolsRoutes from './routes/tools.js';
 import tagsRoutes from './routes/tags.js';
 import workflowsRoutes from './routes/workflows.js';
 import assistantsRoutes from './routes/assistants.js';
-import widgetsRoutes, { widgetsInternalRouter } from './routes/widgets.js';
+import widgetsRoutes, { widgetsInternalRouter, purgeWidgetKnowledge } from './routes/widgets.js';
+import { startWidgetKnowledgePurgeSweeper, stopWidgetKnowledgePurgeSweeper } from './lib/widgetKnowledgePurgeSweeper.js';
 import widgetConnectorsRoutes, { widgetConnectorsInternalRouter } from './routes/widget-connectors.js';
 import widgetScenariosRoutes, { widgetScenariosInternalRouter } from './routes/widget-scenarios.js';
 import fileObjectsRoutes, { fileObjectsInternalRouter } from './routes/file-objects.js';
@@ -88,6 +90,7 @@ import llmRoutingPolicyRoutes from './routes/llm-routing-policies.js';
 import notificationsRoutes from './routes/notifications.js';
 // Integrations Vault
 import integrationsRoutes from './routes/integrations.js';
+import { rewriteVaultAlias } from './utils/vaultAlias.js';
 import integrationsMigrateRoutes from './routes/integrations-migrate.js';
 import telegramProRoutes from './routes/telegramPro.js';
 import oauthConnectRoutes from './routes/oauth-connect.js';
@@ -155,6 +158,7 @@ import identityInternalRouter from './routes/identity.js';
 // MCPB-HARDEN-2B: per-user MCP token issuance + collector validation
 import mcpTokensRoutes, { internalRouter as mcpTokensInternalRouter } from './routes/mcp-tokens.js';
 import { internalRouter as pluginCredentialsInternalRouter } from './routes/plugin-credentials.js';
+import { internalRouter as instanceOwnerInternalRouter } from './routes/instance-owner-internal.js'; // WAZ-2
 // #453 phase 15: resident agent identity (Ed25519 keypair-derived, zero human minting)
 import { internalRouter as residentIdentityInternalRouter, publicRouter as residentIdentityPublicRouter } from './routes/resident-identity.js';
 // MATRIX-P4a: Matrix (Synapse) JWT SSO token bridge
@@ -179,6 +183,8 @@ import { startSlaEscalation, stopSlaEscalation, configureSlaEscalation } from '.
 import { routeAndNotify } from './services/notificationRouter.js';
 // VAULT-AUDIT P3.C (F-4): prune expired credential_session_state rows
 import { startSessionStatePruneJob, stopSessionStatePruneJob } from './jobs/session-state-prune.js';
+// VAULT-OAUTH P2: prune dead connect tickets (failure accounting + backoff)
+import { startConnectTicketPruneJob, stopConnectTicketPruneJob } from './jobs/connect-ticket-prune.js';
 // LICENSE-ENFORCE LE-2: server-side instance identity + Ed25519 license lease renewal
 import { ensureInstanceId } from './lib/instanceIdentity.js';
 import { startLicenseRenewalJob, stopLicenseRenewalJob } from './jobs/license-renewal.js';
@@ -197,6 +203,8 @@ import toolDraftsRoutes from './routes/tool-drafts.js';
 import sellersRoutes from './routes/sellers.js';
 import listingsRoutes from './routes/listings.js';
 import reviewsRoutes from './routes/reviews.js';
+// TRUST-LAYER DI-1: signed review receipts (per-route requireAuth, safe at any mount position)
+import reviewReceiptsRoutes from './routes/reviewReceipts.js';
 import marketplaceRoutes from './routes/marketplace.js';
 
 // Configuration
@@ -427,6 +435,14 @@ app.use('/api', (req, res, next) => {
     return apiLimiter(req, res, next);
 });
 
+// VULCAN #447 slice 1: capability-scoped service keys. Admits a valid
+// DECISION_SERVICE_KEY / CREDENTIAL_SERVICE_KEY on exactly its scoped routes
+// (refusing the plain INTERNAL_SERVICE_KEY there once the scoped variable is
+// set) BEFORE the /api/setup and /api/internal routers, several of which gate
+// every request passing through them on INTERNAL_SERVICE_KEY. No-op while the
+// scoped variables are unset. See docs/security/SCOPED_SERVICE_KEYS.md.
+app.use('/api', (await import('./utils/scopedServiceKey.js')).scopedServiceKeyAdmission);
+
 // Test Lab Routes (no auth required - must be before routes with auth middleware)
 app.use('/api/tests', testsRoutes);
 
@@ -614,7 +630,7 @@ app.get('/api', (req, res) => {
             // Scoped Action Tracker
             actions: '/api/orgs/:orgId/actions'
         },
-        docs: 'https://docs.quox.door.black/api/auth'
+        docs: 'https://docs.quox.example.com/api/auth'
     });
 });
 
@@ -627,6 +643,8 @@ app.get('/api/internal/orgs/:orgId/github/mappings', (await import('./routes/git
 app.get('/api/internal/orgs/:orgId/agent-users', (await import('./routes/agent-users-internal.js')).internalOrgAgentUsersHandler);
 // quox#1197: one org's members for security_user_audit (service key; MFA flag, never the secret).
 app.get('/api/internal/orgs/:orgId/user-audit', (await import('./routes/user-audit-internal.js')).internalOrgUserAuditHandler);
+// BROWSERQ P0-B: one org's Browser-Q act-site policy (service key), joined with the allowlist by the collector.
+app.get('/api/internal/orgs/:orgId/browserq/site-policy', (await import('./routes/browserq-site-policy.js')).internalActSitePolicyHandler);
 app.use('/api/internal', (await import('./routes/inbox.js')).internalRouter);
 app.use('/api/internal', consentInternalRoutes);
 app.use('/api/internal', widgetsInternalRouter);
@@ -637,9 +655,13 @@ app.use('/api/internal', teamAssistantsRoutes);
 app.use('/api/internal', identityInternalRouter);
 app.use('/api/internal/mcp/tokens', mcpTokensInternalRouter);
 app.use('/api/internal/plugin-credentials', pluginCredentialsInternalRouter); // SEC-PLUGIN-TRUST C1
+app.use('/api/internal/instance-owner', instanceOwnerInternalRouter); // WAZ-2: owner org + Wazuh env import
 app.use('/api/internal/resident-identities', residentIdentityInternalRouter); // #453 phase 15
 // POWERS-P2.C-fix-3: tool-definitions snapshot for collector boot-reseed
 app.use('/api/internal', (await import('./routes/internal-tool-definitions.js')).default);
+// FND_01M6V4BNCQ6YYP3Z8Z0Q3Z0TM4: hosted-MCP env vars decrypted here so powers-host
+// no longer holds MASTER_ENCRYPTION_KEY
+app.use('/api/internal', (await import('./routes/internal-powers-credentials.js')).default);
 // TRUST-GATE-1.23: live-org enumeration for the collector's memory consolidation scheduler
 app.use('/api/internal', (await import('./routes/internal-orgs.js')).default);
 // QUOXIDENTITY custom-attach fix Part A (#487): single custom-assistant
@@ -652,15 +674,32 @@ app.use('/api/internal', (await import('./routes/internal-env-projection.js')).d
 // LICENSE-LAUNCH LL-9i2 (Quox Verified, dep 2): current-lease accessor for the
 // WARD quox-verified sink (service-key gated, never a public surface)
 app.use('/api/internal', (await import('./routes/internal-current-lease.js')).default);
+// QUOXIDENTITY AS-20: one attach lease's liveness for the collector's live-session status write (service-key gated)
+app.use('/api/internal', (await import('./routes/internal-attach-leases.js')).default);
 // VAULT-P6.I: on-demand WARD audit-content reconciliation (FINDING P6-T4)
 app.use('/api/internal', (await import('./routes/internal-ward-reconcile.js')).default);
+// VAULT-OAUTH P1: connect links; one router factory, mounted three times (internal here, open and org below).
+const connectTicketRouters = (await import('./routes/connectTickets.js')).createConnectTicketRouters();
+// VAULT-OAUTH P1: the collector mints a connect link for the human of a chat turn (service key).
+app.use('/api/internal/connect', connectTicketRouters.internalRouter);
 // REPLAY-ONLY .B1a: per-org crystal signing oracle (Ed25519 CSK sign + public-key)
 app.use('/api/internal', (await import('./routes/internal-crystal-signing.js')).default);
 // DEVSUITE-HUB Phase 2: per-org dev capability profile signing oracle (Ed25519 DCSK sign + public-key)
 app.use('/api/internal', (await import('./routes/internal-dev-profile-signing.js')).default);
 // TRUST-PROOF slice 4: per-org approval-grant minting oracle for QuoxBastion's
 // X-Bastion-Approval-Grant gate (Ed25519 AGSK mint + public-key)
-app.use('/api/internal', (await import('./routes/internal-approval-grants.js')).default);
+{
+    const approvalGrants = await import('./routes/internal-approval-grants.js');
+    // FND_01M7NNQE125ETBE6KZ1YKWWV84: enforcement starts at auth start. A db error here is logged, never fatal at boot
+    // (no restart loop on a locked db); the lazy anchor in the mint path still runs, and an unreadable anchor fails closed.
+    try { approvalGrants.anchorScopeEnforcement(getDb()); } catch (err) { console.error('[auth] approval-grant scope anchor not written at start:', err.message); }
+    app.use('/api/internal', approvalGrants.default);
+}
+// FND_01M7P1YVFN5GRG9A5C7W70YNNT: new orgs enforce vault leases from auth start. Written once, never moved; a db error
+// is logged, never fatal at boot (the resolver writes it lazily as a fallback, and an unreadable anchor fails closed).
+try { (await import('./utils/leaseEnforcement.js')).anchorLeaseEnforcedSince(getDb()); } catch (err) { console.error('[auth] vault lease cutoff not written at start:', err.message); }
+// TOOL-FAILS: service-key read-only update check for KEEPER's keeper_update_check (the org route needs a user JWT).
+app.use('/api/internal', (await import('./routes/internal-update-check.js')).default);
 // QLUSTER-4: internal (service-key gated) backups access — summary/list/trigger/download
 // for the collector's Qluster backup proxy. MUST mount here, before any bare
 // '/api' router that applies requireAuth (same reason as internal-orgs above).
@@ -692,37 +731,61 @@ app.use('/api', llmRoutingPolicyRoutes);
 // llm-routing-policies above (carries a service-key /internal route, so it
 // must precede the router-level requireAuth '/api' routers).
 app.use('/api', (await import('./routes/quoxhat.js')).default);
+// CO-P0 Brand Canon: brands + rules + resolve/check. Same mount rules as
+// quoxhat above (per-route requireAuth; carries a service-key /internal route).
+app.use('/api', (await import('./routes/brandCanon.js')).default);
 
 // QuoxVault Phase 15: Vault namespace aliasing
 // Rewrites /vault/* URLs to /integrations/* so both prefixes work
 app.use((req, res, next) => {
-    // Decode URL once to prevent double-encoding bypass
-    const decoded = decodeURIComponent(req.url);
-    // /orgs/:orgId/vault/folders/* → /orgs/:orgId/credential-folders/*
-    if (/\/orgs\/[^/]+\/vault\/folders/.test(decoded)) {
-        req.url = req.url.replace(/\/vault\/folders/, '/credential-folders');
-    }
-    // /orgs/:orgId/vault/* → /orgs/:orgId/integrations/*
-    else if (/\/orgs\/[^/]+\/vault(\/|$|\?)/.test(decoded)) {
-        req.url = req.url.replace(/\/vault/, '/integrations');
-    }
-    // /internal/vault/* → /internal/integrations/*
-    else if (/\/internal\/vault\//.test(decoded)) {
-        req.url = req.url.replace('/internal/vault/', '/internal/integrations/');
-    }
+    req.url = rewriteVaultAlias(req.url);
     next();
 });
+
+// Service-key routes of routers that are mounted further down. Those mounts
+// sit after adminRoutes ('/api/admin', router-level authenticate()) and the
+// bare '/api' routers with router-level requireAuth (divisions first), which
+// answer 401 authentication_required for every path under them, so a service
+// caller could never reach these (vault-health and telegram-pro bots proven
+// 401 live 2026-11-18). Only the named routes are dispatched here, AFTER the
+// /internal/vault alias rewrite above; each keeps its own key check. The
+// retention cleanup route is dispatched early only for a valid
+// INTERNAL_SERVICE_KEY (its own service branch), so its user path still runs
+// behind adminRoutes exactly as before. Everything else falls through to the
+// normal mounts below. tests/internal-service-key-mount-order.test.js.
+{
+    const { hasValidInternalServiceKey } = await import('./utils/internalServiceAuth.js');
+    const earlyServiceKeyRoutes = [
+        [integrationsRoutes, 'GET', /^\/internal\/vault-health$/],
+        [integrationsRoutes, 'GET', /^\/internal\/integrations\/[^/]+\/service-decrypt$/],
+        [integrationsRoutes, 'GET', /^\/internal\/integrations\/by-domain\/[^/]+$/],
+        [integrationsRoutes, 'DELETE', /^\/internal\/integrations\/[^/]+$/],
+        [telegramProRoutes, 'GET', /^\/internal\/telegram-pro\/bots$/],
+        [retentionRoutes, 'POST', /^\/admin\/retention\/cleanup$/, hasValidInternalServiceKey],
+    ];
+    app.use('/api', (req, res, next) => {
+        const hit = earlyServiceKeyRoutes.find(([, method, re, when]) =>
+            req.method === method && re.test(req.path) && (!when || when(req)));
+        return hit ? hit[0](req, res, next) : next();
+    });
+}
 
 // Marketplace public routes (no auth — must be mounted BEFORE routers that use router.use(requireAuth))
 app.use('/api', sellersRoutes);
 app.use('/api', listingsRoutes);
 app.use('/api', reviewsRoutes);
+app.use('/api', reviewReceiptsRoutes);
 app.use('/api', marketplaceRoutes);
 
 // Mount routes
 // QUOXON-C2c: one-time dashboard sign-in link (CLI first-run finish). Before the
 // /api/auth router so its own guards apply; authLimiter at mount time.
 app.use('/api/auth/login-link', authLimiter, loginLinkRoutes);
+// VAULT-OAUTH P1: the connect-link page's open route, before the /api/auth router so its own guards
+// apply; authLimiter at mount time.
+app.use('/api/auth/connect', authLimiter, connectTicketRouters.openRouter);
+// QUOXON 2026-11-08: build daemon planned-deploy markers for the alerter (requireAuth, read only).
+app.use('/api/auth', deployMarkersRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/auth/tokens/mcp', mcpTokensRoutes);  // MCPB-HARDEN-2B: per-user MCP token management
 app.use('/api/auth/resident', residentIdentityPublicRouter);  // #453 phase 15: resident agent challenge/response login
@@ -790,6 +853,18 @@ app.locals.issueSession = async (res, { userId, orgId, email, req }) => {
 };
 
 app.use('/api', ssoRoutes);          // ET-2 Phase A + B — SSO registry (admin) + login/callback (public)
+// BRAIN2-OAUTH-NOTION: OAuth-connect flow for Brain2's OAuth-connected feed
+// sources (Notion) and VAULT-OAUTH connect links; writes into the integrations
+// vault. VAULT-OAUTH P6: mounted HERE, before the first bare-'/api' router that
+// carries a router-level requireAuth/authenticate (divisionsRoutes and after),
+// because Express runs that router.use for every '/api' request and so answered
+// 401 to the public provider callback (/api/connect/:id/callback, no session by
+// nature) and the service-key token broker (/api/internal/oauth/...). Each org
+// route here carries its own authenticate(). Pinned by
+// tests/oauth-callback-mount-order.test.js against the real server.
+// VAULT-OAUTH P1: a signed-in person mints / reads their own connect links (before the OAuth broker).
+app.use('/api', connectTicketRouters.orgRouter);
+app.use('/api', oauthConnectRoutes);
 app.use('/api', domainsRoutes);      // ET-3 Phase A — domain verification (Team tier+)
 app.use('/api', webhooksRoutes);     // ET-3 Phase B — team_events + webhook subscribers (Enterprise)
 app.use('/scim/v2', scimRoutes);     // ET-3 Phase C — SCIM 2.0 (bearer auth, no cookies)
@@ -846,6 +921,8 @@ app.use('/api', notificationsRoutes);
 // path is otherwise shadowed by integrations' `GET /orgs/:orgId/integrations/:id`
 // param route (:id captures "leases" → 404), leaving the leases list dead-empty.
 app.use('/api', leaseRoutes);
+app.use('/api', (await import('./routes/browserq-site-policy.js')).default); // BROWSERQ P0-B act-site policy
+app.use('/api', (await import('./routes/vault-lease-enforcement.js')).default); // FND_01M7TZYBYHEN2H8SFWHDV18VD1 org lease switch (weaken = person + step-up)
 // Integrations Vault
 app.use('/api', integrationsRoutes);
 app.use('/api', integrationsMigrateRoutes);
@@ -853,9 +930,8 @@ app.use('/api', integrationsMigrateRoutes);
 // only: no router-level requireAuth, per-route auth like integrationsRoutes
 // above, so its /internal/telegram-pro/bots route is mount-order-safe).
 app.use('/api', telegramProRoutes);
-// BRAIN2-OAUTH-NOTION — OAuth-connect flow for Brain2's OAuth-connected
-// feed sources (Notion). Writes into the same integrations vault above.
-app.use('/api', oauthConnectRoutes);
+// BRAIN2-OAUTH-NOTION / VAULT-OAUTH: connect links and the OAuth broker are
+// mounted next to ssoRoutes above, before the blanket-auth '/api' routers.
 // Tool Library (Phase B2)
 app.use('/api', toolCatalogRoutes);
 // STUDY-REV-2 / P4.0.A — Install-to-Scope
@@ -1121,6 +1197,10 @@ startBackupAdoption({ finalizeRoute: finalizeBackupRun, finalizeScheduled: final
 // Start service health scheduler daemon (TRUST-GATE-AUDIT follow-up)
 startServiceHealthScheduler();
 
+// FND_01M85A96: retry knowledge purges that failed during a widget delete
+// (backoff per row, retirement with an admin inbox alert, unref'd timer).
+startWidgetKnowledgePurgeSweeper({ purgeFn: purgeWidgetKnowledge });
+
 // Migrate instance_config AI keys to vault (QuoxVault Phase 12)
 try {
     migrateInstanceConfigToVault();
@@ -1205,6 +1285,7 @@ startSlaEscalation();
 // Start session-state prune job (VAULT-AUDIT P3.C F-4 — sweeps expired
 // credential_session_state ciphertext rows every 6h)
 startSessionStatePruneJob();
+startConnectTicketPruneJob();
 
 // LICENSE-ENFORCE LE-2: server-side instance identity (qi_<uuid>, survives
 // restarts via instance_config on the mounted data volume) + Ed25519 license
@@ -1300,12 +1381,14 @@ const shutdown = (signal) => {
         stopScheduledCleanup();
         stopBackupScheduler();
         stopServiceHealthScheduler();
+        stopWidgetKnowledgePurgeSweeper();
         stopPeriodicScan();
         stopLeaseExpiryJob();
         stopAuditEventReaper();
         stopVoltWitnessReaper();
         stopSlaEscalation();
         stopSessionStatePruneJob();
+        stopConnectTicketPruneJob();
         stopLicenseRenewalJob();
         if (webhookRetryHandle) webhookRetryHandle.stop();
         closeDb();

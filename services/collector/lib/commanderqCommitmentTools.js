@@ -1,47 +1,29 @@
 /**
  * CommanderQ COMMITMENT tools (COMMANDERQ P8) — commitment ledger.
  *
- * Lets CommanderQ treat a promise as a governed object: record it (signed
- * `commitment` artifact + ledger row), find open/overdue ones, and resolve them
- * (fulfilled / escalated / cancelled). Escalation surfaces to a human inbox; Q
- * never silently drops a promise. Thin never-throw self-fetch wrappers over the
- * /api/v1/commitments routes (own copy of the helper, same posture as the other
- * commanderq tool families).
+ * Lets CommanderQ treat a promise as a governed object: record it, find open/overdue ones,
+ * and resolve them (fulfilled / escalated / cancelled). Escalation surfaces to a human inbox;
+ * Q never silently drops a promise.
+ *
+ * AQ-9H LADON P1a (owner S7): the names and input shapes are kept, and the tools are now
+ * in-process wrappers over commitments.db (lib/commitments/p8Wrappers.js), writing
+ * `agent_promise` rows owned by the person on the trusted ctx. The volt commitment_ledger is
+ * the one-time migration source (lib/commitments/migrateP8.js). A store write failure now
+ * fails the call, and an escalation card carries the id, status and note length, never the note.
  */
 
 'use strict';
 
-const COLLECTOR_URL = process.env.COLLECTOR_URL || 'http://localhost:9848';
-const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
-const FETCH_TIMEOUT_MS = 15000;
+const p8 = require('./commitments/p8Wrappers.js');
 
-async function callCollector(path, ctx, { method = 'GET', body } = {}) {
-  const url = `${COLLECTOR_URL}${path}`;
-  const headers = {
-    'Content-Type': 'application/json',
-    'X-Service-Key': INTERNAL_SERVICE_KEY,
-    ...(ctx && ctx.orgId ? { 'x-org-id': ctx.orgId } : {}),
-    ...(ctx && ctx.token ? { 'Authorization': `Bearer ${ctx.token}` } : {}),
-  };
-  try {
-    const res = await fetch(url, {
-      method, headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    let data = null;
-    try { data = await res.json(); }
-    catch { try { data = { raw: await res.text() }; } catch { data = null; } }
-    return { ok: res.ok, status: res.status, data };
-  } catch (err) {
-    return { ok: false, status: 0, data: { error: `Collector unreachable (${err.message}).` } };
-  }
+function fail(e) {
+  return { success: false, error: (e && (e.code || e.message)) || String(e), ...(e && e.status ? { status: e.status } : {}) };
 }
 
 const COMMANDERQ_COMMITMENT_TOOLS = {
   commitment_create: {
     name: 'commitment_create',
-    description: 'Record a promise you are making as a governed commitment: a signed, witnessed object with an owner, an optional due time, and a channel. Use whenever you tell the user you will do something later ("I\'ll call back with the deploy result", "I\'ll chase this by 5pm") so it can be tracked, chased, and never silently dropped. Returns a commitment_id.',
+    description: 'Record a promise you are making as a governed commitment: a signed, witnessed object with an owner, an optional due time, and a channel. Use whenever you tell the user you will do something later ("I\'ll call back with the deploy result", "I\'ll chase this by 5pm") so it can be tracked, chased, and never silently dropped. Never use it for a promise the user made to someone ("I told Sam I\'d send the quote"): that is the user\'s own commitment, recorded with commitments_add in their exact words, and stored here it would be wrongly filed as your promise. Returns a commitment_id.',
     input_schema: {
       type: 'object',
       properties: {
@@ -53,27 +35,24 @@ const COMMANDERQ_COMMITMENT_TOOLS = {
       required: ['promise', 'owner'],
     },
     async execute(input, ctx) {
-      const r = await callCollector('/api/v1/commitments', ctx, {
-        method: 'POST',
-        body: { promise: input.promise, owner: input.owner, due_at: input.due_at, channel: input.channel },
-      });
-      if (!r.ok) return { success: false, error: (r.data && r.data.error) || `create failed (status ${r.status})`, status: r.status };
-      return { success: true, ...r.data };
+      try {
+        const r = await p8.createAgentPromise(ctx, { promise: input.promise, owner: input.owner, due_at: input.due_at, channel: input.channel });
+        return { success: true, ...r };
+      } catch (e) { return fail(e); }
     },
   },
 
   commitment_list: {
     name: 'commitment_list',
-    description: 'List commitments for this org. filter: "open" (default), "overdue" (open and past due), "all", or a specific status (fulfilled/escalated/cancelled). Use "overdue" to find promises that need chasing.',
+    description: 'List the promises you (the agent) have made, recorded with commitment_create (agent promises only). It does NOT show the person\'s own commitments: for what the user promised someone or is owed, use commitments_list. filter: "open" (default), "overdue" (open and past due), "all", or a specific status (fulfilled/escalated/cancelled). Use "overdue" to find your promises that need chasing.',
     input_schema: {
       type: 'object',
       properties: { filter: { type: 'string', description: 'open | overdue | all | fulfilled | escalated | cancelled' } },
     },
     async execute(input, ctx) {
-      const filter = input.filter || 'open';
-      const r = await callCollector(`/api/v1/commitments?filter=${encodeURIComponent(filter)}`, ctx, { method: 'GET' });
-      if (!r.ok) return { success: false, error: (r.data && r.data.error) || `list failed (status ${r.status})`, status: r.status };
-      return { success: true, ...r.data };
+      try {
+        return { success: true, ...p8.listAgentPromises(ctx, { filter: (input && input.filter) || 'open' }) };
+      } catch (e) { return fail(e); }
     },
   },
 
@@ -90,13 +69,11 @@ const COMMANDERQ_COMMITMENT_TOOLS = {
       required: ['commitment_id', 'status'],
     },
     async execute(input, ctx) {
-      const id = encodeURIComponent(input.commitment_id || '');
-      const r = await callCollector(`/api/v1/commitments/${id}/resolve`, ctx, {
-        method: 'POST',
-        body: { status: input.status, note: input.note },
-      });
-      if (!r.ok) return { success: false, error: (r.data && r.data.error) || `resolve failed (status ${r.status})`, status: r.status };
-      return { success: true, ...r.data };
+      try {
+        const r = await p8.resolveAgentPromise(ctx, { commitment_id: input.commitment_id, status: input.status, note: input.note });
+        if (!r.ok) return { success: false, ...r };
+        return { success: true, ...r };
+      } catch (e) { return fail(e); }
     },
   },
 };

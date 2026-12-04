@@ -152,6 +152,23 @@ export function registerBuildCommands(program, ctx) {
       });
     });
 
+  // DEVSUITE-TERMINAL P12: the LIVE local build daemon queue (what is building now, for how long, what is
+  // queued), read by the collector from the daemon's status mirror. Operator org admin/owner only.
+  build
+    .command('queue')
+    .description('Live local build queue: what is building now, for how long, and what is queued')
+    .option('--json', 'print the raw JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      const endpoint = resolveEndpoint('v1.build.queue.live');
+      const data = await client.get(endpoint.path, { service: endpoint.service });
+      if (options.json || program.opts().output === 'json') {
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      printBuildQueue(data);
+    });
+
   // Bare `quox build <target> --host …` sugar: dispatch without typing the
   // verb, matching the muscle memory of the local quox-build client.
   build
@@ -167,4 +184,62 @@ export function registerBuildCommands(program, ctx) {
       }
       await dispatch(target, options);
     });
+}
+
+function fmtElapsed(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return '?';
+  const s = Math.max(0, Math.floor(Number(sec)));
+  const m = Math.floor(s / 60);
+  if (m === 0) return `${s}s`;
+  const h = Math.floor(m / 60);
+  const ss = String(s % 60).padStart(2, '0');
+  return h > 0 ? `${h}h ${String(m % 60).padStart(2, '0')}m` : `${m}m ${ss}s`;
+}
+
+function badge(stream, phase) {
+  if (!stream && !phase) return '';
+  return ` [${stream || ''}${phase ? `/${phase}` : ''}]`;
+}
+
+/** Human view of GET /api/v1/build-queue/live. Never presents a non-reporting or stale daemon as live. */
+export function printBuildQueue(data) {
+  const out = (line = '') => console.log(line);
+  if (!data || data.reporting !== true) {
+    out(`Build queue: ${data && data.state ? data.state.replace(/_/g, ' ') : 'unknown'}`);
+    out(data && data.message ? data.message : 'The build daemon is not reporting.');
+    return;
+  }
+  const head = data.host ? `Build queue on ${data.host}` : 'Build queue';
+  out(`${head}${data.stale ? '  STALE' : ''}`);
+  if (data.stale || data.message) out(data.message || `Last heartbeat ${data.heartbeat_age_seconds ?? '?'}s ago.`);
+  const c = data.current;
+  if (data.state === 'building' && c) {
+    out(`Building  ${c.target}  for ${fmtElapsed(c.elapsed_seconds)}  from ${(c.terminals || []).join(' ') || 'anon'}${badge(c.stream, c.phase)}`);
+    if (c.msg) out(`          "${c.msg}"`);
+  } else if (data.state === 'idle') {
+    out(`Idle${data.last_outcome ? ` (last run: ${data.last_outcome})` : ''}`);
+  } else {
+    out(`State: ${data.state}`);
+  }
+  if (Array.isArray(data.in_batch) && data.in_batch.length) out(`Next in this run  ${data.in_batch.join(', ')}`);
+  const q = Array.isArray(data.queue) ? data.queue : [];
+  if (q.length === 0) {
+    out('Nothing queued.');
+  } else {
+    out(`Queued (${q.length})`);
+    for (const r of q) {
+      const parts = [`  ${r.target}`, `from ${r.terminal || 'anon'}${badge(r.stream, r.phase)}`];
+      if (r.not_before) parts.push(`not before ${r.not_before}`);
+      if (r.msg) parts.push(`"${r.msg}"`);
+      out(parts.join('  '));
+    }
+  }
+  const recent = Array.isArray(data.recent) ? data.recent : [];
+  if (recent.length) {
+    out('Recent');
+    for (const r of recent.slice(0, 5)) {
+      if (!r.target) { out(`  ${r.line || ''}`); continue; }
+      out(`  ${r.time || ''}  ${r.result}  ${r.target}${r.duration_seconds != null ? `  ${r.duration_seconds}s` : ''}`);
+    }
+  }
 }

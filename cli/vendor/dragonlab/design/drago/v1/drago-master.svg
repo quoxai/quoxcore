@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Drago — crimson engagement guardian, shield-bearing terminal master</title>
+<g id="wings">
+<path id="left-wing" fill="#922837" d="M 349 289 C 286 246 246 199 224 146 Q 208 115 183 103 C 197 184 158 282 109 365 Q 156 334 181 348 Q 218 308 246 340 Q 275 308 302 350 Z"/>
+<path id="left-wing-ribs" fill="none" stroke="#ef5350" stroke-width="8" d="M 349 289 Q 240 207 183 103 M 183 103 Q 201 242 109 365 M 204 178 Q 235 272 181 348 M 232 217 L 246 340"/>
+<path id="right-wing" fill="#6d2433" d="M 445 266 Q 520 206 566 108 Q 585 80 605 83 C 585 165 628 273 687 361 Q 647 333 623 349 Q 589 305 563 332 Q 529 301 501 347 Z"/>
+<path id="right-wing-ribs" fill="none" stroke="#d34243" stroke-width="9" d="M 445 266 Q 546 167 605 83 M 605 83 Q 583 203 687 361 M 584 153 Q 554 234 623 349 M 556 194 L 563 332"/>
+<path id="wing-claws" fill="#ffc28e" d="M 180 121 Q 162 93 192 86 L 183 103 Z M 593 100 Q 600 69 621 74 L 605 91 Z"/>
+</g>
+<g id="body">
+<path id="haunches" fill="#b53b43" d="M 346 250 C 293 266 267 326 278 380 Q 291 422 342 420 L 476 420 Q 536 416 543 372 C 544 311 493 259 450 242 Z"/>
+<path id="neck" fill="#c34143" d="M 348 146 C 335 205 327 243 310 294 Q 382 324 473 285 C 438 245 442 195 432 146 Z"/>
+<path id="throat" fill="#e9ac8a" d="M 361 166 Q 358 233 339 280 Q 388 307 435 278 Q 414 224 410 166 Z"/>
+<path id="throat-plates" fill="none" stroke="#79303b" stroke-width="6" d="M 359 199 Q 386 211 415 197 M 356 221 Q 387 235 420 221 M 350 245 Q 387 258 426 245 M 344 267 Q 388 281 433 267"/>
+<path id="spine" fill="#ff6048" d="M 433 156 L 473 160 L 447 180 L 485 197 L 448 206 L 481 230 L 451 232 L 491 262 L 464 260 L 510 287 L 481 288 Z"/>
+<path id="feet" fill="#bd4249" d="M 301 357 Q 278 379 244 398 Q 230 420 262 428 L 329 428 L 344 383 Z M 481 362 Q 518 375 548 407 Q 552 428 523 429 L 463 429 L 450 384 Z"/>
+<path id="foot-talons" fill="#f5c59d" d="M 251 410 L 243 430 L 267 422 L 278 409 L 274 431 L 295 421 L 306 409 L 307 430 L 326 421 M 477 410 L 467 431 L 489 423 L 500 411 L 500 433 L 520 423 L 531 414 L 535 431 L 548 424"/>
+</g>
+<g id="head">
+<path id="far-horn" fill="#f5b47f" d="M 343 107 C 309 93 296 63 290 27 Q 320 65 365 70 Z"/>
+<path id="near-horn" fill="#ffc18b" d="M 410 91 C 459 81 482 50 502 18 C 499 64 462 104 430 121 Z"/>
+<path id="skull" fill="#d84a49" d="M 323 112 Q 320 79 362 75 Q 412 65 437 101 L 444 145 Q 425 184 380 188 Q 329 183 312 149 Z"/>
+<path id="brow-armour" fill="#f06956" d="M 324 104 L 349 78 L 366 86 L 386 62 L 401 84 L 426 79 L 438 106 L 395 121 L 365 118 Z"/>
+<path id="cheek-blades" fill="#ff7458" d="M 434 119 L 478 100 L 453 132 L 480 134 L 447 152 L 461 168 L 425 169 Z M 321 119 L 294 105 L 303 132 L 288 137 L 315 153 Z"/>
+<path id="muzzle" fill="#e0715b" d="M 328 145 Q 357 135 379 150 Q 401 142 422 151 L 414 174 Q 379 196 332 178 L 313 164 Z"/>
+<path id="nose" fill="#080d19" d="M 329 153 L 341 151 L 336 158 Z M 400 153 L 411 151 L 404 159 Z"/>
+<path id="mouth" fill="none" stroke="#080d19" stroke-width="5" d="M 327 172 Q 370 184 414 168"/>
+<path id="fangs" fill="#fff0d4" d="M 337 176 L 346 193 L 350 179 Z M 398 176 L 402 188 L 409 172 Z"/>
+</g>
+<g id="shield">
+<path id="shield-outer" fill="#ff7058" d="M 386 260 Q 430 289 492 294 L 486 350 Q 471 401 390 440 Q 312 401 296 350 L 290 294 Q 347 290 386 260 Z"/>
+<path id="shield-dark" fill="#080d19" d="M 386 273 Q 435 301 478 303 L 473 348 Q 456 391 390 425 Q 327 391 309 348 L 304 303 Q 352 298 386 273 Z"/>
+<path id="shield-left" fill="#bd3841" d="M 385 285 L 385 411 Q 333 381 321 346 L 317 314 Q 355 307 385 285 Z"/>
+<path id="shield-right" fill="#842d3d" d="M 394 286 Q 431 309 466 314 L 461 345 Q 448 382 394 411 Z"/>
+<path id="shield-rune" fill="none" stroke="#ffc999" stroke-width="8" d="M 360 334 L 389 354 L 418 334 M 389 354 L 389 386"/>
+</g>
+<g id="hands">
+<path id="left-arm" fill="#d74b4a" d="M 315 264 Q 279 270 283 298 L 317 321 L 337 304 L 312 288 Z"/>
+<path id="right-arm" fill="#ba3c43" d="M 454 260 Q 501 265 501 296 L 464 320 L 442 305 L 475 286 Z"/>
+<path id="gripping-talons" fill="#ffe0b2" d="M 311 297 Q 322 286 333 301 L 330 321 L 323 305 L 318 323 Z M 329 297 Q 342 291 348 306 L 343 323 L 338 307 Z M 445 297 Q 457 290 462 303 L 456 324 L 451 308 Z M 464 297 Q 478 288 482 302 L 473 322 L 471 305 Z"/>
+</g>
+<g id="tail">
+<path id="tail-coil" fill="#aa3541" d="M 501 350 C 554 351 608 371 605 405 C 601 440 507 464 392 460 C 271 458 190 439 180 406 Q 169 376 199 359 Q 178 392 232 407 C 326 438 473 431 535 411 Q 564 393 502 384 Z"/>
+<path id="tail-rim" fill="none" stroke="#ed5a50" stroke-width="9" d="M 199 359 Q 178 392 232 407 C 326 438 473 431 535 411"/>
+<path id="tail-tip" fill="#ff815e" d="M 201 359 L 169 346 L 180 379 L 162 390 L 195 395 Q 181 376 201 359 Z"/>
+<path id="tail-scutes" fill="none" stroke="#752939" stroke-width="6" d="M 226 410 L 218 434 M 264 420 L 257 444 M 305 428 L 302 453 M 351 434 L 350 458 M 400 435 L 402 459 M 451 432 L 459 457 M 500 425 L 514 449 M 543 410 L 563 432"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 321 111 Q 340 100 362 114 L 363 145 Q 336 154 320 134 Z"/>
+<path id="far-eye-white" fill="#ffffff" d="M 326 115 Q 342 109 357 118 L 357 139 Q 338 147 326 131 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 338 127 C 338 117 348 117 348 127 C 348 137 338 137 338 127 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 377 115 Q 405 99 429 109 L 429 135 Q 410 153 379 144 Z"/>
+<path id="near-eye-white" fill="#ffffff" d="M 383 119 Q 405 108 423 113 L 423 132 Q 407 146 383 139 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 397 127 C 397 116 408 116 408 127 C 408 138 397 138 397 127 Z"/>
+</g>
+</svg>

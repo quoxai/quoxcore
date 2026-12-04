@@ -46,6 +46,7 @@ import { useState, useEffect, useCallback, memo, useRef } from 'react'
 import { RIGHTS_SHORT_LABELS } from '../../../lib/skillRightsLabels'
 import { Link } from 'react-router-dom'
 import '../monitoring/monitoring.css'
+import './devservers-hub.css'
 import {
   resolveCapabilityPanel,
   capabilityPanelState,
@@ -304,9 +305,10 @@ const DevServerCard = memo(function DevServerCard({ server, packStatus, syncing,
   const allCapabilities = Array.from(new Set([...known_capabilities, ...enabled_capabilities]))
 
   return (
-    <div className="agent-card" data-testid="dev-server-card">
-      <div className="agent-header">
-        <div className="agent-name">
+    <div className="agent-card dsh-card" data-testid="dev-server-card" data-verified={profile_verified ? 'true' : 'false'}>
+      {/* Tier 1 — identity on the left, drill-in actions on the right. */}
+      <div className="dsh-card__top">
+        <div className="dsh-card__id">
           <span className="host-id">{host_id}</span>
           <span
             className={`health-badge qx-pill qx-pill--sm ${profile_verified ? 'qx-pill--online' : 'qx-pill--ghost'}`}
@@ -314,16 +316,11 @@ const DevServerCard = memo(function DevServerCard({ server, packStatus, syncing,
           >
             {profile_verified ? 'profile verified' : 'unverified'}
           </span>
-          <PackStatusBadge hostId={host_id} packStatus={packStatus} syncing={syncing} onSync={onSync} />
-          <PackRightsChips rights={packStatus?.rights} />
-          <ResidentBadge residentState={resident_state} residentDetail={resident_detail} />
-          <SupervisorBadge
-            hostId={host_id}
-            supervisorStatus={supervisorStatus}
-            isAdmin={isAdmin}
-            toggling={supervisorToggling}
-            onToggle={onSupervisorToggle}
-          />
+          {profile_version && (
+            <span className="dsh-card__ver" data-testid="profile-version">v{profile_version}</span>
+          )}
+        </div>
+        <div className="dsh-card__actions">
           <Link
             to={`/dev-suite/servers/${encodeURIComponent(host_id)}`}
             className="qx-btn qx-btn--ghost qx-btn--sm"
@@ -350,22 +347,39 @@ const DevServerCard = memo(function DevServerCard({ server, packStatus, syncing,
             </Link>
           )}
         </div>
-        {profile_version && (
-          <div className="connection-status">v{profile_version}</div>
-        )}
       </div>
 
-      <div className="agent-system">
+      {/* Tier 2 — where it runs. */}
+      <div className="dsh-card__host">
         <span>{hostname || host_id}</span>
         {last_seen_at && (
           <>
-            <span className="separator">|</span>
+            <span className="dsh-card__dot">&middot;</span>
             <span>last seen {new Date(last_seen_at).toLocaleString()}</span>
           </>
         )}
       </div>
 
-      <div className="capabilities" data-testid="capability-pills">
+      {/* Tier 3 — the status badges get their own row instead of sharing the
+          identity line, so a host with a drifted pack + a supervisor toggle no
+          longer overflows into a wall of chips. */}
+      <div className="dsh-card__status" data-testid="dev-server-status">
+        <PackStatusBadge hostId={host_id} packStatus={packStatus} syncing={syncing} onSync={onSync} />
+        <PackRightsChips rights={packStatus?.rights} />
+        <ResidentBadge residentState={resident_state} residentDetail={resident_detail} />
+        <SupervisorBadge
+          hostId={host_id}
+          supervisorStatus={supervisorStatus}
+          isAdmin={isAdmin}
+          toggling={supervisorToggling}
+          onToggle={onSupervisorToggle}
+        />
+      </div>
+
+      {/* Tier 4 — capabilities, labelled so the pill row reads as data. */}
+      <div className="dsh-card__caps">
+        <span className="dsh-card__caps-label">Capabilities</span>
+        <div className="capabilities" data-testid="capability-pills">
         {allCapabilities.length === 0 && (
           <span style={{ color: 'rgba(255,255,255,0.4)', fontSize: '0.75rem' }}>
             No capabilities reported
@@ -448,6 +462,7 @@ const DevServerCard = memo(function DevServerCard({ server, packStatus, syncing,
             </button>
           )
         })}
+        </div>
       </div>
 
       {expandedCapability && (() => {

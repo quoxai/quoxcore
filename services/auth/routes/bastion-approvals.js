@@ -503,6 +503,34 @@ router.post('/orgs/:orgId/bastion/validate', requireOrgMembership, async (req, r
     }
 });
 
+// VULCAN review of BASTION-HARDEN (MEDIUM): the approver must see the exact bytes the grant binds.
+// Control characters (C0 including newline and tab, DEL, C1), Unicode format characters (bidi
+// embeddings, overrides and isolates U+202A..U+202E and U+2066..U+2069, zero-width U+200B..U+200F,
+// BOM U+FEFF, soft hyphen and the rest of Cf) and line/paragraph separators can make a card show
+// something other than what runs, so an approvable command or host containing any of them is refused.
+const HIDDEN_CHARS_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+function hasHiddenChars(s) {
+    return typeof s === 'string' && HIDDEN_CHARS_RE.test(s);
+}
+/** A markdown code fence longer than any backtick run inside `text`, so `text` can never close it. */
+function fenceFor(text) {
+    const runs = String(text).match(/`+/g) || [];
+    const longest = runs.reduce((m, r) => Math.max(m, r.length), 0);
+    return '`'.repeat(Math.max(3, longest + 1));
+}
+function fenced(text) {
+    const f = fenceFor(text);
+    return `${f}\n${text}\n${f}`;
+}
+/** Inline code span that `text` cannot close. */
+function inlineCode(text) {
+    const runs = String(text).match(/`+/g) || [];
+    const longest = runs.reduce((m, r) => Math.max(m, r.length), 0);
+    const f = '`'.repeat(longest + 1);
+    return `${f} ${text} ${f}`;
+}
+const SUMMARY_MAX = 200;
+
 /**
  * POST /orgs/:orgId/bastion/request-approval
  * Request approval for a dangerous command
@@ -521,6 +549,30 @@ router.post('/orgs/:orgId/bastion/request-approval', requireOrgMembership, async
         if (!command || !host_id) {
             return res.status(400).json({ error: 'Command and host_id are required' });
         }
+        if (typeof command !== 'string' || typeof host_id !== 'string') {
+            return res.status(400).json({ error: 'Command and host_id must be strings' });
+        }
+        if (host_name !== undefined && host_name !== null && typeof host_name !== 'string') {
+            return res.status(400).json({ error: 'host_name must be a string' });
+        }
+        if (hasHiddenChars(command)) {
+            return res.status(400).json({
+                error: 'command_has_hidden_characters',
+                message: 'The command contains control, invisible or text-direction characters (for example a newline, tab, zero-width or bidi character). An approver could not see exactly what would run, so it cannot be approved. Remove them and request again.'
+            });
+        }
+        if (hasHiddenChars(host_id) || hasHiddenChars(host_name)) {
+            return res.status(400).json({
+                error: 'host_has_hidden_characters',
+                message: 'The host contains control, invisible or text-direction characters, so it cannot be approved.'
+            });
+        }
+        const commandBytes = Buffer.byteLength(command, 'utf8');
+        const commandSha256 = createHash('sha256').update(command, 'utf8').digest('hex');
+        const hostLabel = host_name && host_name !== host_id ? `${host_id} (labelled ${host_name})` : host_id;
+        const summaryCmd = command.length > SUMMARY_MAX
+            ? `${command.slice(0, SUMMARY_MAX)} [truncated; ${commandBytes} bytes, sha256 ${commandSha256.slice(0, 16)}]`
+            : command;
 
         // Validate the command first
         const validation = validateCommand(command);
@@ -555,11 +607,14 @@ router.post('/orgs/:orgId/bastion/request-approval', requireOrgMembership, async
                 ? `Override Required: ${validation.description}`
                 : `Approval Required: ${validation.description || 'Command execution'}`;
 
+            // The command is fenced so it cannot break out, and the card states the byte length and
+            // sha256 the grant binds, and the bound host_id (host_name is only a label).
             const body = `**Requested by:** ${requester?.display_name || 'Unknown'}\n` +
-                `**Host:** ${host_name || host_id}\n` +
+                `**Host (bound):** ${inlineCode(host_id)}${host_name && host_name !== host_id ? ` (label: ${inlineCode(host_name)})` : ''}\n` +
                 `**Severity:** ${validation.severity}\n\n` +
-                `**Command:**\n\`\`\`\n${command}\n\`\`\`\n\n` +
-                (context ? `**Context:**\n${context}\n` : '');
+                `**Command:**\n${fenced(command)}\n\n` +
+                `**Exact command:** ${commandBytes} bytes, sha256 ${inlineCode(commandSha256.slice(0, 16))} (the approval grant binds this exact command and host)\n\n` +
+                (context ? `**Context (from the requester, not the command):**\n${fenced(typeof context === 'string' ? context : JSON.stringify(context))}\n` : '');
 
             prepare(`
                 INSERT INTO inbox_items (
@@ -574,16 +629,23 @@ router.post('/orgs/:orgId/bastion/request-approval', requireOrgMembership, async
                     // APPROVAL-WHAT: action, target and one human line, so the item is identifiable anywhere it shows.
                     what: {
                         action: 'run shell command',
-                        target: `host ${host_name || host_id}`,
-                        summary: `run on ${host_name || host_id}: ${String(command).replace(/\s+/g, ' ').slice(0, 200)}`,
+                        target: `host ${hostLabel}`,
+                        summary: `run on ${hostLabel}: ${summaryCmd}`,
                     },
                     approval_id: approvalId,
                     command,
+                    command_bytes: commandBytes,
+                    command_sha256: commandSha256,
                     host_id,
                     host_name,
                     severity: validation.severity,
                     description: validation.description,
-                    requires_override: validation.requires_override || false
+                    requires_override: validation.requires_override || false,
+                    // BASTION-HARDEN P2: what an approval of this card may be signed into
+                    // (lib/approvalGrantScope.js). A pure function of what the card shows: this
+                    // exact command on this exact host, once. Without it the governed mint refuses
+                    // (grant_scope_missing) and the approved command can never run on a risky Bastion.
+                    grant_scope: [{ action: 'exec', commands: [command], targets: [host_id], multi_use: false }]
                 }),
                 expiresAt,
                 userId
@@ -862,7 +924,7 @@ router.post('/orgs/:orgId/bastion/approvals/:id/approve', requireOrgMembership, 
         }
 
         // QUOXON-STEPUP: command approvals are agent-requested; a human JWT alone is not a person.
-        if (!requireStepUpAlways(req, res, { orgId, requesterUserId: approval.requested_by })) return;
+        if (!await requireStepUpAlways(req, res, { orgId, requesterUserId: approval.requested_by })) return;
 
         // Generate execution token
         const { token, hash, expiresAt } = generateExecutionToken(

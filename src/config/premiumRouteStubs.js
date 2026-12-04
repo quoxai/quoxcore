@@ -408,33 +408,6 @@ const PREMIUM_PLUGIN_STUBS = [
         minRole: 'builder',
     },
     {
-        pluginId: 'web-terminal',
-        paths: ['/terminal'],
-        name: 'Web Terminal',
-        tagline: 'Your Infrastructure, One Click Away',
-        blurb: 'Browser-based terminal with multi-pane workspaces and AI assistant.',
-        points: [
-            {
-                title: 'Web Shell',
-                body: 'Full interactive shell in the browser with xterm.js rendering, 256-color support, clickable links, and auto-fit to viewport.',
-                icon: 'shield',
-            },
-            {
-                title: 'Multi-Pane Layouts',
-                body: 'Split your terminal into 2 or 4 panes with 8 layout presets. Each pane runs an independent session.',
-                icon: 'shield',
-            },
-            {
-                title: 'SSH via Bastion',
-                body: 'SSH into any registered host through the bastion gateway. Supports password and key-based authentication.',
-                icon: 'shield',
-            },
-        ],
-        priceDisplay: '$20',
-        accentColor: '#22c55e',
-        minRole: 'runner',
-    },
-    {
         pluginId: 'action-tracker',
         paths: ['/actions'],
         name: 'Action Tracker',
@@ -701,6 +674,27 @@ const PREMIUM_PLUGIN_STUBS = [
         minRole: 'viewer',
     },
     {
+        pluginId: 'local-inference',
+        paths: ['/qllama'],
+        name: 'QLLAMA',
+        tagline: 'Run AI on your own hardware.',
+        blurb: 'Watch and govern the local model servers your org runs',
+        points: [
+            {
+                title: 'Live monitor',
+                body: 'Each local model host: Ollama version, loaded models, and the hardware readings the host pushes.',
+                icon: 'activity',
+            },
+            {
+                title: 'Changes need approval',
+                body: 'Loading, pinning, downloading or deleting a model files an approval card first.',
+                icon: 'shield',
+            },
+        ],
+        priceDisplay: '$89',
+        accentColor: '#22c55e',
+    },
+    {
         pluginId: 'quox-nucleus',
         paths: ['/nucleus'],
         name: 'RepoBrain',
@@ -953,7 +947,7 @@ const PREMIUM_PLUGIN_STUBS = [
             },
             {
                 title: 'Honest Token Countdown',
-                body: 'Access tokens live 24 hours with no auto-refresh yet; the Health tab shows exactly how many hours are left.',
+                body: 'Access tokens live 24 hours and refresh automatically; the Health tab shows exactly how many hours are left.',
                 icon: 'shield',
             },
         ],
@@ -974,7 +968,7 @@ const PREMIUM_PLUGIN_STUBS = [
         points: [
             {
                 title: 'HITL-Gated Publishing',
-                body: 'Drafts never post directly — every post and thread files an owner approval card, enforced in the collector gate, not just declared.',
+                body: 'Drafts never post directly: every post and thread files an owner approval card, enforced in the collector gate, not just declared.',
                 icon: 'shield',
             },
             {
@@ -1000,7 +994,7 @@ const PREMIUM_PLUGIN_STUBS = [
         points: [
             {
                 title: 'Video Upload',
-                body: 'Upload MP4, MOV, and WebM videos with full metadata control. Resumable uploads handle large files and network interruptions.',
+                body: 'Governed uploads from your org media library (MP4, MOV, WebM, AVI, MKV, up to 256MB) with full metadata control. Every upload waits for a human approval.',
                 icon: 'shield',
             },
             {

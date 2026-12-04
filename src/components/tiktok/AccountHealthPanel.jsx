@@ -4,8 +4,8 @@
  * src/components/instagram/AccountHealthPanel.jsx.
  *
  * TikTok is NOT on a shared credential: it has its own dedicated 'tiktok'
- * vault entry, and that access_token lives exactly 24 hours with no
- * auto-refresh built yet, so the countdown here is hours, not days, and
+ * vault entry, and that access_token lives exactly 24 hours (refreshed
+ * automatically by the connector), so the countdown here is hours, not days, and
  * turns amber under 12h and red under 4h.
  */
 
@@ -71,7 +71,7 @@ export default function AccountHealthPanel({ credentialHealth, profile, tokenExp
 
           <div className="tt-health-item">
             <span className="tt-health-label">Auto-refresh</span>
-            <span className="tt-health-value">Not built yet, rotate the access_token manually</span>
+            <span className="tt-health-value">Automatic (refreshed and written back to the vault)</span>
           </div>
 
           {credentialHealth?.error && (
@@ -98,9 +98,9 @@ export default function AccountHealthPanel({ credentialHealth, profile, tokenExp
           {!connected && reason !== 'no_credential' && (
             <div className="tt-health-cta">
               <p style={{ color: 'rgba(255,255,255,0.7)', margin: 0, fontSize: '13px' }}>
-                TikTok access tokens live 24 hours with no auto-refresh yet, so this is most
-                likely a normal expiry, not a broken credential. Rotate the access_token in
-                the Vault.
+                TikTok access tokens live 24 hours and are refreshed automatically, so a
+                rejection here usually means the refresh token is dead. Re-authorise the
+                TikTok app and paste a fresh credential in the Vault.
               </p>
             </div>
           )}

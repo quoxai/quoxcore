@@ -23,7 +23,7 @@ export default function ActionItemsStrip({ roadmapId }) {
     <div className="qx-card qx-card--compact qx-row qx-row--apart qx-row--wrap" style={{ marginBottom: 12 }}>
       <div className="qx-row qx-row--tight" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
         <strong className="qx-hint qx-hint--sm" style={{ color: 'var(--m-text-primary)' }}>
-          {items.length} open action item{items.length === 1 ? '' : 's'}
+          {items.length} open follow-up{items.length === 1 ? '' : 's'}
         </strong>
         {shown.map((item) => (
           <Link

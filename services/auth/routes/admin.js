@@ -17,6 +17,8 @@
  * POST   /admin/services/:id/check  Trigger health check
  * GET    /admin/logs                Query system logs
  * GET    /admin/stats               Instance statistics
+ * POST   /admin/users/verify-email  Mark a user's email verified (admin + human + step-up)
+ * DELETE /admin/orgs/:orgId         Soft-delete an org (admin + human + step-up + reason; KEEP list refuses)
  */
 
 import { Router } from 'express';
@@ -32,8 +34,11 @@ import { encrypt, decrypt, getKeyPreview, validateApiKeyFormat, validateMasterKe
 import { getRotatableStores, reencryptStore } from '../config/encryptedStores.js';
 import { generateId } from '../utils/crypto.js';
 import { logAudit, logAdminAccess, AuditActions } from '../utils/audit.js';
-import { getDb } from '../db/index.js';
+import { getDb, queries } from '../db/index.js';
+import { isNonHumanPrincipal } from '../utils/principal.js';
+import { requireStepUpStrict } from '../lib/stepUp.js';
 import { probeServiceHealth } from '../utils/serviceHealthClassifier.js';
+import { softDeleteOrg, readOrgDeleteKeepIds } from '../lib/orgDelete.js';
 
 const router = Router();
 
@@ -112,6 +117,155 @@ router.post('/agent-identities', requireInstanceAdmin('admin'), async (req, res)
         const msg = error.message || 'mint failed';
         const status = /already exists/i.test(msg) ? 409 : /invalid|required|unknown org/i.test(msg) ? 400 : 500;
         return res.status(status).json({ error: 'agent_identity_mint_failed', message: msg });
+    }
+});
+
+/**
+ * POST /admin/users/verify-email
+ * ADMIN-VERIFY-EMAIL: mark ONE user_emails row verified for accounts with no real mailbox
+ * (test/service accounts that can never click the emailed link, so never see org invites).
+ * Guards, in order: instance admin (router + 'admin' role), human caller (no agent identity,
+ * service key or MCP token), live step-up token scope 'override' (always, no enforce flag),
+ * reason required, 404 unknown, 409 already verified. Touches ONLY user_emails.verified_at and
+ * that row's verification token: never password, MFA, sessions, roles or user status.
+ * Body: { email, reason, user_id? }. user_id, when given, must own the email or 409.
+ * Step-up tokens are one-shot. Every refusal after authenticate is audited (status=denied).
+ */
+router.post('/users/verify-email', requireInstanceAdmin('admin'), (req, res) => {
+    // Every refusal after authenticate writes a status=denied audit row (action admin.user.verify_email).
+    const deny = (status, error, message, why, target = null, extra = {}) => {
+        logAudit({
+            action: AuditActions.ADMIN_USER_VERIFY_EMAIL,
+            actor: { type: 'user', id: req.user.id },
+            target: target ? { type: 'user', id: target } : null,
+            status: 'denied',
+            request: req,
+            metadata: { refused: why, http_status: status, email: typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 254) : null, ...extra }
+        });
+        return res.status(status).json({ error, message });
+    };
+    try {
+        if (isNonHumanPrincipal(req)) {
+            return deny(403, 'human_caller_required', 'Agent identities, service keys and MCP tokens cannot verify an email address', 'non_human');
+        }
+        if (!requireStepUpStrict(req, res, { scope: 'override', what: 'Verifying an email address' })) {
+            logAudit({
+                action: AuditActions.ADMIN_USER_VERIFY_EMAIL,
+                actor: { type: 'user', id: req.user.id },
+                status: 'denied',
+                request: req,
+                metadata: { refused: 'step_up', reason: res.locals.stepUpRefusal || 'unknown', http_status: 403 }
+            });
+            return;
+        }
+
+        const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+        const wantUserId = typeof req.body?.user_id === 'string' && req.body.user_id.trim() ? req.body.user_id.trim() : null;
+        if (!email) return deny(400, 'email_required', 'email is required', 'email_required');
+        if (!reason) return deny(400, 'reason_required', 'A reason is required and is recorded in the audit log', 'reason_required');
+        if (reason.length > 500) return deny(400, 'reason_too_long', 'reason must be 500 characters or fewer', 'reason_too_long');
+
+        const db = getDb();
+        const rows = db.prepare('SELECT id, user_id, email, verified_at FROM user_emails WHERE LOWER(email) = ?').all(email);
+        if (rows.length === 0) return deny(404, 'email_not_found', 'No user has that email address', 'email_not_found');
+        if (rows.length > 1) return deny(409, 'ambiguous_email', 'More than one account matches that email address (differing only in case); nothing was changed', 'ambiguous_email', null, { matches: rows.length });
+        const row = rows[0];
+        if (wantUserId && row.user_id !== wantUserId) {
+            return deny(409, 'user_id_mismatch', 'That email address belongs to a different user than user_id; nothing was changed', 'user_id_mismatch', row.user_id);
+        }
+        if (row.verified_at) return deny(409, 'already_verified', 'That email address is already verified', 'already_verified', row.user_id);
+
+        const changed = queries.verifyUserEmail(row.id);
+        if (!changed || changed.changes !== 1) return deny(409, 'already_verified', 'That email address is already verified', 'already_verified', row.user_id);
+
+        logAudit({
+            action: AuditActions.ADMIN_USER_VERIFY_EMAIL,
+            actor: { type: 'user', id: req.user.id },
+            target: { type: 'user', id: row.user_id },
+            request: req,
+            metadata: { email: row.email, email_id: row.id, reason, admin_role: req.instanceAdmin?.role, step_up: true, user_id_pinned: !!wantUserId }
+        });
+
+        return res.json({ success: true, user_id: row.user_id, email: row.email, verified: true });
+    } catch (err) {
+        console.error('Admin verify-email error:', err);
+        return res.status(500).json({ error: 'verify_email_failed', message: 'Failed to verify email' });
+    }
+});
+
+/**
+ * DELETE /admin/orgs/:orgId
+ * AS-ORGDEL: instance-admin delete of ANY org (stale scratch/proof orgs whose owner is gone or is a test account).
+ * Guards, in order (same shape as POST /users/verify-email): instance admin (router + 'admin' role), human caller,
+ * live step-up token scope 'override' (always), reason required (<=500 chars), 404 org_not_found,
+ * 409 already_deleted, 409 keep_list_invalid when org_delete_keep_ids is set but malformed (fails closed),
+ * 409 org_protected when the id is in instance_config org_delete_keep_ids (JSON array).
+ * Effects are the owner path's (lib/orgDelete.js softDeleteOrg, shared with DELETE /orgs/:orgId): soft delete,
+ * licence slots released, org.delete audit row, Matrix org-room deprovision; plus an admin.org.delete audit row.
+ * Body: { reason }. Every refusal after authenticate is audited (status=denied). Step-up tokens are one-shot.
+ */
+router.delete('/orgs/:orgId', requireInstanceAdmin('admin'), async (req, res) => {
+    const orgId = typeof req.params.orgId === 'string' ? req.params.orgId.trim() : '';
+    // Every refusal after authenticate writes a status=denied audit row (action admin.org.delete).
+    const deny = (status, error, message, why, extra = {}) => {
+        logAudit({
+            action: AuditActions.ADMIN_ORG_DELETE,
+            actor: { type: 'user', id: req.user.id },
+            target: orgId ? { type: 'org', id: orgId.slice(0, 64) } : null,
+            status: 'denied',
+            request: req,
+            metadata: { refused: why, http_status: status, ...extra }
+        });
+        return res.status(status).json({ error, message });
+    };
+    try {
+        if (isNonHumanPrincipal(req)) {
+            return deny(403, 'human_caller_required', 'Agent identities, service keys and MCP tokens cannot delete an organization', 'non_human');
+        }
+        if (!requireStepUpStrict(req, res, { scope: 'override', what: 'Deleting an organization' })) {
+            logAudit({
+                action: AuditActions.ADMIN_ORG_DELETE,
+                actor: { type: 'user', id: req.user.id },
+                target: orgId ? { type: 'org', id: orgId.slice(0, 64) } : null,
+                status: 'denied',
+                request: req,
+                metadata: { refused: 'step_up', reason: res.locals.stepUpRefusal || 'unknown', http_status: 403 }
+            });
+            return;
+        }
+
+        const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+        if (!reason) return deny(400, 'reason_required', 'A reason is required and is recorded in the audit log', 'reason_required');
+        if (reason.length > 500) return deny(400, 'reason_too_long', 'reason must be 500 characters or fewer', 'reason_too_long');
+
+        const db = getDb();
+        const org = orgId ? db.prepare('SELECT id, name, deleted_at FROM orgs WHERE id = ?').get(orgId) : null;
+        if (!org) return deny(404, 'org_not_found', 'No organization has that id', 'org_not_found');
+        if (org.deleted_at) return deny(409, 'already_deleted', 'That organization is already deleted', 'already_deleted');
+        const keepIds = readOrgDeleteKeepIds();
+        if (keepIds === null) {
+            return deny(409, 'keep_list_invalid', 'The instance keep list (org_delete_keep_ids) is set but is not a JSON array of org ids; fix it before deleting any organization', 'keep_list_invalid');
+        }
+        if (keepIds.includes(org.id)) {
+            return deny(409, 'org_protected', 'That organization is on the instance keep list (org_delete_keep_ids) and cannot be deleted', 'org_protected');
+        }
+
+        const { deleted, slotsReleased } = await softDeleteOrg(db, { orgId: org.id, actorId: req.user.id, req, meta: { name: org.name, via: 'instance_admin', reason } });
+        if (!deleted) return deny(409, 'already_deleted', 'That organization is already deleted', 'already_deleted');
+
+        logAudit({
+            action: AuditActions.ADMIN_ORG_DELETE,
+            actor: { type: 'user', id: req.user.id },
+            target: { type: 'org', id: org.id },
+            request: req,
+            metadata: { reason, name: org.name, slots_released: slotsReleased, admin_role: req.instanceAdmin?.role, step_up: true }
+        });
+
+        return res.json({ success: true, org_id: org.id, name: org.name, slots_released: slotsReleased });
+    } catch (err) {
+        console.error('Admin org delete error:', err);
+        return res.status(500).json({ error: 'org_delete_failed', message: 'Failed to delete organization' });
     }
 });
 

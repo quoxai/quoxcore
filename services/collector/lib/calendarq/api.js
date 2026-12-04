@@ -54,6 +54,79 @@ const DEFAULT_REDIRECT_URI = 'http://localhost:9848/api/v1/calendarq/oauth/callb
 function ok(json) { return { status: 200, json }; }
 function bad(msg, status = 400) { return { status, json: { error: msg } }; }
 
+// --- AQ-1C connection ownership (LADON Phase 1c, plan v6.2 sections 2 and 3.1.2) ----------
+//
+// Every exported handler except the OAuth callback (which has no session and only finishes a
+// connect) runs behind withOwnership. "Authorize before retrieval": the person's readable
+// calendar connections (and readable mailboxes, for meeting prep's mail join) are computed
+// FIRST from ctx.userId or the trusted delegation invocation, never the body. A request
+// addressing a connection (connectionId, or the connection behind a sinceGenerationId or an
+// opId) outside that set gets the same 404 a missing one gets; lists and the overlay / brief
+// span only the readable set. No person = empty sets = no personal content. An unclaimed
+// connection is in nobody's set.
+const ownership = require('../connectionOwnership.js');
+
+function calendarOwnershipRefusal(ctx, readable) {
+  const ids = [ctx.query?.connectionId, ctx.body?.connectionId].filter((v) => v != null && v !== '').map(String);
+  // Same rule as InboxQ: a connection that EXISTS in this org and is not readable is refused;
+  // an unknown id passes to the handler's own validation / not-found.
+  for (const id of ids) if (!readable.has(id) && store.getConnection(ctx.orgId, id)) return bad('connection not found', 404);
+  const since = ctx.query?.sinceGenerationId;
+  if (since) {
+    const gen = store.getGeneration(ctx.orgId, String(since));
+    if (gen && !readable.has(String(gen.connectionId))) return bad('sinceGenerationId not found', 404);
+  }
+  const opId = ctx.params?.opId;
+  if (opId) {
+    const op = store.getOperationByOpId(ctx.orgId, String(opId));
+    if (op && !readable.has(String(op.proposal && op.proposal.connectionId))) return bad('operation not found', 404);
+  }
+  return null;
+}
+
+function calendarOwnerWriteRefusal(ctx, principal) {
+  const ids = [ctx.query?.connectionId, ctx.body?.connectionId].filter((v) => v != null && v !== '').map(String);
+  for (const id of ids) {
+    const conn = store.getConnection(ctx.orgId, id);
+    if (!conn) continue; // the handler answers its own not-found
+    if (!principal || ownership.ownerOf(conn) !== principal) {
+      return { status: 403, json: { error: 'owner_required', message: 'only the calendar owner can change it; a shared reader can read it but not change it' } };
+    }
+  }
+  return null;
+}
+
+function withOwnership(handler) {
+  return async function ownershipGuarded(ctx = {}, deps = {}, ...rest) {
+    if (ownership.namesPrincipal(ctx.body) || ownership.namesPrincipal(ctx.query)) {
+      return { status: 400, json: { error: ownership.PRINCIPAL_ERROR, message: ownership.PRINCIPAL_MESSAGE } };
+    }
+    const access = ownership.lazyAccessFor(ctx);
+    // The ownership write leaves authorize themselves (owner or org admin).
+    if (!handler.ownershipWrite) {
+      const refused = calendarOwnershipRefusal(ctx, new Set(access.connectionIds));
+      if (refused) return refused;
+      // AQ-1C (VULCAN 1c review): a mutating handler needs the connection OWNER; a shared
+      // reader may read the calendar but not change it (403).
+      if (handler.ownerWrite) {
+        const notOwner = calendarOwnerWriteRefusal(ctx, access.principal);
+        if (notOwner) return notOwner;
+      }
+    }
+    return handler({ ...ctx, principal: access.principal, access }, deps, ...rest);
+  };
+}
+
+/** The access a guarded handler was handed (fail closed: nothing readable when absent). */
+function accessOf(ctx) {
+  const a = ctx && ctx.access;
+  // Returned as-is so a lazy mailbox set (lazyAccessFor) stays lazy; consumers treat a
+  // non-array as empty.
+  return a && typeof a === 'object' && Array.isArray(a.connectionIds)
+    ? a
+    : { principal: null, accountIds: [], connectionIds: [] };
+}
+
 // --- pure handlers -----------------------------------------------------------
 
 /**
@@ -62,13 +135,17 @@ function bad(msg, status = 400) { return { status, json: { error: msg } }; }
  * store.readPublishedOccurrences), plus the org's layer count.
  */
 async function hStatus(ctx) {
-  const connections = store.listConnections(ctx.orgId);
+  const readable = new Set(accessOf(ctx).connectionIds);
+  const connections = store.listConnections(ctx.orgId).filter((c) => readable.has(c.id));
   const connectionsStatus = connections.map((conn) => {
     const published = store.readPublishedOccurrences(ctx.orgId, conn.id);
     return {
       connectionId: conn.id,
       provider: conn.provider,
       resourceId: conn.resourceId,
+      // Named, so a status read can say whose calendar each one is (the same fields hListConnections shows this caller).
+      resourceLabel: conn.resourceLabel || null,
+      accountLabel: conn.accountLabel || null,
       status: conn.status,
       latestWatermarkTs: published ? published.generation.watermarkTs : null,
     };
@@ -77,8 +154,66 @@ async function hStatus(ctx) {
   return ok({ connectionsCount: connections.length, connections: connectionsStatus, layerCount });
 }
 
+/** AQ-1C part 2: GET /connections — owner, readers and `unclaimed` per calendar. A member
+ * sees what they own or read; a human org admin sees every connection's ownership (never
+ * its events). No credential reference is ever returned. */
+async function hListConnections(ctx) {
+  const readable = new Set(accessOf(ctx).connectionIds);
+  const connections = store.listConnections(ctx.orgId)
+    .filter((c) => readable.has(c.id) || ctx.isHumanOrgAdmin === true)
+    .map((c) => ({
+      id: c.id, provider: c.provider, resourceId: c.resourceId, resourceLabel: c.resourceLabel,
+      accountLabel: c.accountLabel, status: c.status, timezone: c.timezone, createdAt: c.createdAt,
+      ...ownership.ownershipView(c),
+    }));
+  return ok({ connections });
+}
+
+/** AQ-1C part 2: POST /connections/:connectionId/share|unshare|claim. Witnessed with ids only. */
+function makeConnectionOwnershipHandler(action) {
+  const handler = async function hConnectionOwnership(ctx, deps = {}) {
+    const conn = store.getConnection(ctx.orgId, ctx.params?.connectionId);
+    const d = ownership.decideOwnershipWrite(conn, ctx, action, ctx.body || {}, { noun: 'connection' });
+    if (d.refuse) return d.refuse;
+    if (action !== 'unshare') {
+      const notMember = await ownership.refuseUnlessOrgMember(ctx.orgId, d.target, deps);
+      if (notMember) return notMember;
+    }
+    if (action === 'claim') {
+      // The calendar's identity is the connected account (accountLabel), or the calendar id
+      // when that is an address.
+      const identity = conn.accountLabel || (typeof conn.resourceId === 'string' && conn.resourceId.includes('@') ? conn.resourceId : null);
+      const notTheirs = await ownership.claimIdentityRefusal(identity, ctx, d.target, deps, { noun: 'calendar' });
+      if (notTheirs) return notTheirs;
+    }
+    // Share / unshare: the membership lookup above is slow, so the one reader is added or
+    // removed on a fresh read in one transaction (a concurrent unshare is never undone).
+    const updated = action === 'claim'
+      ? store.setConnectionOwnership(ctx.orgId, conn.id, d.patch)
+      : store.changeConnectionReader(ctx.orgId, conn.id, { [action === 'share' ? 'add' : 'remove']: d.target, expectedOwner: ownership.ownerOf(conn) });
+    if (!updated) return { status: 409, json: { error: 'changed_meanwhile', message: 'its ownership changed while this was being checked; nothing was changed, try again' } };
+    if (typeof deps.audit === 'function') {
+      deps.audit({ type: 'action', intent: `quox.calendar.connection.${action}`, corr: conn.id, payload: {
+        orgId: ctx.orgId, connectionId: conn.id, by: ctx.principal || null,
+        actorKind: ctx.isHumanActor ? 'human' : 'other', viaAdmin: Boolean(ctx.isHumanOrgAdmin && ctx.principal !== ownership.ownerOf(conn)),
+        ...(action === 'claim' ? { ownerUserId: d.target } : { targetUserId: d.target, readersCount: updated.readers.length }),
+      } });
+    }
+    return ok({ connection: { id: updated.id, ...ownership.ownershipView(updated) } });
+  };
+  handler.ownershipWrite = true;
+  return handler;
+}
+const hShareConnection = makeConnectionOwnershipHandler('share');
+const hUnshareConnection = makeConnectionOwnershipHandler('unshare');
+const hClaimConnection = makeConnectionOwnershipHandler('claim');
+
 async function hLayers(ctx) {
-  const layers = store.listLayers(ctx.orgId);
+  // AQ-1C: a provider layer names a connection (its label is often a mailbox address); only
+  // readable connections' layers are listed.
+  const readable = new Set(accessOf(ctx).connectionIds);
+  const existing = new Set(store.listConnections(ctx.orgId).map((c) => c.id));
+  const layers = store.listLayers(ctx.orgId).filter((l) => l.kind !== 'provider' || readable.has(l.sourceRef) || !existing.has(l.sourceRef));
   return ok({ layers });
 }
 
@@ -155,7 +290,7 @@ async function hOverlay(ctx, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetch;
   const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
   const { timezone, windowStartLocalDate, windowEndLocalDateExclusive } = resolveOverlayWindow(ctx, nowMs);
-  const overlay = await getOverlayFn(ctx.orgId, { userId: ctx.userId, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl, nowMs });
+  const overlay = await getOverlayFn(ctx.orgId, { userId: ctx.userId, connectionIds: accessOf(ctx).connectionIds, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl, nowMs });
   return ok(overlay && Array.isArray(overlay.occurrences)
     ? { ...overlay, occurrences: contactIdentity.enrichOccurrences(ctx.orgId, overlay.occurrences) }
     : overlay);
@@ -171,7 +306,7 @@ async function hClashes(ctx, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetch;
   const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
   const { timezone, windowStartLocalDate, windowEndLocalDateExclusive } = resolveOverlayWindow(ctx, nowMs);
-  const overlay = await getOverlayFn(ctx.orgId, { userId: ctx.userId, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl, nowMs });
+  const overlay = await getOverlayFn(ctx.orgId, { userId: ctx.userId, connectionIds: accessOf(ctx).connectionIds, windowStartLocalDate, windowEndLocalDateExclusive, timezone, fetchImpl, nowMs });
   const windowCoverageStatement = buildWindowCoverageStatement(overlay.layers);
   const clashes = detectClashesFn(ctx.orgId, { occurrences: overlay.occurrences, layers: overlay.layers, windowCoverageStatement, nowMs });
   return ok({ clashes, windowCoverageStatement });
@@ -197,6 +332,50 @@ async function hSync(ctx, deps = {}) {
   }
 }
 
+/**
+ * AQ-9H LADON-P1B: POST /connections { provider: 'fixture', seed, run? } creates a seeded FIXTURE
+ * calendar connection, for scratch-org proof runs only. Google connections are created through the
+ * OAuth flow (/oauth/start), never here. The fixture gate (instance setting FIXTURE_PROVIDERS on AND a platform-admin
+ * scratch mark) is checked here and again on every sync / execute / reconcile pass; a refusal is a 403
+ * naming the failed condition(s).
+ */
+async function hCreateConnection(ctx, deps = {}) {
+  const { provider, seed, run } = ctx.body || {};
+  if (provider !== 'fixture') return bad('only provider "fixture" is created here; Google calendars connect through /api/v1/calendarq/oauth/start');
+  const { checkFixtureProviderGate } = require('../fixtureProviderGate');
+  const verdict = checkFixtureProviderGate(ctx.orgId, { surface: 'calendarq' });
+  if (!verdict.allowed) {
+    console.warn(`[calendarq] fixture connection REFUSED for org ${ctx.orgId}: failed ${verdict.failed.join(' + ')}`);
+    return { status: 403, json: { error: verdict.code, failed: verdict.failed, message: verdict.message } };
+  }
+  if (!seed || typeof seed !== 'string') return bad('seed is required for provider fixture');
+  const { loadSeed } = require('../fixtureSeeds');
+  let loaded;
+  try {
+    loaded = loadSeed(seed, { run });
+  } catch (e) {
+    return bad(e && e.message ? e.message : 'seed failed to load', 422);
+  }
+  const runId = run || require('../fixtureSeeds').DEFAULT_RUN;
+  const cal = loaded.calendar || {};
+  const connection = store.createConnection({
+    orgId: ctx.orgId,
+    // AQ-1C: the person connecting a calendar owns it; a service connect stays unclaimed.
+    ownerUserId: ctx.principal || null,
+    provider: 'fixture',
+    accountLabel: loaded.account && loaded.account.address ? loaded.account.address : `fixture ${seed}`,
+    resourceId: cal.calendarId || 'primary',
+    resourceLabel: cal.summary || `Fixture ${seed} (${runId})`,
+    credentialRef: `fixture:${seed}:${runId}`,
+    scopes: [],
+    timezone: loaded.timezone || 'UTC',
+  });
+  if (typeof deps.audit === 'function') {
+    deps.audit({ type: 'action', intent: 'quox.calendar.connection.create', corr: connection.id, payload: { orgId: ctx.orgId, provider: 'fixture', seed, run: runId } });
+  }
+  return ok({ connection: { id: connection.id, provider: connection.provider, resourceId: connection.resourceId, resourceLabel: connection.resourceLabel, timezone: connection.timezone, seed, run: runId } });
+}
+
 // --- L2-C2: proposals / reconcile / receipts ---------------------------------
 
 /** POST /proposals { connectionId, title, timezone, startTs/endTs or
@@ -209,13 +388,16 @@ async function hCreateProposal(ctx, deps = {}) {
   if (!result.ok) return bad(result.errors.join('; '));
   return ok({ proposal: result.proposal, overlaps: result.overlaps });
 }
+// AQ-1C (VULCAN 1c review): proposing an event on a calendar changes it; owner only.
+hCreateProposal.ownerWrite = true;
 
 /** GET /proposals -> { proposals: CalendarCreateProposalV1[] } — only
  * proposals still in state 'proposed' for this org (not yet sent for
  * approval, not yet expired). */
 async function hListProposals(ctx, deps = {}) {
   const listProposalsFn = deps.listProposals || listProposals;
-  return ok({ proposals: listProposalsFn(ctx.orgId) });
+  const readable = new Set(accessOf(ctx).connectionIds);
+  return ok({ proposals: listProposalsFn(ctx.orgId).filter((p) => p && readable.has(p.connectionId)) });
 }
 
 /** POST /reconcile/:opId -> resolves an attempted/outcome_unknown operation
@@ -237,7 +419,8 @@ async function hReconcile(ctx, deps = {}) {
  * carrying its operation's full state_history as a timeline. */
 async function hReceipts(ctx, deps = {}) {
   const store2 = deps.store || store;
-  const ops = store2.listOperations(ctx.orgId).filter((op) => op.kind === 'create_event');
+  const readable = new Set(accessOf(ctx).connectionIds);
+  const ops = store2.listOperations(ctx.orgId).filter((op) => op.kind === 'create_event' && readable.has(op.proposal && op.proposal.connectionId));
   const opsByOpId = new Map(ops.map((op) => [op.opId, op]));
   const receipts = [];
   for (const op of ops) {
@@ -268,7 +451,7 @@ async function hPrep(ctx, deps = {}) {
   const getPrepFn = deps.getPrep || getPrep;
   try {
     const nowMs = typeof deps.now === 'function' ? deps.now() : Date.now();
-    const prep = getPrepFn(ctx.orgId, { occurrenceKey, nowMs });
+    const prep = getPrepFn(ctx.orgId, { occurrenceKey, nowMs, access: accessOf(ctx) });
     if (typeof deps.audit === 'function') {
       deps.audit({ type: 'action', intent: 'quox.calendar.prep', corr: occurrenceKey, payload: { orgId: ctx.orgId, referenceCount: prep.references.length } });
     }
@@ -289,7 +472,7 @@ async function hBriefInput(ctx, deps = {}) {
   const timezone = ctx.query.timezone || 'UTC';
   const workday = ctx.query.workday || todayInTz(nowMs, timezone);
   const force = ctx.query.force === 'true' || ctx.query.force === true;
-  const { brief, upcomingPrep, created } = await buildBriefInputFn(ctx.orgId, { workday, timezone, nowMs, fetchImpl, force });
+  const { brief, upcomingPrep, created } = await buildBriefInputFn(ctx.orgId, { workday, timezone, nowMs, fetchImpl, force, access: accessOf(ctx) });
   if (typeof deps.audit === 'function') {
     deps.audit({ type: 'action', intent: 'quox.calendar.read', corr: workday, payload: { orgId: ctx.orgId, created, upcomingCount: brief.upcoming.length } });
   }
@@ -339,6 +522,34 @@ function resolveRedirectUri(deps) {
   return deps.oauthRedirectUri || process.env.CALENDARQ_OAUTH_REDIRECT_URI || DEFAULT_REDIRECT_URI;
 }
 
+// AQ-1C (VULCAN 1c review finding 4): the connect is bound to the browser that began it. The
+// authenticated begin step sets this nonce cookie (HttpOnly, Secure, SameSite=Lax, scoped to
+// the callback path the browser will land on, 10 minutes) and stores only its sha256 with the
+// state row; the callback needs the matching cookie. SameSite=Lax still sends it on Google's
+// top-level GET redirect back. Cookies ignore ports, so the callback must be served on the
+// same host as the dashboard that called /oauth/start.
+const OAUTH_NONCE_COOKIE = 'calq_oauth_nonce';
+const OAUTH_NONCE_TTL_S = 600;
+
+function oauthCookiePath(deps) {
+  try { return new URL(resolveRedirectUri(deps)).pathname || '/api/v1/calendarq/oauth/callback'; } catch { return '/api/v1/calendarq/oauth/callback'; }
+}
+function oauthNonceCookie(nonce, deps, maxAge = OAUTH_NONCE_TTL_S) {
+  return `${OAUTH_NONCE_COOKIE}=${nonce}; Path=${oauthCookiePath(deps)}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+function sha256Hex(v) {
+  return require('crypto').createHash('sha256').update(String(v)).digest('hex');
+}
+function readCookie(header, name) {
+  if (typeof header !== 'string' || !header) return null;
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim()) || null;
+  }
+  return null;
+}
+
 /** GET /oauth/start?credentialId=... — builds the Google consent URL from a
  * vault credential's client_id and a fresh, single-use state token. */
 async function hOauthStart(ctx, deps = {}) {
@@ -352,7 +563,12 @@ async function hOauthStart(ctx, deps = {}) {
   } catch (e) {
     return bad(`could not resolve OAuth client credential: ${e.code || e.message}`, 502);
   }
-  const { state } = store.createOauthState({ orgId: ctx.orgId, credentialId });
+  // AQ-1C: bind the person starting the connect (ctx / trusted invocation) into the state row,
+  // and (VULCAN 1c finding 4) the browser: a random nonce goes to it as a cookie, only its
+  // sha256 is stored.
+  store.pruneOauthStates();
+  const nonce = require('crypto').randomBytes(32).toString('base64url');
+  const { state } = store.createOauthState({ orgId: ctx.orgId, credentialId, userId: ctx.principal || null, nonceHash: sha256Hex(nonce) });
   const params = new URLSearchParams({
     client_id: client.clientId,
     redirect_uri: resolveRedirectUri(deps),
@@ -362,7 +578,7 @@ async function hOauthStart(ctx, deps = {}) {
     prompt: 'consent',
     state,
   });
-  return ok({ consentUrl: `${GOOGLE_AUTH_URL}?${params.toString()}`, state, credentialId });
+  return { ...ok({ consentUrl: `${GOOGLE_AUTH_URL}?${params.toString()}`, state, credentialId }), cookies: [oauthNonceCookie(nonce, deps)] };
 }
 
 /**
@@ -400,11 +616,14 @@ async function hOauthCallback(ctx, deps = {}) {
   if (error) return bad('provider returned an error', 400);
   if (!state || !code) return bad('state and code are required', 400);
 
-  // consumeOauthState deletes the row on this first attempt regardless of
-  // outcome (see store.js) — a found-but-expired row is already gone and
-  // reported identically to an unknown one, so there is no expired-vs-unknown
-  // oracle and no replay window.
-  const consumed = store.consumeOauthState(state);
+  // AQ-1C (VULCAN 1c review finding 4): the state is bound to the browser that began the
+  // connect. The nonce cookie must be present and its sha256 must match the row; the row is
+  // marked used atomically (unused + unexpired + matching) BEFORE any code exchange, so a
+  // missing, foreign, replayed or expired attempt stores nothing. All refusals read the same
+  // (no oracle between them).
+  const nonce = ctx.cookies && typeof ctx.cookies[OAUTH_NONCE_COOKIE] === 'string' ? ctx.cookies[OAUTH_NONCE_COOKIE] : null;
+  if (!nonce) return bad('state is invalid or expired', 400);
+  const consumed = store.consumeOauthStateWithNonce(state, sha256Hex(nonce));
   if (!consumed) return bad('state is invalid or expired', 400);
 
   // Org and credential come ONLY from the state row from here on — never
@@ -412,6 +631,10 @@ async function hOauthCallback(ctx, deps = {}) {
   // caller-asserted org anyway.
   const orgId = consumed.orgId;
   const credentialId = consumed.credentialId;
+  // AQ-1C: who started this connect, from the state row alone. This callback stores the
+  // refresh token only and creates no connection row; any connection created from this
+  // flow is owned by this person.
+  const initiatedBy = consumed.userId || null;
 
   if (typeof deps.isPluginLicensed === 'function') {
     const licensed = await deps.isPluginLicensed(orgId, LICENCE_ID);
@@ -440,11 +663,12 @@ async function hOauthCallback(ctx, deps = {}) {
     : await attemptCredentialWriteBack(orgId, credentialId, { refresh_token: tokens.refreshToken }, { fetchImpl });
 
   if (writeBack.written) {
-    return ok({ connected: true, credentialId, message: 'Refresh token stored in the vault credential.' });
+    return ok({ connected: true, credentialId, initiatedBy, message: 'Refresh token stored in the vault credential.' });
   }
   return ok({
     connected: false,
     credentialId,
+    initiatedBy,
     refreshTokenObtained: true,
     writeBackStatus: writeBack.reason,
     nextStep: `A refresh token was obtained from Google but could not be written back to vault credential ${credentialId} automatically (${writeBack.reason}). A human with vault write access must store it manually before sync can run.`,
@@ -522,6 +746,9 @@ function registerCalendarQRoutes(app, deps = {}) {
   if (typeof deps.isPluginLicensed !== 'function') throw new Error('registerCalendarQRoutes requires deps.isPluginLicensed');
 
   const { requireAuth, resolveOrgId, isPluginLicensed } = deps;
+  // AQ-1C part 2: claiming a connection is a human org admin decision. Fail CLOSED when the
+  // server does not supply the gate.
+  const requireHuman = typeof deps.requireHuman === 'function' ? deps.requireHuman : ((req, res) => res.status(403).json({ error: 'human_actor_required' }));
 
   const wrap = (handler) => async (req, res) => {
     try {
@@ -532,15 +759,25 @@ function registerCalendarQRoutes(app, deps = {}) {
       // never actually awaited is a licence gate that never blocks.
       const licensed = await isPluginLicensed(orgId, LICENCE_ID);
       if (!licensed) return res.status(402).json({ error: `${LICENCE_ID} not licensed for this org` });
+      // AQ-1C: the person is the authenticated user, or (service caller) the trusted delegation
+      // invocation when it belongs to THIS org. Never a body field (withOwnership refuses one).
+      const inv = req.delegationInvocation && typeof req.delegationInvocation === 'object' ? req.delegationInvocation : null;
       const ctx = {
         orgId,
         userId: req.user?.id || req.auth?.userId || null,
+        delegationInvocation: (req.service && inv && String(inv.org_id || '') === String(orgId)) ? inv : null,
+        isHumanOrgAdmin: typeof deps.isHumanAdmin === 'function' ? Boolean(deps.isHumanAdmin(req)) : false,
+        isHumanActor: typeof deps.isHumanActor === 'function' ? Boolean(deps.isHumanActor(req)) : false,
+        // The signed-in person's login email (authenticated user only, never a body field):
+        // the identity an unclaimed calendar claim is checked against.
+        principalEmail: (!req.service && req.user && typeof req.user.email === 'string') ? req.user.email : null,
         body: req.body || {},
         params: req.params || {},
         query: req.query || {},
       };
-      const { status, json } = await handler(ctx, deps);
-      res.status(status).json(json);
+      const result = await withOwnership(handler)(ctx, deps);
+      if (Array.isArray(result.cookies)) for (const c of result.cookies) res.append('Set-Cookie', c);
+      res.status(result.status).json(result.json);
     } catch (e) {
       // Never leak internals; log server-side.
       console.error('[calendarq] route error:', e?.message);
@@ -556,6 +793,13 @@ function registerCalendarQRoutes(app, deps = {}) {
   app.get('/api/v1/calendarq/overlay', requireAuth, wrap(hOverlay));
   app.get('/api/v1/calendarq/clashes', requireAuth, wrap(hClashes));
   app.post('/api/v1/calendarq/sync', requireAuth, wrap(hSync));
+  app.post('/api/v1/calendarq/connections', requireAuth, wrap(hCreateConnection)); // AQ-9H LADON-P1B: fixture only
+  // AQ-1C part 2: ownership. list: owner/readers/unclaimed; share/unshare: owner (a person) or a
+  // human org admin, decided in the handler; claim: human org admin only (route gate).
+  app.get('/api/v1/calendarq/connections', requireAuth, wrap(hListConnections));
+  app.post('/api/v1/calendarq/connections/:connectionId/share', requireAuth, wrap(hShareConnection));
+  app.post('/api/v1/calendarq/connections/:connectionId/unshare', requireAuth, wrap(hUnshareConnection));
+  app.post('/api/v1/calendarq/connections/:connectionId/claim', requireAuth, requireHuman, wrap(hClaimConnection));
   app.get('/api/v1/calendarq/oauth/start', requireAuth, wrap(hOauthStart));
 
   // /oauth/callback is the one deliberate exception to "every route behind
@@ -567,12 +811,43 @@ function registerCalendarQRoutes(app, deps = {}) {
   const oauthCallbackRateLimiter = deps.oauthCallbackRateLimiter || createDefaultOauthCallbackLimiter();
   app.get('/api/v1/calendarq/oauth/callback', oauthCallbackRateLimiter, async (req, res) => {
     try {
-      const ctx = { orgId: null, userId: null, body: {}, params: {}, query: req.query || {} };
+      // The nonce cookie is single use: cleared on this response whatever the outcome.
+      res.append('Set-Cookie', oauthNonceCookie('', deps, 0));
+      const nonce = readCookie(req.headers && req.headers.cookie, OAUTH_NONCE_COOKIE);
+      const ctx = { orgId: null, userId: null, body: {}, params: {}, query: req.query || {}, cookies: nonce ? { [OAUTH_NONCE_COOKIE]: nonce } : {} };
       const { status, json } = await hOauthCallback(ctx, deps);
       res.status(status).set('Content-Type', 'text/html; charset=utf-8').send(renderOauthCallbackPage(status, json));
     } catch (e) {
       console.error('[calendarq] oauth callback error:', e?.message);
       res.status(500).set('Content-Type', 'text/html; charset=utf-8').send(renderOauthCallbackPage(500, null));
+    }
+  });
+
+  // VAULT-OAUTH P6: the auth service's Google consent callback ("connect my Google Calendar") registers
+  // the person's calendar here, after it has checked the person, run a live calendar read and stored
+  // the person's own credential. Service key only; fails CLOSED when server.js does not wire the gate.
+  const requireServiceKey = typeof deps.requireServiceKey === 'function' ? deps.requireServiceKey : ((req, res) => res.status(403).json({ error: 'service_key_required' }));
+  app.post('/api/internal/calendarq/connect/connection', requireServiceKey, async (req, res) => {
+    try {
+      const b = req.body || {};
+      const orgId = typeof b.org_id === 'string' && b.org_id ? b.org_id : null;
+      const owner = typeof b.owner_user_id === 'string' ? b.owner_user_id : '';
+      const credentialId = typeof b.credential_id === 'string' ? b.credential_id : '';
+      if (!orgId || !(await isPluginLicensed(orgId, LICENCE_ID))) return res.status(402).json({ error: `${LICENCE_ID} not licensed for this org` });
+      if (!owner || !credentialId) return res.status(400).json({ error: 'person_required', message: 'a calendar is connected for a person, with a credential' });
+      const label = typeof b.account_label === 'string' && b.account_label ? b.account_label.slice(0, 200) : null;
+      const connection = store.createConnection({
+        orgId, ownerUserId: owner, provider: 'google', accountLabel: label,
+        resourceId: 'primary', resourceLabel: label || 'Google Calendar', credentialRef: credentialId,
+        scopes: ['https://www.googleapis.com/auth/calendar.readonly'], timezone: 'UTC',
+      });
+      if (typeof deps.audit === 'function') {
+        deps.audit({ type: 'action', intent: 'quox.calendar.connection.create', corr: connection.id, payload: { orgId, provider: 'google', connectionId: connection.id, by: owner, via: 'connect_link' } });
+      }
+      return res.status(200).json({ connection: { id: connection.id, provider: connection.provider, resourceId: connection.resourceId } });
+    } catch (e) {
+      console.error('[calendarq] connect connection error:', (e && e.name) || 'Error');
+      return res.status(500).json({ error: 'internal_error' });
     }
   });
 
@@ -588,10 +863,18 @@ function registerCalendarQRoutes(app, deps = {}) {
 module.exports = {
   registerCalendarQRoutes,
   // handlers exported for unit tests
+  withOwnership,
+  // Every session handler is exported wrapped in withOwnership (AQ-1C), the same gate the
+  // routes run. hOauthCallback (no session; finishes a connect) and the non-handler helpers
+  // are exported as they are.
   _handlers: {
-    hStatus, hLayers, hAgenda, hCoverage, hChanges, hOverlay, hClashes, hSync, hOauthStart, hOauthCallback, attemptCredentialWriteBack,
-    hCreateProposal, hListProposals, hReconcile, hReceipts,
-    hPrep, hBriefInput, hFollowupPropose,
+    ...Object.fromEntries(Object.entries({
+      hStatus, hLayers, hAgenda, hCoverage, hChanges, hOverlay, hClashes, hSync, hOauthStart,
+      hCreateConnection, hListConnections, hShareConnection, hUnshareConnection, hClaimConnection,
+      hCreateProposal, hListProposals, hReconcile, hReceipts,
+      hPrep, hBriefInput, hFollowupPropose,
+    }).map(([name, fn]) => [name, withOwnership(fn)])),
+    hOauthCallback, attemptCredentialWriteBack,
     _oauthCallbackPageForTest: renderOauthCallbackPage,
   },
 };

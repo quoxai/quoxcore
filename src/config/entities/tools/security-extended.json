@@ -83,7 +83,7 @@
         "host": {
           "type": "string",
           "required": true,
-          "description": "Fleet host id to run on (as listed by quox fleet hosts / fleet_status); 'localhost' is not a Bastion host"
+          "description": "Fleet host id to run on (as listed by quox fleet hosts / fleet_status); 'localhost' is not a Bastion host. For several hosts pass a comma-separated list, or 'all' for the whole fleet: stale or unreachable hosts are skipped and marked per host, the rest are checked (read-only, never needs ssh_exec)"
         },
         "hours": {
           "type": "number",

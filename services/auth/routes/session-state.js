@@ -15,7 +15,7 @@
 
 import { Router } from 'express';
 import { getDb } from '../db/index.js';
-import { authorizeInternalServiceRequest } from '../utils/internalServiceAuth.js';
+import { authorizeInternalServiceRequest, sendInternalAuthDenied } from '../utils/internalServiceAuth.js';
 import { putSessionState, getSessionState, deleteSessionState } from '../db/sessionState.js';
 import { evaluateLeaseGate } from '../lib/leaseGate.js';
 import { writeLeaseAccessAudit } from '../lib/credentialReleaseAudit.js';
@@ -26,7 +26,7 @@ function requireInternal(req, res) {
     const auth = authorizeInternalServiceRequest(req);
     if (!auth.authorized) {
         console.warn(`[Security] Rejected session-state request from: ${auth.clientIp} (${auth.reason})`);
-        res.status(403).json({ error: 'forbidden', message: 'Internal endpoint only' });
+        sendInternalAuthDenied(res, auth);
         return null;
     }
     return auth;

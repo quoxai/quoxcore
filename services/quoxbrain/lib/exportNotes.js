@@ -9,7 +9,7 @@
 
 import { getDatabase } from './db.js'
 import { scopeClause } from './vaultStore.js'
-import matter from 'gray-matter'
+import matter from './safeMatter.js'
 
 export const EXPORT_PAGE_SIZE = 200
 

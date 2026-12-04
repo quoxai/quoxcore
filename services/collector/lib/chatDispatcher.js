@@ -57,6 +57,10 @@ function buildChatDispatcher(opts = {}) {
       text: typeof result?.text === 'string' ? result.text : '',
       tokensUsed: typeof result?.tokensUsed === 'number' ? result.tokensUsed : 0,
       toolsUsed: Array.isArray(result?.toolsUsed) ? result.toolsUsed : [],
+      toolOutcomes: Array.isArray(result?.toolOutcomes) ? result.toolOutcomes : [], // #889
+      quoxEvents: Array.isArray(result?.quoxEvents) ? result.quoxEvents : [], // quox chat --no-stream
+      // QUOXON 2026-11-06: the response contract's evidence (ctx.skillResults); dropping it made every grounded answer read as unevidenced
+      toolExecutions: Array.isArray(result?.toolExecutions) ? result.toolExecutions : [],
       model: result?.model || model || null,
       path: preferredPath,
     };

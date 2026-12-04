@@ -5,6 +5,7 @@
  * Part of Phase C: HITL implementation.
  */
 
+import { chunkIds } from './inboxBulkChunk.js';
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useOutletContext, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
@@ -947,8 +948,10 @@ function InboxView() {
                 byOrg[orgId].push(id);
             }
 
+            // The server caps one bulk call at 100 items: send each org's ids in batches.
+            const batches = Object.entries(byOrg).flatMap(([orgId, ids]) => chunkIds(ids).map(chunk => [orgId, chunk]));
             const results = await Promise.all(
-                Object.entries(byOrg).map(async ([orgId, ids]) => {
+                batches.map(async ([orgId, ids]) => {
                     const res = await (action === 'approve' ? stepUpFetch : authFetch)(`/api/orgs/${orgId}/inbox/bulk`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },

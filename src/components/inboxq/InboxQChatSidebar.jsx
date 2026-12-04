@@ -134,8 +134,8 @@ export function InboxQChatSidebar({
         'Read tools (inbox_accounts, inbox_zones, inbox_search, inbox_get, inbox_folders, inbox_blocked, inbox_report_latest) are free and have no mail effect.',
         'Act with the execute tools: inbox_move (file into a folder), inbox_rezone (change triage zone), inbox_block (block a sender/domain and screen their mail), inbox_create_folder. Each runs immediately through the same path the dashboard buttons use and returns the real outcome.',
         'Before a batch action ("move all X", "block everything from Y"), call inbox_search first and quote its exact total back, then pass the SAME matchSpec unchanged to the execute tool so the server freezes the identical set.',
-        'After acting, quote the real counts from the tool result and that an Undo is available; never claim more than the result confirms. A block holds inside Quox and screens future mail but installs no provider-side rule yet, so say it could still reach other mail clients.',
-        'You have no tool to send, reply, delete, or mark mail read, and you do not offer to.',
+        'After acting, quote the real counts from the tool result and that an Undo is available; never claim more than the result confirms. A block screens the sender in Quox and moves their future mail to your Junk folder on the next sync (not a provider-side filter rule yet), so say their mail lands in Junk, not your inbox, from the next sync.',
+        'You cannot send mail yourself: to answer a message, queue a reply draft with inbox_propose_draft, which is sent only when a human approves it in Approvals (denying discards it); never say a draft was sent. You have no tool to delete or mark mail read, and you do not offer to.',
         accountId
           ? `The active mailbox account id is ${accountId}; pass it as accountId to every inbox_* tool call without asking the user for it.`
           : 'No mailbox is selected yet; ask the user to connect or choose one before calling inbox_* tools.',

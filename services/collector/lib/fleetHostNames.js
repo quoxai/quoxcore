@@ -6,7 +6,7 @@
  * get() never blocks: it returns the last-known names and starts a background refresh when stale (TTL). Failures
  * are counted distinctly from an empty fleet, keep the last-known names, and wait a full TTL before the next try.
  */
-function createFleetHostNames({ load, liveIds = () => [], ttlMs = 5 * 60 * 1000, now = Date.now, log = console } = {}) {
+function createFleetHostNames({ load, liveIds = () => [], refusal, ttlMs = 5 * 60 * 1000, now = Date.now, log = console } = {}) {
   let names = [];
   let fetchedAt = -Infinity;
   let inFlight = false;
@@ -31,7 +31,21 @@ function createFleetHostNames({ load, liveIds = () => [], ttlMs = 5 * 60 * 1000,
     if (now() - fetchedAt >= ttlMs) refresh();
     return names.length ? names : merge(live());
   }
-  return { get, stats: () => ({ names: names.length, failures, loads }) };
+  /**
+   * VULCAN (PR #1571 review): the names are the instance OPERATOR's fleet, so a caller gets them only when
+   * refusal(ctx) (operatorOnlyTools.instanceFleetRefusal, the fleet_status boundary) admits it. Any refusal, a
+   * throwing check, or no refusal wired at all -> [] (fail closed).
+   */
+  async function getFor(ctx = {}) {
+    if (typeof refusal !== 'function') return [];
+    try {
+      if (await refusal(ctx || {})) return [];
+    } catch {
+      return [];
+    }
+    return get();
+  }
+  return { get, getFor, stats: () => ({ names: names.length, failures, loads }) };
 }
 
 module.exports = { createFleetHostNames };

@@ -31,7 +31,7 @@ export function TikTokChatSidebar({ videos, profile, credentialHealth, tokenExpi
     }
 
     if (tokenExpiry?.hoursLeft != null) {
-      lines.push(`- **Token expires in:** ${tokenExpiry.hoursLeft} hour(s) (24h lifetime, no auto-refresh yet)`)
+      lines.push(`- **Token expires in:** ${tokenExpiry.hoursLeft} hour(s) (24h lifetime, refreshed automatically)`)
     }
 
     if (profile) {
@@ -55,7 +55,7 @@ export function TikTokChatSidebar({ videos, profile, credentialHealth, tokenExpi
     }
 
     lines.push('')
-    lines.push('You are the TikTok specialist. An unaudited TikTok app is restricted to private (SELF_ONLY) viewing until the app audit clears, and access tokens live only 24 hours with no auto-refresh. Publishing and draft uploads require human approval. Always confirm before publishing.')
+    lines.push('You are the TikTok specialist. An unaudited TikTok app is restricted to private (SELF_ONLY) viewing until the app audit clears, and access tokens live only 24 hours and are refreshed automatically from the refresh token. Publishing and draft uploads require human approval. Always confirm before publishing.')
 
     return lines.join('\n')
   }, [videos, profile, credentialHealth, tokenExpiry])

@@ -168,4 +168,33 @@ function createAllowlistedFetchTools(deps = {}) {
 
 const ALLOWLISTED_FETCH_TOOLS = createAllowlistedFetchTools();
 
-module.exports = { ALLOWLISTED_FETCH_TOOLS, createAllowlistedFetchTools, configureAllowlistedFetch, MAX_BODY_BYTES };
+/**
+ * VULCAN (2026-11-12): the turn selector's routing probe. (url) -> true only when the tool's own matchEntry finds an
+ * entry for this org, so chat offers web_fetch_allowlisted for an allowlisted URL and web_read otherwise (one route,
+ * never a guess). No org or no store -> null, and the selector falls back to web_read. A probe that throws is a miss.
+ */
+function fetchAllowlistProbe(orgId, store) {
+  const s = store || _store;
+  if (!orgId || typeof orgId !== 'string' || !s || typeof s.matchEntry !== 'function') return null;
+  return (url) => {
+    try { return !!s.matchEntry({ orgId, url: String(url || '').trim() }); } catch { return false; }
+  };
+}
+
+/**
+ * VULCAN follow-up (2026-11-12): the message the /chat/claude hop probes for allowlisted-fetch routing. A service-key
+ * or delegate hop's prompt is agent-written, so when the hop's session carries the human's own turn (recorded
+ * server-side by approvalTurnContext.noteTurn, same org) that message decides the route; otherwise the hop's prompt
+ * does, as before. A human's own turn always probes its own prompt.
+ */
+function hopFetchProbeMessage({ serviceHop = false, sessionId = null, orgId = null, fallback = '', getTurn = null } = {}) {
+  if (!serviceHop) return fallback;
+  try {
+    const lookup = typeof getTurn === 'function' ? getTurn : require('./approvalTurnContext.js').getTurn;
+    const turn = lookup(sessionId, orgId);
+    if (turn && typeof turn.text === 'string' && turn.text.trim()) return turn.text;
+  } catch { /* no recorded human turn: the hop prompt decides */ }
+  return fallback;
+}
+
+module.exports = { ALLOWLISTED_FETCH_TOOLS, createAllowlistedFetchTools, configureAllowlistedFetch, fetchAllowlistProbe, hopFetchProbeMessage, MAX_BODY_BYTES };

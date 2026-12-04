@@ -14,8 +14,10 @@ const STOP = new Set(['all', 'the', 'a', 'an', 'our', 'your', 'and', 'of', 'are'
 const stem = (w) => (w.length > 3 && w.endsWith('s') ? w.slice(0, -1) : w);
 const words = (s) => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).map(stem);
 const VERB = '(?:rise|rises|increase|increases|go(?:es)? up|fall|falls|decrease|decreases|drop|drops)';
-const NOTICE_RE = new RegExp(`(?:^|[\\s,])(?:all\\s+)?([a-z][a-z \\-]{2,40}?)\\s+(?:prices?|rates?|fees?|charges?)\\s+${VERB}\\s+by\\s+\\d+(?:\\.\\d+)?\\s*%`, 'i');
-const TO_RE = /(?:^|[\s,])(?:the\s+)?([a-z][a-z \-]{2,40}?)\s+(?:prices?|rates?|fees?)\s+(?:rises?|changes?|increases?|goes?\s+up|falls?)\s+to\s+£\s?\d/i;
+// W19: "our private fees WILL rise by 8%" (future tense) is a notice too.
+const MODAL = '(?:(?:will|shall)\\s+|are\\s+going\\s+to\\s+)?';
+const NOTICE_RE = new RegExp(`(?:^|[\\s,])(?:all\\s+)?([a-z][a-z \\-]{2,40}?)\\s+(?:prices?|rates?|fees?|charges?)\\s+${MODAL}${VERB}\\s+by\\s+\\d+(?:\\.\\d+)?\\s*%`, 'i');
+const TO_RE = /(?:^|[\s,])(?:the\s+)?([a-z][a-z \-]{2,40}?)\s+(?:prices?|rates?|fees?)\s+(?:(?:will|shall)\s+)?(?:rises?|changes?|increases?|goes?\s+up|falls?)\s+to\s+£\s?\d/i;
 
 function isoOf(y, mi, d) {
   return `${String(y).padStart(4, '0')}-${String(mi + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
@@ -31,18 +33,32 @@ export function datesIn(text) {
   return [...new Set(out)].sort();
 }
 
+// W19: the date a change takes effect, anchored by "from", "on or after",
+// "with effect from" (so a letter's own date is not mistaken for it).
+const ANCHOR = '(?:with\\s+effect\\s+from|effective\\s+(?:from|on)|starting(?:\\s+(?:from|on))?|as\\s+of|on\\s+or\\s+after|from)\\s+(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,?\\s+)?';
+const anchoredDate = (s) => {
+  const m = new RegExp(`\\b${ANCHOR}((?:\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?)?${MON}\\b\\.?(?:\\s+\\d{1,2}(?:st|nd|rd|th)?)?,?\\s+\\d{4})`, 'i').exec(String(s || ''));
+  // One date expression: the day form sorts after its month-only reading.
+  return m ? datesIn(m[1]).slice(-1)[0] || null : null;
+};
+// "Lab fees are not changing." / "NHS charges ... are not affected": the subject is excluded.
+const NOT_CHANGING_RE = /^(.*?)\b(?:is|are)\b.*\bnot\s+(?:changing|affected|going\s+up|rising|increasing)\b/i;
+
 function parseNotice(text) {
   const sents = String(text || '').split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
   const exclusions = new Set();
   for (const s of sents) {
     if (/\bunchanged\b|\bunaffected\b/i.test(s)) for (const w of words(s.replace(/\b(?:unchanged|unaffected)\b/ig, ''))) if (!STOP.has(w)) exclusions.add(w);
+    const nc = NOT_CHANGING_RE.exec(s);
+    if (nc) for (const w of words(nc[1])) if (!STOP.has(w) && w !== 'charge') exclusions.add(w);
   }
+  const docAnchored = sents.map(anchoredDate).find(Boolean) || null;
   for (const s of sents) {
     const m = NOTICE_RE.exec(s) || TO_RE.exec(s);
     if (!m) continue;
     const cat = m[1].replace(/^(?:from\b.*?,\s*)/i, '').replace(/^(?:all|the|our)\s+/i, '').trim();
     const catWords = words(cat).filter((w) => !STOP.has(w));
-    const d = datesIn(s)[0];
+    const d = anchoredDate(s) || datesIn(s)[0] || docAnchored;
     if (!catWords.length || !d) continue;
     return { cat_words: catWords, effective: d, exclusions: [...exclusions], sentence: s.slice(0, 300) };
   }
@@ -54,7 +70,8 @@ export function extractPriceInfo({ filename = '', text = '' } = {}) {
   const t = String(text || '').slice(0, 200000);
   const lines = t.split(/\r?\n/);
   const first = lines.find((l) => l.trim()) || '';
-  const priced = lines.filter((l) => /[£$€]\s?\d/.test(l)).slice(0, 40).map((l) => l.trim().slice(0, 200));
+  // W19: XLSX rows read "Fee (£): 140", the currency symbol in the column header.
+  const priced = lines.filter((l) => /[£$€]\s?\d|\([£$€]\)\s*:?\s*\d/.test(l)).slice(0, 40).map((l) => l.trim().slice(0, 200));
   return {
     price_notice: parseNotice(t),
     price_digest: priced.length ? {
@@ -71,12 +88,17 @@ const cfgOf = (r) => {
   return c && typeof c === 'object' ? c : {};
 };
 
+const todayIso = (now) => { const d = now instanceof Date ? now : new Date(now ?? Date.now()); return isoOf(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()); };
+
 /**
- * Rows ({ id?, name, config_json }) -> [{ name, notice }] for each priced, still
- * active source whose category a later notice changes and which carries no date
- * on or after the notice's effective date.
+ * Rows ({ id?, name, config_json }) -> [{ name, notice, effective, future }] for
+ * each priced, still active source whose category a later notice changes and
+ * which carries no date on or after the notice's effective date. W19: future is
+ * true when the effective date is after today (the list is still current until
+ * then: "changes on <date>", not superseded).
  */
-export function sourcesChangedByNotice(rows) {
+export function sourcesChangedByNotice(rows, { now = new Date() } = {}) {
+  const today = todayIso(now);
   const list = Array.isArray(rows) ? rows : [];
   const out = [];
   for (const n of list) {
@@ -95,10 +117,15 @@ export function sourcesChangedByNotice(rows) {
       if (!live.length) continue;
       const lineHit = live.some((l) => { const lw = new Set(words(l)); return notice.cat_words.every((w) => lw.has(w)); });
       if (!titleHit && !lineHit) continue;
-      out.push({ id: s.id, name: s.name, notice: n.name, notice_id: n.id });
+      out.push({ id: s.id, name: s.name, notice: n.name, notice_id: n.id, effective: notice.effective, future: notice.effective > today });
     }
   }
   return out;
 }
 
+const FULL_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/** "2026-12-01" -> "1 December 2026" */
+export const fmtIsoDate = (iso) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || '')); return m ? `${Number(m[3])} ${FULL_MONTHS[Number(m[2]) - 1]} ${m[1]}` : String(iso || ''); };
+/** W19: the list is still current; the notice changes it on a future date. */
+export const futurePriceChangeMessage = (name, notice, effective) => `${name} lists figures that change on ${fmtIsoDate(effective)} (${notice}): they stay current until then, so keep the file and add the new figures, dated from ${fmtIsoDate(effective)}, before that date`;
 export const priceChangeMessage = (name, notice) => `${name} lists figures a later notice changes (${notice}): add current figures or mark the old file reference-only`;

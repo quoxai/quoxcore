@@ -8,9 +8,14 @@
  */
 
 import { INTEGRATION_TYPES, getTestConfig } from '../config/integrationTypeRegistry.js';
-import { validateUrlForSSRF, safeFetch, DEFAULT_TIMEOUT_MS } from '../utils/urlValidation.js';
+import { validateUrlForSSRF, validateUrlBasic, safeFetch, DEFAULT_TIMEOUT_MS } from '../utils/urlValidation.js';
 import { readInstanceConfigValue } from '../lib/instanceConfigOverrides.js';
-import { pinnedGet, PinError } from '../utils/pinnedHttps.js';
+import { pinnedGet, verifiedGet, PinError } from '../utils/pinnedHttps.js';
+import { createRequire } from 'node:module';
+
+// HYPERION-NEXT P12 (VULCAN FND_01M84BENW7502ADPTHA2A33C5G): THE org Proxmox egress policy, shared with the
+// collector (services/shared is COPY'd to /app/services/shared in the auth image, ../../shared in the repo).
+const { assertOrgProxmoxEgress, INFRA_CIDRS_KEY, INFRA_EXCEPTIONS_KEY } = createRequire(import.meta.url)('../../shared/proxmoxOrgEgress.cjs');
 
 export const PROXMOX_SELF_SIGNED_MESSAGE =
     'Proxmox uses a self-signed certificate: add tls_fingerprint (Proxmox plugin > Connection does this for you)';
@@ -47,6 +52,114 @@ export function lanTargetsAllowed(integrationType) {
 }
 
 /**
+ * HYPERION-NEXT P12: auth's read of the two instance settings the org Proxmox egress policy needs
+ * (PROXMOX_ORG_INFRA_CIDRS, PROXMOX_ORG_INFRA_EXCEPTIONS): instance_config first, then env (the same order
+ * as the collector's configResolver.getInstanceSetting, instance scope then env).
+ */
+export function proxmoxEgressInstanceSetting(key) {
+    const v = readInstanceConfigValue(key);
+    if (typeof v === 'string' && v.trim()) return v;
+    return process.env[key] || '';
+}
+
+/**
+ * HYPERION-NEXT P12: is orgId the instance operator org (instance_config fleet.operator_org_id, the same key
+ * auth's agents/setup routes and the collector's fleetOperatorOrg use)? No operator org configured, or the
+ * DB unreadable = false: every org is a non-operator (fail closed).
+ */
+export function isInstanceOperatorOrg(orgId) {
+    if (!orgId) return false;
+    const op = readInstanceConfigValue('fleet.operator_org_id');
+    return !!op && String(op) === String(orgId);
+}
+
+/**
+ * HYPERION-NEXT P12 (owner rule: no env-only switches): the instance-admin SETTING half of the per-org infra egress
+ * exceptions (`quox admin egress exceptions add|remove`) lives in the COLLECTOR's store. Auth's vault test reads one
+ * org's stored entries over the existing service-key pattern (GET /api/internal/proxmox-egress/exceptions on the
+ * collector, requireInstanceServiceKey: no JWT, no dev passthrough), so no new unauthenticated path. The env seed
+ * PROXMOX_ORG_INFRA_EXCEPTIONS is still read locally (proxmoxEgressInstanceSetting) and unioned by the shared policy.
+ * FAILS CLOSED: no service key, an unreachable collector, a non-200 or an unreadable answer = this read throws, the
+ * shared policy treats the store as granting nothing, and the failure is logged and counted.
+ */
+let _proxmoxStoreReadErrors = 0;
+export function proxmoxExceptionStoreErrorCount() { return _proxmoxStoreReadErrors; }
+
+export async function fetchProxmoxStoreExceptions(orgId, deps = {}) {
+    const env = deps.env || process.env;
+    const key = env.INTERNAL_SERVICE_KEY || '';
+    if (!key) throw new Error('INTERNAL_SERVICE_KEY is not set, so the exceptions setting cannot be read');
+    const base = env.COLLECTOR_URL || env.QUOX_COLLECTOR_URL || 'http://collector:9848';
+    const res = await (deps.fetchImpl || fetch)(`${base}/api/internal/proxmox-egress/exceptions?org_id=${encodeURIComponent(orgId)}`, {
+        headers: { 'x-service-key': key, Accept: 'application/json' },
+        signal: AbortSignal.timeout(4000),
+    });
+    if (res.status !== 200) throw new Error(`the collector answered HTTP ${res.status}`);
+    const body = await res.json();
+    if (!body || body.org_id !== orgId || !Array.isArray(body.entries)) throw new Error('the collector answer is not an exceptions list');
+    return body.entries;
+}
+
+function onProxmoxStoreError(err) {
+    _proxmoxStoreReadErrors += 1;
+    console.error(`[integrationHealth] Proxmox egress exceptions setting unreadable, treating it as granting nothing (fail closed): ${(err && err.message) || err}`);
+}
+
+function egressRefusal(message) {
+    return { success: false, result_kind: 'live', error_code: 'egress_refused', error: message };
+}
+
+/** Run the shared org Proxmox egress policy; resolves to the policy result, or to a refusal result. */
+async function checkProxmoxOrgEgress(url, credentials, deps) {
+    try {
+        return {
+            egress: await assertOrgProxmoxEgress({ targetUrl: url, baseUrl: credentials && credentials.base_url, orgId: deps.orgId }, {
+                cidrs: () => (deps.instanceSetting || proxmoxEgressInstanceSetting)(INFRA_CIDRS_KEY),
+                exceptions: () => (deps.instanceSetting || proxmoxEgressInstanceSetting)(INFRA_EXCEPTIONS_KEY),
+                storeExceptions: (orgId) => (deps.storeExceptions || fetchProxmoxStoreExceptions)(orgId),
+                onStoreError: (err) => { onProxmoxStoreError(err); if (typeof deps.onStoreError === 'function') deps.onStoreError(err); },
+                resolver: deps.resolver,
+            }),
+        };
+    } catch (err) {
+        return { refusal: egressRefusal(err && err.code === 'egress_refused' ? err.message : 'Proxmox connection refused by the egress policy: the target could not be checked') };
+    }
+}
+
+/**
+ * HYPERION-NEXT P12: the request half of the vault test for a non-operator org's Proxmox credential. It
+ * connects to the address the policy checked (pinned lookup, no second resolution), never follows a
+ * redirect, and no result ever carries the token.
+ */
+async function testProxmoxOrgPinnedRequest(url, credentials, authHeaders, egress, deps) {
+    const headers = { ...authHeaders, Accept: 'application/json' };
+    const fingerprint = credentials && credentials.tls_fingerprint;
+    try {
+        const { status, body } = fingerprint
+            ? await (deps.pinnedGet || pinnedGet)(url, headers, fingerprint, { timeoutMs: DEFAULT_TIMEOUT_MS, lookup: egress.lookup })
+            : await (deps.verifiedGet || verifiedGet)(url, headers, { timeoutMs: DEFAULT_TIMEOUT_MS, lookup: egress.lookup });
+        if (status >= 300 && status < 400) {
+            return egressRefusal(`Proxmox connection refused by the egress policy: the host answered a redirect (HTTP ${status}), which is never followed`);
+        }
+        return proxmoxResult(status, body);
+    } catch (err) {
+        if (err instanceof PinError && err.code === 'tls_fingerprint_mismatch') return { success: false, result_kind: 'live', error: PIN_MISMATCH_MESSAGE };
+        if (err instanceof PinError) return { success: false, result_kind: 'live', error: err.message };
+        if (isTlsCertError(err)) return { success: false, result_kind: 'live', error: PROXMOX_SELF_SIGNED_MESSAGE };
+        return { success: false, result_kind: 'live', error: `Request failed: ${(err && err.code) || 'network error'}` };
+    }
+}
+
+function storedPrivateOriginMatches(integrationType, url, stored) {
+    if (integrationType !== 'ollama' || typeof stored !== 'string' || !stored) return false;
+    try {
+        const o = new URL(url).origin;
+        if (new URL(stored).origin !== o) return false;
+        return validateUrlBasic(o, { allowPrivate: true }).valid;
+    } catch { return false; }
+}
+
+/**
  * Test a connection for an integration credential.
  *
  * @param {string} integrationType - The integration type ID (e.g., 'openai', 'slack')
@@ -64,6 +177,12 @@ export async function testConnection(integrationType, credentials, endpointUrl =
     const type = INTEGRATION_TYPES[integrationType];
     if (!type) {
         return { success: false, error: 'Unknown integration type' };
+    }
+
+    // HYPERION-NEXT P12 (VULCAN on 41db864de): FAIL CLOSED. An org Proxmox token is only ever tested for a
+    // named org (the operator org included); a call with no orgId is refused before any request.
+    if (integrationType === 'proxmox' && (deps.orgId === undefined || deps.orgId === null || deps.orgId === '')) {
+        return { ...egressRefusal('Proxmox connection refused by the egress policy: no organisation was named for this test'), reason: 'org_required' };
     }
 
     try {
@@ -106,13 +225,33 @@ export async function testConnection(integrationType, credentials, endpointUrl =
             url += (url.includes('?') ? '&' : '?') + params.toString();
         }
 
+        // HYPERION-NEXT P12 (FND_01M84BENW7502ADPTHA2A33C5G): an ORG's Proxmox token goes to an ORG-supplied
+        // URL, so a non-operator org runs the shared org Proxmox egress policy FIRST (before the SSRF check
+        // below and before any request). Applies whenever the caller names the org (every vault route does).
+        const proxmoxOrgEgress = integrationType === 'proxmox'
+            && !(deps.isOperatorOrg || isInstanceOperatorOrg)(deps.orgId);
+        let proxmoxEgress = null;
+        if (proxmoxOrgEgress) {
+            const checked = await checkProxmoxOrgEgress(url, credentials, deps);
+            if (checked.refusal) return checked.refusal;
+            proxmoxEgress = checked.egress;
+        }
+
         // SSRF Protection: Validate URL before making request.
         // allowPrivate is computed per type x instance gate (lanTargetsAllowed);
         // for every non-lanAllowed type this is byte-for-byte the old behaviour.
-        const ssrfOpts = { allowPrivate: lanTargetsAllowed(integrationType) };
+        // #1327: a SAVED ollama integration also honours the per-origin allowance an org admin
+        // confirmed at save time (deps.storedPrivateOrigin, passed only by the saved-integration
+        // test route): exactly that origin, literal RFC1918/CGNAT only (metadata, loopback and
+        // link-local never qualify), no new origins.
+        const ssrfOpts = { allowPrivate: lanTargetsAllowed(integrationType) || storedPrivateOriginMatches(integrationType, url, deps.storedPrivateOrigin) };
         const urlValidation = await (deps.validateUrlForSSRF || validateUrlForSSRF)(url, ssrfOpts);
         if (!urlValidation.valid) {
             return { success: false, error: urlValidation.error };
+        }
+
+        if (proxmoxEgress) {
+            return await testProxmoxOrgPinnedRequest(url, credentials, type.testHeaders(credentials), proxmoxEgress, deps);
         }
 
         // Proxmox ships a self-signed certificate, so the verifying fetch below can
@@ -169,21 +308,27 @@ export async function testConnection(integrationType, credentials, endpointUrl =
     }
 }
 
+const PIN_MISMATCH_MESSAGE = 'The certificate on that Proxmox host does not match the saved tls_fingerprint. If the certificate was renewed, run Proxmox plugin > Connection again.';
+
+function proxmoxResult(status, body) {
+    if (status >= 200 && status < 300) return { success: true, result_kind: 'live' };
+    let msg = `HTTP ${status}`;
+    try {
+        const j = JSON.parse(body);
+        msg = j.message || (typeof j.errors === 'string' ? j.errors : null) || msg;
+    } catch { /* keep HTTP status */ }
+    if (status === 401) msg = 'Proxmox rejected the API token (HTTP 401): check the token id and secret';
+    return { success: false, result_kind: 'live', error: msg };
+}
+
 async function testProxmoxPinned(url, authHeaders, fingerprint, deps = {}) {
     try {
         const get = deps.pinnedGet || pinnedGet;
         const { status, body } = await get(url, { ...authHeaders, Accept: 'application/json' }, fingerprint, { timeoutMs: DEFAULT_TIMEOUT_MS });
-        if (status >= 200 && status < 300) return { success: true, result_kind: 'live' };
-        let msg = `HTTP ${status}`;
-        try {
-            const j = JSON.parse(body);
-            msg = j.message || (typeof j.errors === 'string' ? j.errors : null) || msg;
-        } catch { /* keep HTTP status */ }
-        if (status === 401) msg = 'Proxmox rejected the API token (HTTP 401): check the token id and secret';
-        return { success: false, result_kind: 'live', error: msg };
+        return proxmoxResult(status, body);
     } catch (err) {
         if (err instanceof PinError && err.code === 'tls_fingerprint_mismatch') {
-            return { success: false, result_kind: 'live', error: 'The certificate on that Proxmox host does not match the saved tls_fingerprint. If the certificate was renewed, run Proxmox plugin > Connection again.' };
+            return { success: false, result_kind: 'live', error: PIN_MISMATCH_MESSAGE };
         }
         if (err instanceof PinError) return { success: false, result_kind: 'live', error: err.message };
         return { success: false, error: err.message };

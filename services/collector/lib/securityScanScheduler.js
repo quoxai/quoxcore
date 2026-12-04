@@ -19,6 +19,7 @@
  * see the adapter comment in server.js next to where this is constructed.
  */
 
+const { runAttributed } = require('./jobs/defaultRunner.js');
 const securityEngagementSchedules = require('./securityEngagementSchedules.js');
 
 const DEFAULT_INTERVAL_MS = 60000;
@@ -72,18 +73,18 @@ function createSecurityScanScheduler(deps) {
 
     try {
       const nowIso = now();
-      const due = securityEngagementSchedules.listDueSchedules({ db, now }, nowIso);
+      const due = runAttributed('security-scan-due-read', () => securityEngagementSchedules.listDueSchedules({ db, now }, nowIso));
 
       for (const schedule of due) {
         try {
-          const result = await executeAsync({
+          const result = await runAttributed('security-scan-schedule', () => executeAsync({
             engagementId: schedule.engagement_id,
             orgId: schedule.org_id,
             toolName: schedule.tool,
             targetValue: schedule.target_value,
             scheduleId: schedule.id,
             createdBy: `schedule:${schedule.id}`,
-          });
+          }), { org: schedule.org_id });
 
           const jobId = (result && result.job_id) || null;
           let status;

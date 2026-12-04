@@ -15,15 +15,20 @@ import { QuoxError } from './errors.js';
 
 // Commands whose own `--as` means something else.
 const OWNS_AS = new Set(['linkedin', 'claude']);
+// Deeper verbs that own `--as`, matched on their leading words: `lucid goals add --as initiative` names the kind.
+const OWNS_AS_PATHS = [['lucid', 'goals', 'add'], ['lucid', 'world', 'add']];
+const ownsAs = (argv) => {
+  const words = leadingWords(argv, 3);
+  return OWNS_AS.has(words[0]) || OWNS_AS_PATHS.some((p) => p.every((w, i) => words[i] === w));
+};
 
 /**
  * @returns {{name: string|null, argv: string[]}} acting agent (flag beats env)
  *   and argv with the global --as removed.
  */
 export function extractActingAs(argv, env = process.env) {
-  const first = argv.find((a) => !a.startsWith('-'));
   const envName = (env.QUOX_AS || '').trim() || null;
-  if (first && OWNS_AS.has(first)) return { name: envName, argv };
+  if (ownsAs(argv)) return { name: envName, argv };
   const out = [];
   let name = null;
   for (let i = 0; i < argv.length; i++) {
@@ -51,10 +56,10 @@ const EXEMPT_AGENT_SUB = new Set([
 ]);
 const VALUE_FLAGS = new Set(['-o', '--output', '--org', '-p', '--profile']);
 
-/** First two positional words of argv, skipping global flags (and their values). */
-function leadingWords(argv) {
+/** First positional words of argv (two by default), skipping global flags (and their values). */
+function leadingWords(argv, n = 2) {
   const words = [];
-  for (let i = 0; i < argv.length && words.length < 2; i++) {
+  for (let i = 0; i < argv.length && words.length < n; i++) {
     const a = argv[i];
     if (a === '--') break;
     if (VALUE_FLAGS.has(a)) { i++; continue; }

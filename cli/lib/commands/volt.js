@@ -511,7 +511,12 @@ export function registerVoltCommands(program, ctx = {}) {
       console.log(`  Agents:     ${(m.agents_involved || []).join(', ') || 'none'}`);
       console.log(`  Policies:   ${(m.policy_ids_evaluated || []).length} evaluated`);
       console.log(`  HITL:       ${m.hitl_decisions || 0} decisions`);
-      console.log(`  Signed:     ${m.signed ? 'yes' : 'no'}`);
+      // Signatures live beside the manifest (fetched bundles: `signatures[]`;
+      // stored rows: `signature`); collector manifests never set m.signed.
+      const sigCount = Array.isArray(parsed.signatures) && parsed.signatures.length > 0
+        ? parsed.signatures.length
+        : (parsed.signature ? 1 : (m.signed ? 1 : 0));
+      console.log(`  Signed:     ${sigCount > 0 ? `yes (${sigCount} signature${sigCount === 1 ? '' : 's'}, not checked here; run quox volt verify)` : 'no'}`);
       console.log(`  Redacted:   ${m.redactions_present ? 'yes' : 'no'}`);
       console.log(`  Created:    ${m.created_ts || 'N/A'}`);
       console.log(`  Started:    ${m.started_at || 'N/A'}`);

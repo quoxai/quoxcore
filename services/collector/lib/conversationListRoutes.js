@@ -36,6 +36,20 @@ function registerConversationListRoutes(app, { store, auth, dbPath }) {
     });
   });
 
+  // QORTEX 2026-11-12: search the same conversations list shows (the archive search is --archive).
+  app.get('/api/v1/conversations/search', auth(), (req, res) => {
+    const c = claim(req);
+    if (!c) return res.status(403).json({ error: 'user_claim_required' });
+    const q = String(req.query.q || req.query.query || '').trim();
+    if (!q) return res.status(400).json({ error: 'query_required', message: 'Pass q, the words to search for.' });
+    const rows = store.searchSessions({ ...c, query: q, limit: req.query.limit }, opts);
+    if (rows.failed) return res.status(503).json({ error: 'search_unavailable', message: `Conversation search could not run: ${rows.failed}.` });
+    return res.json({
+      results: rows.map((r) => ({ id: r.id, title: r.title, snippet: r.snippet, matches: r.matches, updated_at: new Date(r.updated_at).toISOString() })),
+      count: rows.length,
+    });
+  });
+
   app.get('/api/v1/conversations/:id/turns', auth(), (req, res) => {
     const c = claim(req);
     if (!c) return res.status(403).json({ error: 'user_claim_required' });

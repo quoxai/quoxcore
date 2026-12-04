@@ -30,15 +30,18 @@ function ulid() {
  */
 export async function emitCliEvent(client, { command, intent, payload = {}, status = 'success' }) {
   try {
+    // corr is NOT NULL in the collector's envelopes table and the insert is INSERT OR IGNORE, so a null corr
+    // was silently dropped. A standalone CLI event is its own conversation: corr = its own id.
+    const id = ulid();
     const envelope = {
       v: PROTOCOL_VERSION,
-      id: ulid(),
+      id,
       ts: new Date().toISOString(),
       type: 'event',
       from: 'cli.quox',
       to: 'system.audit',
       intent,
-      corr: null,
+      corr: id,
       reply_to: null,
       payload: {
         command,

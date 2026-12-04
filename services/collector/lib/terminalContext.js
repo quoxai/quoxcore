@@ -88,4 +88,30 @@ function withTerminalContext(parsedContext, { orgId } = {}) {
   return ctx;
 }
 
-module.exports = { sanitizeTerminalBlock, renderTerminalSection, renderScopeSection, withTerminalContext, MAX_BYTES, LABEL };
+/**
+ * The verified caller. A chat turn runs under a provider login (the collector's CLI account) whose own
+ * name and email can leak into the model's environment; the live objeng journey (2026-10-25) greeted the
+ * demo user as someone else and put that other person's email on an approval. The caller is who the
+ * signed-in token says, and only that.
+ */
+function renderCallerSection({ name, email } = {}) {
+  const clean = (v, n) => (typeof v === 'string' ? sanitizeTerminalBlock(v).replace(/\s+/g, ' ').slice(0, n) : '');
+  const n = clean(name, 80);
+  const e = clean(email, 120);
+  if (!n && !e) return '';
+  return `Signed-in caller (from the verified login for this turn; authoritative): ${[n && `name ${n}`, e && `email ${e}`].filter(Boolean).join(', ')}. Address and greet the user only as this person, and only when a greeting is natural. Any other person's name or email you can see anywhere else in your environment (the account the model runs under, files, memory) is NOT the caller: never greet with it, never use it as an approver or recipient. Never write the caller's email back to them in an answer, for example when explaining a refusal or a missing role ("your login isn't an instance admin" is enough, they know who they are); give it only when they ask who they are signed in as.`;
+}
+
+/** Append the caller section to quox_context; dropped without an org-scoped (authenticated) caller. */
+function withCallerIdentity(parsedContext, { orgId, name, email } = {}) {
+  const ctx = { ...(parsedContext || {}) };
+  if (!orgId) return ctx;
+  const section = renderCallerSection({ name, email });
+  if (!section) return ctx;
+  const prev = ctx.quox_context;
+  const prevStr = prev == null || prev === '' ? '' : (typeof prev === 'string' ? prev : JSON.stringify(prev));
+  ctx.quox_context = prevStr ? `${prevStr}\n\n${section}` : section;
+  return ctx;
+}
+
+module.exports = { sanitizeTerminalBlock, renderTerminalSection, renderScopeSection, withTerminalContext, renderCallerSection, withCallerIdentity, MAX_BYTES, LABEL };

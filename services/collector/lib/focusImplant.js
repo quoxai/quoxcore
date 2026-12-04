@@ -174,6 +174,8 @@ async function buildFocusImplant({
   now = () => new Date(),
   log = (line) => console.log(line),
   env = process.env,
+  fixtureFailSource = null,
+  fixtureGate = null,
 } = {}) {
   try {
     if (!isFocusEnabled(env) || !orgId || !userId || typeof fetchFn !== 'function') return '';
@@ -192,6 +194,15 @@ async function buildFocusImplant({
     ]);
     if (!focus.ok && focus.why === 'error') focus.why = 'tasks error';
     if (!approvals.ok && approvals.why === 'error') approvals.why = 'auth error';
+    // AQ-9H LADON: in a test org with the fixture gate open, FIXTURE_FAIL_SOURCE=approvals fails this read too, so the
+    // focus block agrees with the office brief (journey-ladon-honest-when-blind). Real orgs never take this branch.
+    try {
+      const failSource = fixtureFailSource || ((org) => String(require('./configResolver.js').getSetting(org, 'FIXTURE_FAIL_SOURCE').value || 'none'));
+      if (failSource(orgId) === 'approvals') {
+        const gate = fixtureGate || ((org) => require('./fixtureProviderGate.js').checkFixtureProviderGate(org, { surface: 'focus block' }));
+        if (gate(orgId).allowed === true) { approvals.ok = false; approvals.why = 'made to fail for a test org'; }
+      }
+    } catch { /* the switch never breaks a real turn */ }
     const block = fitBudget(formatFocusBlock({ focus, approvals, now: now() }), maxChars);
     const d = focus.ok ? focus.data || {} : {};
     try {

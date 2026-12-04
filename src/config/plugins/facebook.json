@@ -1,6 +1,6 @@
 {
   "name": "facebook",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "displayName": "Facebook",
   "tagline": "Publish and Monitor Facebook Pages from QuoxCORE",
   "description": "Governed organic Facebook Page publishing and monitoring: page reads, post feed, organic Page Insights, and Lead Ads retrieval. Vault-stored long-lived Page access token with tracked ~60-day expiry, human approval on every publish, content feed, compose-and-publish panel, and insights summary.",

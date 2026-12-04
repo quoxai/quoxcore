@@ -287,7 +287,65 @@ export function describeEgress({ providerInfo = null, dreamAllowed = true, exclu
   }
 }
 
+// QORTEX-VNEXT P2: the floor (cosine, 0..1) a pair of notes must reach to
+// be stored as an inferred `similar` edge. Its own org setting, NOT the
+// query relevance floor (design 7.4). setting > env > default; a value
+// outside 0..1 is ignored. Default 0.6: the house semantic-match default;
+// it has not been calibrated against nomic-embed-text yet (the P2 fixture
+// check uses a hashed bag-of-words embedder), so treat it as provisional.
+export const SIMILAR_EDGE_FLOOR_KEY = 'BRAIN_SIMILAR_EDGE_FLOOR'
+export const DEFAULT_SIMILAR_EDGE_FLOOR = 0.6
+// QORTEX 2026-12-01: the floor is read per edge-job run and per admin read, never on a hot path, so it waits longer
+// than configResolver's 500 ms default; with the collector merely slow, every floor read said 'lookup failed'.
+export const SIMILAR_EDGE_FLOOR_FETCH_TIMEOUT_MS = 3000
+
+// FND_01M851JT322QSGR4JH6T0KZGK1: a FAILED lookup (refused, 5xx, timeout) is
+// not "no setting stored". It used to fall back to the 0.6 default, and the
+// edge job treats a changed floor as a full rebuild, so a collector blip
+// rebuilt every similar edge at the wrong floor. A failure now returns
+// { value: null, source: 'lookup_failed', lookupFailed: true }; the job keeps
+// the last applied floor and the admin reads say the lookup failed. "No
+// setting stored" (and "no lookup configured": no service key or org) is
+// still env, then the 0.6 default.
+export async function resolveSimilarEdgeFloor(orgId, deps = {}) {
+  const env = deps.env || process.env
+  const valid = (v) => {
+    if (v === undefined || v === null || String(v).trim() === '') return null
+    const n = Number(v)
+    return Number.isFinite(n) && n >= 0 && n <= 1 ? n : null
+  }
+  // Read FRESH (cacheTtlMs 0 unless the caller says otherwise): configResolver's
+  // stale-while-revalidate cache served the previous answer after an org admin
+  // stored a new floor, so `quox brain edges threshold` printed "0.6 (default)"
+  // right after 0.65 was set (2026-11-23). This floor is read per edge-job run
+  // and per admin read, never on a hot path, so the round trip is cheap.
+  const lookupDeps = {
+    ...deps,
+    cacheTtlMs: Number.isFinite(deps.cacheTtlMs) ? deps.cacheTtlMs : 0,
+    fetchTimeoutMs: Number.isFinite(deps.fetchTimeoutMs) ? deps.fetchTimeoutMs : SIMILAR_EDGE_FLOOR_FETCH_TIMEOUT_MS,
+  }
+  let stored = null
+  let failed = false
+  if (deps.getSetting) {
+    try { stored = await deps.getSetting(orgId, SIMILAR_EDGE_FLOOR_KEY, lookupDeps) } catch { failed = true }
+  } else {
+    const lookupStatus = deps.getSettingStatus || getSettingStatus
+    try {
+      const st = await lookupStatus(orgId, SIMILAR_EDGE_FLOOR_KEY, lookupDeps)
+      if (st && st.ok) stored = st.result
+      else if (!st || st.reason !== 'unconfigured') failed = true
+    } catch { failed = true }
+  }
+  if (failed) return { value: null, source: 'lookup_failed', lookupFailed: true }
+  const fromSetting = valid(stored && typeof stored.value === 'string' ? stored.value : null)
+  if (fromSetting !== null) return { value: fromSetting, source: 'setting' }
+  const fromEnv = valid(env[SIMILAR_EDGE_FLOOR_KEY])
+  if (fromEnv !== null) return { value: fromEnv, source: 'env' }
+  return { value: DEFAULT_SIMILAR_EDGE_FLOOR, source: 'default' }
+}
+
 export default {
   resolveRelevanceThresholds, resolveQueryEmbedTimeout, resolveEmbedExclusions, resolveEmbedExclusionsDetailed,
   excludedVaultIds, resolveDreamLlmAllowed, resolveRerankEnabled, resolveRerankEnabledDetailed, resolveExpandEnabled, resolveExpandEnabledDetailed, describeEgress, parseCsv,
+  resolveSimilarEdgeFloor,
 }

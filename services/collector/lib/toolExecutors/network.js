@@ -10,6 +10,7 @@
  * network_check — ping, traceroute, DNS, or port scan a target
  */
 const { isSafeShellArg } = require('../shellSafe.js');
+const { buildTraceCommand } = require('../traceCommand.js');
 
 async function networkCheck(callBastion, input) {
   const host = input.host || 'gw-01';
@@ -44,7 +45,9 @@ async function networkCheck(callBastion, input) {
       break;
     }
     case 'traceroute':
-      cmd = `traceroute -m 20 -w 2 ${target}`;
+      // The host may have traceroute, only tracepath (iputils), or neither: pick at run time, say which answered, and
+      // never let a missing binary surface as raw "command not found" (exit 127).
+      cmd = buildTraceCommand({ target, maxHops: 20 });
       break;
     case 'dns': {
       const dnsType = input.dns_type || 'A';
@@ -64,12 +67,18 @@ async function networkCheck(callBastion, input) {
       return { success: false, error: `Invalid check type: ${checkType}. Valid: ping, traceroute, dns, ports` };
   }
 
-  const result = await callBastion(host, cmd);
+  // traceroute/tracepath is bounded at 30 s on the host; the client wait must outlast it (plus ssh set-up), or a
+  // far end that never answers aborts the call at the same instant and the hops already printed are lost.
+  const timeoutMs = checkType === 'traceroute' ? 45000 : undefined;
+  const result = await callBastion(host, cmd, undefined, timeoutMs);
   if (!result.success && !result.output && !result.stdout) {
     return result;
   }
 
   const raw = result.output || result.stdout || '';
+  if (checkType === 'traceroute' && /^# traceroute and tracepath not installed/m.test(raw)) {
+    return { success: false, error: 'traceroute_unavailable', detail: `traceroute and tracepath are not installed on ${host}` };
+  }
   return formatNetworkResult(checkType, raw, target, input);
 }
 
@@ -80,7 +89,9 @@ function formatNetworkResult(checkType, raw, target, input) {
     case 'ping':
       return { ...base, ...parsePing(raw) };
     case 'traceroute':
-      return { ...base, ...parseTraceroute(raw) };
+      return /^# via tracepath/m.test(raw)
+        ? { ...base, via: 'tracepath', ...parseTracepath(raw) }
+        : { ...base, via: 'traceroute', ...parseTraceroute(raw) };
     case 'dns':
       return { ...base, ...parseDns(raw, input.dns_type || 'A') };
     case 'ports':
@@ -168,6 +179,25 @@ function parseTraceroute(raw) {
       reachable: lastHop ? lastHop.host !== '*' : false
     }
   };
+}
+
+// tracepath (iputils): " 1:  gateway   0.321ms", " 2:  no reply", " 3:  host  12.4ms reached"; each hop repeats, first line wins.
+function parseTracepath(raw) {
+  const hops = [];
+  const seen = new Set();
+  for (const line of raw.split('\n')) {
+    const m = line.match(/^\s*(\d+):\s+(.+)$/); // "1?:" is the local pmtu line and never matches
+    if (!m) continue;
+    const hop = parseInt(m[1]);
+    if (seen.has(hop)) continue;
+    seen.add(hop);
+    const rest = m[2].trim();
+    if (/^no reply/i.test(rest)) { hops.push({ hop, host: '*', ip: '*', rtt: null }); continue; }
+    const hm = rest.match(/^(\S+)\s+.*?([\d.]+)ms/);
+    hops.push(hm ? { hop, host: hm[1], ip: null, rtt: hm[2] } : { hop, host: rest.split(/\s+/)[0] || '*', ip: null, rtt: null });
+  }
+  const last = hops[hops.length - 1];
+  return { traceroute: { hops, hopCount: hops.length, reachable: last ? last.host !== '*' : false } };
 }
 
 function parseDns(raw, dnsType) {

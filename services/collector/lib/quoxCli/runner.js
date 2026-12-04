@@ -9,7 +9,7 @@
  *  - Environment is an ALLOWLIST (PATH, HOME, XDG dirs, NO_COLOR, CI, NODE_ENV). The
  *    collector's own env (INTERNAL_SERVICE_KEY, QUOX_SERVICE_KEY, provider keys) never
  *    reaches the child, so the CLI cannot fall back to a service key.
- *  - Bounded: stdout capped (default 64 KB; reading stops and the child is killed at the
+ *  - Bounded: stdout capped (default 512 KB; reading stops and the child is killed at the
  *    cap), stderr capped at 8 KB, a hard timeout (default 60 s) that SIGKILLs the whole
  *    process group, stdin closed so a prompt can never hang the turn.
  */
@@ -20,7 +20,10 @@ const os = require('node:os');
 const path = require('node:path');
 
 const DEFAULT_TIMEOUT_MS = 60000;
-const DEFAULT_MAX_BYTES = 64 * 1024;
+// 512 KB, not 64 KB (LUCID-INTELLIGENCE, proof lucid/chatgen-lucid-since-last): ordinary --json reads such as
+// `quox lucid since-last` run to ~71 KB, and a cut mid-JSON reaches the model as raw text, so the oversized summary
+// (capInline's scalars/id_index) never runs. The model still only sees the capped summary; this bounds memory.
+const DEFAULT_MAX_BYTES = 512 * 1024;
 const STDERR_MAX = 8 * 1024;
 const TMP_PREFIX = 'qx-cli-';
 const STALE_MS = 5 * 60 * 1000;
@@ -45,7 +48,9 @@ function defaultServiceUrls() {
     tasks: env.TASKS_SERVICE_URL || 'http://tasks:3104',
     files: env.FILES_SERVICE_URL || 'http://files:3102',
     quoxflow: env.QUOXFLOW_URL || 'http://quoxflow:3200',
-    quoxbrain: env.QUOXBRAIN_URL || 'http://quoxbrain:3106',
+    quoxbrain: require('../brainAddress.js').brainUrl(),
+    // BROWSERQ 2026-11-23: browser sequence/video verbs (service 'screencap'); same default as screencapExecute.js.
+    screencap: env.SCREENCAP_URL || 'http://screencap:3300',
   };
 }
 
@@ -91,6 +96,9 @@ function writeProfile(home, { token, orgId, serviceUrls }) {
       caller: {
         url: serviceUrls.collector,
         services: serviceUrls,
+        // SCOUT 2026-11-23: url above is this collector's loopback, never the dashboard, so a link verb builds on
+        // link_base instead: the deployment's public url (not a secret), or '' for the dashboard path alone.
+        link_base: String(process.env.QUOX_PUBLIC_URL || '').trim(),
         auth: { access_token: token, org_id: orgId },
       },
     },
@@ -162,4 +170,4 @@ async function runCli({ argv, token, orgId, bin = resolveCliBin(), serviceUrls =
   }
 }
 
-module.exports = { runCli, resolveCliBin, defaultServiceUrls, reapStale, childEnv, DEFAULT_TIMEOUT_MS, DEFAULT_MAX_BYTES, TMP_PREFIX };
+module.exports = { runCli, resolveCliBin, defaultServiceUrls, reapStale, childEnv, writeProfile, DEFAULT_TIMEOUT_MS, DEFAULT_MAX_BYTES, TMP_PREFIX };

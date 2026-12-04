@@ -11,6 +11,7 @@ import { stripMarks } from './palette.js';
 import { textGate } from './events.js';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { redactSecrets } from './secretShape.js';
 
 export const MAX_FIELD = 4000;
 export const SILENT_GAP_MS = 10000;
@@ -33,7 +34,7 @@ const SCRUBS = [
 export function scrub(s) {
   let out = String(s);
   for (const [re, rep] of SCRUBS) out = out.replace(re, rep);
-  return out;
+  return redactSecrets(out); // SECRET-GUARD: bank/PIN/card shapes, after the key patterns
 }
 
 /** Strings are scrubbed and truncated; non-strings become a scrubbed JSON string (never a raw object). */
@@ -79,11 +80,14 @@ export function recordFor(a) {
     case 'steer.add': return { t: 'user', mode: 'steer', id: clean(a.id), text: clean(a.text) };
     case 'queue.add': return { t: 'user', mode: 'queue', text: clean(a.text) };
     case 'walk.reply': return { t: 'user', mode: 'walk', id: clean(a.id), text: clean(a.text) }; // WALK-FIXES: what was typed at each walkthrough card
+    case 'run.reply': return { t: 'user', mode: 'run', id: clean(a.id), requestId: clean(a.requestId ?? null), text: clean(a.text) }; // RUN-KEYSTROKE: what was typed at each run-request card, with the server's request id
+    case 'run.cut': return { t: 'notice', kind: 'run.cut', id: clean(a.id), text: clean(a.kind) }; // RUN-KEYSTROKE: a background run stopped by restart, exit, profile switch, update, demo or a signal
     case 'steer.failed': case 'steer.converted': return { t: 'notice', kind: a.type, id: clean(a.id), text: clean(a.reason) };
     case 'note': return { t: 'notice', kind: 'note', tone: clean(a.tone), text: clean(a.text) };
-    case 'ask.open': return { t: 'notice', kind: 'note', tone: 'ask', text: clean(a.text) }; // ASK-SETTLE: same record as before
+    case 'ask.open': return { t: 'notice', kind: 'note', tone: 'ask', text: clean(a.text), ...(a.answering ? { answering: clean(a.answering) } : {}) }; // ASK-SETTLE: same record as before; the ANSWERING header now lives on the card, so it is kept here
     case 'ask.settle': case 'slotmsg.settle': return { t: 'notice', kind: 'ask.settled', tone: clean(a.tone), text: clean(a.text) };
     case 'restart.countdown': return { t: 'restart.countdown', phase: clean(a.phase), seconds: Number.isFinite(a.seconds) ? a.seconds : null, build: clean(a.build ?? null) }; // started | cancelled | restart-now | timed-out | held: lets a reviewer verify the owner was shown the countdown
+    case 'slotmsg': return a.line?.run?.answering && !a.line.run.settled ? { t: 'notice', kind: 'note', tone: 'accent', text: clean(a.line.run.answering) } : { t: 'action', type: 'slotmsg' }; // QUOXON: the ANSWERING marker now lives on the run card; keep it in the transcript
     case 'error': return { t: 'error', text: clean(a.text) };
     case 'notify': return { t: 'notify', approvals: a.patch?.approvals ?? null, error: clean(a.patch?.error ?? null) };
     case 'turn.begin': return { t: 'turn.begin', turnId: clean(a.turnId) };

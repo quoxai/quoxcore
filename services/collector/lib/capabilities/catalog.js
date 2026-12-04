@@ -70,7 +70,8 @@ const BASE_CATALOG = [
     intent: 'Use a signed-in Claude subscription on this server.',
     evidence: 'Sign-in happens in the dashboard terminal; no key passes through chat.',
     requires: [{ provider: 'claude_subscription' }],
-    setup: 'Dashboard: Settings, Core Integrations, open the Terminal and run /login', setupNeeds: 'admin',
+    // LAZY-AI-CLI: prebuilt images ship without the Claude CLI; `quox provider install claude-code` adds it first.
+    setup: 'Install Claude Code on this server if it is missing (quox provider install claude-code, or say yes when the Quox terminal offers it), then in the dashboard: Settings, Core Integrations, open the Terminal and run /login', setupNeeds: 'admin',
   },
   // CLI-QUOX B5: OpenAI-compatible presets (served by /chat/stream as openai_compatible).
   ...[
@@ -210,6 +211,21 @@ const BASE_CATALOG = [
     ],
   },
   {
+    // QINTEL (QuoxIntelligence #314) critique and investigation verbs. Distinct from the 'lens' estate-exposure entry.
+    id: 'investigate', name: 'Investigate and critique', interfaces: ['conversation', 'cli'],
+    intent: 'Critique a plan, page or claim through a declared lens, and take a question through research, critique and revision to a decision.',
+    evidence: 'Lens findings quote the text they judge; an investigation ends in no action or a QuoxPlan stream with its decisions.',
+    requires: [],
+  },
+  {
+    // AQ-9H LADON Phase 1a: the commitments store (/api/v1/commitments, `quox commitments`, the commitments_* chat tools).
+    // No licence or connection of its own: it ships with the collector. Agents only propose; a person confirms or closes.
+    id: 'commitments', name: 'Commitments', interfaces: ['conversation', 'cli'],
+    intent: 'Keep track of what you promised and what is owed to you; Quox proposes, you confirm or close.',
+    evidence: 'Each commitment keeps its verbatim source line, and every change is a witnessed history row.',
+    requires: [],
+  },
+  {
     id: 'seo', name: 'SEO (QuoxSEO)', interfaces: ['cli', 'dashboard', 'conversation'],
     intent: 'Crawl your sites, track search performance, and show what changed.',
     evidence: 'Crawls and changes are signed and chained; quox seo verify rechecks them.',
@@ -339,7 +355,7 @@ const BASE_CATALOG = [
     ['facebook', 'Facebook Pages', ['cli', 'dashboard'], 'facebook'],
     ['instagram', 'Instagram', ['cli', 'dashboard'], 'instagram'],
     ['tiktok', 'TikTok', ['cli', 'dashboard'], 'tiktok'],
-    ['youtube', 'YouTube', ['dashboard'], null],
+    ['youtube', 'YouTube', ['cli', 'dashboard'], 'youtube'],
   ].map(([id, name, interfaces, cli]) => ({
     id: `social.${id}`, name, interfaces, ...(cli ? { cli: [cli] } : {}),
     intent: `Publish to ${name} through a governed queue: nothing goes out without a human approval.`,
@@ -350,10 +366,19 @@ const BASE_CATALOG = [
     ],
   })),
   {
-    id: 'comms', name: 'Comms (rooms and alerts)', interfaces: ['dashboard'], plugins: ['core-comms', 'comms'],
-    intent: 'Real-time chat rooms, and notifications when an approval needs you.',
+    // Two shipped plugins, two rows: alerts are core-comms (the plugin orgs install), rooms are the
+    // Matrix pilot `comms`. One row reading only `comms` reported alerts "not installed" in an org
+    // that had core-comms on (owner TUI 2026-11-08).
+    id: 'comms', name: 'Comms alerts', interfaces: ['dashboard'],
+    intent: 'Notifications on Telegram, Slack or email when an approval or a critical alert needs you.',
     evidence: 'Notifications point at the approval; the decision itself is recorded in Approvals.',
-    requires: [{ install: 'comms', name: 'Comms' }],
+    requires: [{ install: 'core-comms', name: 'CoreComms' }],
+  },
+  {
+    id: 'comms.rooms', name: 'Comms rooms (Matrix, pilot)', interfaces: ['dashboard'],
+    intent: 'Real-time Matrix chat rooms for people and agents, inside the dashboard.',
+    evidence: 'Room history lives on the Quox Matrix homeserver, not in the browser.',
+    requires: [{ install: 'comms', name: 'Comms rooms' }],
   },
   {
     id: 'comms.telegram', name: 'Telegram Pro', interfaces: ['cli', 'dashboard'], cli: ['tg'],
@@ -371,6 +396,22 @@ const BASE_CATALOG = [
     requires: [
       { licence: 'discord-pro', name: 'Discord Pro' },
       { install: 'discord-pro', name: 'Discord Pro' },
+    ],
+  },
+  {
+    // Not 'conversation': a token mint prints a live credential, so the CLI leaves are classed never in chat.
+    id: 'quoxmcp', name: 'QuoxMCP (Claude Desktop)', interfaces: ['cli', 'dashboard'], cli: ['mcp'],
+    intent: 'Connect Claude Desktop to Quox with a personal MCP token that expires within 90 days, or download a personalised .mcpb.',
+    evidence: 'Every tool call through QuoxMCP goes through the same org scope, role caps and approvals as any agent call, and is recorded.',
+    requires: [{ service: 'auth' }],
+  },
+  {
+    id: 'dev.servers', name: 'Dev Servers', interfaces: ALL,
+    intent: 'See which of your dev servers are enrolled, last seen, and on the current skill pack, and check one.',
+    evidence: 'Reads the dev server registry and skill-pack records and says when each host was last seen; it does not probe hosts live.',
+    requires: [
+      { licence: 'dev-servers', name: 'Dev Servers' },
+      { count: 'devServers', none: 'No dev server enrolled for your org', setup: 'quox dev enable <hostId>', setupNeeds: 'admin' },
     ],
   },
   {
@@ -402,12 +443,13 @@ const BASE_CATALOG = [
   },
   {
     id: 'security', name: 'Security engagements', interfaces: ['conversation', 'cli', 'dashboard'], cli: ['engagement'],
+    plugins: ['quox-security'],
     intent: 'Run a scoped security engagement: targets, scanners, findings and verification.',
     evidence: 'Scope checks, findings and verifications are recorded and closed on the WARD chain.',
-    requires: [
-      { licence: 'quox-security', name: 'QuoxSecurity' },
-      { install: 'quox-security', name: 'QuoxSecurity' },
-    ],
+    // The engagement store (/api/v1/security/engagements, `quox engagement`) is gated on auth and
+    // org only, never on a quox-security licence or install row (that plugin is just the dashboard
+    // view). Same source of truth as the feature: this collector answering.
+    requires: [{ check: 'collectorCore', fail: 'This QuoxCORE is not answering' }],
   },
   {
     id: 'spend', name: 'Spend and budgets', interfaces: ['conversation', 'cli', 'dashboard'], cli: ['budget'],
@@ -440,7 +482,7 @@ const BASE_CATALOG = [
   },
   {
     id: 'install', name: 'Your install', interfaces: ['conversation', 'cli'],
-    cli: ['server', 'update', 'setup', 'doctor', 'onboard', 'status', 'service', 'health', 'licence', 'license'],
+    cli: ['server', 'update', 'shortcut', 'setup', 'doctor', 'onboard', 'status', 'service', 'health', 'licence', 'license', 'connect', 'snapshots', 'collector'], // snapshots: your last quox doctor and profile list results with their age; collector: `quox collector status|jobs`, the collector's boot state, loop lag and background jobs (COLLECTOR-RES P0c)
     intent: 'Check, update and roll back this self-hosted Quox, and see its licence and health.',
     evidence: 'Health and licence answers come from the running services, not a cached claim.',
     requires: [{ check: 'collectorCore', fail: 'This QuoxCORE is not answering' }],
@@ -457,12 +499,29 @@ const BASE_CATALOG = [
     evidence: 'url, quox and plugin rows sync to your account; command rows stay on the machine that made them, are never shared, and a conversation can read rows but never add one.',
     requires: [],
   },
-  // ---- planned (product statement, not install state) -----------------------------------
   {
-    id: 'residents', name: 'Resident agents', interfaces: ['conversation'], planned: true,
-    intent: 'Hand a job to an agent that keeps running on the server after you leave.',
-    evidence: 'Will be relayed through the collector with the org id and witnessed.',
+    id: 'ext', name: 'Extensions (quoxon)', interfaces: ['cli'], cli: ['ext'],
+    intent: 'List, add or remove optional quoxon extensions (an installed npm package the terminal loads), from `quox ext`.',
+    evidence: 'The extension list is a local file on the machine that made it; `quox ext list` shows exactly what the terminal will load.',
     requires: [],
+  },
+  {
+    id: 'image', name: 'Image generation', interfaces: ['cli'], cli: ['image'],
+    intent: 'Generate an image from a prompt with the providers your org has connected (Gemini first, OpenAI on quota), via `quox image generate`.',
+    evidence: 'The result says which provider made the image; if every provider fails you get a plain failure message, not a blank image.',
+    requires: [],
+  },
+  // Shipped (was `planned: true` until 2026-11-08 while residents ran live): a resident is a full
+  // claude session on an enrolled dev server, holding a slot, deployed by `quox dev resident` and
+  // answered headlessly by `quox dev supervisor`. `dev` is claimed by loops, so no cli claim here.
+  {
+    id: 'residents', name: 'Resident agents', interfaces: ['cli'],
+    intent: 'Hand a job to an agent that keeps running on your dev server after you leave: quox dev resident deploy --host <hostId>, then talk to it in its slot with quox slot say.',
+    evidence: 'Deploy, reboot and retire go through the governed tmux and slots planes; each slot checkout and message is recorded against the org.',
+    requires: [
+      { licence: 'dev-servers', name: 'Dev Servers' },
+      { count: 'devServers', none: 'No dev server enrolled for your org', setup: 'quox dev enable <hostId>', setupNeeds: 'admin' },
+    ],
   },
 ];
 
@@ -471,37 +530,42 @@ const BASE_CATALOG = [
  * beside the entries, merged in below, so the drift test reads one catalogue.
  */
 const CLAIMS = {
-  chat: { cli: ['chat', 'chat-status', 'conversation', 'llm', 'llm-policy', 'peek', 'aside'] }, // peek, aside: id lookup and the no-tools side question
+  chat: { cli: ['chat', 'chat-status', 'conversation', 'llm', 'llm-policy', 'peek', 'aside', 'provider', 'llama'] }, // peek, aside: id lookup and the no-tools side question; provider: connect/list/test/install the AI chat runs on; llama: read-only status of the org's local model servers (QLLAMA)
   memory: { cli: ['memory', 'entity'], plugins: ['advanced-memory'] },
   qortex: { cli: ['brain'], plugins: ['quox-brain2'] },
-  approvals: { cli: ['approvals', 'inbox', 'ask', 'presence'] }, // ask: a session puts a decision in the Approvals inbox (quox ask); presence: is the human away (approvals queue)
+  approvals: { cli: ['approvals', 'inbox', 'ask', 'presence', 'proposals', 'run-request', 'away', 'outcomes'] }, // ask: a session puts a decision in the Approvals inbox (quox ask); presence: is the human away (approvals queue); proposals: proposals waiting on a person (list, show, decide, receipts); run-request: ask the human to run one command and read back its exit code and output; outcomes: success fixed up front for an approved action, readings, and the verdict a person gives
   actions: { cli: ['actions'] },
   mind: { cli: ['mind'] },
-  receipts: { cli: ['aee', 'volt', 'trace', 'done'], plugins: ['decision-evidence'] },
+  receipts: { cli: ['aee', 'volt', 'trace', 'done', 'evidence', 'compliance', 'trust'], plugins: ['decision-evidence'] }, // compliance: scheduled compliance report jobs over the evidence store (`quox compliance jobs list`); trust: `quox trust audit` scores every trust-layer check over the receipts (WARD chain, TSA anchors, facts receipt), `quox trust keys list` / `quox trust ward-format show` cover the signed key set and the WARD chain hash format
   vault: { cli: ['vault', 'integration'] },
   agents: { cli: ['agent', 'assistant', 'tool', 'powers', 'prompt'], plugins: ['prompts-library'] },
   workflows: { cli: ['workflow', 'run', 'trigger'], plugins: ['workflow-library'] },
   skills: { cli: ['skills'] },
-  objectives: { cli: ['objective'] },
+  objectives: { cli: ['objective', 'loop'] },
   loops: { cli: ['dev'], plugins: ['qloop'] },
-  lucid: { cli: ['lucid', 'aware', 'sitrep', 'awareness'] },
+  lucid: { cli: ['lucid', 'aware', 'sitrep', 'awareness', 'oculus'] }, // oculus: the observer that watches your sessions and says what is waiting on you
   mail: { cli: ['mail'] },
   calendar: { cli: ['calendar'] },
+  commitments: { cli: ['commitments', 'ladon'] }, // ladon: the office assistant's brief over what you promised, what needs you and its feed state (status, brief)
+  investigate: { cli: ['lens', 'investigate', 'intel', 'reports'] }, // intel: watched targets, hypotheses with evidence for and against, predictions; reports: investigation briefings and opportunity portfolios, each line citing the record revision
   seo: { cli: ['seo'] },
   plan: { cli: ['plan'] },
-  qlarity: { cli: ['qlarity'], plugins: ['browser-q'] },
+  qlarity: { cli: ['qlarity', 'browser'], plugins: ['browser-q'] }, // browser: BrowserQ's verbs over the same plugin (capabilities, origins, inspect/read/console/network/screenshot, saved sequences and videos)
   voice: { cli: ['voice'], plugins: ['advanced-voice'] },
-  slots: { cli: ['slot', 'claude', 'codex', 'gemini', 'wrap', 'sessions', 'active'] }, // active: who is doing what across sessions, slots and agents
+  slots: { cli: ['slot', 'claude', 'codex', 'wrap', 'sessions', 'active', 'restore'] }, // active: who is doing what across sessions, slots and agents; restore: bring sessions back after a reboot (AS-18)
   fleet: {
     // vm: Proxmox VMs + the disposable VM pool (HYPERION); offload: run a heavy command on a pool VM;
-    // hyperion: HYPERION's VM activity view; router: MikroTik RouterOS read-only views via NETWATCH.
-    cli: ['fleet', 'quoxbox', 'backup', 'monitoring', 'mon', 'watch', 'vm', 'offload', 'hyperion', 'router'],
+    // hyperion: HYPERION's VM activity view; router: MikroTik RouterOS read-only views via NETWATCH. wazuh: Wazuh triage + coverage reads (WAZ-5).
+    // terminal: recordings of dashboard shell sessions to your hosts (SSH and local host shell).
+    cli: ['fleet', 'quoxbox', 'backup', 'monitoring', 'mon', 'watch', 'vm', 'offload', 'hyperion', 'router', 'kuma', 'wazuh', 'terminal'],
     plugins: ['quoxagent-fleet', 'docker-fleet', 'proxmox', 'mikrotik-routeros', 'tailscale', 'wazuh', 'grafana', 'prometheus', 'uptime-kuma', 'backup-restore', 'system-maintenance'],
   },
-  safety: { cli: ['safety', 'governance', 'policy', 'reach', 'inventory', 'fetch'] }, // fetch: the governed agent fetch allowlist
+  safety: { cli: ['safety', 'governance', 'policy', 'reach', 'inventory', 'fetch', 'research'] }, // fetch: the governed agent fetch allowlist; research: trusted research domains (org setting)
   hats: { cli: ['hat'] },
   contacts: { cli: ['contacts'] },
-  notes: { cli: ['notes'] },
+  signal: { cli: ['signal', 'opportunities', 'opp'] }, // signal: QuoxSignal sources, items and ideas (read only); opportunities/opp: the opportunities drawn from them and from people, scored, qualified and promoted
+  'dev.servers': { cli: ['devbox'] }, // devbox: dev box mirrors (RepoBrain feed, Metron and Precompacticus usage, session-mail inboxes)
+  notes: { cli: ['notes', 'blog'] }, // blog: `quox blog draft` saves a NotesQ draft and hands it to the blog publisher (never publishes)
 };
 
 const CAPABILITY_CATALOG = BASE_CATALOG.map((c) => (CLAIMS[c.id] ? { ...c, ...CLAIMS[c.id] } : c));
@@ -531,7 +595,6 @@ const CAPABILITY_EXEMPT_PLUGINS = {
   'cognitive-topology': 'visualisation plugin; dashboard-only view of existing data',
   'aocl-compliance-suite': 'AOCL protocol bundle; surfaced under governance docs, not a runtime capability',
   'aocl-developer-kit': 'AOCL protocol bundle; developer kit, not a runtime capability',
-  'web-terminal': 'dashboard terminal plugin; the terminal itself is not a capability',
   opsdeck: '3D ops view of existing fleet data; dashboard-only',
   'local-inference': 'local model host; reported through the provider capabilities when connected',
   visualizations: 'dashboard visual pack; cosmetic',

@@ -12,6 +12,7 @@
 
 import { useState, useCallback, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useAuth } from '../../contexts/AuthContext'
 import { checkCredentialHealth } from '../../services/youtubeClient'
 import './youtube-setup.css'
 
@@ -178,7 +179,11 @@ const STEPS = [
 
         <div className="yts-tip yts-tip--warn">
           <WarnIcon />
-          <span>Access tokens expire after <strong>1 hour</strong>, but the refresh token is long-lived. The connector will auto-refresh using the refresh token and your client credentials.</span>
+          <span>Access tokens expire after <strong>1 hour</strong>. The connector refreshes them automatically using your refresh token and client credentials, and writes the new token back to the vault, so you do not rotate anything by hand.</span>
+        </div>
+        <div className="yts-tip yts-tip--warn">
+          <WarnIcon />
+          <span>One honest caveat: a Google OAuth app left in <strong>TESTING</strong> mode issues refresh tokens that expire after <strong>7 days</strong>. When that happens the Health tab shows the credential as rejected and you re-authorise once. Publish the app (or move it out of TESTING) to stop that.</span>
         </div>
       </>
     ),
@@ -189,7 +194,7 @@ const STEPS = [
     subtitle: 'Secure, encrypted, org-scoped',
     content: ({ onNavigateVault }) => (
       <>
-        <p>Store all four values securely in the QuoxCORE vault.</p>
+        <p>Store all four values securely in the QuoxCORE vault. A fifth field, <code>api_key</code>, is optional and only used for keyed public reads.</p>
         <ol className="yts-steps">
           <li>
             <button className="yts-link-btn" onClick={onNavigateVault}>
@@ -198,7 +203,7 @@ const STEPS = [
           </li>
           <li>Click <strong>Add Credential</strong></li>
           <li>Select type: <strong>YouTube</strong></li>
-          <li>Paste all four fields: <code>access_token</code>, <code>refresh_token</code>, <code>client_id</code>, <code>client_secret</code></li>
+          <li>Paste the four required fields: <code>access_token</code>, <code>refresh_token</code>, <code>client_id</code>, <code>client_secret</code> (and <code>api_key</code> if you have one)</li>
           <li>Save</li>
         </ol>
         <div className="yts-secure-badge">
@@ -219,6 +224,7 @@ const STEPS = [
 // ─── Main Component ─────────────────────────────────────────
 export default function YouTubeSetupWizard({ onComplete }) {
   const navigate = useNavigate()
+  const { authFetch } = useAuth()
   const [currentStep, setCurrentStep] = useState(0)
   const [channelId, setChannelId] = useState('')
   const [defaultPrivacy, setDefaultPrivacy] = useState('private')
@@ -234,13 +240,18 @@ export default function YouTubeSetupWizard({ onComplete }) {
   useEffect(() => {
     if (currentStep === 3) {
       setDetecting(true)
-      checkCredentialHealth()
+      checkCredentialHealth(authFetch)
         .then((health) => {
+          // health.channel is the raw get_channel result (snake_case).
           if (health.connected && health.channel) {
-            setDetectedChannel(health.channel)
-            if (health.channel.id && !channelId) {
-              setChannelId(health.channel.id)
-            }
+            const ch = health.channel
+            setDetectedChannel({
+              id: ch.channel_id,
+              title: ch.title,
+              thumbnail: ch.thumbnail_url,
+              subscriberCount: ch.subscriber_count,
+            })
+            if (ch.channel_id) setChannelId((cur) => cur || ch.channel_id)
           }
         })
         .catch(() => {})
@@ -248,13 +259,16 @@ export default function YouTubeSetupWizard({ onComplete }) {
     }
   }, [currentStep]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const canFinish = channelId.trim().length > 0
+  // The channel is read from the vaulted credential, so a detected channel
+  // is enough; a typed Channel ID is the manual fallback.
+  const canFinish = channelId.trim().length > 0 || !!detectedChannel
 
   const handleNext = useCallback(() => {
     if (isLast) {
       if (canFinish) {
         onComplete({
-          channelId: channelId.trim(),
+          channelId: channelId.trim() || undefined,
+          setupComplete: true,
           defaultPrivacy,
           defaultCategory,
         })
@@ -349,7 +363,7 @@ export default function YouTubeSetupWizard({ onComplete }) {
               <div className="yts-field">
                 <label className="yts-field__label">
                   Channel ID
-                  <span className="yts-field__required">Required</span>
+                  <span className="yts-field__optional">Optional when detected</span>
                 </label>
                 <p className="yts-field__help">
                   Find this in YouTube Studio under Settings &gt; Channel &gt; Advanced settings, or in your channel URL (youtube.com/channel/UC...).

@@ -23,7 +23,8 @@
  * import uses).
  */
 
-const realNodemailer = require('nodemailer');
+// Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
+const realNodemailer = () => require('nodemailer');
 
 /**
  * Send an email over SMTP using resolved vault credentials.
@@ -41,21 +42,31 @@ const realNodemailer = require('nodemailer');
  * @param {string} opts.subject - message subject
  * @param {string} [opts.text] - plain text body
  * @param {string} [opts.html] - html body
+ * @param {Array<object>} [opts.attachments] - nodemailer attachments (optional passthrough)
  * @param {object} [opts.nodemailer] - nodemailer module override (testing)
  * @returns {Promise<{messageId: string, accepted: any[], rejected: any[]}>}
  */
 async function sendMail({
-  host, port, secure, user, pass, from, to, cc, bcc, subject, text, html,
-  nodemailer = realNodemailer,
+  host, port, secure, user, pass, from, to, cc, bcc, subject, text, html, attachments,
+  nodemailer = realNodemailer(),
 }) {
+  // `secure` is the credential's "use TLS". Only 465 speaks implicit TLS; on any other port
+  // (587 for the iCloud/Outlook presets) implicit TLS fails the handshake, so TLS there means
+  // STARTTLS, and requireTLS refuses to send if the server will not upgrade.
+  const smtpPort = Number(port) || 587;
+  const implicitTls = !!secure && smtpPort === 465;
   const transport = nodemailer.createTransport({
     host,
-    port: Number(port) || 587,
-    secure: !!secure,
+    port: smtpPort,
+    secure: implicitTls,
+    ...(secure && !implicitTls ? { requireTLS: true } : {}),
     auth: { user, pass },
   });
 
-  const info = await transport.sendMail({ from, to, cc, bcc, subject, text, html });
+  const info = await transport.sendMail({
+    from, to, cc, bcc, subject, text, html,
+    ...(attachments && attachments.length ? { attachments } : {}),
+  });
 
   return {
     messageId: info?.messageId,

@@ -19,7 +19,8 @@
  */
 
 const store = require('./store');
-const { resolveGoogleCredential, getAccessToken, getEvent } = require('./providers/google');
+// AQ-9H LADON-P1B: google, or the gated fixture provider for a scratch-org fixture connection.
+const { providerForConnection } = require('./providers');
 
 const BACKOFF_MINUTES = [1, 5, 15, 30, 60, 120];
 const RECONCILE_STUCK_THRESHOLD_MS = 5 * 60 * 1000;
@@ -92,22 +93,24 @@ async function reconcileOperation(orgId, opId, { nowMs = Date.now(), fetchImpl =
   if (!connection) return applyBackoff(orgId, opId, nowMs, 'connection_unavailable');
 
   let cred;
+  let provider;
   try {
-    cred = await resolveGoogleCredential(orgId, connection.credentialRef, { agentId, fetchImpl });
+    provider = providerForConnection(orgId, connection);
+    cred = await provider.resolveCredential(orgId, connection.credentialRef, { agentId, fetchImpl });
   } catch (e) {
     return applyBackoff(orgId, opId, nowMs, e.code || 'credential_unavailable');
   }
 
   let accessToken;
   try {
-    accessToken = await getAccessToken(cred, { fetchImpl, nowMs });
+    accessToken = await provider.getAccessToken(cred, { fetchImpl, nowMs });
   } catch (e) {
     return applyBackoff(orgId, opId, nowMs, e.code || 'token_refresh_failed');
   }
 
   let providerEvent;
   try {
-    providerEvent = await getEvent({ accessToken, calendarId: connection.resourceId, eventId: opId, fetchImpl });
+    providerEvent = await provider.getEvent({ accessToken, calendarId: connection.resourceId, eventId: opId, fetchImpl });
   } catch (e) {
     if (e.code === 'not_found') {
       store.transitionOperation(orgId, opId, 'failed');

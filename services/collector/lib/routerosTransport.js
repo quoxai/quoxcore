@@ -26,6 +26,24 @@
  *
  * If both a pin and a CA bundle are set, the pin is authoritative (the
  * strictest check wins): the endpoint must match the pin.
+ *
+ * quoxai/quox#1752: PER-ORG pin. The caller may pass `orgPin` (that org's own
+ * SHA-256 of the router's leaf certificate, stored server-side and set by an
+ * org admin via `quox router pin set`). When present it is authoritative:
+ * the env pin and CA bundle are ignored for that call, and only the leaf
+ * certificate digest is accepted (not the public-key digest). With no org pin
+ * the instance env pin / CA bundle above apply exactly as before (back-compat).
+ * All digest comparisons are constant-time.
+ *
+ * VULCAN FND_01M8F5VFZS409P06GRC71FPVQM: for a TENANT org (not the instance
+ * operator) the request args carry `orgEgress`, the passing result of
+ * lib/routerosOrgEgress.js check() for this host:port. A pin mismatch then says only
+ * that the identity did not match the pin (same code ROUTER_IDENTITY_MISMATCH),
+ * with no seen or expected digest in the message or fields, so a tenant cannot
+ * use a mismatch as a certificate-identity oracle. The full detail stays in the
+ * server-side [SECURITY] log line, and the socket is pinned (orgEgress.lookup)
+ * to the address the egress policy checked, never a second DNS answer. With no
+ * orgEgress, or an operator one, behaviour is unchanged.
  */
 'use strict';
 
@@ -71,14 +89,43 @@ function fingerprintsOf(rawDer) {
   return { cert: sha256Hex(rawDer), spki: sha256Hex(spki) };
 }
 
-function readPolicy(env = process.env) {
+/**
+ * @param {object} env
+ * @param {{orgPin?: string|null}} [opts] - the calling org's own pin (#1752), hex
+ * @returns {{pins: string[], invalidPins: string[], caFile: string|null, insecureDev: boolean,
+ *   pinSource: 'org'|'instance'|null, certOnly: boolean}}
+ */
+function readPolicy(env = process.env, { orgPin = null } = {}) {
+  const insecureDev = env.MIKROTIK_INSECURE_DEV === '1';
+  const org = orgPin ? parsePins(orgPin).pins : [];
+  if (org.length === 1) {
+    return { pins: org, invalidPins: [], caFile: null, insecureDev, pinSource: 'org', certOnly: true };
+  }
   const { pins, invalid } = parsePins(env.MIKROTIK_TLS_PIN);
   return {
     pins,
     invalidPins: invalid,
     caFile: (env.MIKROTIK_CA_FILE || '').trim() || null,
-    insecureDev: env.MIKROTIK_INSECURE_DEV === '1',
+    insecureDev,
+    pinSource: pins.length > 0 ? 'instance' : null,
+    certOnly: false,
   };
+}
+
+/**
+ * Constant-time: does any configured pin equal any of the presented digests?
+ * Every pair is compared (no early exit) with crypto.timingSafeEqual.
+ */
+function digestMatches(pins, digests) {
+  let hit = false;
+  for (const p of pins) {
+    const a = Buffer.from(String(p), 'hex');
+    for (const d of digests) {
+      const b = Buffer.from(String(d), 'hex');
+      if (a.length === 32 && b.length === 32 && crypto.timingSafeEqual(a, b)) hit = true;
+    }
+  }
+  return hit;
 }
 
 function refusal(code, error, extra = {}) {
@@ -87,14 +134,15 @@ function refusal(code, error, extra = {}) {
 
 const NOT_CONFIGURED_MSG =
   'router identity not configured: set MIKROTIK_TLS_PIN (or MIKROTIK_CA_FILE); nothing was sent. ' +
-  'Run `quox router trust --show` to read the router certificate fingerprint, compare it out of band, then set the pin.';
+  'Run `quox router trust --show` to read the router certificate fingerprint, compare it out of band, then set the pin. ' +
+  "An org admin can pin this org's router alone with `quox router pin set <sha256>`.";
 
 /**
  * Open a TLS socket to host:port WITHOUT writing anything, resolving once the
  * handshake completes. Chain validation is off here: identity is decided by
  * the caller (pin) or by `ca` (when given, validation is on).
  */
-function openTlsSocket({ host, port, ca, timeoutMs = CONNECT_TIMEOUT_MS, connect = tls.connect }) {
+function openTlsSocket({ host, port, ca, timeoutMs = CONNECT_TIMEOUT_MS, connect = tls.connect, lookup }) {
   return new Promise((resolve, reject) => {
     const opts = {
       host,
@@ -104,6 +152,7 @@ function openTlsSocket({ host, port, ca, timeoutMs = CONNECT_TIMEOUT_MS, connect
       minVersion: 'TLSv1.2',
     };
     if (ca) opts.ca = ca;
+    if (typeof lookup === 'function') opts.lookup = lookup;
     if (!net.isIP(host)) opts.servername = host; // never send an IP as SNI
     let settled = false;
     const sock = connect(opts);
@@ -130,10 +179,10 @@ function openTlsSocket({ host, port, ca, timeoutMs = CONNECT_TIMEOUT_MS, connect
  * and NO request bytes: handshake, read the cert, close.
  * @returns {Promise<{ok: true, host, port, cert_sha256, spki_sha256, cert_sha256_formatted, subject, issuer, valid_to, self_signed}|{ok:false,error,code}>}
  */
-async function probeFingerprint({ host, port = 443, timeoutMs, connect } = {}) {
+async function probeFingerprint({ host, port = 443, timeoutMs, connect, lookup } = {}) {
   let sock;
   try {
-    sock = await openTlsSocket({ host, port, timeoutMs, connect });
+    sock = await openTlsSocket({ host, port, timeoutMs, connect, lookup });
     const peer = sock.getPeerCertificate(false);
     if (!peer || !peer.raw) return { ok: false, error: 'router presented no certificate', code: 'NO_CERT' };
     const fp = fingerprintsOf(peer.raw);
@@ -185,7 +234,7 @@ function interpretResponse(status, data) {
   return { success: true, data: parsed, status };
 }
 
-function sendRequest({ useTlsSocket, socket, host, port, username, password, path, method, body, timeoutMs = CONNECT_TIMEOUT_MS }) {
+function sendRequest({ useTlsSocket, socket, host, port, username, password, path, method, body, timeoutMs = CONNECT_TIMEOUT_MS, lookup }) {
   const credentials = Buffer.from(`${username || 'admin'}:${password || ''}`).toString('base64');
   const payload = body ? JSON.stringify(body) : null;
   const proto = useTlsSocket ? 'https' : 'http';
@@ -199,6 +248,7 @@ function sendRequest({ useTlsSocket, socket, host, port, username, password, pat
     },
     timeout: timeoutMs,
     ...(socket ? { createConnection: () => socket } : {}),
+    ...(!socket && typeof lookup === 'function' ? { lookup } : {}),
   };
   const lib = useTlsSocket ? https : http;
   return new Promise((resolve) => {
@@ -220,9 +270,12 @@ function sendRequest({ useTlsSocket, socket, host, port, username, password, pat
 /**
  * The one place a RouterOS login leaves the process. Fail-closed.
  */
-async function performRouterosRequest(args, { env = process.env, connect = tls.connect, log = console } = {}) {
-  const { host, port, useSSL, username, password, path, method, body } = args;
-  const policy = readPolicy(env);
+async function performRouterosRequest(args, { env = process.env, connect = tls.connect, log = console, orgPin = null } = {}) {
+  const { host, port, useSSL, username, password, path, method, body, orgEgress } = args;
+  const tenant = Boolean(orgEgress) && orgEgress.operator !== true;
+  const redactSeen = tenant;
+  const lookup = tenant && typeof orgEgress.lookup === 'function' ? orgEgress.lookup : undefined;
+  const policy = readPolicy(env, { orgPin });
 
   // 1. Plain HTTP: refused unless the loudly-named dev opt-in is set.
   if (!useSSL) {
@@ -232,7 +285,7 @@ async function performRouterosRequest(args, { env = process.env, connect = tls.c
         'plain http:// to the router is refused: the login would travel in clear text and to an unverified machine. Use HTTPS (www-ssl) and set MIKROTIK_TLS_PIN; nothing was sent.');
     }
     log.warn(`[SECURITY] MIKROTIK_INSECURE_DEV=1: sending the router login over UNVERIFIED plain http:// to ${host}:${port}. Dev only, never use in production.`);
-    return sendRequest({ useTlsSocket: false, host, port, username, password, path, method, body });
+    return sendRequest({ useTlsSocket: false, host, port, username, password, path, method, body, lookup });
   }
 
   // 2. HTTPS: identity must be configured, else nothing leaves.
@@ -257,7 +310,7 @@ async function performRouterosRequest(args, { env = process.env, connect = tls.c
   // 3. Handshake first, verify, and only then write the request.
   let sock;
   try {
-    sock = await openTlsSocket({ host, port, ca, connect });
+    sock = await openTlsSocket({ host, port, ca, connect, lookup });
   } catch (err) {
     return mapRequestError(err);
   }
@@ -272,13 +325,20 @@ async function performRouterosRequest(args, { env = process.env, connect = tls.c
       log.error(`[SECURITY] RouterOS ${host}:${port} presented an unreadable certificate (${err.message}). Nothing was sent.`);
       return refusal('ROUTER_IDENTITY_MISMATCH', 'router identity could not be verified: it presented no usable certificate; nothing was sent.');
     }
-    if (!policy.pins.includes(seen.cert) && !policy.pins.includes(seen.spki)) {
+    const presented = policy.certOnly ? [seen.cert] : [seen.cert, seen.spki];
+    if (!digestMatches(policy.pins, presented)) {
       sock.destroy();
       const expected = policy.pins.map(formatFingerprint).join(', ');
-      log.error(`[SECURITY] RouterOS identity MISMATCH at ${host}:${port}: expected ${expected}, saw cert ${formatFingerprint(seen.cert)} / key ${formatFingerprint(seen.spki)}. Credentials were NOT sent. Something other than your router may be answering.`);
+      const which = policy.pinSource === 'org' ? "this org's router pin" : 'MIKROTIK_TLS_PIN';
+      log.error(`[SECURITY] RouterOS identity MISMATCH at ${host}:${port} (${which}): expected ${expected}, saw cert ${formatFingerprint(seen.cert)} / key ${formatFingerprint(seen.spki)}. Credentials were NOT sent. Something other than your router may be answering.`);
+      if (redactSeen) {
+        return refusal('ROUTER_IDENTITY_MISMATCH',
+          `router identity did not match the pin (${which}); nothing was sent.`,
+          { pin_source: policy.pinSource });
+      }
       return refusal('ROUTER_IDENTITY_MISMATCH',
-        `router identity mismatch at ${host}:${port}: expected ${expected}, saw certificate ${formatFingerprint(seen.cert)} (public key ${formatFingerprint(seen.spki)}); nothing was sent.`,
-        { expected_fingerprints: policy.pins.map(formatFingerprint), seen_fingerprint: formatFingerprint(seen.cert), seen_key_fingerprint: formatFingerprint(seen.spki) });
+        `router identity mismatch at ${host}:${port}: expected ${expected} (${which}), saw certificate ${formatFingerprint(seen.cert)} (public key ${formatFingerprint(seen.spki)}); nothing was sent.`,
+        { expected_fingerprints: policy.pins.map(formatFingerprint), seen_fingerprint: formatFingerprint(seen.cert), seen_key_fingerprint: formatFingerprint(seen.spki), pin_source: policy.pinSource });
     }
   }
 
@@ -292,5 +352,6 @@ module.exports = {
   fingerprintsOf,
   formatFingerprint,
   readPolicy,
+  digestMatches,
   NOT_CONFIGURED_MSG,
 };

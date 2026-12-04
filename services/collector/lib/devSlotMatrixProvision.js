@@ -151,7 +151,12 @@ function isSlotsOwnPuppetSender(sender, slotId) {
  * Relay one `quox slot say` message into the slot's room as its slot_
  * puppet, via the same appservice /internal/relay-message path
  * quoxchatMatrixRelay.js's relayVisitorMessage() uses (no new appservice
- * endpoint). Fail-soft: returns the appservice event id or null.
+ * endpoint). Fail-soft: never throws.
+ *
+ * quox#1987: returns the outcome ({ok, eventId} or {ok:false, reason}) so the
+ * say route can tell the sender the room copy failed, instead of only
+ * logging it. relaySlotMessage below keeps its event-id-or-null contract for
+ * every other caller.
  *
  * @param {object} p
  * @param {string} p.roomId
@@ -160,11 +165,13 @@ function isSlotsOwnPuppetSender(sender, slotId) {
  * @param {string} p.text
  * @param {string} [p.from] - the session/human name behind the say, folded
  *   into the displayname so the room shows who actually spoke.
- * @returns {Promise<string|null>}
+ * @returns {Promise<{ok: true, eventId: string|null} | {ok: false, reason: string}>}
  */
-async function relaySlotMessage({ roomId, slotId, slotName, text, from }) {
+async function relaySlotMessageResult({ roomId, slotId, slotName, text, from }) {
   const key = APPSERVICE_KEY();
-  if (!key || !roomId || !slotId || !text) return null;
+  if (!key) return { ok: false, reason: 'the Matrix appservice key is not configured' };
+  if (!roomId) return { ok: false, reason: 'the slot has no Matrix room' };
+  if (!slotId || !text) return { ok: false, reason: 'nothing to relay' };
   const puppet = puppetForSlot(slotId);
   const displayname = from ? `${from} (${slotName || 'slot'})` : `Slot ${slotName || slotId}`;
   try {
@@ -187,14 +194,25 @@ async function relaySlotMessage({ roomId, slotId, slotName, text, from }) {
     if (!resp.ok) {
       const body = await resp.text().catch(() => '');
       console.warn(`[DevSlotMatrix] relay-message returned ${resp.status} for ${roomId}: ${body.slice(0, 200)}`);
-      return null;
+      return { ok: false, reason: describeRelayFailure(resp.status, body) };
     }
     const data = await resp.json().catch(() => ({}));
-    return data.event_id || null;
+    return { ok: true, eventId: data.event_id || null };
   } catch (err) {
     console.warn(`[DevSlotMatrix] relay-message failed for ${roomId}: ${err.message}`);
-    return null;
+    // The raw error can carry the internal appservice URL/host: log only.
+    return { ok: false, reason: err.name === 'TimeoutError' ? 'the Matrix appservice did not respond in time' : 'the room relay failed' };
   }
+}
+
+/**
+ * Event-id-or-null wrapper over relaySlotMessageResult (the original
+ * contract; steer, run-request, scheduled and tracker relays use it).
+ * @returns {Promise<string|null>}
+ */
+async function relaySlotMessage(args) {
+  const r = await relaySlotMessageResult(args || {});
+  return r.ok ? r.eventId : null;
 }
 
 // DEVSUITE-SLOTS P6: outbound rendering to the owner's phone. When a bridge
@@ -208,7 +226,8 @@ async function relaySlotMessage({ roomId, slotId, slotName, text, from }) {
 //
 // Phase 9: room resolution moved OUT of this module into the caller (server.js
 // resolves the org's dev_slot_bridges row, falling back to
-// QUOX_SLOT_BRIDGE_ROOM / QUOX_SLOT_DISCORD_ROOM only when no row exists —
+// QUOX_SLOT_BRIDGE_ROOM / QUOX_SLOT_DISCORD_ROOM only when no row exists and the org
+// is the instance operator (lib/slotBridgeEnvFallback.js) —
 // see the no-env-only-config house rule). renderSlotLineToBridge now just
 // takes the resolved `rooms` array and fans out to each, fail-soft per room.
 
@@ -278,76 +297,26 @@ function isDiscordWebhook(target) {
 }
 
 /**
- * Owner 2026-10-05: "They aren't using it bro. Save my eyes." Sessions keep
- * posting updates as one long paragraph and running sessions never reload the
- * skill that says not to, so the renderer does it: a message with NO line
- * breaks that is longer than READABLE_MIN gets one sentence per line. Anything
- * already carrying a line break was formatted on purpose and is left alone.
- * Only the Discord rendering changes; the stored message is untouched.
+ * Owner 2026-10-05: "They aren't using it bro. Save my eyes." A long one-paragraph
+ * say gets one sentence per line (bold headline, bullets, bold labels and status
+ * words) before it reaches Discord; a message already carrying line breaks keeps
+ * its structure. Only the Discord rendering changes; the stored message is untouched.
+ *
+ * SLOT-RICH (owner 2026-11-11): the rules now live in ONE shared module,
+ * services/shared/slotStructure.cjs, which the quox TUI renders from too, so the
+ * Discord and terminal renderings cannot drift. ../../shared in the source tree,
+ * /app/services-shared in the collector image (same layout as fleetReadAllowlist).
  */
-const READABLE_MIN = 120;
-const NO_SPLIT_BEFORE = /\b(e\.g|i\.e|etc|vs|approx|incl|no|fig|cf|mr|ms|dr)\.$/i;
-function splitSentences(s) {
-  const out = [];
-  let cur = '';
-  // Sentence end = . ! ? (optionally closing ) " ') then whitespace, then a
-  // capital, digit, '(', emoji/glyph, # or *. Versions/decimals have no space
-  // after the dot, so they never match.
-  const re = /([.!?][)"']?)\s+(?=[A-Z0-9(#*①-➿\u{1F300}-\u{1FAFF}])/gu;
-  let last = 0; let m;
-  while ((m = re.exec(s)) !== null) {
-    const end = m.index + m[1].length;
-    const piece = s.slice(last, end);
-    if (NO_SPLIT_BEFORE.test(piece.trimEnd())) continue;
-    cur += piece;
-    out.push(cur.trim());
-    cur = '';
-    last = re.lastIndex;
+function loadSlotStructure() {
+  for (const p of ['../../shared/slotStructure.cjs', '../services-shared/slotStructure.cjs']) {
+    try { return require(p); } catch { /* try next layout */ }
   }
-  cur += s.slice(last);
-  if (cur.trim()) out.push(cur.trim());
-  return out;
+  throw new Error('slotStructure.cjs not found (services/shared missing from the image?)');
 }
-
-// Owner 2026-10-05: "could be more use of bold text". A short leading label
-// ("Root cause:", "Fix:", "Next step:") reads as a heading when bolded.
-function boldLabel(text) {
-  const m = text.match(/^([A-Za-z][A-Za-z0-9 /&'-]{0,28}):\s+(.*)$/);
-  if (!m || m[1].split(/\s+/).length > 4 || text.startsWith('**')) return text;
-  return `**${m[1]}:** ${m[2]}`;
-}
-
-// Status words get bold everywhere (outside `code` and existing **bold**).
-const STATUS_WORDS = /\b(DONE|FIXED|SHIPPED|DEPLOYED|LIVE|VERIFIED|PROVEN|MERGED|CLOSED|BLOCKED|FAILED|FAILING|BROKEN|DOWN|PENDING|WAITING|TODO|NEXT|WARNING|URGENT)\b/g;
-function boldStatusWords(text) {
-  return text.split(/(`[^`]*`|\*\*[^*]+\*\*)/).map((seg, i) => (i % 2 === 1 ? seg : seg.replace(STATUS_WORDS, '**$1**'))).join('');
-}
-
-function bulletsFor(sentence) {
-  // Numbered items "(1) ... (2) ..." each become their own bullet; inside a
-  // still-long item, semicolon clauses become sub-bullets.
-  const items = sentence.split(/\s+(?=\(\d{1,2}\)\s)/).map((x) => x.trim()).filter(Boolean);
-  const lines = [];
-  for (const item of items) {
-    const clauses = item.length > 120 ? item.split(/;\s+/).map((x) => x.trim()).filter(Boolean) : [item];
-    lines.push(`- ${boldLabel(clauses[0])}`);
-    for (const c of clauses.slice(1)) lines.push(`  - ${c}`);
-  }
-  return lines;
-}
-
-function reflow(s) {
-  if (s.includes('\n') || s.length <= READABLE_MIN) return s;
-  const sentences = splitSentences(s);
-  if (sentences.length < 2) return s;
-  const [head, ...rest] = sentences;
-  const headline = !head.includes('**') && head.length <= 200 ? `**${head}**` : head;
-  return [headline, ...rest.flatMap(bulletsFor)].join('\n');
-}
+const { structureSlotText } = loadSlotStructure();
 
 function readableForDiscord(text) {
-  const s = String(text == null ? '' : text);
-  return boldStatusWords(reflow(s));
+  return structureSlotText(text);
 }
 
 /**
@@ -491,7 +460,7 @@ async function renderSlotLineToBridge({ slotId, slotName, text, from, rooms } = 
     const webhook = isDiscordWebhook(target);
     const outcome = webhook
       ? await renderSlotLineToWebhook({ slotName, text: rendered, from, url: target.trim() })
-      : await relayLineToRoom({ roomId: target, slotId, slotName, text: rendered, from });
+      : await relayLineToRoom({ roomId: target, slotId, slotName, text: structureSlotText(rendered), from }); // QUOXON-OUTPUT (owner 2026-11-20): the Telegram/Matrix copy gets the same structure as Discord and the TUI, not one wall of text
     return {
       target: describeTarget(target),
       platform: webhook ? 'discord' : 'matrix',
@@ -561,6 +530,7 @@ module.exports = {
   provisionSlotRoom,
   deprovisionSlotRoom,
   relaySlotMessage,
+  relaySlotMessageResult,
   renderSlotLineToBridge,
   probeBridgeRoom,
   // QUOXIDENTITY DEFECT #1: exported so the inbound-by-room route can

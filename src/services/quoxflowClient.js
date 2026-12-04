@@ -1215,12 +1215,30 @@ export async function getSkillReviewQueueItem(id) {
  * @param {string} id - queue row id
  * @param {object} [options]
  * @param {string} [options.comment]
+ * @param {Function} [options.decideFetch] - VULCAN: the useStepUp() fetch. QuoxFlow requires a step-up token
+ *   bound to this item ('skill_review:<id>') to approve; decideFetch asks for the PIN, mints one and retries.
  */
-export async function approveSkillReview(id, { comment } = {}) {
+export async function approveSkillReview(id, { comment, decideFetch } = {}) {
   const orgId = getCurrentOrgId()
   const params = new URLSearchParams()
   if (orgId) params.set('orgId', orgId)
   const query = params.toString()
+  if (decideFetch) {
+    const res = await decideFetch(
+      `${QUOXFLOW_API_BASE}/quox-skills/review-queue/${encodeURIComponent(id)}/approve${query ? '?' + query : ''}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ comment: comment || null }) },
+      { scope: 'approve', subject: 'Approve this skill for your org', bind: `skill_review:${id}` },
+    )
+    const data = await res.json().catch(() => null)
+    if (!res.ok) {
+      const err = new Error(data?.error?.message || data?.message || (typeof data?.error === 'string' ? data.error : null) || `QuoxFlow API error: ${res.status}`)
+      if (data?.error && typeof data.error === 'object' && typeof data.error.code === 'string') err.code = data.error.code
+      else if (typeof data?.code === 'string') err.code = data.code
+      err.status = res.status
+      throw err
+    }
+    return data?.data || data
+  }
   const result = await quoxflowFetch(
     `/quox-skills/review-queue/${encodeURIComponent(id)}/approve${query ? '?' + query : ''}`,
     { method: 'POST', body: JSON.stringify({ comment: comment || null }) }

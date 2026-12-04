@@ -12,7 +12,8 @@
  */
 import { askText } from './ask.js';
 
-const clipQ = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+/** NO-TRUNCATE: the question on one logical line, whole; the card wraps it (never clipped with an ellipsis). */
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 /** The suggestion from a turn event, when it applies to THIS window (attached to the agent it names). Else null. */
 export function handoffFromEvent(ev, attachedAgent) {
@@ -25,9 +26,21 @@ export function handoffFromEvent(ev, attachedAgent) {
   return { agent: String(h.agent), name: String(h.name || h.agent), from: at, fromName: String(h.from_name || at.toUpperCase()), reason: String(h.reason || '').trim() };
 }
 
+/**
+ * QUOXCHAT-BRUTALOOP hand-back: the server marked the suggestion release_pin (a pinned specialist asked for something
+ * outside its job). Applies only to the agent this window is pinned to. Else null (the y/N offer path stays).
+ */
+export function handBackFromEvent(ev, attachedAgent) {
+  const ho = handoffFromEvent(ev, attachedAgent);
+  return ho && ev.handoff_suggested.release_pin === true ? ho : null;
+}
+
+/** The one plain line after the hand-back. Nothing was re-sent: the person asks again. */
+export const handBackNote = (h) => `That is not ${h.fromName}'s job, so I've handed you back to Quox. Ask again and Quox will take it.`;
+
 /** The ask line (drawn as the approval-style card). question: the user's own words being handed over. */
 export function handoffAskText(h, question, cols = 100) {
-  const action = `ask ${h.name} "${clipQ(question, Math.max(20, cols - 60))}" once; you stay attached to ${h.fromName}`;
+  const action = `ask ${h.name} "${oneLine(question)}" once; you stay attached to ${h.fromName}`;
   return askText(`Hand this question to ${h.name}?`, { keys: 'y/N', who: h.fromName, reason: h.reason, action });
 }
 

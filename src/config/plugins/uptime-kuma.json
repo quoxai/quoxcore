@@ -112,11 +112,36 @@
   "category": "Monitoring",
   "safety": {
     "destructiveActions": [
-      "monitor.delete",
-      "monitor.pause"
+      "kuma_monitor_delete",
+      "kuma_monitor_pause"
     ],
     "requiresApproval": [
-      "monitor.delete"
+      "kuma_monitor_add",
+      "kuma_monitor_edit",
+      "kuma_monitor_pause",
+      "kuma_monitor_resume",
+      "kuma_monitor_wire_alerts",
+      "kuma_monitor_delete"
+    ],
+    "approvalLevels": {
+      "kuma_monitor_add": "human",
+      "kuma_monitor_edit": "human",
+      "kuma_monitor_pause": "human",
+      "kuma_monitor_resume": "human",
+      "kuma_monitor_wire_alerts": "human",
+      "kuma_monitor_delete": "human"
+    },
+    "note": "Every kuma_monitor_* tool is in AGENT_ALWAYS_PROPOSE_TOOLS: VIGIL files a proposal and a human approves before anything executes."
+  },
+  "agent": "beacon",
+  "aware": {
+    "feed": "hitl",
+    "subjects": [
+      {
+        "prefix": "kuma:",
+        "area": "systems",
+        "kind": "kuma"
+      }
     ]
   }
 }

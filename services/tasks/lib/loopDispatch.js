@@ -69,8 +69,15 @@ import { canonicalToolName, scopeToBackendArgs, enabledToolsFromScope, assertCod
 import { createGateLatch, evaluateLoopGates, riskGateFinding, haltLoopForExpiredLease, haltLoopForSafetyGate } from './loopCheckpoints.js'
 import { hasActiveSandboxApprovalGrant } from './disposableTestInstance.js'
 import { checkSafetyGate } from './safetyGate.js'
+import { GATE_RETRY_DELAYS_LOOP_MS } from './safetyGateSchedule.js'
+import { createActionRunner } from './loopActions.js'
+import { verifyMailArrived } from './loopMail.js'
+import { assessInterruptedTurn, fetchSessionEvents } from './loopRecovery.js'
 import { createTaskEnvelope, TASK_INTENTS } from './envelopes.js'
 import { canExecuteResource, recordResourceFailure, recordResourceSuccess, CircuitBreakerOpenError } from './resourceBreaker.js'
+import { createLoopLive, MILESTONE_HINT } from './loopLive.js'
+import { observeOf } from './loopEventLog.js'
+import { runLoopTurns, loopProtocolText, buildTurnPrompt, parseLoopState, PER_TURN_MESSAGE_CAP } from './loopTurns.js'
 import { getExitPredicate, getEffectiveExitPredicate, implicitGoalExitEnabled, isCheapPredicate, evaluateExitPredicate } from './exitPredicate.js'
 
 // P7 CONTINUITY: resident-agent loops BECOME their prior self before acting
@@ -251,11 +258,43 @@ function buildClaudePayload(objective) {
  */
 function buildLoopInput(objective, backend, capabilityScope) {
   const provider = assertLoopBackendDispatchable(backend)
-  const { args, systemPromptText } = scopeToBackendArgs(backend, capabilityScope, objective.system_prompt)
-  const payload = provider.payloadFormat === 'stream-json'
-    ? buildClaudePayload(objective)
-    : buildLoopPayloadText(objective, systemPromptText)
+  // QLOOP-LIVE: a loop with milestones on is told the marker line the runner lifts into a loop.observe event
+  const obs = observeOf(objective)
+  // QLOOP semantics (2026-10-26): a loop with a done criterion is told the DONE:/NEXT: protocol
+  const turned = isTurnedLoop(objective, backend)
+  const parts = [objective.system_prompt, obs && obs.milestones ? MILESTONE_HINT : null, turned ? loopProtocolText(objective.loop_until, objective.loop_every_seconds || 0, capabilityScope) : null].filter(Boolean)
+  const systemPrompt = parts.length ? parts.join('\n\n') : objective.system_prompt
+  const { args, systemPromptText } = scopeToBackendArgs(backend, capabilityScope, systemPrompt)
+  let payload
+  if (provider.payloadFormat === 'stream-json') {
+    payload = turned ? buildClaudePayloadText(firstTurnText(objective)) : buildClaudePayload(objective)
+  } else {
+    payload = buildLoopPayloadText(objective, systemPromptText)
+  }
   return { payload, args }
+}
+
+/**
+ * A loop with a done criterion runs as turns the runner drives (loopTurns.js). Claude only: resuming the same
+ * conversation (`--resume`) is what makes a turn a turn, and the other backends have no equivalent wired.
+ */
+function isTurnedLoop(objective, backend) {
+  return !!(objective && typeof objective.loop_until === 'string' && objective.loop_until.trim()) && backend === 'claude'
+}
+
+function buildClaudePayloadText(text) {
+  return JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
+}
+
+function firstTurnText(objective) {
+  const maxTurns = Math.max(1, objective.max_iterations || 5)
+  const maxDurationMs = objective.max_duration_ms > 0 ? objective.max_duration_ms : 30 * 60 * 1000
+  const every = objective.loop_every_seconds > 0 ? objective.loop_every_seconds * 1000 : 0
+  return buildTurnPrompt({
+    iteration: 1, maxTurns, usedMs: 0, maxDurationMs, first: true, body: buildLoopPayloadText(objective),
+    everySeconds: objective.loop_every_seconds || 0,
+    lastByTurns: maxTurns <= 1, lastByTime: !!every && every >= maxDurationMs,
+  })
 }
 
 /**
@@ -374,14 +413,17 @@ function emitLoopTurnEnvelopes(objective, { taskId, title, agentId, sequenceNum,
       payload: { ...common },
       corrId: objective.corr_id, objectiveId: objective.id, taskId,
     })
-    createTaskEnvelope({
+    const completed = createTaskEnvelope({
       type: 'event', from: `agent.${agentId}`, to: 'service.tasks',
       intent: TASK_INTENTS.TASK_COMPLETED,
       payload: { ...common, tokens_used: tokensUsed, tool_calls: toolCalls },
       corrId: objective.corr_id, objectiveId: objective.id, taskId,
     })
+    // QLOOP-LIVE: the covering receipt for this turn, shown live on loop.turn.completed
+    return completed && completed.id ? completed.id : null
   } catch (err) {
     console.error(`[LoopDispatch] Turn envelope emission failed for ${objective.id}:`, err.message)
+    return null
   }
 }
 
@@ -608,7 +650,40 @@ function recordLoopOutcome(db, objective, status) {
  * a 'result' event (killed, aborted, disconnected) is a failure, not a
  * silent stall.
  */
+/** Record on the loop itself that it stopped for an infrastructure reason and may be run again (objectives.loop_state.failure). */
+function markInfrastructureFailure(db, objectiveId) {
+  try {
+    const cur = db.prepare('SELECT loop_state FROM objectives WHERE id = ?').get(objectiveId)
+    const st = parseLoopState(cur?.loop_state) || { v: 1 }
+    st.failure = { kind: 'infrastructure', retryable: true, at: new Date().toISOString() }
+    db.prepare('UPDATE objectives SET loop_state = ? WHERE id = ?').run(JSON.stringify(st), objectiveId)
+  } catch (err) {
+    console.error(`[LoopDispatch] could not record the infrastructure failure for ${objectiveId}:`, err.message)
+  }
+}
+
 async function consumeLoopEvents(db, objective, events, startSequenceNum, options = {}) {
+  // QLOOP-LIVE: the live event stream (durable, per loop). The hooks below only emit; they never decide.
+  const live = options.live || createLoopLive(db, objective, {
+    host: options.host,
+    nowFn: options.nowFn,
+    timers: options.liveTimers,
+    wardCheckFn: options.wardCheckFn,
+    wardGraceMs: options.wardGraceMs,
+    sleepFn: options.sleepFn,
+  })
+  live.started({ backend: objective.loop_backend || DEFAULT_LOOP_BACKEND, scope: parseCapabilityScope(objective) || [] })
+  try {
+    await consumeLoopEventsCore(db, objective, events, startSequenceNum, { ...options, live })
+  } finally {
+    try { await live.finish({ interrupted: !!live.wasInterrupted }) } catch (err) {
+      console.error(`[LoopDispatch] live finish failed for ${objective.id}:`, err.message)
+    }
+  }
+}
+
+async function consumeLoopEventsCore(db, objective, events, startSequenceNum, options = {}) {
+  const live = options.live
   let sequenceNum = startSequenceNum
   let terminal = false
   let toolCallCount = 0
@@ -618,6 +693,10 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
   // the dashboard shows while the loop is still going.
   const nowFn = options.nowFn || (() => Date.now())
   const streamStartedMs = nowFn()
+  // QLOOP semantics: shared with the turn driver (loopTurns.js). noRetry = this stream was ended on purpose (observer,
+  // scope backstop), so a missing result is not a crash to retry; waitedMs = runner-managed cadence time, which is
+  // not "work" for the elapsed-time budget gate.
+  const control = options.turnControl || {}
   const gateLatch = createGateLatch()
   let tokensUsed = 0
   let persistedTokens = 0
@@ -634,6 +713,11 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
   const backend = objective.loop_backend || DEFAULT_LOOP_BACKEND
   const stuck = createStuckDetector({ threshold: options.stuckThreshold || 3 })
   let interrupted = false
+  // First out-of-scope tool the model reached for. If that kills the session, the failure must name it.
+  let scopeViolationTool = null
+  // The spawn seam's own account of why a session ended (collector restart, child died): shown instead of the generic line.
+  let seamError = null
+  let seamInfrastructure = false
 
   // QLOOP-ENGINE P1: server-evaluated exit predicate bound to an EXTERNAL
   // observable (metadata.exit_predicate). Absent => behaviour unchanged.
@@ -671,6 +755,8 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
     emitProgress(objective.id, { type: 'observer_finding', pattern: verdict.pattern, detail: verdict.detail, task_id: obsId })
     if (!interrupted && typeof options.interruptFn === 'function') {
       interrupted = true
+      control.noRetry = true
+      live.wasInterrupted = true
       try {
         await options.interruptFn(objective, verdict)
         emitProgress(objective.id, { type: 'observer_interrupt', pattern: verdict.pattern })
@@ -680,7 +766,10 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
     }
   }
 
-  const markFailed = (message) => {
+  const markFailed = (message, { infrastructure = false } = {}) => {
+    // LOOP-DURABLE: an outage of the platform underneath the loop (event store unreachable, host restarting, a turn that
+    // could not start) is named as such, flagged retryable, and kept apart from a task failure.
+    if (infrastructure && !/^Loop interrupted by infrastructure/.test(message)) message = `Loop interrupted by infrastructure (not the task): ${message}`
     // Do NOT clobber an objective a human already terminated. A halt or a gate
     // deny sets status='failed' with its own distinct message (and already fed
     // QuoxMind); the consumer draining the now-killed session then reaches this
@@ -693,7 +782,8 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
       WHERE id = ? AND status NOT IN ('failed', 'completed', 'cancelled', 'aborted')
     `).run(message.slice(0, 2000), objective.id)
     if (res.changes === 0) return
-    emitProgress(objective.id, { type: 'objective_failed', message })
+    if (infrastructure) markInfrastructureFailure(db, objective.id)
+    emitProgress(objective.id, { type: 'objective_failed', message, ...(infrastructure ? { infrastructure: true, retryable: true } : {}) })
     // INTELLIGENT dimension: feed the failed loop into observe-analyse-learn,
     // exactly as the DAG path does on objective failure. Best-effort inside.
     recordLoopOutcome(db, objective, 'failed')
@@ -710,6 +800,45 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
   try {
     for await (const event of events) {
       if (!event || typeof event !== 'object') continue
+
+      // QLOOP semantics: events the turn driver (loopTurns.js) adds around the model's own stream.
+      if (event.type === 'qloop_iteration') {
+        live.beginIteration(event.iteration, event.max)
+        // LOOP-DURABLE: a cadence loop (every N seconds) repeats the same check on purpose, so the same call with the same
+        // result turn after turn is the loop WORKING, not stuck (the Observer knotted a healthy 30s-cadence loop at turn 4,
+        // ladder round 2). Repetition is judged within a turn there; the turn and time limits bound the loop.
+        if (objective.loop_every_seconds > 0) stuck.reset()
+        continue
+      }
+      if (event.type === 'qloop_observe') { live.observe(event.kind, event.text); continue }
+      if (event.type === 'qloop_waiting') { live.setWaiting(!!event.waiting); continue }
+      if (event.type === 'qloop_approval') { live.approval(event.checkpointId, event.what); continue }
+      if (event.type === 'qloop_limit') {
+        terminal = true
+        recordLoopUsage(db, objective.id, 0, toolCallCount - persistedToolCalls)
+        // A turn limit is a loop that never reached its goal: never a clean "completed". A cadence loop's time box IS its
+        // stop condition ("every minute for 5 minutes"), so running it out is a clean completion.
+        const turnsHit = event.reason === 'turns'
+        const timebox = event.reason === 'time' && event.timebox
+        const status = timebox ? 'completed' : 'completed_with_errors'
+        const gaveUp = event.reason === 'gave_up'
+        const reason = gaveUp ? `goal not met: ${String(event.why || 'no reason given').slice(0, 300)}`
+          : turnsHit ? 'stopped at turn limit before the goal was met'
+          : event.noMail ? (Array.isArray(event.mailSenders) && event.mailSenders.length
+            ? `stopped at the time limit. ${event.mailSenders.map(m => `${m.from}: ${m.arrived ? `arrived${m.at ? ` ${String(m.at).slice(11, 16)} UTC` : ''}` : 'not yet'}`).join('; ')}`
+            : 'stopped at the time limit: no matching mail arrived')
+          : timebox ? `ran its full time box (${event.iteration} turns)`
+            : 'stopped at the time limit before the goal was met'
+        db.prepare(`
+          UPDATE objectives SET status = ?, completed_at = datetime('now'), task_count = ?, error_message = ?
+          WHERE id = ? AND status NOT IN ('failed', 'completed', 'completed_with_errors', 'cancelled', 'aborted')
+        `).run(status, sequenceNum, reason, objective.id)
+        emitProgress(objective.id, { type: 'objective_completed', message: reason, loopSessionId: objective.loop_session_id })
+        recordLoopOutcome(db, objective, 'completed')
+        continue
+      }
+
+      live.noteEvent(event)
 
       // This turn's risk finding, captured where the tool identity and args
       // are in hand, applied after the turn is recorded (gates are evaluated
@@ -739,6 +868,9 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
           const inScope = isToolInScope(dt.tool, capabilityScope)
             || isToolInScope(canonicalTool, capabilityScope)
           if (!inScope) {
+            live.markDenied(dt.tool, 'outside capability_scope')
+            if (!scopeViolationTool) scopeViolationTool = canonicalTool
+            control.noRetry = true
             await onStuck({
               pattern: 'out_of_scope_tool',
               reason: 'out_of_scope_tool',
@@ -751,6 +883,8 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
         const verdict = dt.kind === 'tool_result_error' ? stuck.flagLastActionError() : stuck.observe(dt)
         if (verdict) await onStuck(verdict)
       }
+
+      if (event.type === 'seam_error' && typeof event.message === 'string') { seamError = event.message; seamInfrastructure = !!event.infrastructure }
 
       const norm = normalizeLoopEvent(event)
       if (!norm) continue
@@ -777,7 +911,7 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
         // 'completed'), so the pair is written back to back, exactly as the SSE
         // pair above is. There is no loop turn failure intent: a turn that goes
         // wrong surfaces as the session's terminal failure, not a failed row.
-        emitLoopTurnEnvelopes(objective, {
+        const turnEnvelopeId = emitLoopTurnEnvelopes(objective, {
           taskId,
           title: norm.title,
           agentId: event.agent_id || 'loop',
@@ -785,15 +919,21 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
           tokensUsed: turnTokens,
           toolCalls: turnToolCalls,
         })
+        live.turn(event, norm, { title: norm.title, envelopeId: turnEnvelopeId })
 
-        evaluateLoopGates(db, objective, {
+        const gateCheckpointId = evaluateLoopGates(db, objective, {
           latch: gateLatch,
           tokensUsed,
           toolCallsUsed: toolCallCount,
-          elapsedMs: nowFn() - streamStartedMs,
+          elapsedMs: nowFn() - streamStartedMs - (control.waitedMs || 0),
           sequenceNum,
           risk: riskFinding,
         })
+        if (gateCheckpointId) {
+          let what = 'a live gate needs a human'
+          try { what = db.prepare('SELECT description FROM checkpoints WHERE id = ?').get(gateCheckpointId)?.description || what } catch { /* wording only */ }
+          live.approval(gateCheckpointId, what)
+        }
 
         // P0b DEC-9: a sandbox-leased loop must not outlive its lease. The
         // grant client caches successful answers 60s, so this per-turn
@@ -827,7 +967,7 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
         // the session here — DEFCON ORANGE's escalate/hold is a pre-dispatch
         // decision (autonomyDecision.js), not a reason to kill a loop a
         // human already approved into flight.
-        const safetyGate = await (options.safetyGateFn || checkSafetyGate)(objective.org_id, objective.orchestrator_agent_id || 'quox')
+        const safetyGate = await (options.safetyGateFn || checkSafetyGate)(objective.org_id, objective.orchestrator_agent_id || 'quox', { retryDelaysMs: GATE_RETRY_DELAYS_LOOP_MS })
         if (safetyGate.blocked) {
           terminal = true
           await haltLoopForSafetyGate(db, objective, safetyGate.reason, { interruptFn: options.interruptFn })
@@ -903,7 +1043,7 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
       }
     }
   } catch (err) {
-    if (!terminal) markFailed(`Loop session stream error: ${err.message}`)
+    if (!terminal) markFailed(`Loop session stream error: ${err.message}`, { infrastructure: !!err.infrastructure })
     return
   }
 
@@ -939,7 +1079,15 @@ async function consumeLoopEvents(db, objective, events, startSequenceNum, option
         })
       }
     } else {
-      markFailed('Loop session ended without a result event')
+      if (scopeViolationTool) {
+        // QLOOP (2026-10-25): the scope backstop interrupted the session, so no result event ever came. Say what happened.
+        const scopeList = Array.from(new Set([...(capabilityScope || []), scopeViolationTool])).join(',')
+        markFailed(`Loop stopped: the model tried to use '${scopeViolationTool}', which is outside this loop's capability_scope (${(capabilityScope || []).join(', ') || 'empty'}). To allow it, recreate the loop with --capability-scope ${scopeList}.`)
+      } else if (seamError) {
+        markFailed(seamError.startsWith('Loop') ? seamError : `Loop session ended early: ${seamError}`, { infrastructure: seamInfrastructure })
+      } else {
+        markFailed('Loop session ended without a result event')
+      }
     }
   }
 }
@@ -991,7 +1139,7 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
   // and with the per-turn re-check below in consumeLoopEvents: refuse to
   // ever spawn a session for an agent that is already halted, rather than
   // spawning it and killing it one turn later.
-  const preSpawnGate = await (options.safetyGateFn || checkSafetyGate)(objective.org_id, objective.orchestrator_agent_id || 'quox')
+  const preSpawnGate = await (options.safetyGateFn || checkSafetyGate)(objective.org_id, objective.orchestrator_agent_id || 'quox', { retryDelaysMs: GATE_RETRY_DELAYS_LOOP_MS })
   if (preSpawnGate.blocked) {
     const error = `Loop refused: ${preSpawnGate.reason}`
     db.prepare(`
@@ -1003,11 +1151,13 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
   }
 
   const maxDurationMs = objective.max_duration_ms
-  const maxTurns = objective.max_iterations
   const backend = objective.loop_backend || DEFAULT_LOOP_BACKEND
+  const turned = isTurnedLoop(objective, backend)
+  // A turned loop's max_iterations counts TURNS (the runner enforces it); the session cap is per turn.
+  const maxTurns = turned ? PER_TURN_MESSAGE_CAP : objective.max_iterations
   const spawner = options.loopSpawner || defaultLoopSpawner
 
-  let sessionId, events
+  let sessionId, events, spawnHost, spawnWorkspace, turnArgs, turnApprovalItemId, turnApprovedHostId
   try {
     // Built inside the try so an unverified/unknown backend fails through the
     // same path as a spawn failure (objective marked failed, no phantom row).
@@ -1032,13 +1182,18 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
     // Bastion approval grant the collector mints for this spawn. None found
     // (scheduler / skip-checkpoint) means null: grantless, unchanged.
     const approvalRow = db.prepare(`
-      SELECT inbox_item_id FROM checkpoints
+      SELECT inbox_item_id, spawn_host_id FROM checkpoints
       WHERE objective_id = ? AND checkpoint_type = 'before_start' AND status = 'approved' AND inbox_item_id IS NOT NULL
       ORDER BY created_at DESC LIMIT 1
     `).get(objective.id)
+    turnArgs = args
+    turnApprovalItemId = approvalRow?.inbox_item_id || null
+    turnApprovedHostId = approvalRow?.spawn_host_id || null
     const spawned = await spawner({
       objective,
       approvalItemId: approvalRow?.inbox_item_id || null,
+      // VULCAN ENG_01M72R5765F2YC6W13D9CS6PW4: the host the approved card named.
+      approvedHostId: approvalRow?.spawn_host_id || null,
       backend,
       payload,
       args,
@@ -1049,6 +1204,8 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
       orgId: objective.org_id,
     })
     sessionId = spawned?.sessionId
+    spawnHost = spawned?.host
+    spawnWorkspace = spawned?.workspace || null
     events = spawned?.events
     if (!sessionId || !events) {
       throw new Error('loopSpawner returned no sessionId/events')
@@ -1081,9 +1238,9 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
 
   db.prepare(`
     UPDATE objectives SET status = 'running', started_at = COALESCE(started_at, datetime('now')),
-    loop_session_id = ?, sandbox_leased = ?
+    loop_session_id = ?, sandbox_leased = ?, loop_workspace = COALESCE(?, loop_workspace)
     WHERE id = ?
-  `).run(sessionId, sandboxLeased, objective.id)
+  `).run(sessionId, sandboxLeased, spawnWorkspace, objective.id)
 
   emitProgress(objective.id, {
     type: 'objective_started',
@@ -1091,16 +1248,36 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
     loopSessionId: sessionId,
   })
 
+  // The consumer's objective object: the turn driver keeps its loop_session_id pointing at the LIVE turn, so an
+  // observer / halt interrupt always targets the process that is actually running.
+  const consumerObjective = { ...objective, loop_session_id: sessionId, sandbox_leased: sandboxLeased }
+  const turnControl = {}
+  const clockOpts = { nowFn: options.nowFn, sleepFn: options.sleepFn }
+  if (turned) {
+    events = runLoopTurns({
+      db, objective: consumerObjective, initial: { sessionId, events },
+      spawnTurn: makeTurnSpawner({ spawner, objective, backend, capabilityScope, args: turnArgs, approvalItemId: turnApprovalItemId, approvedHostId: turnApprovedHostId }),
+      control: turnControl, firstBody: buildLoopPayloadText(objective), verifyDone: makeVerifier(options, objective, capabilityScope), runAction: makeActionRunner(db, options, consumerObjective, capabilityScope), ...clockOpts,
+    })
+  }
+
   // Fire-and-forget: the loop can run for minutes. trackPoll() so the
   // reaper sees this objective as attended (same reasoning as the DAG
   // path's QuoxFlow poller in objectiveDispatch.js).
   const consumerPromise = trackPoll(
     objective.id,
-    consumeLoopEvents(db, { ...objective, loop_session_id: sessionId, sandbox_leased: sandboxLeased }, events, tasks.length, {
+    consumeLoopEvents(db, consumerObjective, events, tasks.length, {
+      turnControl,
+      ...clockOpts,
       exitPredicateDeps: options.exitPredicateDeps,
       env: options.env,
       stuckThreshold: options.stuckThreshold,
       sandboxGrantFn: options.sandboxGrantFn,
+      // QLOOP-LIVE: where the loop runs, for the loop.started event (fleet host id or 'core-local')
+      host: spawnHost || options.host,
+      wardCheckFn: options.wardCheckFn,
+      wardGraceMs: options.wardGraceMs,
+      liveTimers: options.liveTimers,
       // Observer/Knot interrupt: default wiring kills the live session via the
       // fleet seam (collector /dev-sessions/:id/interrupt -> agent
       // structured-kill). Tests inject their own interruptFn (or null).
@@ -1115,4 +1292,177 @@ export async function dispatchLoopObjective(objective, tasks, options = {}) {
   options.consumerPromise = consumerPromise
 
   return { success: true, loopSessionId: sessionId }
+}
+
+
+/**
+ * The runner's own check of a loop's done_check: ask the collector (which owns the loop's workspace) to run it.
+ * Throws on any transport / HTTP failure: the driver reads a throw as "not verified", never as verified.
+ */
+async function collectorVerifyDone(args, fetchFn = globalThis.fetch) {
+  const url = `${process.env.COLLECTOR_URL || 'http://collector:9848'}/api/internal/loops/verify`
+  const resp = await fetchFn(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(process.env.INTERNAL_SERVICE_KEY ? { 'X-Service-Key': process.env.INTERNAL_SERVICE_KEY } : {}) },
+    body: JSON.stringify(args),
+    signal: AbortSignal.timeout(30000),
+  })
+  if (!resp.ok) throw new Error(`verify returned ${resp.status}`)
+  return resp.json()
+}
+
+function makeVerifier(options, objective, capabilityScope) {
+  const fn = options.verifyFn || collectorVerifyDone
+  return async (checks, ctx = {}) => {
+    // QLOOP mail watch: a mail_arrived check is not about the workspace. The runner reads the synced mailbox itself, through
+    // the collector's governed InboxQ tools (loopMail.js); every other check is the collector's to run in the workspace.
+    const mailChecks = checks.filter(c => c.kind === 'mail_arrived')
+    const wsChecks = checks.filter(c => c.kind !== 'mail_arrived')
+    if (!mailChecks.length) return fn({ org_id: objective.org_id, workspace_key: objective.loop_workspace_key || objective.id, done_check: checks, capability_scope: capabilityScope || [] })
+    const results = []
+    if (wsChecks.length) {
+      const r = await fn({
+        org_id: objective.org_id,
+        workspace_key: objective.loop_workspace_key || objective.id,
+        done_check: wsChecks,
+        capability_scope: capabilityScope || [],
+      })
+      if (r && Array.isArray(r.results)) results.push(...r.results)
+      else results.push({ met: !!(r && r.met), kind: 'check', reason: r && r.met ? 'the done check passed' : 'the done check did not pass' })
+    }
+    for (const c of mailChecks) {
+      const v = await verifyMailArrived({ check: c, orgId: objective.org_id, agentId: objective.orchestrator_agent_id || 'quox', fetchFn: options.actionFetchFn, startedMs: ctx.startedMs })
+      results.push({ met: v.met, kind: c.kind, reason: v.reason })
+    }
+    return { met: results.length > 0 && results.every(x => x.met), results }
+  }
+}
+
+const TERMINAL_STATUSES = ['failed', 'completed', 'completed_with_errors', 'cancelled', 'aborted']
+
+/** The runner-mediated ACTION performer for one loop (loopActions.js), wired to this loop's row, scope and clock. */
+function makeActionRunner(db, options, objective, capabilityScope) {
+  return createActionRunner({
+    db,
+    objective,
+    capabilityScope,
+    fetchFn: options.actionFetchFn,
+    sleepFn: options.sleepFn,
+    nowFn: options.nowFn,
+    pollMs: options.actionPollMs,
+    approvalTimeoutMs: options.actionApprovalTimeoutMs,
+    endedFn: () => {
+      try { return TERMINAL_STATUSES.includes(db.prepare('SELECT status FROM objectives WHERE id = ?').get(objective.id)?.status) } catch { return false }
+    },
+  })
+}
+
+/** The injected spawn for turns 2..N (and retries): same seam, same scope, `--resume` into the same conversation. */
+function makeTurnSpawner({ spawner, objective, backend, capabilityScope, args, approvalItemId, approvedHostId }) {
+  return async ({ payloadText, resumeId, maxDurationMs }) => {
+    const spawned = await spawner({
+      objective,
+      approvalItemId: approvalItemId || null,
+      approvedHostId: approvedHostId || null,
+      backend,
+      payload: payloadText,
+      args: resumeId ? ['--resume', resumeId, ...(args || [])] : args,
+      capabilityScope,
+      toolAccess: buildToolAccess(objective, capabilityScope),
+      maxDurationMs,
+      maxTurns: PER_TURN_MESSAGE_CAP,
+      orgId: objective.org_id,
+    })
+    if (!spawned || !spawned.sessionId || !spawned.events) throw new Error('loopSpawner returned no sessionId/events')
+    return spawned
+  }
+}
+
+/**
+ * Pick a loop up after the tasks service restarted.
+ *
+ *  WAITING between turns (cadence): the next turn time is in objectives.loop_state, so the wait carries on from where
+ *  it was and the same conversation is resumed; turn 1 is not repeated.
+ *
+ *  MID-TURN (LOOP-DURABLE, 2026-10-26): the process consuming the turn's events died with the service, but the turn's
+ *  conversation did not. If the turn's last tool call was not mutating (and the runner was not mid-ACTION), the old turn
+ *  process is stopped and the SAME turn is resumed into the same conversation (`claude --resume`). Otherwise the loop
+ *  fails naming the infrastructure cause (retryable), because re-running a step that may have landed could repeat it.
+ *
+ * @returns {Promise<{success: boolean, loopSessionId?: string, error?: string}>}
+ */
+export async function resumeLoopObjective(objective, options = {}) {
+  const { getDatabase } = await import('../db/index.js')
+  const db = options.db || getDatabase()
+  const backend = objective.loop_backend || DEFAULT_LOOP_BACKEND
+  const st = parseLoopState(objective.loop_state)
+  const waiting = !!st && st.phase === 'waiting'
+  const midTurn = !!st && st.phase === 'running'
+  if (!isTurnedLoop(objective, backend) || !st || (!waiting && !midTurn)) {
+    return { success: false, error: 'this loop is not between turns or mid-turn, so there is nothing to resume' }
+  }
+  const capabilityScope = parseCapabilityScope(objective)
+  const spawner = options.loopSpawner || defaultLoopSpawner
+  // the same per-objective flags the first turn was started with
+  const { args } = buildLoopInput(objective, backend, capabilityScope)
+  const approvalRow = db.prepare(`
+    SELECT inbox_item_id, spawn_host_id FROM checkpoints
+    WHERE objective_id = ? AND checkpoint_type = 'before_start' AND status = 'approved' AND inbox_item_id IS NOT NULL
+    ORDER BY created_at DESC LIMIT 1
+  `).get(objective.id)
+
+  const consumerObjective = { ...objective }
+  const turnControl = {}
+  const clockOpts = { nowFn: options.nowFn, sleepFn: options.sleepFn }
+  const interruptFn = options.interruptFn !== undefined ? options.interruptFn : defaultInterruptFn
+
+  let events
+  if (midTurn) {
+    const verdict = await assessInterruptedTurn({
+      state: st,
+      sessionId: objective.loop_session_id,
+      sessionEventsFn: options.sessionEventsFn || fetchSessionEvents,
+      interruptFn: typeof interruptFn === 'function' ? () => interruptFn(consumerObjective, { pattern: 'service_restart_resume', detail: 'stopping the interrupted turn before resuming it' }) : null,
+    })
+    if (!verdict.resumable) {
+      // Fail through the ordinary consumer so the loop gets its loop.finished event and the usual outcome bookkeeping.
+      events = (async function* () {
+        yield { type: 'seam_error', infrastructure: true, message: `Loop interrupted by infrastructure (not the task): the tasks service restarted mid-turn and ${verdict.reason}. Nothing further ran. Recreate the loop to run it again.` }
+      })()
+    }
+  }
+  if (!events) {
+    events = runLoopTurns({
+      db, objective: consumerObjective, initial: null, interruptedTurn: midTurn,
+      spawnTurn: makeTurnSpawner({ spawner, objective, backend, capabilityScope, args, approvalItemId: approvalRow?.inbox_item_id || null, approvedHostId: approvalRow?.spawn_host_id || null }),
+      control: turnControl, firstBody: buildLoopPayloadText(objective), verifyDone: makeVerifier(options, objective, capabilityScope),
+      runAction: makeActionRunner(db, options, consumerObjective, capabilityScope), ...clockOpts,
+    })
+  }
+  const startSeq = db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE objective_id = ?').get(objective.id).n
+  emitProgress(objective.id, {
+    type: 'objective_reconciled',
+    message: midTurn ? 'Loop was mid-turn when the service restarted: resuming the interrupted turn' : 'Loop was waiting between turns when the service restarted: resumed',
+    origin: 'boot',
+  })
+  const consumerPromise = trackPoll(
+    objective.id,
+    consumeLoopEvents(db, consumerObjective, events, startSeq, {
+      turnControl,
+      ...clockOpts,
+      exitPredicateDeps: options.exitPredicateDeps,
+      env: options.env,
+      stuckThreshold: options.stuckThreshold,
+      sandboxGrantFn: options.sandboxGrantFn,
+      host: options.host,
+      wardCheckFn: options.wardCheckFn,
+      wardGraceMs: options.wardGraceMs,
+      liveTimers: options.liveTimers,
+      interruptFn,
+    }).catch(err => {
+      console.error(`[LoopDispatch] Event consumer error for ${objective.id}:`, err.message)
+    })
+  )
+  options.consumerPromise = consumerPromise
+  return { success: true, loopSessionId: objective.loop_session_id || undefined }
 }

@@ -12,8 +12,22 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync as realSpawnSync } from 'node:child_process';
-import { qArt, colorOn } from './banner.js';
+import { colorOn } from './banner.js';
+import { qLines, qDims } from '../quoxon/qart.js';
+
+/**
+ * The session banner's Q is quoxon's settled vector horned-Q (the face of the app, same mark as
+ * bare `quox` and cli.quox.ai), not the old half-block bitmap. 'small' for a narrow terminal, 'mid'
+ * otherwise. Returns the art rows and their visible width (used to pad the text column alignment).
+ */
+function introArt(color, cols) {
+  const size = cols && cols < 72 ? 'small' : 'mid';
+  return { lines: qLines(size, { color }), width: qDims(size).cols };
+}
 import { startHeartbeat as realStartHeartbeat } from './sessionHeartbeat.js';
+import { applyFooter, isQuoxSession, sessionExitCommand } from './sessionFooter.js';
+import { attachHandover, readTmuxVersion, popupFailed } from './attachHandover.js'; // AS-28
+import { lastActiveFor, lastActiveText, compareIdle } from './sessionLastActive.js';
 
 const NAME_RE = /^[A-Za-z0-9._-]{1,48}$/;
 export const PREFIX = 'quox-';
@@ -37,8 +51,6 @@ export function autoName(now = new Date()) {
 export const PROGRAMS = {
   claude: { tag: '', bin: 'claude', resumeHint: (n) => `quox claude --resume ${n}` },
   codex: { tag: 'codex-', bin: 'codex', resumeHint: (n) => `quox codex resume ${n}` },
-  // gemini resumes by index or "latest" (--resume latest | --resume N), not by name.
-  gemini: { tag: 'gemini-', bin: 'gemini', resumeHint: () => 'quox gemini --resume latest' },
   tui: { tag: 'tui-', bin: 'quox', resumeHint: (n) => `quox tui --governed --name ${n}` },
 };
 
@@ -119,7 +131,7 @@ export function planLaunch({ name, args = [], env = {}, alive = false, resume = 
     return { mode: resume ? 'RESUME' : 'NEW', tmuxSession, cmd: cmdArgv, ...(Object.keys(penv).length ? { env: penv } : {}) };
   }
   if (alive) {
-    return { mode: 'REATTACH', tmuxSession, cmd: ['tmux', 'attach-session', '-t', tmuxSession] };
+    return { mode: 'REATTACH', tmuxSession, cmd: ['tmux', 'attach-session', '-t', '=' + tmuxSession] }; // exact, never a prefix match
   }
   return {
     mode: resume ? 'RESUME' : 'NEW',
@@ -162,10 +174,10 @@ export function howItWorksLines({ name, program = 'claude', bare }) {
   ];
 }
 
-export function renderIntro({ name, host, mode, tmuxSession, note, program = 'claude', preattach }, { color = false } = {}) {
+export function renderIntro({ name, host, mode, tmuxSession, note, program = 'claude', preattach }, { color = false, cols = process.stdout?.columns } = {}) {
   const b = (s) => (color ? `\x1b[1m${s}\x1b[0m` : s);
   const d = (s) => (color ? `\x1b[2m${s}\x1b[0m` : s);
-  const art = qArt(color);
+  const { lines: art, width: artW } = introArt(color, cols);
   const modeText = {
     NEW: 'NEW',
     REATTACH: 'REATTACH (same process, no context reload)',
@@ -184,7 +196,7 @@ export function renderIntro({ name, host, mode, tmuxSession, note, program = 'cl
     b('How this works'),
     ...howItWorksLines({ name, program }).map(([k, v]) => `${d(k.padEnd(19))}${v}`),
   ];
-  const w = art[0] ? 14 : 0;
+  const w = art[0] ? artW : 0;
   const lines = [];
   for (let i = 0; i < Math.max(art.length, text.length); i++) {
     lines.push(`  ${art[i] || ' '.repeat(w)}   ${text[i] || ''}`);
@@ -205,8 +217,17 @@ export function renderHelp({ name, program } = {}) {
   const n = name || '<name>';
   const p = program || (name ? programOf(name) : 'claude');
   const lines = howItWorksLines({ name: n, program: p, bare: name ? bareName(name) : '<name>' });
-  return ['QUOX GOVERNED SESSION: How this works', '', ...lines.map(([k, v]) => `${k.padEnd(19)}${v}`), ''].join('\n');
+  return ['QUOX GOVERNED SESSION: How this works', '', ...lines.map(([k, v]) => `${k.padEnd(19)}${v}`), '', ...SESSIONS_WORDS, ''].join('\n');
 }
+
+/** QUOXIDENTITY AS-3: the four words, one example each. A name can be a session, an agent or a slot. */
+export const SESSIONS_WORDS = [
+  'Your sessions, four words (a name can be a session, an agent or a slot):',
+  '  quox sessions all              what is running, busy or idle, and agents that are off',
+  '  quox sessions peek vulcan      its last 40 lines, read only, never types',
+  '  quox sessions attach vulcan    go in; an agent that is off starts after a y/N',
+  '  quox sessions kill vulcan      stop it; its conversation and address are kept',
+];
 
 function defaults(over = {}) {
   return {
@@ -219,11 +240,22 @@ function defaults(over = {}) {
     // QUOXON J1: register + heartbeat each tmux session the wrapper starts. An
     // injected spawnSync (tests) means no real child unless startHeartbeat is injected too.
     startHeartbeat: over.spawnSync ? () => {} : realStartHeartbeat,
+    // AS-6: which `/session exit` form works here (sessionFooter.js). Injected spawnSync (tests): none unless injected.
+    sessionExit: over.spawnSync ? () => false : () => sessionExitCommand(),
     ...over,
   };
 }
 
 const tmuxMissing = (r) => r && r.error && r.error.code === 'ENOENT';
+
+/** The tmux session this client is in (inside $TMUX), or null. Never throws. */
+function currentTmuxSession(d) {
+  try {
+    const r = d.spawnSync('tmux', ['display-message', '-p', '#{session_name}'], { encoding: 'utf8' });
+    if (!r || r.error || r.status !== 0) return null;
+    return String(r.stdout || '').trim() || null;
+  } catch { return null; }
+}
 
 /** tmux -V output to [major, minor], or null if unknown. */
 export function parseTmuxVersion(out) {
@@ -256,7 +288,115 @@ export function ensureHelpBinding(d) {
   return r && r.status === 0 ? 'bound' : 'failed';
 }
 
-export function runGoverned({ program = 'claude', name, args = [], resume = false, noTmux = false, bin, preattach }, over) {
+/**
+ * SESSION-LAUNCH-DEDUPE: tmux session names are case-sensitive but conversation names are not, so
+ * `--resume quoxon` must find `quox-QUOXON`. Returns the real session name or null.
+ */
+export function findSessionCI(d, wanted) {
+  const r = d.spawnSync('tmux', ['list-sessions', '-F', '#{session_name}'], { encoding: 'utf8' });
+  if (!r || r.error || r.status !== 0) return null;
+  const w = String(wanted).toLowerCase();
+  const names = String(r.stdout || '').split('\n').map((l) => l.split('\t')[0].trim()).filter(Boolean);
+  return names.find((n) => n.toLowerCase() === w) || null;
+}
+
+const PS_RE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/;
+const base = (t) => String(t || '').split('/').pop();
+
+/** True when argv is a claude process resuming `name` (case-insensitive), also via `node .../claude`. */
+export function resumesName(args, name) {
+  const t = String(args).trim().split(/\s+/);
+  let i = 0;
+  if (base(t[0]) === 'node' && base(t[1]) === 'claude') i = 1;
+  else if (base(t[0]) !== 'claude') return false;
+  const want = String(name).toLowerCase();
+  for (let k = i + 1; k < t.length; k++) {
+    if ((t[k] === '--resume' || t[k] === '-r') && String(t[k + 1] || '').toLowerCase() === want) return true;
+    if (t[k].startsWith('--resume=') && t[k].slice(9).toLowerCase() === want) return true;
+  }
+  return false;
+}
+
+/** Live claude processes already holding conversation `name`: [{ pid, tty, tmux }]. */
+export function findLiveHolders(d, name) {
+  const ps = d.spawnSync('ps', ['-eo', 'pid=,ppid=,tty=,args='], { encoding: 'utf8' });
+  if (!ps || ps.error || ps.status !== 0) return [];
+  const procs = new Map();
+  for (const line of String(ps.stdout || '').split('\n')) {
+    const m = PS_RE.exec(line);
+    if (m) procs.set(Number(m[1]), { pid: Number(m[1]), ppid: Number(m[2]), tty: m[3], args: m[4] });
+  }
+  const self = d.pid ?? process.pid;
+  const hits = [...procs.values()].filter((p) => p.pid !== self && p.pid !== process.ppid && resumesName(p.args, name));
+  if (!hits.length) return [];
+  const panes = new Map();
+  const lp = d.spawnSync('tmux', ['list-panes', '-a', '-F', '#{pane_pid} #{session_name}'], { encoding: 'utf8' });
+  if (lp && !lp.error && lp.status === 0) {
+    for (const l of String(lp.stdout || '').split('\n')) {
+      const m = /^(\d+)\s+(\S+)$/.exec(l.trim());
+      if (m) panes.set(Number(m[1]), m[2]);
+    }
+  }
+  return hits.map((p) => {
+    let tmux = null;
+    for (let pid = p.pid, hops = 0; pid > 1 && hops < 32 && !tmux; hops++) { tmux = panes.get(pid) || null; pid = procs.get(pid)?.ppid ?? (hops === 0 ? p.ppid : 0); }
+    return { pid: p.pid, tty: p.tty, tmux };
+  });
+}
+
+/** The conversation name a claude argv resumes (`--resume X`, `-r X`, `--resume=X`), or null. */
+function resumedName(args) {
+  const t = String(args).trim().split(/\s+/);
+  let i = 0;
+  if (base(t[0]) === 'node' && base(t[1]) === 'claude') i = 1;
+  else if (base(t[0]) !== 'claude') return null;
+  for (let k = i + 1; k < t.length; k++) {
+    if ((t[k] === '--resume' || t[k] === '-r') && t[k + 1]) return t[k + 1];
+    if (t[k].startsWith('--resume=') && t[k].length > 9) return t[k].slice(9);
+  }
+  return null;
+}
+
+const PS_AGE_RE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(.*)$/;
+
+/**
+ * Every live `claude --resume <name>` on this box (same argv detection as findLiveHolders):
+ * [{ name, pid, tty, tmux, ageSec }]. tmux is the enclosing tmux session or null. [] if ps fails.
+ */
+export function listLiveSessions(d) {
+  const ps = d.spawnSync('ps', ['-eo', 'pid=,ppid=,tty=,etimes=,args='], { encoding: 'utf8' });
+  if (!ps || ps.error || ps.status !== 0) return [];
+  const procs = new Map();
+  for (const line of String(ps.stdout || '').split('\n')) {
+    const m = PS_AGE_RE.exec(line);
+    if (m) procs.set(Number(m[1]), { pid: Number(m[1]), ppid: Number(m[2]), tty: m[3], ageSec: Number(m[4]), args: m[5] });
+  }
+  const self = d.pid ?? process.pid;
+  const hits = [...procs.values()].filter((p) => p.pid !== self && resumedName(p.args));
+  if (!hits.length) return [];
+  const panes = new Map();
+  const lp = d.spawnSync('tmux', ['list-panes', '-a', '-F', '#{pane_pid} #{session_name}'], { encoding: 'utf8' });
+  if (lp && !lp.error && lp.status === 0) {
+    for (const l of String(lp.stdout || '').split('\n')) {
+      const m = /^(\d+)\s+(\S+)$/.exec(l.trim());
+      if (m) panes.set(Number(m[1]), m[2]);
+    }
+  }
+  return hits.map((p) => {
+    let tmux = null;
+    for (let pid = p.pid, hops = 0; pid > 1 && hops < 32 && !tmux; hops++) { tmux = panes.get(pid) || null; pid = procs.get(pid)?.ppid ?? (hops === 0 ? p.ppid : 0); }
+    return { name: resumedName(p.args), pid: p.pid, tty: p.tty, tmux, ageSec: p.ageSec };
+  });
+}
+
+/** AS-18: --as / --slot on a session that is already running: not applied, and the way to do it. */
+export function notAppliedLine(name, pre) {
+  const flags = [pre.agent ? `--as ${pre.agent}` : null, pre.slot ? `--slot ${pre.slot}` : null].filter(Boolean).join(' and ');
+  const how = [pre.agent ? `ask it to attach: quox sessions attach ${name} --as ${pre.agent}` : null, pre.slot ? `inside it, quox slot checkout ${pre.slot} --session ${name}` : null].filter(Boolean).join('; ');
+  return `${name} is already running, so ${flags} was not applied (an agent or slot attaches when a session starts). To add it now, ${how}.`;
+}
+
+export function runGoverned({ program = 'claude', name, args = [], resume = false, noTmux = false, force = false, bin, preattach }, over) {
   const d = defaults(over);
   const n = name || autoName(d.now());
   if (program === 'run') {
@@ -283,24 +423,63 @@ export function runGoverned({ program = 'claude', name, args = [], resume = fals
       return 1;
     }
     alive = r.status === 0;
+    if (!alive && resume && program === 'claude') {
+      const real = findSessionCI(d, PREFIX + full);
+      if (real) {
+        // Same conversation, different case: attach, never start a second Claude.
+        if (preattach && (preattach.agent || preattach.slot)) d.write(`${notAppliedLine(n, preattach)}\n`); // AS-18
+        const attach = `tmux attach -t ${real}`;
+        if (!(d.isTTY ?? process.stdout.isTTY)) { d.write(`${n} is already running in tmux ${real}. Attach: ${attach}\n`); return 0; }
+        let exitCmd = false;
+        try { exitCmd = d.sessionExit() || false; } catch { exitCmd = false; }
+        applyFooter(d.spawnSync, real, { exitCmd }); // AS-6: the way back, before the attach
+        const a = d.spawnSync('tmux', ['attach-session', '-t', '=' + real], { stdio: 'inherit' }); // exact, never a prefix match
+        return a && typeof a.status === 'number' ? a.status : 0;
+      }
+    }
+  }
+  if (!alive && resume && program === 'claude' && !force) {
+    const [h] = findLiveHolders(d, n);
+    if (h) {
+      const where = h.tmux ? `tmux ${h.tmux}` : `not in tmux on ${h.tty}`;
+      if (preattach && (preattach.agent || preattach.slot)) d.write(`${notAppliedLine(n, preattach)}\n`); // AS-18
+      d.write(`${n} is already running (pid ${h.pid}, ${where}). ${h.tmux ? `Attach: tmux attach -t ${h.tmux}. ` : ''}To start a second copy anyway: --force.\n`);
+      return 1;
+    }
   }
   const plan = planLaunch({ name: n, args, env: d.env, alive, resume, noTmux, program, bin, preattach });
+  // AS-18 (QUOXON 2026-11-18: `quox claude --resume X --as atlas` did not attach): the agent and slot attach only when a
+  // session STARTS (the start hook reads QUOX_PREATTACH_*). Going back into a running one cannot apply them; say so
+  // instead of dropping --as / --slot in silence.
+  if (plan.mode === 'REATTACH' && preattach && (preattach.agent || preattach.slot)) d.write(`${notAppliedLine(n, preattach)}\n`);
   const shown = program === 'run' ? bin : program;
   d.write(renderIntro({ name: full, host: d.hostname(), mode: plan.mode, tmuxSession: plan.tmuxSession, note: plan.note, program: shown, preattach }, { color: d.color }));
   let cmd = plan.cmd;
   const viaTmux = cmd[0] === 'tmux';
   if (viaTmux) {
     const state = ensureHelpBinding(d);
-    if (state === 'cold' && plan.mode !== 'REATTACH') {
-      // No tmux server yet: create the session detached so a server exists,
-      // bind the help key into it, then attach.
+    if (plan.mode !== 'REATTACH' && (state === 'cold' || program === 'claude')) {
+      // Create the session detached, then attach. A Claude session always (AS-6: a session option, the way-back
+      // footer, can only be set once the session exists, and it must be on screen from the first frame). Any program
+      // when no tmux server is up yet (cold): the detached create brings the server up so the help key can be bound.
       const created = d.spawnSync('tmux', ['new-session', '-d', ...tmuxEnvArgs(preattachEnv(preattach)), '-s', plan.tmuxSession, '--', ...programCmd(program, args, bin)], { stdio: 'ignore' });
       if (created && created.status !== 0) {
         d.write('Could not start the tmux session.\n');
         return 1;
       }
-      ensureHelpBinding(d);
-      cmd = ['tmux', 'attach-session', '-t', plan.tmuxSession];
+      if (state === 'cold') ensureHelpBinding(d);
+      cmd = ['tmux', 'attach-session', '-t', '=' + plan.tmuxSession]; // exact, never a prefix match
+    }
+  }
+  if (program === 'claude' && (viaTmux || (d.env.TMUX && !noTmux))) {
+    // AS-6: the way back stays on screen while inside, set before the attach on the exact =quox-NAME: target. Inside
+    // tmux the program runs in place in the CURRENT session, so that session gets it, and only when it is itself a
+    // quox-NAME session (VULCAN review). Best effort: never blocks the launch.
+    const target = viaTmux ? plan.tmuxSession : currentTmuxSession(d);
+    if (target && isQuoxSession(target)) {
+      let exitCmd = false;
+      try { exitCmd = d.sessionExit() || false; } catch { exitCmd = false; }
+      applyFooter(d.spawnSync, target, { inTmux: Boolean(d.env.TMUX), exitCmd });
     }
   }
   if (viaTmux) {
@@ -321,28 +500,93 @@ export function runGoverned({ program = 'claude', name, args = [], resume = fals
   return r && typeof r.status === 'number' ? r.status : 0;
 }
 
+/**
+ * QUOXIDENTITY AS-3: start a governed claude DETACHED, whatever $TMUX says
+ * (planLaunch runs in place inside tmux; this never does). One process per
+ * name: a live tmux quox-NAME, or a claude already resuming NAME anywhere, is
+ * reported as running and nothing starts; tmux itself refuses a duplicate
+ * -s, so a lost race also ends as running, not as a second copy.
+ * AS-5: args ['--resume', <sessionId>] with cwd (tmux -c) resumes a saved conversation in the directory it ran
+ * in; holds lists more conversation keys (the session id) a live claude may already be resuming.
+ * -> { status: 'started' | 'running' | 'failed', tmuxSession, pid? }
+ */
+export function startDetached({ name, agent = null, slot = null, args, cwd = null, holds = [] } = {}, over) {
+  const d = defaults(over);
+  const tmuxSession = PREFIX + name;
+  if (!validateName(name)) return { status: 'failed', tmuxSession, reason: 'invalid name' };
+  if (cwd != null && !(typeof cwd === 'string' && path.isAbsolute(cwd))) return { status: 'failed', tmuxSession, reason: 'the folder is not an absolute path' }; // VULCAN AS-5
+  const has = () => {
+    const r = d.spawnSync('tmux', ['has-session', '-t', '=' + tmuxSession], { stdio: 'ignore' });
+    return { missing: tmuxMissing(r), alive: !!r && r.status === 0 };
+  };
+  const h0 = has();
+  if (h0.missing) return { status: 'failed', tmuxSession, reason: 'tmux is not installed' };
+  if (h0.alive) return { status: 'running', tmuxSession };
+  for (const key of [name, ...holds]) {
+    const [holder] = findLiveHolders(d, key);
+    if (holder) return { status: 'running', tmuxSession: holder.tmux, pid: holder.pid };
+  }
+  const preattach = agent || slot ? { agent, slot, session: name } : null;
+  const argv = args || ['-n', name];
+  const at = cwd ? ['-c', String(cwd)] : [];
+  const r = d.spawnSync('tmux', ['new-session', '-d', ...tmuxEnvArgs(preattachEnv(preattach)), '-s', tmuxSession, ...at, '--', ...programCmd('claude', argv)], { stdio: 'ignore' });
+  if (!r || r.error || r.status !== 0) {
+    if (has().alive) return { status: 'running', tmuxSession };
+    return { status: 'failed', tmuxSession, reason: (r && r.error && r.error.message) || 'tmux new-session failed' };
+  }
+  ensureHelpBinding(d);
+  // AS-6: the way back, always on screen in this session's own status bar (best effort, never blocks the start).
+  let exitCmd = false;
+  try { exitCmd = (typeof d.sessionExit === 'function' && d.sessionExit()) || false; } catch { exitCmd = false; }
+  applyFooter(d.spawnSync, tmuxSession, { exitCmd });
+  try {
+    d.startHeartbeat({ tmuxSession, backend: 'claude', agent: agent || null, slot: slot || null });
+  } catch { /* the index is best effort; never block the start */ }
+  return { status: 'started', tmuxSession };
+}
+
 function listSessions(d) {
   const r = d.spawnSync('tmux', ['list-sessions', '-F', '#{session_name}\t#{session_created}\t#{session_attached}\t#{session_windows}'], { encoding: 'utf8' });
   if (tmuxMissing(r)) return null;
   return r.status === 0 ? parseSessions(r.stdout) : [];
 }
 
-export function runLs(over) {
+/**
+ * `quox sessions ls [--json] [--sort idle]`. AS-13: a LAST ACTIVE column (the last real tool call in the session's
+ * Claude transcript, sessionLastActive.js), `--json` rows with last_active_at, `--sort idle` longest idle first.
+ * d.lastActive([{ name }]) -> Map(lower-case name -> ISO | null); an injected spawnSync (tests) reads no real transcript
+ * unless lastActive is injected too. A failed read is every row '-', never a failed list.
+ */
+export function runLs(over, { json = false, sort = null } = {}) {
   const d = defaults(over);
+  if (sort != null && sort !== 'idle') {
+    d.write(`--sort takes idle (longest idle first), got ${JSON.stringify(String(sort))}. Nothing was listed.\n`);
+    return 2;
+  }
   const s = listSessions(d);
   if (s === null) {
     d.write('tmux is not installed (apt install tmux / brew install tmux).\n');
     return 1;
   }
   if (!s.length) {
-    d.write('No Quox sessions running. Start one with: quox claude (or quox codex, quox gemini, quox wrap <program>)\n');
+    d.write(json ? '[]\n' : 'No Quox sessions running. Start one with: quox claude (or quox codex, quox wrap <program>)\n');
     return 0;
   }
+  const read = d.lastActive || (over && over.spawnSync ? () => new Map() : (list) => lastActiveFor(list));
+  let last = new Map();
+  try { last = read(s.map((x) => ({ name: x.name }))) || new Map(); } catch { last = new Map(); }
+  const rows = s.map((x) => ({ ...x, last_active_at: last.get(String(x.name).toLowerCase()) ?? null }));
+  if (sort === 'idle') rows.sort((a, b) => compareIdle(a.last_active_at, b.last_active_at));
+  if (json) {
+    d.write(JSON.stringify(rows.map((x) => ({ name: x.name, program: x.program, created: x.created.toISOString(), attached: x.attached, windows: x.windows, last_active_at: x.last_active_at })), null, 2) + '\n');
+    return 0;
+  }
+  const now = d.now().getTime();
   const pad = (v, n) => String(v).padEnd(n);
-  d.write(`${pad('NAME', 24)}${pad('PROGRAM', 12)}${pad('CREATED', 18)}${pad('ATTACHED', 10)}WINDOWS\n`);
-  for (const x of s) {
+  d.write(`${pad('NAME', 24)}${pad('PROGRAM', 12)}${pad('CREATED', 18)}${pad('ATTACHED', 10)}${pad('WINDOWS', 9)}LAST ACTIVE\n`);
+  for (const x of rows) {
     const c = x.created.toISOString().slice(0, 16).replace('T', ' ');
-    d.write(`${pad(x.name, 24)}${pad(x.program, 12)}${pad(c, 18)}${pad(x.attached ? 'yes' : 'no', 10)}${x.windows}\n`);
+    d.write(`${pad(x.name, 24)}${pad(x.program, 12)}${pad(c, 18)}${pad(x.attached ? 'yes' : 'no', 10)}${pad(x.windows, 9)}${lastActiveText(x.last_active_at, now)}\n`);
   }
   return 0;
 }
@@ -378,8 +622,18 @@ export function runAttach(name, over) {
     d.write(`No such session: ${name}. See: quox sessions ls\n`);
     return 1;
   }
-  const verb = d.env.TMUX ? 'switch-client' : 'attach-session';
-  const r = d.spawnSync('tmux', [verb, '-t', PREFIX + name], { stdio: 'inherit' });
+  // AS-28 (quox#2016): inside tmux a popup with a nested attach, so the plain Ctrl-b d comes back here and the person's
+  // own client is never moved; tmux older than 3.2 (or a popup that fails at once) falls back to switch-client.
+  const version = d.env.TMUX ? (typeof d.tmuxVersion === 'function' ? (() => { try { return d.tmuxVersion() || null; } catch { return null; } })() : readTmuxVersion(d.spawnSync)) : null;
+  const plan = attachHandover(PREFIX + name, d.env, { version });
+  if (!plan) { d.write(`Invalid session name "${name}".\n`); return 2; }
+  if (plan.notice) d.write(`${plan.notice}\n`);
+  const t0 = Date.now();
+  let r = d.spawnSync('tmux', plan.args, { stdio: 'inherit' }); // exact, never a prefix match
+  if (plan.mode === 'popup' && plan.fallback && popupFailed(r, Date.now() - t0)) {
+    d.write(`${plan.fallback.notice}\n`);
+    r = d.spawnSync('tmux', plan.fallback.args, { stdio: 'inherit' });
+  }
   return r && typeof r.status === 'number' ? r.status : 0;
 }
 

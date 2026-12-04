@@ -389,6 +389,56 @@ export function registerXCommands(program, ctx) {
       }
     });
 
+  // ── x whoami / accounts ───────────────────────────────────────────────────
+  // quox#867: a focused read of the connected social account (platform, handle,
+  // connection status), without the posting-budget half of `x status`. Backs the
+  // chat read-parity lane (an agent/CLI asking "which X account am I connected as?").
+  x
+    .command('whoami')
+    .alias('accounts')
+    .description('Show the connected X account: platform, handle and connection status')
+    .action(async () => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('v1.tools.execute');
+
+      let cred = null;
+      let credError = null;
+      try {
+        const credData = await client.post(ep.path, {
+          service: ep.service,
+          body: { tool_name: 'twitter_verify_credentials', input: {}, org_id: orgId },
+        });
+        if (credData && credData.success === false) {
+          credError = credData.error || 'unknown error';
+        } else {
+          cred = credData && credData.result ? credData.result : credData;
+        }
+      } catch (err) {
+        credError = err.message;
+      }
+
+      const account = {
+        platform: 'x',
+        connected: !credError && !!cred,
+        handle: cred && cred.username ? `@${cred.username}` : null,
+        name: (cred && cred.name) || null,
+        id: (cred && cred.id) || null,
+        error: credError,
+      };
+
+      if (program.opts().output === 'json') {
+        formatDetail({ accounts: [account] }, { format: 'json' });
+        return;
+      }
+
+      if (credError) {
+        printWarning(`X: not connected (twitter_verify_credentials via POST ${ep.path}): ${credError}`);
+      } else {
+        printSuccess(`X: connected as ${account.handle}${account.name ? ` (${account.name})` : ''}`);
+      }
+    });
+
   // ── x media-root ────────────────────────────────────────────────────────
 
   x

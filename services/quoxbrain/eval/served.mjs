@@ -5,7 +5,7 @@
 //   node eval/served.mjs           run the gate (exit 1 below thresholds)
 //
 // Env (values never printed):
-//   BRAIN_URL             base URL of the instance (default http://localhost:3106). DEV ONLY.
+//   BRAIN_URL             base URL of the instance (default http://127.0.0.1:3106). DEV ONLY.
 //   INTERNAL_SERVICE_KEY  service key (X-Service-Key)
 //   EVAL_ORG_ID           org to evaluate (default: golden file's org)
 //   EVAL_USER_ID          user id sent as X-User-Id (default 'service')
@@ -100,7 +100,7 @@ export function makeQuestion(title, excerpt) {
 function cfg() {
   const num = (k, d) => { const v = Number(process.env[k]); return Number.isFinite(v) && process.env[k] !== undefined && process.env[k] !== '' ? v : d }
   return {
-    base: (process.env.BRAIN_URL || 'http://localhost:3106').replace(/\/+$/, ''),
+    base: (process.env.BRAIN_URL || 'http://127.0.0.1:3106').replace(/\/+$/, ''),
     key: process.env.INTERNAL_SERVICE_KEY || '',
     userId: process.env.EVAL_USER_ID || 'service',
     tenantOrg: process.env.EVAL_TENANT_ORG_ID || 'eval-tenant-probe-org',

@@ -28,7 +28,7 @@ const SCRUBS = [
 // Key names whose VALUE is a credential, matched on whole word parts at any depth.
 const SECRET_KEY_RE = /(^|[_-])(password|passwd|secret|token|tokens|apikey|api_key|api-key|private_key|privatekey|client_secret|authorization|cookie|credential|credentials|session_key|service_key|bearer|jwt|otp|totp|backup_codes|recovery_codes|seed|mnemonic|passphrase)($|[_-])/i;
 // Keys that look secret-shaped but are counts or metadata (max_tokens, token_count...).
-const SAFE_KEY_RE = /(^|[_-])(count|counts|max|min|limit|in|out|used|total|budget|expires|expiry|expires_at|type|types|id|ids|name|names|kind|hint|prefix|last4|fingerprint|status|ttl|scope|scopes)($|[_-])/i;
+const SAFE_KEY_RE = /(^|[_-])(count|counts|max|min|limit|in|out|used|total|budget|expires|expiry|expires_at|type|types|id|ids|name|names|label|labels|kind|hint|prefix|last4|fingerprint|status|ttl|scope|scopes)($|[_-])/i;
 
 const REDACTED = '[redacted]';
 

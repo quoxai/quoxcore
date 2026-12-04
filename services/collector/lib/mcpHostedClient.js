@@ -8,6 +8,8 @@
  * Powers-host at POWERS_HOST_URL handles container spawn, stdio, and JSON-RPC.
  */
 
+const { powersHostHeaders } = require('./powersHostHeaders.js');
+
 const DEFAULT_TIMEOUT_MS = 35_000; // Slightly more than powers-host's 30s timeout
 
 function getPowersHostUrl() {
@@ -22,16 +24,23 @@ function getPowersHostUrl() {
  * @param {object} args        - Tool arguments
  * @param {object} [opts]
  * @param {number} [opts.timeoutMs]
+ * @param {string} opts.orgId  - calling org, sent as X-Quox-Org (required)
  * @returns {Promise<{ ok: boolean, result?: object, error?: string }>}
  */
-async function invokeMcpHostedTool(toolId, toolName, args, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+async function invokeMcpHostedTool(toolId, toolName, args, { timeoutMs = DEFAULT_TIMEOUT_MS, orgId } = {}) {
+  // FND_01M6V4BM290E1G6AG25QP2B93E: powers-host binds the invoke to the org
+  // that owns the tool. No org means no request (fail closed).
+  if (typeof orgId !== 'string' || orgId.length === 0) {
+    return { ok: false, error: 'mcp_hosted_no_org: caller org is required' };
+  }
+
   const url = `${getPowersHostUrl()}/internal/mcp-hosted/${encodeURIComponent(toolId)}/invoke`;
 
   let resp;
   try {
     resp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: powersHostHeaders({ orgId, json: true }),
       body: JSON.stringify({ tool: toolName, args: args || {} }),
       signal: AbortSignal.timeout(timeoutMs),
     });

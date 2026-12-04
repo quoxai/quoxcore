@@ -1,0 +1,86 @@
+/*
+ * QLLAMA P10 (/qllama). LAYOUT and the one bespoke widget only: every panel,
+ * meter, stat, pill, table and banner is a global qx-* class (QX_INDEX.md).
+ * No panel backgrounds, no grey text, no dark hex here.
+ */
+
+.qx-view.qllama-view {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Content column + docked agent column (a 48px spine when collapsed).
+   flex-basis auto, not 0: the host mounts bundle routes inside a block-level
+   [data-plugin-root] div, so .qllama-view has an auto height there and a zero
+   basis collapsed the whole body to 0px (live blank /qllama, 2026-11-24). */
+.qllama-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 48px;
+  gap: 16px;
+}
+.qllama-shell[data-docked="true"] { grid-template-columns: minmax(0, 1fr) 340px; }
+.qllama-main { min-width: 0; }
+.qllama-agent { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.qllama-agent > * { flex: 1 1 auto; min-height: 0; }
+@media (max-width: 1100px) {
+  .qllama-shell[data-docked="true"] { grid-template-columns: minmax(0, 1fr) 300px; }
+}
+
+.qllama-title { font-weight: 800; letter-spacing: 0.14em; font-size: 15px; color: #fff; }
+
+/* Dense btop grid: panels floor at 320px; the throughput panel spans two columns when it can. */
+.qllama-grid { --qx-grid-min: 320px; }
+.qllama-panel--wide { grid-column: span 2; }
+@media (max-width: 900px) { .qllama-panel--wide { grid-column: auto; } }
+.qllama-panel__head { margin-bottom: 8px; }
+
+/* Label | bar | value, one line. */
+.qllama-meter {
+  display: grid;
+  grid-template-columns: minmax(64px, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.qllama-meter__label { color: rgba(255, 255, 255, 0.85); white-space: nowrap; }
+.qllama-meter__value { font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; color: #fff; white-space: nowrap; }
+
+.qllama-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); column-gap: 16px; }
+.qllama-kv-grid .qx-stat-row { padding: 6px 0; }
+
+.qllama-cores { grid-template-columns: repeat(auto-fill, minmax(54px, 1fr)); }
+.qllama-cores .qx-heatmap__cell { aspect-ratio: auto; min-height: 52px; cursor: default; }
+.qllama-temps { grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); }
+.qllama-temps .qx-heatmap__cell { aspect-ratio: auto; min-height: 44px; cursor: default; }
+
+.qllama-mono { font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; }
+.qllama-strong { font-weight: 700; color: #fff; }
+.qllama-note { margin: 0; font-size: 12px; color: rgba(255, 255, 255, 0.75); }
+.qllama-text--warn { color: #f59e0b; }
+.qllama-text--crit { color: #f87171; }
+.qllama-spark-empty { font-size: 11px; color: rgba(255, 255, 255, 0.7); font-family: var(--font-mono, monospace); }
+.qllama-model + .qllama-model { padding-top: 8px; border-top: 1px solid var(--m-border-default); }
+
+/* The btop braille graph: monospace dots painted with the cyan/violet gradient. */
+.qllama-braille {
+  margin: 0;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: pre;
+  overflow: hidden;
+  max-width: 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.qllama-braille--cyan { background-image: linear-gradient(180deg, #38bdf8 0%, #22d3ee 55%, #a855f7 100%); }
+.qllama-braille--violet { background-image: linear-gradient(180deg, #c084fc 0%, #a855f7 55%, #38bdf8 100%); }

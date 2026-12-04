@@ -80,6 +80,8 @@ function pendingApprovalResultFields(needsApproval) {
     summary: needsApproval.summary || 'Approval required (delegated to a specialist)',
     risk: needsApproval.risk || null,
     delegated: true,
+    // QUOXON held-not-sent: which action is held, so the grounding contract can correct a "sent" claim made after a delegation
+    ...(needsApproval.tool ? { held_tool: needsApproval.tool } : {}),
   };
 }
 

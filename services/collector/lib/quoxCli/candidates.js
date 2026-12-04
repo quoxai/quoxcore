@@ -12,7 +12,8 @@
  *   2. the leaf tree itself (path words + description).
  * Ranking: BM25 over one document per leaf (its asks, its path words weighted up, its
  * description), dependency-free, built once per process and kept in memory (~2-5 ms to
- * score an ask). Never-class leaves are not indexed.
+ * score an ask). Never-class leaves are indexed apart, as a suggest-only shortlist (suggestOnlyCandidates):
+ * chat may name them for the person to run, never run them.
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -25,10 +26,13 @@ const DEFAULT_UTTERANCE_SOURCES = [
   path.join(COLLECTOR_ROOT, 'config', 'cliUtterances'),
   path.join(COLLECTOR_ROOT, '..', '..', 'docs', 'matrix', 'sources', 'utterances'),
 ];
+// Main red 2026-11-27: "go" is a light verb like "get" ("go against", "go back", "go in"), not a topic word. As a term it
+// tied three unrelated leaves to "survey results go against our growth assumption" and pushed intel evidence add out of
+// the top 5 once notes restore became runnable (198e48562). No indexed leaf has "go" in its path.
 const STOP = new Set(('a an the and or to of in on for with me my we our you your is are do does what which who how can please hey i it '
   + 'this that there have has be any all some am was were will would could should just from at by as so if into about up out get '
   + 'want need show tell give see let know us them they their its im ive id dont thing things one ones now right currently '
-  + 'quox').split(' '));
+  + 'go quox').split(' '));
 const PATH_WEIGHT = 3;
 const K1 = 1.2;
 const WRITE_ON_READ = 0.7;
@@ -75,7 +79,7 @@ function readUtterances(source) {
 
 /**
  * Build the index. exclude: Set of "leaf\u0000ask" pairs left out (held-out evaluation).
- * -> { source, docs:[{leaf,class,description,len,tf:Map,group,verb,flags}], df:Map, n, avgdl }
+ * -> { source, docs:[{leaf,class,description,len,tf:Map,group,verb,flags,facts}], df:Map, n, avgdl }
  */
 function buildIndex({ utterancesDir = null, exclude = null } = {}) {
   const tree = loadTree();
@@ -86,12 +90,24 @@ function buildIndex({ utterancesDir = null, exclude = null } = {}) {
     const u = readUtterances(src);
     if (u) { source = 'utterances'; asks = u; break; }
   }
-  const docs = [];
-  const exact = new Map(); // normalized utterance -> Set(doc index)
+  const main = [];
+  const never = [];
   for (const [leaf, def] of Object.entries(tree.leaves || {})) {
     const cls = classifyLeaf(leaf, { tree, policy });
-    if (cls.class === 'never') continue;
     if (asks && !asks.has(leaf)) continue;
+    // QUOXON-CLI (owner: "connect my email"): a never leaf is never RUN from chat, but chat still knows it exists, in
+    // a separate suggest-only shortlist with its own statistics (the runnable ranking is untouched). Hidden commands
+    // are internal, so they are not suggested either.
+    if (cls.class === 'never') { if (!def.hidden) never.push([leaf, def, cls]); continue; }
+    main.push([leaf, def, cls]);
+  }
+  return { source, ...indexDocs(main, asks, exclude), suggest: { source, ...indexDocs(never, asks, exclude) } };
+}
+
+function indexDocs(entries, asks, exclude) {
+  const docs = [];
+  const exact = new Map(); // normalized utterance -> Set(doc index)
+  for (const [leaf, def, cls] of entries) {
     const tf = new Map();
     const bump = (t, w) => tf.set(t, (tf.get(t) || 0) + w);
     let len = 0;
@@ -106,7 +122,7 @@ function buildIndex({ utterancesDir = null, exclude = null } = {}) {
     }
     const parts = leaf.split(' ');
     const flags = (def.options || []).map((o) => String(o.long || '').replace(/^--/, '')).flatMap((v) => v.split('-'));
-    docs.push({ leaf, class: cls.class, description: def.description || '', len, tf, group: stem(parts[0]), verb: new Set(parts[parts.length - 1].split('-')), flags: new Set(flags) });
+    docs.push({ leaf, class: cls.class, reason: cls.reason, description: def.description || '', len, tf, group: stem(parts[0]), verb: new Set(parts[parts.length - 1].split('-')), flags: new Set(flags) });
   }
   const df = new Map();
   const postings = new Map(); // term -> doc indexes (only docs containing the term are scored)
@@ -117,8 +133,9 @@ function buildIndex({ utterancesDir = null, exclude = null } = {}) {
       postings.get(t).push(i);
     }
   });
+  for (const d of docs) d.facts = docFacts(d);
   const avgdl = docs.reduce((a, d) => a + d.len, 0) / Math.max(1, docs.length);
-  return { source, docs, df, postings, n: docs.length, avgdl, groups: new Set(docs.map((d) => d.group)), exact };
+  return { docs, df, postings, n: docs.length, avgdl, groups: new Set(docs.map((d) => d.group)), exact };
 }
 
 let _cache = null;
@@ -140,17 +157,44 @@ function actionWords() {
 
 // #914: a write leaf whose own words (3+) are ALL in the ask is being asked about, not run:
 // "what app url is this server configured with" is the read of `server config app-url`.
-function namesWholeLeaf(leaf, q) {
-  const w = leaf.replace(/-/g, ' ').split(' ').map(stem);
+// w: the leaf's own words, stemmed (worked out once per doc in docFacts).
+function namesWholeWords(w, q) {
   return w.length >= 3 && w.every((x) => q.some((t) => t === x || (x.length >= 6 && t.length >= 6 && t.slice(0, 6) === x.slice(0, 6))));
+}
+
+// A name introduced by "called / named / titled": up to five words, ending at punctuation, a quote or a clause word
+// ("a hat called Support and I want to delete it" keeps "delete").
+const NAME_SPAN = /\b(?:called|named|titled)\s+(?:(?!(?:and|then|but|so|to|which|that|because)\b)[^\s,.?!;:"“”]+\s*){1,5}/gi;
+const NAME_HINT = /called|named|titled/i;
+const withoutNames = (text) => String(text || '').replace(NAME_SPAN, ' ');
+
+// Per-doc ranking facts that never depend on the ask, worked out once per doc (not once per ask per candidate).
+const verbRankOf = (leaf) => { const v = leaf.split(' ').pop(); return v === 'list' ? 0 : ['show', 'status', 'get'].includes(v) ? 1 : 2; };
+function docFacts(d) {
+  const { ACTION_WORDS } = actionWords();
+  // said(v): the ask has v itself or one of its action words, all stemmed.
+  const saidStems = (vs) => [...new Set([...vs].flatMap((v) => [stem(v), ...(ACTION_WORDS[v] || []).map(stem)]))];
+  return {
+    verbStems: saidStems(d.verb),
+    flagStems: saidStems(d.flags),
+    leafWords: d.leaf.replace(/-/g, ' ').split(' ').map(stem),
+    verbRank: verbRankOf(d.leaf),
+    classRank: d.class === 'read' ? 0 : 1,
+  };
 }
 
 /** Rank against a given index (exported for held-out evaluation). */
 function rankWithIndex(c, message, { k = 5 } = {}) {
   const q = [...new Set(terms(message))];
   // An ask with no action word ("which engagements do we have") is a read: reads lead ties.
-  const { ACTION_WORDS, all } = actionWords();
-  const isAct = q.some((t) => all.has(t));
+  const { all } = actionWords();
+  // Main red 2026-11-27: the words of a name ("a comparison called Morning hat check-ins") are not the person's
+  // instruction. "called" stems to a rename word and "check-ins" to a tick word, so the read never stepped writes
+  // back and `hat delete` outranked `trace comparison get`. Action words are read with the name left out.
+  // Asks with no "called / named / titled" have no name to leave out, so the name pass is skipped.
+  const qa = NAME_HINT.test(String(message || '')) ? [...new Set(terms(withoutNames(message)))] : q;
+  const qaSet = new Set(qa);
+  const isAct = qa.some((t) => all.has(t));
   const scores = new Map();
   const tree = c.source === 'leaf_tree';
   for (const t of q) {
@@ -168,27 +212,28 @@ function rankWithIndex(c, message, { k = 5 } = {}) {
     }
   }
   const namedGroups = q.filter((t) => c.groups && c.groups.has(t));
-  const said = (v) => q.includes(stem(v)) || (ACTION_WORDS[v] || []).some((w) => q.includes(stem(w)));
-  const scored = [];
+  const qSet = new Set(q);
+  const saidAny = (stems) => stems.some((s) => qaSet.has(s));
+  const ranked = [];
   for (const [i, base] of scores) {
     const d = c.docs[i];
+    const f = d.facts;
     let score = base;
     // The ask names this leaf's group (+0.5); its action word names the leaf's verb (+1.5)
     // or one of its flags (+1, "make" -> --create).
-    if (q.includes(d.group)) score += tree ? 1 : 0.5;
+    if (qSet.has(d.group)) score += tree ? 1 : 0.5;
     // quox#882: the ask names a surface ("workflow") and this leaf belongs to another one it
     // doesn't name ("quoxbox workflows", "x search"): that leaf only shares a word, so it steps
     // back behind the named surface's own leaves. Naming the family ("quoxbox workflows") undoes it.
     else if (namedGroups.length && !tree) score *= OTHER_SURFACE;
-    if (isAct) { if ([...d.verb].some(said)) score += tree ? 3 : 1.5; else if ([...d.flags].some(said)) score += tree ? 2 : 1; }
+    if (isAct) { if (saidAny(f.verbStems)) score += tree ? 3 : 1.5; else if (saidAny(f.flagStems)) score += tree ? 2 : 1; }
     // A question with no action word is almost always "show me": writes step back (J2).
-    else if (d.class !== 'read' && !tree && !namesWholeLeaf(d.leaf, q)) score *= WRITE_ON_READ;
-    scored.push({ leaf: d.leaf, class: d.class, description: d.description, score: Math.round(score * 100) / 100 });
+    else if (d.class !== 'read' && !tree && !namesWholeWords(f.leafWords, q)) score *= WRITE_ON_READ;
+    ranked.push({ row: { leaf: d.leaf, class: d.class, description: d.description, score: Math.round(score * 100) / 100 }, f });
   }
   // Near-ties: reads before writes on a non-action ask, then the listing verbs.
-  const verbRank = (leaf) => { const v = leaf.split(' ').pop(); return v === 'list' ? 0 : ['show', 'status', 'get'].includes(v) ? 1 : 2; };
-  const classRank = (cls) => (cls === 'read' ? 0 : 1);
-  scored.sort((a, b) => (tree && !isAct && (classRank(a.class) - classRank(b.class))) || (b.score - a.score) || (!isAct && (classRank(a.class) - classRank(b.class))) || (verbRank(a.leaf) - verbRank(b.leaf)) || a.leaf.localeCompare(b.leaf));
+  ranked.sort(({ row: a, f: fa }, { row: b, f: fb }) => (tree && !isAct && (fa.classRank - fb.classRank)) || (b.score - a.score) || (!isAct && (fa.classRank - fb.classRank)) || (fa.verbRank - fb.verbRank) || a.leaf.localeCompare(b.leaf));
+  const scored = ranked.map((x) => x.row);
   // The best score this ask could reach (every word matched at full weight); a word the
   // corpus never saw counts at full idf, so off-topic chat normalizes low.
   let maxScore = 0;
@@ -245,8 +290,8 @@ function strongCliMatch(message) {
 }
 
 // Path words people never type: the ask says the human word.
-const PATH_ALIASES = { tg: ['telegram'], sso: ['single', 'signon'] };
-const LEAF_VERBS = new Set(['list', 'show', 'get', 'status', 'read', 'view', 'ls', 'info', 'stats']);
+const PATH_ALIASES = { tg: ['telegram'], sso: ['single', 'signon'], stat: ['statistics'] };
+const LEAF_VERBS = new Set(['list', 'show', 'get', 'status', 'read', 'view', 'ls', 'info']);
 const sameWord = (a, b) => a === b || (a.length >= 6 && b.length >= 6 && a.slice(0, 6) === b.slice(0, 6));
 /**
  * #914: the top-ranked leaf whose own words all appear in the ask ("which slot bridges
@@ -271,13 +316,72 @@ function leafNamedMatch(message) {
   return { leaf: a.leaf, class: a.class, words: [...new Set([parts[0], ...words])] };
 }
 
+// QUOXON-CLI (owner, live: "connect my email" -> "I couldn't find the exact connect command"). A never leaf is
+// suggest-only: chat may NAME it for the person to run in their own terminal and never runs it (quox_cli and
+// quox_cli_write still refuse it). One leaf at most, and only when it fits the ask: a verbatim corpus ask, or a score
+// that reaches SUGGEST_VS_RUNNABLE of the best runnable leaf's and leads the next never leaf by SUGGEST_MARGIN
+// ("list my slots" keeps slot list and suggests nothing).
+const SUGGEST_VS_RUNNABLE = 0.6;
+const SUGGEST_MARGIN = 1.25;
+// A connect leaf that takes the secret inline has a safer twin: a one-time browser link, so the secret never touches
+// chat or argv. It is a write the server refuses to an agent, so it too is the person's own command.
+const CONNECT_LINK_LEAF = 'vault connect';
+// Mining is how people say "go and find new ones": scan, comb or hunt our data for new opportunities or prospects.
+// Find, pull and dig are read verbs too ("find opportunity 12", "pull up our opportunities", "dig into this
+// investigation"), so they are not mine's synonyms.
+const SUGGEST_VERB_ALIASES = { connect: ['hook', 'link', 'plug', 'attach'], mine: ['scan', 'comb', 'hunt', 'unearth', 'uncover', 'prospect'] };
+function suggestOnlyCandidates(message, { utterancesDir = null } = {}) {
+  try {
+    const c = corpus(utterancesDir);
+    if (!c.suggest || !c.suggest.n) return [];
+    const r = rankWithIndex(c.suggest, message, { k: 2 });
+    const [a, b] = r.candidates;
+    if (!a || !(a.score > 0) && r.exact !== a.leaf) return [];
+    // A runnable leaf that matches strongly and outscores the never leaf owns the ask, unless it is that leaf's own
+    // browser-link twin (vault connect for a connect leaf), which is shown beside it as the preferred path.
+    const top = topCandidates(message, 1).candidates[0];
+    const isTwin = top && top.leaf === CONNECT_LINK_LEAF && a.leaf.split(' ').pop() === 'connect';
+    if (top && !isTwin && a.score <= top.score && strongCliMatch(message)) return [];
+    if (r.exact !== a.leaf) {
+      if (top && a.score < top.score * SUGGEST_VS_RUNNABLE) return [];
+      if (b && a.score < b.score * SUGGEST_MARGIN) return [];
+      // The ask must name the never leaf's own verb (or a plain synonym): "check my inbox" shares only the group word
+      // with `inbox respond` and suggests nothing; "hook up my Gmail" names connect.
+      const { ACTION_WORDS } = actionWords();
+      const q = new Set(r.terms || []);
+      const verb = a.leaf.split(' ').pop();
+      const words = [verb, ...verb.split('-'), ...(ACTION_WORDS[verb] || []), ...(SUGGEST_VERB_ALIASES[verb] || [])].map(stem);
+      if (!words.some((w) => q.has(w))) return [];
+    }
+    const tree = loadTree();
+    const d = c.suggest.docs.find((x) => x.leaf === a.leaf);
+    const row = { leaf: a.leaf, class: 'never', suggestOnly: true, reason: (d && d.reason) || '', description: a.description, usage: leafUsage(tree, a.leaf) };
+    if (a.leaf.split(' ').pop() === 'connect' && a.leaf !== CONNECT_LINK_LEAF && tree.leaves[CONNECT_LINK_LEAF]) {
+      row.link = { leaf: CONNECT_LINK_LEAF, usage: leafUsage(tree, CONNECT_LINK_LEAF), description: tree.leaves[CONNECT_LINK_LEAF].description || '' };
+    }
+    return [row];
+  } catch { return []; }
+}
+function leafUsage(tree, leaf) {
+  const def = tree.leaves[leaf] || {};
+  const pos = (def.args || []).map((x) => (x.required ? `<${x.name}>` : `[${x.name}]`)).join(' ');
+  return `quox ${leaf}${pos ? ` ${pos}` : ''}`;
+}
+/** The suggest-only sentence for a prompt or a hint ('' when no never leaf fits the ask). */
+function suggestOnlyNote(message) {
+  const s = suggestOnlyCandidates(message);
+  if (!s.length) return '';
+  return ' ' + s.map((x) => `Suggest only (never run it from chat, ${x.reason || 'not available from a conversation'}): \`${x.usage}\`${x.description ? `: ${x.description.slice(0, 90)}` : ''}. When it is what they asked for, tell the person this exact command to run in their own terminal${x.link ? `; prefer \`${x.link.usage}\` first, which gives them a one-time browser link so the secret never touches chat` : ''}. Never tell them the command does not exist.`).join(' ');
+}
+
 /**
  * The per-turn hint appended to quox_cli / quox_cli_write descriptions: the top leaves by
  * name with their usage and class, so the model calls the right leaf on its first try.
  */
 function candidateHint(message, { k = 5 } = {}) {
   const r = topCandidates(message, k);
-  if (!r.candidates.length) return '';
+  const suggest = suggestOnlyNote(message);
+  if (!r.candidates.length) return suggest.trim();
   const tree = loadTree();
   const usage = (leaf) => {
     const def = tree.leaves[leaf] || {};
@@ -293,10 +397,15 @@ function candidateHint(message, { k = 5 } = {}) {
   const lines = r.candidates.map((c) => `${usage(c.leaf)} (${c.class === 'read' ? 'read: quox_cli' : c.class === 'immediate' ? 'immediate: quox_cli_write' : 'write: quox_cli_write'})${c.description ? `: ${c.description.slice(0, 90)}` : ''}`);
   const hostNote = r.candidates.some((c) => needsHost(c.leaf))
     ? ' A --host <hostId> leaf has no default here: pass args {"host":"<hostId>"} with the host id from fleet_status.' : '';
-  return `Likely commands for this ask, best first: ${lines.join('; ')}. Call one by its words as path (e.g. ["${r.candidates[0].leaf.split(' ').join('","')}"]), values in positional.${hostNote}`;
+  // SDK-TEAM: an option the floor refuses in a conversation (policy NEVER_OPTION_REASONS) is named up front, so the
+  // first call is one that can run (rows list --now was tried first and refused; run_mwgqpjuo_a2dea96c76f6).
+  const { NEVER_OPTION_REASONS } = require('./policy.js');
+  const neverNotes = r.candidates.flatMap((c) => Object.entries(NEVER_OPTION_REASONS[c.leaf] || {}).map(([opt, why]) => `quox ${c.leaf} --${opt} (${why})`));
+  const neverNote = neverNotes.length ? ` Not from a conversation: ${neverNotes.join('; ')}. Run those commands without that option.` : '';
+  return `Likely commands for this ask, best first: ${lines.join('; ')}. Call one by its words as path (e.g. ["${r.candidates[0].leaf.split(' ').join('","')}"]), values in positional.${hostNote}${neverNote}${suggest}`;
 }
 
 module.exports = {
-  rankCandidateLeaves, rankWithIndex, buildIndex, topCandidates, strongCliMatch, leafNamedMatch, candidateHint, terms, STRONG_SHARE, STRONG_MARGIN,
+  rankCandidateLeaves, rankWithIndex, buildIndex, topCandidates, strongCliMatch, leafNamedMatch, candidateHint, suggestOnlyCandidates, suggestOnlyNote, terms, STRONG_SHARE, STRONG_MARGIN,
   _resetCache: () => { _cache = null; _memo = { message: null, k: 0, value: null }; },
 };

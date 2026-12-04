@@ -10,6 +10,14 @@
 
 import { Envelope } from '../core/envelope.js';
 
+/**
+ * Single-tenant fallback org. Matches the 'default' sentinel trigger-bootstrap
+ * stamps on workflows with no org. A missing org on either side of the bus is
+ * normalised to this, so single-tenant event chaining keeps working while two
+ * distinct real orgs never cross.
+ */
+export const DEFAULT_EVENT_ORG = 'default';
+
 export type EventHandler = (envelope: Envelope) => void | Promise<void>;
 
 interface Subscription {
@@ -90,13 +98,23 @@ export class EventBus {
   }
 
   /**
-   * Publish an envelope event to all matching subscribers.
+   * Publish an envelope event to all matching subscribers in the
+   * publisher's org.
+   *
+   * VULCAN cross-tenant fix: delivery is org-scoped. `publisherOrgId` is the
+   * org of the execution that produced the envelope (never read from the
+   * envelope itself). A subscription is notified only when its orgId equals
+   * the publisher's org. A missing org on either side is normalised to
+   * DEFAULT_EVENT_ORG (single-tenant), so an org-less publish reaches only
+   * org-less or 'default' subscriptions and never a real tenant org.
    */
-  async publish(envelope: Envelope): Promise<number> {
+  async publish(envelope: Envelope, publisherOrgId?: string): Promise<number> {
     const toRemove: string[] = [];
     let notified = 0;
+    const publisherOrg = publisherOrgId || DEFAULT_EVENT_ORG;
 
     for (const [id, sub] of this.subscriptions) {
+      if ((sub.orgId || DEFAULT_EVENT_ORG) !== publisherOrg) continue;
       if (this.matches(sub.pattern, envelope.intent)) {
         notified++;
         try {

@@ -1,0 +1,65 @@
+{
+  "name": "brandq",
+  "version": "0.1.0",
+  "displayName": "BrandQ",
+  "tagline": "Your brand profile, enforced on every draft.",
+  "description": "BrandQ holds an org's brand profile: identity, voice and visual facets, plus the rules your writing must follow (banned words and patterns, required phrases, channel limits). Rules carry their origin, layer by audience and channel, and every change is an audited, append-only revision with a digest. Check any text against a brand from the CLI or the API and see each rule that passed or failed.",
+  "shortDescription": "Brand facets and writing rules, layered by audience and channel, checked on every draft",
+  "author": "QUOX",
+  "license": "paid",
+  "_pricingNote": "PROVISIONAL. Final pricing is set after CO P4 (owner decision 3a: per org, unlimited brands). This figure exists so the manifest is well-formed, not as an approved price.",
+  "price": 0,
+  "priceDisplay": "Pricing to be announced",
+  "priceModel": "one-time",
+  "tier": "tier_b",
+  "featured": false,
+  "icon": "badge-check",
+  "accentColor": "#f59e0b",
+  "marketingPoints": [
+    "One brand profile per brand: facets plus rules, each with its origin",
+    "Audience and channel layers relax or tighten rules without copying the brand",
+    "Every change is an audited revision with a sha256 digest",
+    "Check text from the CLI or API and see exactly which rule failed and where"
+  ],
+  "features": {
+    "canon": {
+      "name": "Brand profile",
+      "description": "Facets (identity, market, personality, voice, visual, motion, channels, facts) and rules per brand.",
+      "icon": "book-open",
+      "highlight": true
+    },
+    "layers": {
+      "name": "Audience and channel layers",
+      "description": "Override, add or relax rules per audience and channel.",
+      "icon": "layers",
+      "highlight": true
+    },
+    "check": {
+      "name": "Check",
+      "description": "Deterministic rule checks with true positions; judgement rules are marked not evaluated.",
+      "icon": "check-circle",
+      "highlight": true
+    }
+  },
+  "safety": {
+    "destructiveActions": [],
+    "requiresApproval": [],
+    "aeeRequired": false,
+    "killSwitchEnabled": false
+  },
+  "requirements": {
+    "quox": ">=4.0.0"
+  },
+  "includedIn": [
+    "contentops"
+  ],
+  "changelog": {
+    "0.1.0": {
+      "date": "2026-11-20",
+      "changes": [
+        "CO P0: brand store with append-only revisions, default rule pack, resolve and check API"
+      ]
+    }
+  },
+  "category": "Productivity"
+}

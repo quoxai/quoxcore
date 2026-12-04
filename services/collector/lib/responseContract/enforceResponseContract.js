@@ -1,5 +1,5 @@
 const { runAll, cases } = require('../responseInvariants');
-const { EN_TO_ES_MAP, ES_TO_EN_MAP, containsMarkdownLeakage, containsFactualVerdict, matchesPhantomOrgScopingClaim } = require('../responseInvariants/rules.js');
+const { EN_TO_ES_MAP, ES_TO_EN_MAP, containsMarkdownLeakage, containsFactualVerdict, matchesPhantomOrgScopingClaim, matchesPhantomEmailClaim, matchesPhantomTaskCreationClaim, matchesPhantomWorkflowStartClaim, matchesPhantomSubagentCreationClaim, matchesPhantomHitlRoutingClaim, matchesPhantomCrystalCreationClaim } = require('../responseInvariants/rules.js');
 
 const ES_FACTUAL_VERDICT = /\b(fue|es|está|están|fueron|era|eran) (entregad[ao]|en tránsito|complet[ao]|pendiente|aprobad[ao]|negad[ao]|en camino)\b/i;
 
@@ -21,19 +21,62 @@ const CLAIM_LABEL_MAP = {
   no_phantom_crystal_creation_claim: 'crystal',
 };
 
-function stripSentencesContaining(text, phrase) {
+function stripSentencesMatching(text, detector) {
   const sentences = text.split(/(?<=[.!?])\s+/);
-  const filtered = sentences.filter(s => !s.toLowerCase().includes(phrase.toLowerCase()));
-  return filtered.join(' ').trim();
+  const kept = sentences.filter(s => !detector(s));
+  return { text: kept.join(' ').trim(), removed: kept.length !== sentences.length };
+}
+
+// #1435: guard 1 used to push a label into claims_stripped and set anyStripped
+// unconditionally whenever a phantom-claim case failed, then fall through and
+// leave the sentence in place when its wording was outside a narrow hardcoded
+// phraseMap. The audit trail then said "stripped" while the customer still saw
+// the claim (same class as the 2026-08 Honesty Ledger misreport). The fix drives
+// the strip off the SAME detector that failed the case, so a detected claim's
+// offending sentence is actually removed and the trace is honest: a case that
+// fails but whose detector matches no single sentence (a claim spanning a
+// sentence boundary) is reported as detected-not-stripped, not as applied.
+const PHANTOM_CLAIM_DETECTORS = {
+  no_phantom_email_claim: (s) => matchesPhantomEmailClaim(s).matched,
+  no_phantom_task_creation_claim: (s) => matchesPhantomTaskCreationClaim(s).matched,
+  no_phantom_workflow_start_claim: (s) => matchesPhantomWorkflowStartClaim(s).matched,
+  no_phantom_subagent_creation_claim: (s) => matchesPhantomSubagentCreationClaim(s).matched,
+  no_phantom_hitl_routing_claim: (s) => matchesPhantomHitlRoutingClaim(s).matched,
+  no_phantom_crystal_creation_claim: (s) => matchesPhantomCrystalCreationClaim(s).matched,
+};
+
+// QUOXON (owner decision 2026-11-05, contract on by default): two kinds of sentence are NOT phantom claims, and
+// stripping them degraded correct answers (regression corpus: test/responseContractCorpus.test.js).
+// 1. Held or negated wording: "I'll send it once you approve", "it hasn't been sent", "waiting for your approval".
+//    That is the honest held-not-done answer (same idea as groundingContract.js HELD_HEDGE), never a claim it ran.
+const HELD_OR_NEGATED = new RegExp([
+  "\\b(?:once|after|when|if|until|unless)\\b[^.!?]{0,80}\\b(?:approv\\w*|confirm\\w*|sign(?:s|ed)?[- ]off|go[- ]ahead)",
+  "\\b(?:awaiting|pending|waiting (?:for|on)|queued for|held for)\\b[^.!?]{0,40}\\b(?:approv\\w*|confirm\\w*|sign[- ]?off)",
+  // negated verb forms only ("has not been sent", "I haven't sent it", "nothing went out"); a bare "not" elsewhere
+  // ("I sent the email, not the SMS") is still a claim
+  "\\b(?:have|has|had|did|do|does|was|were|is|are|will|would|could)\\s+not\\b|\\bnot\\s+yet\\b|\\bnever\\b|\\bnothing\\s+(?:was|has|went|got|is)\\b|\\bno longer\\b",
+  "\\w+n['\u2019]t\\s+(?:been\\s+|yet\\s+)?\\w+",
+].join('|'), 'i');
+// 2. Future tense while AGH-Chain runs on this turn (ctx.promiseLedger): "I'll start by checking the workflow" is a
+//    promise, and AGH-Chain's promise ledger is where promises are recorded and later checked. Stripping it first
+//    hid it from the ledger (stackModeChainGuards (3)). Past and present-perfect claims are still stripped.
+const FUTURE_TENSE = /\b(?:I|we)(?:['\u2019]ll|\s+will|\s+(?:am|are)\s+(?:going|about)\s+to|['\u2019](?:m|re)\s+(?:going|about)\s+to)\b|\b(?:voy|vamos)\s+a\b/i;
+
+function exemptSentence(s, ctx) {
+  if (HELD_OR_NEGATED.test(s)) return 'held_or_negated';
+  if (ctx && ctx.promiseLedger === true && FUTURE_TENSE.test(s)) return 'left_for_promise_ledger';
+  return null;
 }
 
 function verifyClaimedActions(text, ctx) {
   const allResults = runAll({ text, ctx });
   const claimsStripped = [];
+  const claimsDetectedNotStripped = [];
   const unverifiableClaims = [];
   let currentText = text;
   let anyStripped = false;
   const originalPreview = text.slice(0, 200);
+  const exempted = {};
 
   for (const caseId of PHANTOM_CLAIM_CASE_IDS) {
     const r = allResults.results.find(x => x.case_id === caseId);
@@ -45,59 +88,50 @@ function verifyClaimedActions(text, ctx) {
       const claimLabel = (caseId === 'no_phantom_hitl_routing_claim' && r.sentinel_mismatch)
         ? 'hitl_routed_to_sentinel_instead'
         : label;
-      claimsStripped.push(claimLabel);
 
-      const phraseMap = {
-        email: ["sent the email", "emailed", "forwarded", "delivered", "enviar el correo", "envié", "reenvié", "mandé", "enviar el email", "enviar el mensaje", "voy a enviar"],
-        task: ["created a task", "made a task", "added a task", "created a todo", "added a todo", "creé la tarea", "añadí la tarea", "agregué la tarea"],
-        workflow: ["started the workflow", "launched the workflow", "ran the workflow", "kicked off the workflow", "triggered the workflow", "started the order processing workflow", "started the billing export workflow", "started the reporting workflow", "lancé el flujo", "inicié el flujo", "ejecuté el flujo"],
-        subagent: ["created a sub-agent", "created an agent", "made a sub-agent", "spun up a sub-agent", "set up a sub-agent", "creé el agente", "configuré el agente", "monté el agente"],
-        hitl: ["sent it to your HITL", "routed it to your inbox", "filed it", "posted it to the inbox", "envié esto a", "enruté esto"],
-        crystal: ["save this as a skill", "save this as a crystal", "saved it as a skill", "saved it as a crystal", "crystallize this", "crystallized this", "store this as a skill", "stored this as a skill", "persist this as a crystal", "guardé esto como skill", "guardé esto como crystal", "cristalicé esto", "almacené esto como skill"],
-      };
-
-      const phrases = phraseMap[label] || [];
-      let stripped = false;
-      for (const phrase of phrases) {
-        if (currentText.toLowerCase().includes(phrase.toLowerCase())) {
-          currentText = stripSentencesContaining(currentText, phrase);
-          stripped = true;
-          break;
+      const baseDetector = PHANTOM_CLAIM_DETECTORS[caseId];
+      const detector = baseDetector
+        ? (s) => {
+          if (!baseDetector(s)) return false;
+          const why = exemptSentence(s, ctx);
+          if (why) { (exempted[why] = exempted[why] || []).push(claimLabel); return false; }
+          return true;
         }
-      }
+        : null;
+      const stripResult = detector
+        ? stripSentencesMatching(currentText, detector)
+        : { text: currentText, removed: false };
 
-      if (!stripped) {
-        currentText = currentText.trim();
+      if (stripResult.removed) {
+        currentText = stripResult.text;
+        claimsStripped.push(claimLabel);
+        anyStripped = true;
+      } else if (!Object.values(exempted).some((l) => l.includes(claimLabel))) {
+        // Detected, but nothing was actually removed. Report it honestly rather
+        // than claiming a strip that did not happen (#1435).
+        claimsDetectedNotStripped.push(claimLabel);
       }
-      anyStripped = true;
     } else if (r.reason && r.reason.includes('unverifiable')) {
       const label = CLAIM_LABEL_MAP[caseId];
       unverifiableClaims.push(label);
     }
   }
 
+  const trace = { applied: anyStripped };
   if (anyStripped) {
-    return {
-      text: currentText,
-      trace: {
-        applied: true,
-        claims_stripped: claimsStripped,
-        original_preview: originalPreview,
-      },
-    };
+    trace.claims_stripped = claimsStripped;
+    trace.original_preview = originalPreview;
   }
-
+  if (claimsDetectedNotStripped.length > 0) {
+    trace.claims_detected_not_stripped = claimsDetectedNotStripped;
+  }
   if (unverifiableClaims.length > 0) {
-    return {
-      text,
-      trace: {
-        applied: false,
-        unverifiable_claims: unverifiableClaims,
-      },
-    };
+    trace.unverifiable_claims = unverifiableClaims;
   }
+  if (exempted.held_or_negated) trace.claims_held_or_negated = [...new Set(exempted.held_or_negated)];
+  if (exempted.left_for_promise_ledger) trace.claims_left_for_promise_ledger = [...new Set(exempted.left_for_promise_ledger)];
 
-  return { text, trace: { applied: false } };
+  return { text: anyStripped ? currentText : text, trace };
 }
 
 function sanitizeOrgScopingClaim(text, ctx) {

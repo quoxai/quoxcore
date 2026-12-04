@@ -11,6 +11,7 @@ import { helloCells, helloGradient, helloMs } from './qhello.js';
 import { mono, c, clip, isLight } from './theme.js';
 import { CLIPS, clipCells, clipCaption, eggCells, EGG_MS } from './qdragonScenes.js';
 import { reducedMotion } from './motion/clock.js';
+import { flySky } from './qdragonFly.js';
 import { FrameContext, useFrame } from './motion/frame.js';
 const isQuiet = () => reducedMotion(); // motion only (NO_COLOR is colour only; QGlyph falls back to the circled Q itself)
 import { termRows } from './term.js';
@@ -129,4 +130,20 @@ export function DragonLive({ cols, rows }) {
   return h(Box, { flexDirection: 'column', marginTop: 1 },
     ...cells.map((row, k) => h(Text, { key: k, wrap: 'truncate' }, ...cellNodes(row, `d${k}-`))),
     h(Text, { color: c('dim') }, clip(caption, Math.max(10, cols - 2))));
+}
+
+/** Rows the 15-row dragon clips need besides the chrome: the clip, its caption and the margin above it. */
+export const CLIP_ROWS = 17;
+/** Does an explicit /dragon <clip> fit? { ok } or { ok:false, note } (one line, never silent). Unknown size (null rows) is ok. */
+export function clipRoom(clipName, rows, chromeH = 10) {
+  if (!rows) return { ok: true };
+  const need = CLIP_ROWS + chromeH + 2;
+  return rows >= need ? { ok: true } : { ok: false, note: `${clipName} needs ${need} rows, you have ${rows}. Make the window taller.` };
+}
+/** Does /dragon-fly fit? Same shape as clipRoom; the smallest sky is 12 rows. */
+export function flyRoom(rows, chromeH = 10) {
+  if (!rows) return { ok: true };
+  if (flySky(rows, chromeH).fits) return { ok: true };
+  const need = 12 + 1 + chromeH + 2;
+  return { ok: false, note: `fly needs ${need} rows, you have ${rows}. Make the window taller.` };
 }

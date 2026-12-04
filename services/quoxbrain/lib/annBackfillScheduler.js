@@ -6,6 +6,7 @@
 
 import { annEnabled, backfillTick } from './annIndex.js'
 import { getDatabase } from './db.js'
+import { trackActivity } from './eventLoopWatchdog.js'
 
 export const DEFAULT_WARMUP_MS = 20_000
 export const BUSY_MS = 2_000          // more work remains: next batch soon
@@ -31,10 +32,13 @@ export function startAnnBackfillScheduler(deps = {}) {
   const run = async () => {
     if (stopped) return
     let result
+    const endActivity = trackActivity('ann-backfill')
     try {
       result = await tick(deps.db || getDatabase(), deps.tickOpts || {})
     } catch (err) {
       result = { synced: 0, failed: 0, retired: 0, done: false, error: err.message }
+    } finally {
+      endActivity()
     }
     streak = (result.error || (result.synced === 0 && result.retired === 0 && !result.done)) ? streak + 1 : 0
     console.log(`[AnnBackfill] tick synced=${result.synced} failed=${result.failed} retired=${result.retired} done=${result.done}${result.error ? ` error=${result.error}` : ''} streak=${streak}`)

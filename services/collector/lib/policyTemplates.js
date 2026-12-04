@@ -308,7 +308,9 @@ function detectConflicts(db, orgId, pack) {
  * Enable a pack: bulk-create all policies for the org.
  * Skips policies that already exist (by name) in the org.
  */
-function enablePack(db, orgId, packId, createdBy = 'system') {
+// ctx is the policy-history actor context (policyStore normaliseCtx shape). Without one,
+// the history row names createdBy rather than 'unknown' (FND_01M78NT5D3AETKST8JFEZ56T4T).
+function enablePack(db, orgId, packId, createdBy = 'system', ctx = null) {
   const pack = getTemplatePack(packId);
   if (!pack) throw new Error(`Template pack '${packId}' not found`);
 
@@ -317,6 +319,8 @@ function enablePack(db, orgId, packId, createdBy = 'system') {
 
   let created = 0;
   let skipped = 0;
+  const policies = [];
+  const historyCtx = ctx || { actor_id: createdBy, actor_label: createdBy };
 
   for (const template of pack.policies) {
     if (existingNames.has(template.name)) {
@@ -324,17 +328,17 @@ function enablePack(db, orgId, packId, createdBy = 'system') {
       continue;
     }
 
-    createPolicy(db, {
+    policies.push(createPolicy(db, {
       ...template,
       enabled: true,
       scope: template.scope || { agents: ['*'], teams: ['*'] },
       org_id: orgId,
       created_by: createdBy,
-    });
+    }, historyCtx));
     created++;
   }
 
-  return { created, skipped, packId, packName: pack.name };
+  return { created, skipped, packId, packName: pack.name, policies };
 }
 
 module.exports = {

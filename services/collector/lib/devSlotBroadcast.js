@@ -15,6 +15,7 @@
  * is v2. Bridges to Telegram/Discord are deliberately not fanned out in v1.
  */
 const crypto = require('crypto');
+const { slotPresence } = require('./devSlotPresence.js');
 
 const PRIORITIES = ['normal', 'urgent'];
 const MAX_TEXT = 4000;
@@ -44,7 +45,7 @@ function createDevSlotBroadcast({ getDb, devSlots, devSlotMessages, relay = null
     } finally { clearTimeout(timer); }
   }
 
-  async function broadcast({ orgId, text, from, identity, slots = null, priority = 'normal', ack = false } = {}) {
+  async function broadcast({ orgId, text, from, identity, fromSlot = null, slots = null, priority = 'normal', ack = false, active = false, dryRun = false } = {}) {
     if (!orgId) throw new Error('broadcast: orgId is required');
     const body = String(text || '').trim();
     if (!body) return { ok: false, status: 400, error: 'text is required' };
@@ -60,6 +61,18 @@ function createDevSlotBroadcast({ getDb, devSlots, devSlotMessages, relay = null
     } else {
       targets = devSlots.listSlots({ orgId }).filter((s) => s.state === 'held' && s.holder_session);
     }
+    // --active: the SAME signal the TUI shows as "listening now" (devSlotPresence.slotPresence): a live wait/stream.
+    const dormant = [];
+    if (active) {
+      targets = targets.filter((s) => {
+        const n = typeof devSlotMessages.listeners === 'function' ? devSlotMessages.listeners({ orgId, slotId: s.id }) : 0;
+        if (slotPresence({ slot: s, listeners: n }).state === 'listening') return true;
+        dormant.push(s.name); return false;
+      });
+    }
+    if (dryRun) { // BROADCAST-ACTIVE: who would hear it. Nothing is stored or delivered, so nobody is woken.
+      return { ok: true, dry_run: true, priority, ack: !!ack, would_reach: targets.map((s) => s.name), unknown, skipped_dormant: dormant, counts: { delivered: 0, failed: 0, total: 0, dormant_skipped: dormant.length } };
+    }
     const id = newBroadcastId();
     const t = now();
     const wire = formatBroadcast({ id, text: body, sender: from, priority, ack: !!ack });
@@ -69,7 +82,7 @@ function createDevSlotBroadcast({ getDb, devSlots, devSlotMessages, relay = null
     const rows = await Promise.all(targets.map(async (slot) => {
       let rec;
       try {
-        rec = devSlotMessages.appendMessage({ orgId, slotId: slot.id, slotName: slot.name, from, authorIdentity: identity, text: wire, source: 'broadcast' });
+        rec = devSlotMessages.appendMessage({ orgId, slotId: slot.id, slotName: slot.name, from, authorIdentity: identity, text: wire, source: 'broadcast', fromSlot });
       } catch (e) {
         ins.run(id, orgId, slot.id, slot.name, 'failed', null, e.message, null);
         return { slot: slot.name, status: 'failed', detail: e.message };
@@ -91,7 +104,9 @@ function createDevSlotBroadcast({ getDb, devSlots, devSlotMessages, relay = null
       ins.run(id, orgId, null, n, 'unknown', null, 'no such slot in this org', null);
       rows.push({ slot: n, status: 'unknown', detail: 'no such slot in this org' });
     }
-    return { ok: true, id, priority, ack: !!ack, created_at: t, deliveries: rows, counts: counts(rows, ack ? 0 : null) };
+    const out = { ok: true, id, priority, ack: !!ack, created_at: t, deliveries: rows, counts: counts(rows, ack ? 0 : null) };
+    if (active) { out.skipped_dormant = dormant; out.counts.dormant_skipped = dormant.length; }
+    return out;
   }
 
   function counts(rows, acked) {

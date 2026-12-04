@@ -17,6 +17,7 @@ import {
     canonicalizeHatDefinition,
 } from '../../../shared/quoxhat/contract.js';
 import { HAT_TEMPLATES } from '../../../shared/quoxhat/templates.js';
+import { mergeHatDefinitions } from '../../../shared/quoxhat/merge.js';
 
 function nowIso() { return new Date().toISOString(); }
 
@@ -67,8 +68,26 @@ function rowToHat(row, { withDefinition = false } = {}) {
         `).get(row.id, row.current_revision);
         hat.definition = safeParse(rev?.definition_json, null);
         hat.digest = rev?.digest || null;
+        hat.last_upgrade = lastUpgrade(row.id);
     }
     return hat;
+}
+
+/** Merge-upgrade: the most recent applied template merge for a hat, or null. */
+function lastUpgrade(hatId) {
+    const u = prepare(`
+        SELECT revision, from_template_version, to_template_version, org_changes_kept, conflicts_kept, held, requested_by, created_at
+        FROM quoxhat_upgrades WHERE hat_id = ? ORDER BY revision DESC LIMIT 1
+    `).get(hatId);
+    return u || null;
+}
+
+/** Merge-upgrade: remember every template version shipped, so a later merge can find its base. */
+function recordTemplateSnapshot(key, tpl) {
+    prepare(`
+        INSERT OR IGNORE INTO quoxhat_template_snapshots (template_key, template_version, definition_json, digest, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    `).run(key, tpl.template_version, JSON.stringify(tpl.definition), digestDefinition(tpl.definition), nowIso());
 }
 
 /** Every tool name a hat definition names (explicit + bundles), for audit diffs. */
@@ -90,6 +109,7 @@ export function ensureBuiltinHats(orgId) {
     const installed = [];
     const tx = getDb().transaction(() => {
         for (const [key, tpl] of Object.entries(HAT_TEMPLATES)) {
+            recordTemplateSnapshot(key, tpl);
             const existing = prepare('SELECT * FROM quoxhat_hats WHERE org_id = ? AND key = ?').get(orgId, key);
             const templateAuthor = `template:${key}@${tpl.template_version}`;
             if (!existing) {
@@ -382,6 +402,141 @@ export function resetHatToTemplate({ orgId, userId, hatId, ipAddress = null, use
     return { ok: true, hat: getHat(orgId, hatId, userId) };
 }
 
+/**
+ * Merge-upgrade (2026-10-19). An org-edited built-in used to stay frozen at its
+ * template version forever: ensureBuiltinHats() skips any hat with an org-authored
+ * revision anywhere in its history, so a customised Default never received new
+ * template reads. The upgrade is now an explicit 3-way merge (shared/quoxhat/merge.js):
+ * base = the template snapshot the hat branched from (hat.template_version), ours =
+ * the current revision, theirs = the current template. previewHatUpgrade() is the
+ * dry run (writes nothing); applyHatUpgrade() appends ONE new system-authored
+ * revision and never rewrites history. Listing hats never applies a merge.
+ */
+function baseDefinitionFor(row) {
+    const v = row.template_version;
+    if (!row.template_key || !v) return null;
+    // 1. what this hat actually received at that version (install/upgrade/reset revision)
+    const rev = prepare(`
+        SELECT definition_json FROM quoxhat_revisions
+        WHERE hat_id = ? AND created_by = ? ORDER BY revision DESC LIMIT 1
+    `).get(row.id, `template:${row.template_key}@${v}`);
+    if (rev) return safeParse(rev.definition_json, null);
+    // 2. the shipped snapshot (needed after a merge, whose revision is system-authored)
+    const snap = prepare('SELECT definition_json FROM quoxhat_template_snapshots WHERE template_key = ? AND template_version = ?')
+        .get(row.template_key, v);
+    return snap ? safeParse(snap.definition_json, null) : null;
+}
+
+function loadHatRowForUpgrade(orgId, hatId, userId) {
+    const row = prepare('SELECT * FROM quoxhat_hats WHERE org_id = ? AND id = ?').get(orgId, hatId);
+    if (!row) return { error: 'hat_not_found', status: 404 };
+    if (row.visibility === 'private' && row.owner_user_id !== userId) return { error: 'hat_not_found', status: 404 };
+    const tpl = row.template_key ? HAT_TEMPLATES[row.template_key] : null;
+    if (!tpl) return { error: 'not_a_builtin', status: 400 };
+    return { row, tpl };
+}
+
+export function previewHatUpgrade({ orgId, userId, hatId }) {
+    const loaded = loadHatRowForUpgrade(orgId, hatId, userId);
+    if (loaded.error) return { ok: false, error: loaded.error, status: loaded.status };
+    const { row, tpl } = loaded;
+    if ((row.template_version || 0) >= tpl.template_version) {
+        return { ok: false, error: 'up_to_date', status: 409, template_version: row.template_version };
+    }
+    const base = baseDefinitionFor(row);
+    if (!base) return { ok: false, error: 'base_unknown', status: 409, template_version: row.template_version };
+    const oursRow = prepare('SELECT definition_json, digest FROM quoxhat_revisions WHERE hat_id = ? AND revision = ?')
+        .get(row.id, row.current_revision);
+    const ours = safeParse(oursRow?.definition_json, null);
+    if (!ours) return { ok: false, error: 'current_revision_unreadable', status: 409 };
+    const merged = mergeHatDefinitions({ base, ours, theirs: tpl.definition });
+    const validation = validateHatDefinition(merged.definition);
+    // Every tool the hat makes reachable, including on-demand reads (a read moved into
+    // on_demand_reads is still reachable, so it is not "removed").
+    const reachable = (d) => new Set([...hatToolNames(d), ...(Array.isArray(d?.tools?.on_demand_reads) ? d.tools.on_demand_reads : [])]);
+    const toolsBefore = reachable(ours);
+    const toolsAfter = reachable(merged.definition);
+    return {
+        ok: true,
+        preview: {
+            hat_id: row.id,
+            key: row.key,
+            from_revision: row.current_revision,
+            from_digest: oursRow.digest,
+            from_template_version: row.template_version,
+            to_template_version: tpl.template_version,
+            definition: merged.definition,
+            digest: digestDefinition(merged.definition),
+            org_changes: merged.org_changes,
+            template_added: merged.template_added,
+            template_removed: merged.template_removed,
+            template_changed: merged.template_changed,
+            conflicts: merged.conflicts,
+            held: merged.held,
+            tools_added: [...toolsAfter].filter(t => !toolsBefore.has(t)).sort(),
+            tools_removed: [...toolsBefore].filter(t => !toolsAfter.has(t)).sort(),
+            valid: validation.valid,
+            errors: validation.errors,
+            warnings: validation.warnings,
+        },
+    };
+}
+
+export function applyHatUpgrade({ orgId, userId, hatId, expectedRevision = null, ipAddress = null, userAgent = null }) {
+    const loaded = loadHatRowForUpgrade(orgId, hatId, userId);
+    if (loaded.error) return { ok: false, error: loaded.error, status: loaded.status };
+    const { row, tpl } = loaded;
+    if (expectedRevision !== null && expectedRevision !== undefined && Number(expectedRevision) !== row.current_revision) {
+        return { ok: false, error: 'stale_preview', status: 409, current_revision: row.current_revision };
+    }
+    const p = previewHatUpgrade({ orgId, userId, hatId });
+    if (!p.ok) return p;
+    const pv = p.preview;
+    if (!pv.valid) return { ok: false, error: 'merged_definition_invalid', status: 400, errors: pv.errors };
+    const nextRev = row.current_revision + 1;
+    const now = nowIso();
+    const author = `system:template-merge:${row.template_key}@${tpl.template_version}`;
+    const reason = `template merge v${pv.from_template_version} -> v${pv.to_template_version}: `
+        + `${pv.org_changes.length} org change(s) kept, ${pv.conflicts.length} conflict(s) kept the org choice, ${pv.held.length} widening change(s) held`;
+    try {
+        transaction(() => {
+            recordTemplateSnapshot(row.template_key, tpl);
+            prepare(`
+                INSERT INTO quoxhat_revisions (hat_id, revision, definition_json, digest, change_reason, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            `).run(row.id, nextRev, JSON.stringify(pv.definition), pv.digest, reason, author, now);
+            prepare(`
+                UPDATE quoxhat_hats SET current_revision = ?, template_version = ?, name = ?, purpose = ?, updated_at = ?
+                WHERE id = ?
+            `).run(nextRev, tpl.template_version, tpl.name, pv.definition.purpose, now, row.id);
+            prepare(`
+                INSERT INTO quoxhat_upgrades (hat_id, revision, from_template_version, to_template_version,
+                    org_changes_kept, conflicts_kept, held, summary_json, requested_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(row.id, nextRev, pv.from_template_version, pv.to_template_version, pv.org_changes.length,
+                pv.conflicts.length, pv.held.length,
+                JSON.stringify({ org_changes: pv.org_changes, conflicts: pv.conflicts, held: pv.held, tools_added: pv.tools_added, tools_removed: pv.tools_removed }),
+                userId, now);
+        });
+    } catch (err) {
+        if (isRevisionConflict(err)) return { ok: false, error: 'revision_conflict', status: 409 };
+        throw err;
+    }
+    createAuditEvent({
+        orgId, actorType: 'user', actorId: userId,
+        action: 'quoxhat.hat.template_merged', targetType: 'quoxhat_hat', targetId: row.id,
+        ipAddress, userAgent,
+        metadata: {
+            key: row.key, author,
+            from_revision: row.current_revision, revision: nextRev, digest: pv.digest,
+            from_template_version: pv.from_template_version, template_version: pv.to_template_version,
+            org_changes_kept: pv.org_changes.length, conflicts_kept_org: pv.conflicts.length, held_widening: pv.held.length,
+            tools_added: pv.tools_added, tools_removed: pv.tools_removed,
+        },
+    });
+    return { ok: true, hat: getHat(orgId, row.id, userId), preview: pv };
+}
+
 export function getOrgSettings(orgId) {
     const row = prepare('SELECT * FROM quoxhat_org_settings WHERE org_id = ?').get(orgId);
     return {
@@ -616,7 +771,10 @@ export function loadBundleForConversation({ orgId, userId, conversationId, bundl
             metadata: { hat_id: hat.id, hat_key: hat.key, bundle_key: bundleKey, seq: nextSeq },
         });
     }
-    return { ok: true, hat_key: hat.key, bundle: { key: bundle.key, name: bundle.name || bundle.key }, loaded_bundles: [...loaded], already_loaded: already, seq: nextSeq };
+    // SEER ev_mwldz1on_16c907: the bundle's tool NAMES (membership, never authority) so the collector can make the ones the
+    // turn may already reach runnable on the same turn; the collector intersects them with the agent's authorized pool.
+    const bundleTools = [...new Set((Array.isArray(bundle.tools) ? bundle.tools : []).filter(t => typeof t === 'string' && t))];
+    return { ok: true, hat_key: hat.key, bundle: { key: bundle.key, name: bundle.name || bundle.key, tools: bundleTools }, loaded_bundles: [...loaded], already_loaded: already, seq: nextSeq };
 }
 
 /**
@@ -653,6 +811,7 @@ export function getCatalogueForConversation({ orgId, userId = null, conversation
         return {
             key: h.key,
             name: h.name,
+            revision: h.current_revision, // QUOXON 2026-11-05: "which revision is hat X on?" needs it for every hat, not just the worn one
             purpose: h.purpose,
             privileged: def?.transitions?.privileged === true,
             confirm: def?.transitions?.confirm || 'none',
@@ -730,4 +889,51 @@ export function bindConversationHat({ orgId, userId, conversationId, hatId, expe
         metadata: { hat_id: hatId, hat_key: hat.key, revision: hat.current_revision, seq: nextSeq },
     });
     return { ok: true, binding: { conversation_id: conversationId, hat_id: hatId, revision: hat.current_revision, seq: nextSeq } };
+}
+
+/**
+ * QUOXHAT voice-bind (owner 2026-10-25) — bind a conversation to an org-visible
+ * hat BY KEY under the internal service key. The voice bridge holds no human JWT
+ * and does not know the per-org hat id, so it names the stable key ('comms') and
+ * this resolves the org's hat. A phone turn otherwise falls through to the builtin
+ * DEFAULT hat (planning-only) and the call "dies at the doing part"; a conversation
+ * binding wins in EVERY selection mode, so this arms the hat's tool-set. Idempotent:
+ * re-binding the hat already bound is a no-op (the bridge may call it defensively
+ * each authed turn) and never churns seq or resets progressive-disclosure state.
+ * Only org-visible hats are reachable — a service has no user, so it can never bind
+ * a private hat. Audited as an agent action (selected_by names the bridge), never a
+ * user. Mirrors bindConversationHat but with no user, keyed, and idempotent.
+ */
+export function bindConversationHatByKey({ orgId, conversationId, hatKey, selectedBy = 'service:voice', ipAddress = null, userAgent = null }) {
+    if (!conversationId) return { ok: false, error: 'conversation_id_required', status: 400 };
+    if (!hatKey || typeof hatKey !== 'string') return { ok: false, error: 'hat_key_required', status: 400 };
+    ensureBuiltinHats(orgId);
+    const row = prepare("SELECT * FROM quoxhat_hats WHERE org_id = ? AND key = ? AND visibility = 'org'").get(orgId, hatKey);
+    if (!row) return { ok: false, error: 'hat_not_found', status: 404 };
+
+    const existing = prepare('SELECT hat_id, seq FROM quoxhat_bindings WHERE org_id = ? AND conversation_id = ?').get(orgId, conversationId);
+    if (existing && existing.hat_id === row.id) {
+        // Already wearing this hat: do not advance seq or reset loaded_bundles.
+        return { ok: true, already: true, binding: { conversation_id: conversationId, hat_id: row.id, hat_key: row.key, revision: row.current_revision, seq: existing.seq } };
+    }
+    const nextSeq = (existing?.seq ?? -1) + 1;
+    const now = nowIso();
+    prepare(`
+        INSERT INTO quoxhat_bindings (org_id, conversation_id, hat_id, revision, seq, selected_by, updated_at, loaded_bundles)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '[]')
+        ON CONFLICT(org_id, conversation_id) DO UPDATE SET
+            hat_id = excluded.hat_id,
+            revision = excluded.revision,
+            seq = excluded.seq,
+            selected_by = excluded.selected_by,
+            updated_at = excluded.updated_at,
+            loaded_bundles = '[]'
+    `).run(orgId, conversationId, row.id, row.current_revision, nextSeq, selectedBy, now);
+    createAuditEvent({
+        orgId, actorType: 'agent', actorId: selectedBy,
+        action: 'quoxhat.binding.selected', targetType: 'quoxhat_binding', targetId: `${orgId}:${conversationId}`,
+        ipAddress, userAgent,
+        metadata: { hat_id: row.id, hat_key: row.key, revision: row.current_revision, seq: nextSeq, via: 'service_key' },
+    });
+    return { ok: true, already: false, binding: { conversation_id: conversationId, hat_id: row.id, hat_key: row.key, revision: row.current_revision, seq: nextSeq } };
 }

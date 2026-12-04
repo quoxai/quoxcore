@@ -10,7 +10,8 @@
  * a real embedding provider.
  *
  * Contract:
- *   POST body { texts: string[] }  (max EMBED_BATCH_CAP per call)
+ *   POST body { texts: string[], caller?: string }  (max EMBED_BATCH_CAP per call;
+ *       caller is an optional [a-z0-9_-]{1,32} label recorded as agent_id 'quoxbrain:<caller>')
  *   200 { vectors: (number[]|null)[], model, dim }  — one entry per input
  *       text, aligned by index; null where embedText couldn't produce a
  *       vector for that text (missing key, provider error, etc).
@@ -30,6 +31,17 @@ const EMBED_BATCH_CAP = 64;
 const EMBED_MODEL = 'gemini-embedding-001';
 const EMBED_DIM = 768;
 
+// QLLAMA P3: every embed this route makes is recorded under the service that calls it, so
+// `quox llama top --by agent` can say who embedded. An optional body `caller` (e.g. 'backfill',
+// 'note_write', 'search') narrows it to 'quoxbrain:<caller>'. Anything not matching CALLER_RE is
+// ignored (plain 'quoxbrain'), never a 400, so existing callers keep working.
+const INTERNAL_EMBED_CALLER = 'quoxbrain';
+const CALLER_RE = /^[a-z0-9_-]{1,32}$/;
+function internalEmbedCaller(body) {
+  const c = body && body.caller;
+  return typeof c === 'string' && CALLER_RE.test(c) ? `${INTERNAL_EMBED_CALLER}:${c}` : INTERNAL_EMBED_CALLER;
+}
+
 /**
  * @param {object} deps
  * @param {(text: string, providerKeys: object, opts?: object) => Promise<{vector:number[]}|null>} deps.embedText
@@ -43,7 +55,7 @@ const EMBED_DIM = 768;
  *   never reaches this internal, service-key-only call path).
  * @returns {(req: import('express').Request, res: import('express').Response) => Promise<void>}
  */
-function createEmbedHandler({ embedText, getProviderKeys, getOrgId }) {
+function createEmbedHandler({ embedText, getProviderKeys, getOrgId, pauseRemainingMs = () => 0 }) {
   return async function handleInternalEmbed(req, res) {
     const { texts, model: requestedModel } = req.body || {};
 
@@ -70,9 +82,11 @@ function createEmbedHandler({ embedText, getProviderKeys, getOrgId }) {
       : {};
     const orgId = typeof getOrgId === 'function' ? getOrgId(req) : null;
 
-    const results = await Promise.all(texts.map(async (text) => {
+    const caller = internalEmbedCaller(req.body);
+    const diags = texts.map(() => ({}));
+    const results = await Promise.all(texts.map(async (text, i) => {
       try {
-        const result = await embedText(text, providerKeys, requestedModel ? { orgId, model: requestedModel } : { orgId });
+        const result = await embedText(text, providerKeys, requestedModel ? { orgId, model: requestedModel, diag: diags[i], caller } : { orgId, diag: diags[i], caller });
         return result?.vector ? { vector: result.vector, model: result.model || null } : null;
       } catch (err) {
         // Best-effort: a single bad embed never fails the batch. Only the
@@ -81,6 +95,15 @@ function createEmbedHandler({ embedText, getProviderKeys, getOrgId }) {
         return null;
       }
     }));
+
+    // SITE-CLI / BRAIN2-BRUTALOOP 2026-10-20: when nothing embedded because the embedding key is paused (no credits),
+    // answer 503 + Retry-After so a backfill backs off with one request instead of a batch of null vectors.
+    const remaining = Number(pauseRemainingMs()) || 0;
+    if (remaining > 0 && results.every((r) => !r) && diags.some((d) => d.status === 'paused' || d.status === 429)) {
+      const s = Math.max(1, Math.ceil(remaining / 1000));
+      res.set('Retry-After', String(s));
+      return res.status(503).json({ error: 'embedding_paused', reason: 'the embedding provider account has no credits; embedding is paused', retry_after_s: s });
+    }
 
     // models[i] is the model that ACTUALLY produced vectors[i] (null on
     // failure or when the provider didn't say). The top-level model/dim

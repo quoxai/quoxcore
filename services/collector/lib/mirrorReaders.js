@@ -49,7 +49,7 @@ function createMirrorReaders({
   // Z2H run-6 rule (as GET /api/v1/health/aggregate): an explicit empty REPOBRAIN_URL (public install,
   // setup.sh) means RepoBrain is not installed here; unset = the default.
   const REPOBRAIN = env.REPOBRAIN_URL === '' ? '' : url('REPOBRAIN_URL', 'http://repobrain:3105');
-  const QUOXBRAIN = url('QUOXBRAIN_URL', 'http://quoxbrain:3106');
+  const QUOXBRAIN = require('./brainAddress.js').brainUrl();
   const TASKS = `http://${env.TASKS_HOST || 'tasks'}:${env.TASKS_PORT || '3104'}`;
   const svc = (orgId, extra = {}) => ({ 'X-Service-Key': key, 'X-Org-Id': orgId, ...extra });
   const get = (u, h, o) => getJson(u, h, { fetchFn, ...o });
@@ -58,11 +58,18 @@ function createMirrorReaders({
     // Platform service liveness: the same probes as GET /api/v1/health/aggregate (quox status).
     async serviceChecks() {
       const T = 3000;
+      // QUOXON 2026-11-07: one failed probe is not "down". A collector-side stall can let the 3s timer win
+      // a race the service already answered (06:00: memory/quoxflow/repobrain logged 200s to the collector
+      // while the Mirror recorded them down). A service is down only when a second probe fails too.
+      const probe = async (base, path) => {
+        const first = await checkServiceHealth(base, path, T);
+        return first && first.status === 'down' ? checkServiceHealth(base, path, T) : first;
+      };
       const [auth, memory, files, quoxflow, repobrain] = await Promise.all([
-        checkServiceHealth(AUTH, '/health', T), checkServiceHealth(MEMORY, '/health', T), checkServiceHealth(FILES, '/health', T),
-        checkServiceHealth(QUOXFLOW, '/health', T),
+        probe(AUTH, '/health'), probe(MEMORY, '/health'), probe(FILES, '/health'),
+        probe(QUOXFLOW, '/health'),
         // Not shipped on this install: neither up nor down (never probed, never reported as "down").
-        REPOBRAIN ? checkServiceHealth(REPOBRAIN, '/healthz', T) : { status: 'not_installed', optional: true, latency_ms: null },
+        REPOBRAIN ? probe(REPOBRAIN, '/healthz') : { status: 'not_installed', optional: true, latency_ms: null },
       ]);
       return { auth, memory, collector: { status: 'ok', latency_ms: 0 }, quoxflow, files, repobrain };
     },

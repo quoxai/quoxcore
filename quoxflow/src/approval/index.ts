@@ -14,8 +14,14 @@ export {
   type ApprovalListOptions,
   type ApprovalStore,
   type ApprovalOrgScope,
+  type ApprovalSubject,
+  type SubjectDecisionInput,
+  type SubjectGateListOptions,
   ApprovalTriggerSchema,
   ApprovalRequestSchema,
+  ApprovalSubjectSchema,
+  ApprovalDecisionOwnedError,
+  ApprovalSubjectConflictError,
 } from './types.js';
 
 // Store implementations

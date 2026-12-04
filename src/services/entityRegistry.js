@@ -34,6 +34,10 @@ import bobManifest from '../config/entities/assistants/bob.json'
 // appear in some UIs and not others.
 import loopQManifest from '../config/entities/assistants/loop-q.json'
 import lucidManifest from '../config/entities/assistants/lucid.json'
+// QUOXIDENTITY AS-12: OCULUS, watches a person's sessions and says what is waiting on them.
+import oculusManifest from '../config/entities/assistants/oculus.json'
+// ARBITER-R3: second reviewer for loosened test changes, attach only (no chat route yet).
+import arbiterManifest from '../config/entities/assistants/arbiter.json'
 import nucleusManifest from '../config/entities/assistants/nucleus.json'
 import coreyManifest from '../config/entities/assistants/corey.json'
 import archivistManifest from '../config/entities/assistants/archivist.json'
@@ -50,10 +54,20 @@ import argusManifest from '../config/entities/assistants/argus.json'
 import meshnetManifest from '../config/entities/assistants/meshnet.json'
 import regulaManifest from '../config/entities/assistants/regula.json'
 import roadyManifest from '../config/entities/assistants/roady.json'
+// QINTEL-PRAXIS: PRAXIS, the Strategic Proposal Architect (core, reached by delegation).
+import praxisManifest from '../config/entities/assistants/praxis.json'
 import scoutManifest from '../config/entities/assistants/scout.json'
 import inboxqManifest from '../config/entities/assistants/inboxq.json'
 import notesqManifest from '../config/entities/assistants/notesq.json'
 import contactsqManifest from '../config/entities/assistants/contactsq.json'
+// AQ-9H LADON Phase 2: Ladon, the AssistantQ chief of staff.
+import ladonManifest from '../config/entities/assistants/ladon.json'
+// QLLAMA P2: QLLAMA, the local inference specialist (plugin agent of local-inference).
+import qllamaManifest from '../config/entities/assistants/qllama.json'
+// CO P2: BRANDO, the brand profile strategist (plugin agent of brandq).
+import brandoManifest from '../config/entities/assistants/brando.json'
+// CO-P3b: SCRIBE, the brand-voice writer (plugin agent of contentq).
+import scribeManifest from '../config/entities/assistants/scribe.json'
 import calendarQManifest from '../config/entities/assistants/calendar-q.json'
 import seerManifest from '../config/entities/assistants/seer.json'
 import actionQManifest from '../config/entities/assistants/action-q.json'
@@ -183,6 +197,8 @@ const DEFAULT_ASSISTANTS = {
   bob: bobManifest,
   'loop-q': loopQManifest,
   lucid: lucidManifest,
+  oculus: oculusManifest,
+  arbiter: arbiterManifest,
   nucleus: nucleusManifest,
   corey: coreyManifest,
   archivist: archivistManifest,
@@ -199,6 +215,7 @@ const DEFAULT_ASSISTANTS = {
   meshnet: meshnetManifest,
   regula: regulaManifest,
   roady: roadyManifest,
+  praxis: praxisManifest,
   scout: scoutManifest,
   inboxq: inboxqManifest,
   notesq: notesqManifest,
@@ -206,6 +223,11 @@ const DEFAULT_ASSISTANTS = {
   'calendar-q': calendarQManifest,
   seer: seerManifest,
   'action-q': actionQManifest,
+  // AQ-9H LADON Phase 2: after the office members, so a keyword tie goes to the member that owns the domain.
+  ladon: ladonManifest,
+  qllama: qllamaManifest,
+  brando: brandoManifest,
+  scribe: scribeManifest,
   'browser-q': browserQManifest,
   'triage-q': triageQManifest,
   keeper: keeperManifest,

@@ -77,7 +77,9 @@ QuoxCORE uses a hierarchical tier model. Higher tiers include all lower tier acc
 | OpsDeck | `opsdeck` | tier_a | $8 | Live constellation visualisation of all 16 agents. Orbital layout, scanning glow effect, system pulse bar. |
 | Wazuh SIEM | `wazuh` | tier_b | $25 | SIEM integration with fleet agent deployment, alert triage, vulnerability scanning, file integrity monitoring, CIS compliance. |
 
-### Infrastructure (5 plugins)
+### Infrastructure (4 plugins)
+
+The web terminal (`/terminal`) is a core route, not a plugin (DEVSUITE-TERMINAL P9). Access is by org role, not licence.
 
 | Plugin | ID | Tier | Price | Description |
 |--------|----|------|-------|-------------|
@@ -85,7 +87,6 @@ QuoxCORE uses a hierarchical tier model. Higher tiers include all lower tier acc
 | QuoxBastion Fleet Manager | `bastion-fleet` | tier_b | $15 | Centralised host registry, secure SSH remote execution, SSH key management, AEE audit trail. |
 | Docker Fleet | `docker-fleet` | tier_b | $25 | Multi-host Docker management. Auto-discovery, container lifecycle, Compose stacks, image security scanning, AI diagnostics. |
 | RouterOS (MikroTik) | `mikrotik-routeros` | tier_b | $35 | MikroTik router management with plain English explanations, DHCP management, VPN monitoring, firewall rules, safe automation. |
-| Web Terminal | `web-terminal` | tier_b | $20 | Browser-based terminal with multi-pane workspaces, SSH via bastion, AI chat assistant, session persistence, AEE audit trail. |
 
 ### AI & Memory (4 plugins)
 
@@ -163,7 +164,6 @@ Source: `src/services/licenseValidator.js` (`PLUGIN_TIERS` constant).
 | QuoxAgent Fleet Management | $39 |
 | Cognitive Topology | Free (also in free) |
 | MikroTik RouterOS | $35 |
-| Web Terminal | $20 |
 | Wazuh SIEM | $25 |
 | QuoxBastion Fleet Manager | $15 |
 | Docker Fleet | $25 |

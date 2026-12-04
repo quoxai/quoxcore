@@ -1,6 +1,6 @@
 {
   "name": "instagram",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "displayName": "Instagram",
   "tagline": "Publish and Monitor Instagram from QuoxCORE",
   "description": "Governed Instagram professional account publishing and monitoring: a single image, video, or reel by public https URL, media and account reads, media/account insights, comment reads, comment replies, and rolling 24-hour publishing quota. Instagram is its own plugin SKU on the SAME shared Meta credential the Facebook plugin uses: one vaulted long-lived Page access token powers both, discovered automatically from the linked Facebook Page.",

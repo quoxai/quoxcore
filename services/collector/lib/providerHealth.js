@@ -18,6 +18,10 @@ const INSTANCE = '_instance';
 // A limit with no stated reset (an OpenAI 429 rate limit, not a credit problem) is assumed
 // cleared after this long unless a later failure renews it.
 const UNKNOWN_RESET_MS = 60 * 60 * 1000;
+// An out-of-credit record has no reset time. It is only evidence while the provider keeps
+// refusing turns, so it lapses this long after the last refusal seen (a stale record on a
+// provider nobody calls otherwise flags chat degraded forever).
+const NO_CREDITS_STALE_MS = 24 * 60 * 60 * 1000;
 
 const OUT_OF_CREDIT_RE = /insufficient_quota|no credits remaining|credit balance is too low|payment required|quota exceeded/i;
 const CLAUDE_LIMIT_RE = /hit its (weekly|5-hour|usage) limit(?:, which resets (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC)?/i;
@@ -80,6 +84,8 @@ function observeFailure({ scope = INSTANCE, provider, message, status = null, bo
     since: prev && prev.state === c.state ? prev.since : new Date(now).toISOString(),
     last_message: c.last_message,
     last_seen: new Date(now).toISOString(),
+    // quox#986: the orgs LUCID told about this limit, so its end reaches each of them.
+    told: prev && Array.isArray(prev.told) ? prev.told : [],
   };
   const changed = !prev || prev.state !== entry.state || prev.resets_at !== entry.resets_at;
   db[k] = entry;
@@ -93,22 +99,52 @@ function observeSuccess({ scope = INSTANCE, provider } = {}) {
   const db = load();
   const k = key(scope, provider);
   if (!db[k]) return { changed: false };
+  const entry = db[k];
   delete db[k];
   save();
   console.log(`[ProviderHealth] ${provider} healthy again (scope ${scope === INSTANCE ? 'instance' : 'org'})`);
-  return { changed: true };
+  return { changed: true, entry };
+}
+
+/** Record that LUCID told this org about the limit (quox#986). */
+function markTold(scope, provider, orgId) {
+  const db = load();
+  const e = db[key(scope, provider)];
+  if (!e || !orgId) return;
+  e.told = Array.isArray(e.told) ? e.told : [];
+  if (!e.told.includes(orgId)) { e.told.push(orgId); save(); }
+}
+
+/** Tell every org that heard about a limit that it has ended. Never throws. */
+function retractTold(entry, { orgIds = [], status, lucid = null } = {}) {
+  const targets = [...new Set([...(Array.isArray(entry && entry.told) ? entry.told : []), ...orgIds].filter(Boolean))];
+  if (!targets.length || !entry) return;
+  try {
+    const emitter = lucid || require('./lucid/emit.js');
+    for (const org of targets) {
+      emitter.emit({ org_id: org, ledger: 'vital', subject: `provider:${entry.provider}`, kind: 'retract', source: { feed: 'providers' }, state: { status, provider: entry.provider } });
+    }
+  } catch (err) { console.error('[ProviderHealth] limit-ended retract failed:', err.message); }
 }
 
 /** Active limits an org can feel: its own plus the instance-wide ones. Expired entries drop out. */
-function getProviderHealth(orgId, { now = Date.now() } = {}) {
+function getProviderHealth(orgId, { now = Date.now(), lucid = null } = {}) {
   const db = load();
   const out = [];
+  const ended = [];
   let dirty = false;
   for (const [k, e] of Object.entries(db)) {
-    if (e.resets_at && Date.parse(e.resets_at) <= now) { delete db[k]; dirty = true; continue; }
-    if (e.scope === 'instance' || (orgId && e.org_id === orgId)) out.push(e);
+    if (e.resets_at && Date.parse(e.resets_at) <= now) { delete db[k]; dirty = true; ended.push(e); continue; }
+    if (!e.resets_at && e.state === 'no_credits') {
+      const seen = Date.parse(e.last_seen || e.since || '');
+      if (Number.isFinite(seen) && now - seen >= NO_CREDITS_STALE_MS) { delete db[k]; dirty = true; continue; }
+    }
+    // the told list names other orgs: it stays in the store, never in what an org reads (quox#986)
+    if (e.scope === 'instance' || (orgId && e.org_id === orgId)) { const { told, ...shown } = e; out.push(shown); }
   }
   if (dirty) save();
+  // quox#986: a limit that ends by its reset time is journalled as ended to every org that was told (once: the record is gone).
+  for (const e of ended) retractTold(e, { status: 'expired', lucid });
   return out;
 }
 
@@ -126,9 +162,24 @@ function healthLine(e) {
   return `${who} limited until ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${hh}:${mm} UTC`;
 }
 
+/** The chat-status degraded fields for a set of active limits. Degraded always has a reason and a since. */
+function summarizeDegraded(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (!list.length) return { degraded: false, reason: null, since: null, until: null };
+  const reason = list.map((e) => healthLine(e) || `${e.provider} ${e.state || 'limited'}`).join('; ') || 'provider_limit';
+  const sinces = list.map((e) => e.since).filter((x) => x && Number.isFinite(Date.parse(x))).sort();
+  const untils = list.map((e) => e.resets_at).filter(Boolean).sort();
+  return {
+    degraded: true,
+    reason,
+    since: sinces[0] || list.map((e) => e.last_seen).filter(Boolean).sort()[0] || new Date().toISOString(),
+    until: untils.length === list.length ? untils[untils.length - 1] : null,
+  };
+}
+
 function _setStorePath(p) { storePath = p; cache = null; }
 
-module.exports = { INSTANCE, classifyProviderLimit, observeFailure, observeSuccess, getProviderHealth, healthLine, _setStorePath };
+module.exports = { INSTANCE, classifyProviderLimit, observeFailure, observeSuccess, getProviderHealth, healthLine, summarizeDegraded, _setStorePath };
 
 /**
  * One call per finished turn from any provider path. ok=true clears; a limit failure records.
@@ -142,11 +193,16 @@ function observeTurn({ orgId = null, scope = null, provider, ok, message = '', s
     if (r.changed && orgId) {
       const emitter = lucid || require('./lucid/emit.js');
       const subject = `provider:${provider}`;
-      if (ok) emitter.emit({ org_id: orgId, ledger: 'vital', subject, kind: 'retract', source: { feed: 'providers' }, state: { status: 'healthy', provider } });
+      // the orgs that were told; a record from before #986 has no list, so the caller's org (the old behaviour)
+      if (ok) { const told = r.entry && Array.isArray(r.entry.told) && r.entry.told.length; retractTold(r.entry || { provider }, { orgIds: told ? [] : [orgId], status: 'healthy', lucid: emitter }); }
       else if (r.entry) emitter.emit({ org_id: orgId, ledger: 'vital', subject, kind: 'ask', source: { feed: 'providers' },
         state: { status: r.entry.state, provider, resets_at: r.entry.resets_at, last_message: r.entry.last_message },
         summary: `${healthLine(r.entry)}: chat on ${NAMES[provider] || provider} fails until then. Connect another provider in Settings or wait.`,
         salience: { needs: 'owner', gates: [] } });
+      if (!ok && r.entry) markTold(sc, provider, orgId);
+    } else if (r.changed && ok && r.entry) {
+      // a good turn with no org (a background caller) still ends the limit for every org that was told
+      retractTold(r.entry, { status: 'healthy', lucid });
     }
     return r;
   } catch (err) {

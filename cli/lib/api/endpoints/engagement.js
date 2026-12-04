@@ -36,6 +36,12 @@ export const engagement = {
     path: ({ id }) => `/api/v1/security/engagements/${id}`,
     tags: ['live-safe'],
   },
+  'engagement.verify': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ id }) => `/api/v1/security/engagements/${id}/verify`,
+    tags: ['live-safe'],
+  },
   // Per-engagement gripe target: which repo a finding filed from this
   // engagement goes to, and which org's GitHub connector token files it.
   // lib/securityEngagement.js's setEngagementGripeTarget.
@@ -140,6 +146,26 @@ export const engagement = {
     service: 'collector',
     path: ({ findingId }) => `/api/v1/security/findings/${findingId}/resolve`,
     tags: ['live-write'],
+  },
+  // SITREP-FINDINGS: reconcile a finding against gathered evidence (issue state, fix commit
+  // landed or deployed). The collector decides; lib/securityFindings.js reconcileFinding.
+  'engagement.findings.reconcile': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ findingId }) => `/api/v1/security/findings/${findingId}/reconcile`,
+    tags: ['live-write'],
+  },
+  'engagement.findings.reconciliations': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ findingId }) => `/api/v1/security/findings/${findingId}/reconciliations`,
+    tags: ['live-safe'],
+  },
+  'engagement.findings.open': {
+    method: 'GET',
+    service: 'collector',
+    path: () => '/api/v1/security/findings/open',
+    tags: ['live-safe'],
   },
   // Re-grade a finding's severity after it was reported (quox#601). Governed +
   // witnessed; a reason is required. lib/securityFindings.js regradeFinding.

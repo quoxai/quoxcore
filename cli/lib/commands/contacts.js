@@ -14,6 +14,7 @@ import { line as glyphLine, printEvent } from '../core/quoxglyph.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { runSelftest } from './contactsSelftest.js';
 import { resolveOrgId } from './helpers.js';
+import { atToSendAt } from './contactsSendAt.js';
 
 const KINDS = ['person', 'organisation'];
 const REASONS = ['dnc', 'do_not_market', 'bounced'];
@@ -33,12 +34,33 @@ function checkEnum(value, allowed, flag) {
   }
 }
 
+// The settings PUT names which value it refused (contactsq/api.js putSettings, reports.validateConfig);
+// say that value instead of the generic 400 line.
+const SETTINGS_REFUSALS = {
+  invalid_default_region: 'That is not a phone region the server knows: use a two-letter country code such as GB or US.',
+  invalid_candidate_retention_days: '--candidate-days must be a whole number from 1 to 3650.',
+  invalid_strict_names: '--strict-names must be on or off.',
+  invalid_backup_retention_days: '--backup-days must be a whole number from 1 to 3650.',
+  invalid_retention_reaper_enabled: '--reaper must be on or off.',
+  invalid_retention_run_time_utc: '--reaper-time must be a 24-hour time such as 03:15.',
+  invalid_default_jurisdiction: 'The default jurisdiction is not one the server knows.',
+  invalid_default_quiet_hours: 'The quiet hours were refused: check --quiet-hours (21:00-08:00) and that --quiet-tz is a real time zone such as Europe/London.',
+  invalid_compliance_report: 'The compliance report settings were refused.',
+  invalid_compliance_report_cadence: '--report must be weekly, monthly or off.',
+  invalid_compliance_report_day: 'That report day is out of range: weekly 1-7 (Mon=1), monthly 1-28.',
+  invalid_compliance_report_enabled: 'The compliance report on/off value was refused.',
+  invalid_compliance_report_time_utc: '--report-time must be a 24-hour time such as 08:00.',
+};
+
 async function call(fn, { forbidden } = {}) {
   try {
     return await fn();
   } catch (e) {
     if (e instanceof QuoxApiError) {
+      // A refusal that says why (scheduled/immediate send) is shown as said, never swapped for a generic line.
+      if ((e.status === 403 || e.status === 409) && e.body && typeof e.body.reason === 'string' && e.body.reason) throw new QuoxError(e.body.reason, 1);
       if (e.status === 403 && forbidden) throw new QuoxError(forbidden, 1);
+      if (e.status === 400 && e.body && SETTINGS_REFUSALS[e.body.error]) throw new QuoxError(SETTINGS_REFUSALS[e.body.error], 2);
       if (e.status === 404 && e.body && e.body.error === 'tombstone_not_found') {
         throw new QuoxError('No erasure tombstone exists for that identifier in this org.', 1);
       }
@@ -108,13 +130,17 @@ export function registerContactsCommands(program, ctx) {
     if (q) query.q = q;
     if (options.status) query.status = options.status;
     if (options.relationship) query.relationship = options.relationship;
+    if (options.worksAt) query.org = options.worksAt;
     if (options.limit !== undefined) query.limit = Number(options.limit);
+    if (options.offset !== undefined) query.offset = Number(options.offset);
     const ep = resolveEndpoint('contactsq.contacts.list');
     const data = await call(() => client.get(ep.path, { service: ep.service, query }));
     if (isJson(program)) return printJson(data);
     const rows = (data.contacts || []).map(cardRow);
     formatOutput({ columns: CARD_COLS, headers: CARD_HEADS, rows }, { format: program.opts().output });
-    announce('contacts list', `${rows.length} contacts`);
+    const total = Number.isInteger(data.total) ? data.total : rows.length;
+    const next = (data.offset || 0) + rows.length;
+    announce('contacts list', next < total ? `${rows.length} of ${total} contacts, next: --offset ${next}` : `${rows.length} of ${total} contacts`);
   };
 
   addNameOptions(contacts
@@ -186,9 +212,11 @@ export function registerContactsCommands(program, ctx) {
     .command('list')
     .description('List contacts')
     .option('--q <text>', 'name filter')
-    .option('--status <s>', 'active | candidate | archived')
+    .option('--status <s>', 'active | candidate | archived | all (default: everyone except archived)')
     .option('--relationship <r>', 'primary relationship, e.g. customer | supplier | partner')
-    .option('--limit <n>', 'max contacts')
+    .option('--works-at <id>', 'only the people who work at this organisation (its contact id); not --org, which switches org')
+    .option('--limit <n>', 'page size (default 25, max 100)')
+    .option('--offset <n>', 'skip this many (paging: the footer prints the next --offset)')
     .action((options) => list(options));
 
   contacts
@@ -251,21 +279,24 @@ export function registerContactsCommands(program, ctx) {
     .argument('<value>', 'phone number or email')
     .addOption(new Option('--channel <c>', 'phone | email | social | url (default: auto-detect)'))
     .option('--greeting', 'greeting projection instead of the card')
+    .option('--caller', 'caller projection: what is safe to say to an unverified caller (name, language, preferred channel; no identifiers)')
     .action(async (value, options) => {
+      if (options.greeting && options.caller) throw new QuoxError('Pick one of --greeting or --caller.', 2);
       auth.requireAuth();
       const channel = options.channel || channelOf(value);
-      const body = { channel, value, projection: options.greeting ? 'greeting' : 'card' };
+      const body = { channel, value, projection: options.caller ? 'caller' : options.greeting ? 'greeting' : 'card' };
       const ep = resolveEndpoint('contactsq.resolve');
       const data = await call(() => client.post(ep.path, { service: ep.service, body }));
       if (isJson(program)) return printJson(data);
       const m = data.match;
-      if (m) {
+      if (m && options.caller) formatDetail(m);
+      else if (m) {
         formatOutput({ columns: CARD_COLS, headers: CARD_HEADS, rows: [cardRow(m)] }, { format: program.opts().output });
         if (options.greeting) console.log(`greeting: ${m.greeting_name ?? '(unknown)'}`);
       }
       const reasons = data.suppressed && data.suppressed.reasons;
       if (reasons && reasons.length) console.log(`suppressed: ${reasons.join(', ')}`);
-      announce('contacts resolve', m ? (m.display_name || m.id) : 'no match');
+      announce('contacts resolve', m ? (m.display_name || m.greeting_name || m.id) : 'no match');
     });
 
   contacts
@@ -401,6 +432,8 @@ export function registerContactsCommands(program, ctx) {
       if (isJson(program)) return printJson(d);
       console.log(`channel: ${d.channel || 'none allowed'}`);
       for (const a of d.alternatives || []) console.log(`  ${a.channel}: ${a.decision}${(a.reasons || []).length ? ` (${a.reasons.join(', ')})` : ''}`);
+      if (d.evaluated_for) console.log(`for: ${d.evaluated_for === 'agent' ? 'an agent' : 'you (a person)'}`);
+      if ((d.quiet_hours_for_agents || []).length) console.log(`quiet hours: an agent reaching them by ${d.quiet_hours_for_agents.join(', ')} now needs approval`);
       announce('contacts best-channel', d.channel || 'none allowed');
     });
 
@@ -480,7 +513,7 @@ export function registerContactsCommands(program, ctx) {
     .description('Dial a contact by id through the phone bridge; you never see or type the number')
     .argument('<id>', 'contact id (find it with `quox contacts search`)')
     .option('--reason <text>', 'what the call is about (the agent opens with it)')
-    .option('--purpose <p>', 'service | transactional | marketing | research', 'service')
+    .option('--purpose <p>', 'service | transactional | marketing | research | personal', 'service')
     .action(async (id, options) => {
       auth.requireAuth();
       const body = { contact_id: id, projection: 'dial', channel: 'voice', purpose: options.purpose };
@@ -493,6 +526,80 @@ export function registerContactsCommands(program, ctx) {
       const l = data.lease || {};
       formatDetail({ lease: l.id, status: l.status, dial: l.dial_state || 'queued', expires_at: l.expires_at });
       announce('contacts call', `${l.id || '?'} queued for the phone bridge`);
+    });
+
+  // ---- send: SMS or email now or at a time (the server delivers; you approve by running it) ----
+  const DEFAULT_TZ = 'Europe/London';
+  async function resolveContactArg(arg) {
+    if (/^ct_[a-z0-9_]+$/i.test(arg)) return arg;
+    const ep = resolveEndpoint('contactsq.search');
+    const data = await call(() => client.get(ep.path, { service: ep.service, query: { q: arg } }));
+    const c = data.candidates || [];
+    if (!c.length) throw new QuoxError(`No contact matches "${arg}". Try \`quox contacts search\`.`, 1);
+    if (data.ambiguous || c.length > 1) {
+      throw new QuoxError(`"${arg}" matches more than one contact (${c.slice(0, 5).map((x) => `${x.display_name} ${x.id}`).join('; ')}). Pass the contact id.`, 1);
+    }
+    return c[0].id;
+  }
+
+  contacts
+    .command('send')
+    .description('Send an SMS or email to a contact now, or at a time with --at (the server delivers it; the answer says exactly when)')
+    .argument('<contact>', 'contact id (ct_...) or an unambiguous name')
+    .argument('<text>', 'the message')
+    .option('--channel <c>', 'sms | email', 'sms')
+    .option('--at <time>', 'send later: ISO time with offset, or a clock time like 10am / 14:30 (next occurrence, in --tz)')
+    .option('--tz <zone>', 'IANA zone for --at', DEFAULT_TZ)
+    .option('--title <t>', 'subject (email)')
+    .option('--purpose <p>', 'service | transactional | marketing | research | personal', 'service')
+    .option('--reason <text>', 'why (recorded as a hash only)')
+    .action(async (contactArg, text, options) => {
+      auth.requireAuth();
+      checkEnum(options.channel, ['sms', 'email'], '--channel');
+      checkEnum(options.purpose, ['service', 'transactional', 'marketing', 'research', 'personal'], '--purpose');
+      const contactId = await resolveContactArg(contactArg);
+      const body = { contact_id: contactId, channel: options.channel, message: text, purpose: options.purpose };
+      if (options.title) body.title = options.title;
+      if (options.reason) body.reason = options.reason;
+      if (options.at) { body.send_at = atToSendAt(options.at, options.tz); body.timezone = options.tz; }
+      const ep = resolveEndpoint('contactsq.sends.create');
+      const data = await call(() => client.post(ep.path, { service: ep.service, body, retries: 0 }), {
+        forbidden: 'Blocked by contact policy, or you are not a human user. Run `quox contacts best-channel <id>` to see why.',
+      });
+      if (isJson(program)) return printJson(data);
+      if (data.job) {
+        formatDetail({ job: data.job.id, status: data.job.status, channel: data.job.channel, when: data.job.when, send_at: data.job.send_at });
+        return announce('contacts send', `scheduled ${data.job.id}: ${data.job.when}`);
+      }
+      if (data.status === 'sent') { formatDetail({ lease: data.lease_id, status: 'sent' }); return announce('contacts send', `${options.channel} sent`); }
+      formatDetail({ lease: data.lease_id, status: data.status, error: data.error, reason: data.reason });
+      announce('contacts send', `FAILED: ${data.reason || data.error}`);
+      process.exitCode = 1;
+    });
+
+  const scheduled = contacts.command('scheduled').description('Scheduled sends: what is queued, and cancel one before it goes out');
+  scheduled
+    .command('list')
+    .option('--status <s>', 'comma list of pending,sending,sent,failed,cancelled (default pending,sending)')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('contactsq.sends.scheduled');
+      const data = await call(() => client.get(ep.path, { service: ep.service, query: options.status ? { status: options.status } : {} }), { forbidden: 'Scheduled sends are for human users.' });
+      if (isJson(program)) return printJson(data);
+      const rows = (data.jobs || []).map((j) => ({ id: j.id, contact: j.contact_id, channel: j.channel, status: j.status, when: j.when || j.finished_at || '', outcome: j.outcome_reason || j.outcome_code || '' }));
+      formatOutput({ columns: ['id', 'contact', 'channel', 'status', 'when', 'outcome'], rows }, { format: program.opts().output });
+      announce('contacts scheduled list', `${rows.length} jobs`);
+    });
+  scheduled
+    .command('cancel')
+    .argument('<id>', 'scheduled send id (ss_...)')
+    .action(async (id) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('contactsq.sends.cancel', { id });
+      const data = await call(() => client.post(ep.path, { service: ep.service, body: {} }), { forbidden: 'Cancelling a scheduled send is for human users.' });
+      if (isJson(program)) return printJson(data);
+      formatDetail({ job: data.job.id, status: data.job.status });
+      announce('contacts scheduled cancel', data.job.id);
     });
 
   contacts
@@ -893,9 +1000,9 @@ export function registerContactsCommands(program, ctx) {
       announce('contacts facts', `${rows.length} facts`);
     });
 
-  contacts
+  const settingsCmd = contacts
     .command('settings')
-    .description('Show or update ContactsQ settings (updates are admin only)')
+    .description('Show or update ContactsQ settings: default quiet hours (the calling window), phone region, retention, reports (updates are admin only)')
     .option('--region <cc>', 'default phone region, e.g. GB')
     .option('--candidate-days <n>', 'days to keep auto-created candidates')
     .option('--reaper <on|off>', 'retention reaper kill switch')
@@ -905,6 +1012,8 @@ export function registerContactsCommands(program, ctx) {
     .option('--report-day <n>', 'report day: weekly 1-7 (Mon=1), monthly 1-28')
     .option('--report-time <HH:MM>', 'UTC time of day the report is delivered (default 08:00)')
     .option('--strict-names <on|off>', 'store names encrypted (agents see a placeholder); run `contacts strict-names apply` to migrate existing contacts')
+    .option('--quiet-hours <HH:MM-HH:MM>', 'default quiet hours: no agent calls or texts from the first time to the second, e.g. 21:00-08:00')
+    .option('--quiet-tz <zone>', 'time zone the quiet hours are in, e.g. Europe/London')
     .action(async (options) => {
       auth.requireAuth();
       const gep = resolveEndpoint('contactsq.settings.get');
@@ -912,9 +1021,14 @@ export function registerContactsCommands(program, ctx) {
       if (options.reaper !== undefined) checkEnum(options.reaper, ['on', 'off'], '--reaper');
       if (options.strictNames !== undefined) checkEnum(options.strictNames, ['on', 'off'], '--strict-names');
       if (options.report !== undefined) checkEnum(options.report, ['weekly', 'monthly', 'off'], '--report');
+      let quiet = null;
+      if (options.quietHours !== undefined) {
+        quiet = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.exec(String(options.quietHours)) && String(options.quietHours).split('-');
+        if (!quiet) throw new QuoxError('--quiet-hours must look like 21:00-08:00 (24-hour HH:MM-HH:MM)', 2);
+      }
       const reportTouched = options.report !== undefined || options.reportDay !== undefined || options.reportTime !== undefined;
       if (reportTouched ||
-          options.strictNames !== undefined || options.region !== undefined || options.candidateDays !== undefined || options.reaper !== undefined || options.reaperTime !== undefined || options.backupDays !== undefined) {
+          options.strictNames !== undefined || options.quietHours !== undefined || options.quietTz !== undefined || options.region !== undefined || options.candidateDays !== undefined || options.reaper !== undefined || options.reaperTime !== undefined || options.backupDays !== undefined) {
         const cur = data.settings || {};
         const body = { ...cur };
         if (options.region !== undefined) body.default_region = String(options.region).toUpperCase();
@@ -923,6 +1037,12 @@ export function registerContactsCommands(program, ctx) {
         if (options.reaperTime !== undefined) body.retention_run_time_utc = options.reaperTime;
         if (options.backupDays !== undefined) body.backup_retention_days = Number(options.backupDays);
         if (options.strictNames !== undefined) body.strict_names = options.strictNames === 'on';
+        if (quiet || options.quietTz !== undefined) {
+          const qh = { ...(cur.default_quiet_hours || {}) };
+          if (quiet) [qh.start, qh.end] = quiet;
+          if (options.quietTz !== undefined) qh.tz = String(options.quietTz);
+          body.default_quiet_hours = qh;
+        }
         if (reportTouched) {
           const cr = { ...(cur.compliance_report || {}) };
           if (options.report !== undefined) {
@@ -941,6 +1061,22 @@ export function registerContactsCommands(program, ctx) {
       if (isJson(program)) return printJson(data);
       formatDetail(data.settings || {});
       announce('contacts settings', 'ok');
+    });
+  // A pure read of the same settings, its own leaf so leaf policy can class it read (`contacts settings` stays write
+  // because it can PUT). Chat runs this one for "what are our default quiet hours" (CONTACTS-Q 2026-11-18, VULCAN (a)).
+  settingsCmd
+    .command('show')
+    .description('Show ContactsQ settings, read-only: default quiet hours (the calling window), phone region, retention, reports')
+    .action(async () => {
+      // The parent's update flags parse before `show`; refuse them rather than silently dropping a requested change.
+      const set = Object.entries(settingsCmd.opts()).filter(([, v]) => v !== undefined).map(([k]) => k);
+      if (set.length) throw new QuoxError(`contacts settings show is read-only, so it does not take ${set.join(', ')}. To change settings, run contacts settings with those flags (org admin).`, 2);
+      auth.requireAuth();
+      const gep = resolveEndpoint('contactsq.settings.get');
+      const data = await call(() => client.get(gep.path, { service: gep.service }));
+      if (isJson(program)) return printJson(data);
+      formatDetail(data.settings || {});
+      announce('contacts settings show', 'ok');
     });
   contacts
     .command('unblock')
@@ -992,7 +1128,11 @@ export function registerContactsCommands(program, ctx) {
       formatDetail({ complete: data.complete, bi_version: data.bi_version, previous_key_removable: data.previous_key_removable, ...(data.counts || {}) });
       if ((data.failed_ids || []).length) console.log(`\nFailed contact ids: ${data.failed_ids.join(', ')}`);
       if (data.complete && !data.previous_key_removable) {
-        console.log('\nWarning: some suppressions could not be re-keyed (no surviving identifier). Keep MASTER_ENCRYPTION_KEY_PREVIOUS configured.');
+        if (data.previous_key_configured === false) {
+          console.log('\nNote: some suppressions could not be re-keyed (no surviving identifier). No MASTER_ENCRYPTION_KEY_PREVIOUS is configured: if the master key was never rotated they still match under the current key; if it was rotated without one, they no longer match anything.');
+        } else {
+          console.log('\nWarning: some suppressions could not be re-keyed (no surviving identifier). Keep MASTER_ENCRYPTION_KEY_PREVIOUS configured.');
+        }
       }
       announce('contacts reindex', data.complete ? `bi_version ${data.bi_version}` : 'INCOMPLETE');
     });

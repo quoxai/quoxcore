@@ -4,6 +4,7 @@
  *
  *   POST /api/internal/lucid/events      service key; host gatherers (org explicit)
  *   POST /api/v1/lucid/events            user or service; a user can only write as feed user:<id>
+ *                                        (one carve-out: a human may post session-hooks for session:* rows they wrote)
  *   GET  /api/v1/lucid/situation         ?since=last|<seq>|3h &surface= &advance=1
  *   GET  /api/internal/lucid/situation   service key, ?org_id= &viewer=
  *   GET  /api/v1/lucid/subjects | /journal | /feeds
@@ -20,7 +21,7 @@ const { buildSituation, itemFor, renderSituation, renderCompact, renderSpoken } 
 const BUILTIN_FEEDS = ['hitl'];
 
 function lucidErr(res, err) {
-  const map = { bad_request: 400, forbidden: 403, not_found: 404, store_not_initialised: 503, file_failed: 502 };
+  const map = { bad_request: 400, forbidden: 403, not_found: 404, not_your_session: 409, too_large: 413, rate_limited: 429, store_not_initialised: 503, file_failed: 502 };
   const status = map[err && err.code];
   if (status) return res.status(status).json({ error: err.code, message: err.message });
   console.error('[LUCID] error:', err && err.message);
@@ -104,13 +105,18 @@ function sendSituation(req, res, value) {
   return res.type('application/json').send(body);
 }
 
-function situationFor(orgId, { since, viewer, surface, advance }) {
-  const now = Date.now();
+function situationFor(orgId, { since, viewer, surface, advance, now: nowIn }) {
+  const now = Number.isFinite(nowIn) ? nowIn : Date.now();
   // The collector answering IS the HITL feed being alive.
   journal.append({ org_id: orgId, kind: 'heartbeat', source: { surface: 'collector', feed: 'hitl' }, ts: now });
   // quox#827: the approvals SET comes from the one server-side function; refresh it in the background (gap-limited).
   try { require('./approvalsSync.js').kick(orgId); } catch (e) { console.error('[LUCID] approvals refresh not started:', e && e.message); }
-  const sinceSeq = resolveSince(orgId, since, viewer, surface, now);
+  // A since=last read inside the re-read window keeps the window (journal.cursorForRead), advancing or not: chat's
+  // follow-up read is often --no-advance and must see what the first read saw (ev_mx4082rl_c93fdc). Only an advancing
+  // read moves the cursor or opens a window.
+  const isLast = since == null || since === '' || String(since).trim() === 'last';
+  const start = isLast ? journal.cursorForRead(orgId, viewer, surface, now) : null;
+  const sinceSeq = start ? start.seq : resolveSince(orgId, since, viewer, surface, now);
   const key = !advance ? `${journal.generation()}|${orgId}|${viewer}|${surface}|${sinceSeq}|${journal.latestSeq(orgId)}|${journal.listLessons ? journal.listLessons(orgId).length : 0}` : null;
   if (key) {
     const hit = _situationMemo.get(key);
@@ -120,7 +126,7 @@ function situationFor(orgId, { since, viewer, surface, advance }) {
   const sit = buildSituation(orgId, { now, sinceSeq, expectedFeeds: expected });
   sit.viewer = viewer;
   sit.surface = surface;
-  if (advance) journal.advanceCursor(orgId, viewer, surface, sit.cursor.to);
+  if (advance) journal.advanceCursor(orgId, viewer, surface, sit.cursor.to, start ? { now, from: sinceSeq, reread: start.reread } : { now });
   // text: for a person; text_agent: compact and id-rich; spoken: sentences for the phone.
   const value = { situation: sit, text: renderSituation(sit, { now }), text_agent: renderCompact(sit, { now }), spoken: renderSpoken(sit) };
   if (key) {
@@ -180,9 +186,85 @@ function ingest(orgId, body, opts = {}) {
   return journal.transaction(() => ingestInner(orgId, body, opts));
 }
 
-function ingestInner(orgId, body, { forceFeed } = {}) {
+// QUOXIDENTITY AS-10(a): the ONE feed a person may write as itself, so the Claude Code session hook can post with
+// its person's login instead of the service key. Session subjects only, state or retract only, and only when the
+// route says the caller is a human (personFeeds: never an attach token, agent-operated session, qmcp token or the
+// service key). The writer is stamped as the person, and rows are WRITER-SCOPED (VULCAN review): a person may
+// create, update or retract only a row they wrote; an open row written by anyone else (another person, the
+// snapshot feed, the old service-key hook) is refused with 409 not_your_session. A resolved row is free to reuse.
+const PERSON_FEEDS = {
+  'session-hooks': { subject: /^session:[^\s].{0,79}$/, kinds: new Set(['state', 'retract']) },
+};
+function personFeedOf(ev) {
+  const feed = ev && ev.source && typeof ev.source.feed === 'string' ? ev.source.feed.trim() : '';
+  const rule = Object.prototype.hasOwnProperty.call(PERSON_FEEDS, feed) ? PERSON_FEEDS[feed] : null;
+  const subj = ev && typeof ev.subject === 'string' ? ev.subject.trim() : '';
+  return rule && rule.kinds.has(ev.kind) && rule.subject.test(subj) && !/[\r\n]/.test(subj) ? feed : null;
+}
+
+const PERSON_FEED_MAX_BYTES = 8192;
+const PERSON_FEED_MAX_EVENTS = 5;
+const PERSON_FEED_PER_MIN = 60;
+const _personRate = new Map(); // `${orgId}|${writer}` -> [ts...] in the last minute
+function _resetPersonRate() { _personRate.clear(); }
+function personRateOk(orgId, writer, now = Date.now()) {
+  const key = `${orgId}|${writer}`;
+  const hits = (_personRate.get(key) || []).filter((t) => now - t < 60000);
+  if (hits.length >= PERSON_FEED_PER_MIN) { _personRate.set(key, hits); return false; }
+  hits.push(now);
+  _personRate.set(key, hits);
+  if (_personRate.size > 5000) for (const [k, v] of _personRate) if (!v.length || now - v[v.length - 1] >= 60000) _personRate.delete(k);
+  return true;
+}
+const lucidFail = (code, message) => Object.assign(new Error(message), { code });
+
+// How a person's session-hooks event may land (VULCAN, AS-10(a)):
+//   'own'   no open row, or an open session-hooks row this writer wrote: a normal append as session-hooks.
+//   'merge' an open row a SERVICE feed wrote whose recorded owner_user_id is this writer: only activity, ask,
+//           activity_at and session_id merge onto it (journal.mergeActivity). Ownership is the server-recorded
+//           owner_user_id, never a session_id match (session ids are readable in the Sessions area).
+// Anything else is 409 not_your_session; a merge carrying status, summary or other state is 403.
+function sessionWriteVerdict(orgId, subject, ev, writer) {
+  const row = journal.getSubject(orgId, subject);
+  if (!row || row.resolved_at != null) return 'own';
+  const notYours = () => lucidFail('not_your_session', `${subject} was written by someone else; only its writer may change it`);
+  if (row.feed === 'session-hooks') {
+    const last = row.last_seq == null ? null : journal.getJournalRow(row.last_seq);
+    if (last && last.org_id === orgId && last.source && last.source.writer === writer) return 'own';
+    throw notYours();
+  }
+  if (!row.feed || String(row.feed).startsWith('user:')) throw notYours();
+  const owner = row.state && typeof row.state.owner_user_id === 'string' ? row.state.owner_user_id.trim() : '';
+  if (!owner || `user:${owner}` !== writer || ev.kind !== 'state') throw notYours();
+  const st = ev.state && typeof ev.state === 'object' ? ev.state : {};
+  const extra = Object.keys(st).filter((k) => !journal.MERGE_FIELDS.includes(k));
+  if (ev.summary !== undefined || extra.length) {
+    throw lucidFail('forbidden', `a merge onto ${subject} may carry only ${journal.MERGE_FIELDS.join(', ')}${extra.length ? ` (not ${extra.join(', ')})` : ''}`);
+  }
+  return 'merge';
+}
+
+function ingestInner(orgId, body, { forceFeed, personFeeds = false } = {}) {
   const results = [];
-  const withFeed = (ev) => (forceFeed ? { ...ev, source: { ...(ev.source || {}), feed: forceFeed, writer: forceFeed } } : ev);
+  const carved = (ev) => (forceFeed && personFeeds ? personFeedOf(ev) : null);
+  const withFeed = (ev) => {
+    if (!forceFeed) return ev;
+    const own = carved(ev);
+    if (!own) return { ...ev, source: { ...(ev.source || {}), feed: forceFeed, writer: forceFeed } };
+    // A person never plants ownership: owner_user_id is the service's record, merged_by the merge trail.
+    const state = ev.state && typeof ev.state === 'object' ? { ...ev.state } : null;
+    if (state) { delete state.owner_user_id; delete state.merged_by; delete state.ask_at; if (ev.kind === 'state' && state.status == null) state.status = 'running'; }
+    // VULCAN option A: the client never sets needs:owner; the server derives it from the ask, as for a merge.
+    const { salience: _clientSalience, ...rest } = ev;
+    let salience;
+    if (ev.kind === 'state' && state) {
+      const hasAsk = typeof state.ask === 'string' && state.ask.trim() !== '';
+      if (hasAsk) state.ask_at = Number.isFinite(Number(state.activity_at)) ? Number(state.activity_at) : Date.now();
+      salience = hasAsk ? { needs: 'owner', gates: [String(ev.subject).trim()] } : { needs: 'none' };
+    }
+    return { ...rest, ...(state ? { state } : {}), ...(salience ? { salience } : {}), source: { ...(ev.source || {}), feed: own, writer: forceFeed } };
+  };
+  const verdicts = new Map();
   if (Array.isArray(body.expected_feeds)) {
     if (forceFeed) { const e = new Error('expected_feeds is service-only'); e.code = 'bad_request'; throw e; }
     journal.declareExpected(orgId, body.expected_feeds);
@@ -192,18 +274,34 @@ function ingestInner(orgId, body, { forceFeed } = {}) {
     journal.undeclareExpected(orgId, body.retired_feeds);
   }
   const events = Array.isArray(body.events) ? body.events : (body.kind ? [body] : []);
+  if (forceFeed && events.some((ev) => ev && ev.source && ev.source.feed === 'session-hooks')) {
+    // Hooks fire a lot: cap the post and rate-limit the writer before anything is read or written.
+    let bytes = 0;
+    try { bytes = Buffer.byteLength(JSON.stringify(body)); } catch { bytes = Infinity; }
+    if (bytes > PERSON_FEED_MAX_BYTES || events.length > PERSON_FEED_MAX_EVENTS) {
+      throw lucidFail('too_large', `a session-hooks post is capped at ${PERSON_FEED_MAX_EVENTS} events and ${PERSON_FEED_MAX_BYTES} bytes`);
+    }
+    if (personFeeds && !personRateOk(orgId, forceFeed)) throw lucidFail('rate_limited', 'too many session events from this writer; try again in a minute');
+  }
   if (forceFeed) {
     // A person's feed may only speak about its own subjects; security:*, approval:* and the rest belong to their feeds.
     for (const ev of events.slice(0, 500)) {
       const subj = ev && typeof ev.subject === 'string' ? ev.subject.trim() : '';
-      if (ev && ev.kind !== 'heartbeat' && !/^(user|note):/.test(subj)) {
+      if (ev && ev.kind !== 'heartbeat' && !/^(user|note):/.test(subj) && !carved(ev)) {
         const e = new Error('system subjects are owned by their feed');
         e.code = 'forbidden';
         throw e;
       }
+      if (carved(ev)) verdicts.set(ev, sessionWriteVerdict(orgId, subj, ev, forceFeed));
     }
   }
-  for (const ev of events.slice(0, 500)) results.push(journal.append({ ...withFeed(ev), org_id: orgId }));
+  for (const ev of events.slice(0, 500)) {
+    if (verdicts.get(ev) === 'merge') {
+      results.push(journal.mergeActivity(orgId, ev.subject.trim(), ev.state || {}, { writer: forceFeed, ts: Date.now(), surface: ev.source && ev.source.surface }));
+      continue;
+    }
+    results.push(journal.append({ ...withFeed(ev), org_id: orgId }));
+  }
   const snaps = Array.isArray(body.snapshots) ? body.snapshots : [];
   if (snaps.length && forceFeed) { const e = new Error('snapshots are service-only'); e.code = 'bad_request'; throw e; }
   for (const s of snaps.slice(0, 50)) results.push(journal.applySnapshot({ ...s, org_id: orgId }));
@@ -253,7 +351,10 @@ function mount(app, { requireServiceOrUserAuth, resolveSlotOrgId, hasInternalSer
     if (!orgId) return;
     // Source ownership: a user cannot speak as a system feed (the v0 ledger was spoofable).
     const forceFeed = req.user ? viewerOf(req) : null;
-    try { res.json(ingest(orgId, req.body || {}, { forceFeed })); } catch (err) { lucidErr(res, err); }
+    // AS-10(a): any human org member may use the session-hooks carve-out for rows they wrote; an attached agent,
+    // an agent-operated session or a qmcp token never does (an agent's session state is its person's to post).
+    const personFeeds = !!req.user && req.user.actor_type !== 'agent' && !req.user.agent_ops && !req.user.attach_lease_id && !req.mcpToken;
+    try { res.json(ingest(orgId, req.body || {}, { forceFeed, personFeeds })); } catch (err) { lucidErr(res, err); }
   });
 
   // P2 replay: what LUCID knew at a moment, and what it told the owner over a window (witnessed).
@@ -390,26 +491,43 @@ function mount(app, { requireServiceOrUserAuth, resolveSlotOrgId, hasInternalSer
   // ---- Herald (P3): settings, escalations, and the L2/L3 steps for the host runner ----------
   const herald = () => require('./herald.js');
 
-  app.get('/api/v1/lucid/herald', requireServiceOrUserAuth(), (req, res) => {
+  // LI-4 tiers: goal ranking (value_scorer) and the interruption budget (focus_budget, focus_daily_budget)
+  // are Pro switches (lib/lucid/planGate.js, owner card 01K7OKBK4F519H6HH014TJ9N1N). The herald view
+  // carries the plain plan words; the settings route refuses turning them on for an org without the plan.
+  const planGate = () => require('./planGate.js');
+
+  app.get('/api/v1/lucid/herald', requireServiceOrUserAuth(), async (req, res) => {
     if (!ready(res)) return;
     const orgId = orgOr400(req, res);
     if (!orgId) return;
-    try { res.json({ settings: herald().getSettings(orgId), escalations: herald().describeEscalations(orgId), stats: herald().getStats() }); } catch (err) { lucidErr(res, err); }
+    // Same view the lucid_settings chat tool reads (heraldSettings.js).
+    try {
+      const { settings, plan } = await require('./heraldSettings.js').view(orgId);
+      res.json({ settings, plan, escalations: herald().describeEscalations(orgId), stats: herald().getStats() });
+    } catch (err) { lucidErr(res, err); }
   });
 
-  app.post('/api/v1/lucid/herald/settings', requireServiceOrUserAuth(), (req, res) => {
+  app.post('/api/v1/lucid/herald/settings', requireServiceOrUserAuth(), async (req, res) => {
     if (!ready(res)) return;
     if (!isAdminish(req)) return res.status(403).json({ error: 'org admin or owner required' });
     const orgId = orgOr400(req, res);
     if (!orgId) return;
-    try { res.json({ settings: herald().updateSettings(orgId, req.body || {}) }); } catch (err) { lucidErr(res, err); }
+    try {
+      // Same plan-checked update the lucid_settings chat tool applies on approval (heraldSettings.js).
+      const out = await require('./heraldSettings.js').apply(orgId, req.body || {});
+      if (out.refused) return res.status(out.refused.status).json(out.refused.body);
+      res.json({ settings: out.settings });
+    } catch (err) { lucidErr(res, err); }
   });
 
-  app.post('/api/v1/lucid/herald/test', requireServiceOrUserAuth(), (req, res) => {
+  app.post('/api/v1/lucid/herald/test', requireServiceOrUserAuth(), async (req, res) => {
     if (!ready(res)) return;
     const orgId = orgOr400(req, res);
     if (!orgId) return;
-    try { res.json(herald().dryRun(orgId)); } catch (err) { lucidErr(res, err); }
+    try {
+      if (herald().getSettings(orgId).focus_budget === true) await planGate().refresh(orgId);
+      res.json(herald().dryRun(orgId));
+    } catch (err) { lucidErr(res, err); }
   });
 
   app.get('/api/internal/lucid/herald/due', async (req, res) => {
@@ -430,4 +548,4 @@ function mount(app, { requireServiceOrUserAuth, resolveSlotOrgId, hasInternalSer
   });
 }
 
-module.exports = { mount, situationFor, clearSituationMemo, wireSituation, wireOf, resolveSince, ingest, runMeasure, _isAdminish: isAdminish };
+module.exports = { mount, situationFor, clearSituationMemo, wireSituation, wireOf, resolveSince, ingest, runMeasure, _isAdminish: isAdminish, _resetPersonRate };

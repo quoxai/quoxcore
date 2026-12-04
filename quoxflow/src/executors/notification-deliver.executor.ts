@@ -27,7 +27,7 @@ import { Node } from '../core/workflow.js';
 import { ExecutionContext } from '../core/execution.js';
 import { Envelope, Intents } from '../core/envelope.js';
 import { ApprovalEngine } from '../approval/index.js';
-import { createTemplateInterpolator } from '../expression/template.js';
+import { createTemplateInterpolator, TemplateUnresolvedError } from '../expression/template.js';
 import { normaliseAssignTo } from '../expression/assignees.js';
 
 interface NotificationDeliverConfig {
@@ -64,8 +64,16 @@ export class NotificationDeliverExecutor implements NodeExecutor {
     const exprContext = context.createExpressionContext(node.id, input);
     const interpolate = createTemplateInterpolator(context, exprContext);
 
-    const title = interpolate(config.title) || `Notification: ${nodeName}`;
-    const message = interpolate(config.message);
+    // QUOXON: an unresolvable reference FAILS the step (nothing is delivered); never a literal "{{...}}".
+    let title: string;
+    let message: string | undefined;
+    try {
+      title = interpolate(config.title, 'title') || `Notification: ${nodeName}`;
+      message = interpolate(config.message, 'message');
+    } catch (err) {
+      if (!(err instanceof TemplateUnresolvedError)) throw err;
+      return { success: false, output: null, error: { code: err.code, message: err.message }, envelopes: emitted };
+    }
     const kind = config.kind || 'notification';
     const priority = config.priority || 'normal';
     const assignTo = normaliseAssignTo(config.assignTo);

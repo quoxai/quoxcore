@@ -14,7 +14,7 @@ const dnsPromises = require('dns').promises;
  * @param {string} urlStr - URL to validate
  * @returns {{ valid: boolean, error?: string }}
  */
-function validateOutboundUrl(urlStr) {
+function validateOutboundUrl(urlStr, { blockInternalNames = false } = {}) {
   let parsed;
   try {
     parsed = new URL(urlStr);
@@ -27,27 +27,12 @@ function validateOutboundUrl(urlStr) {
     return { valid: false, error: `Blocked protocol: ${parsed.protocol}` };
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-
-  // Block loopback
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '0.0.0.0') {
-    return { valid: false, error: 'Blocked: loopback address' };
-  }
-
-  // Block cloud metadata endpoints
-  if (hostname === '169.254.169.254' || hostname === 'metadata.google.internal') {
-    return { valid: false, error: 'Blocked: cloud metadata endpoint' };
-  }
-
-  // Block RFC 1918 private ranges and link-local
-  const ipv4Match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    if (a === 10) return { valid: false, error: 'Blocked: private IP (10.x)' };
-    if (a === 172 && b >= 16 && b <= 31) return { valid: false, error: 'Blocked: private IP (172.16-31.x)' };
-    if (a === 192 && b === 168) return { valid: false, error: 'Blocked: private IP (192.168.x)' };
-    if (a === 169 && b === 254) return { valid: false, error: 'Blocked: link-local (169.254.x)' };
-  }
+  // Strip IPv6 brackets: WHATWG keeps them on .hostname ("[::1]"), so a
+  // bare string compare against '::1' never matched (VULCAN, engagement
+  // ENG_01M72R5765F2YC6W13D9CS6PW4).
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const hostCheck = literalHostBlocked(hostname, { blockInternalNames });
+  if (hostCheck) return { valid: false, error: hostCheck };
 
   return { valid: true };
 }
@@ -118,6 +103,36 @@ function isBlockedIp(ip) {
 }
 
 /**
+ * Literal host check shared by the sync and resolved validators. Returns an
+ * error string when the host is blocked without needing DNS: any IP literal
+ * (v4, v6, IPv4-mapped v6 in dotted or hex form) in a loopback, private,
+ * link-local, ULA, CGNAT, unspecified or multicast range; localhost and
+ * metadata names. With blockInternalNames, also bare single-label and
+ * internal-suffix names (e.g. quox-collector, *.internal, *.local), which can
+ * only reach the local or container network. That rule is opt-in: it is on
+ * for third-party egress (sendWebhook, sendApi, governance webhooks) and off
+ * by default because local inference legitimately targets names like
+ * http://ollama:11434 or host.docker.internal.
+ * @param {string} host - lowercased hostname with IPv6 brackets stripped
+ * @param {object} [opts]
+ * @param {boolean} [opts.blockInternalNames=false]
+ * @returns {string|null}
+ */
+function literalHostBlocked(host, { blockInternalNames = false } = {}) {
+  if (!host) return 'Blocked: empty host';
+  if (net.isIP(host)) {
+    return isBlockedIp(host) ? `Blocked: non-routable/internal address (${host})` : null;
+  }
+  const name = host.replace(/\.$/, '');
+  if (name === 'localhost' || name.endsWith('.localhost')) return 'Blocked: loopback address';
+  if (name === 'metadata.google.internal') return 'Blocked: cloud metadata endpoint';
+  if (!blockInternalNames) return null;
+  if (!name.includes('.')) return `Blocked: single-label internal hostname (${name})`;
+  if (/\.(internal|local|localdomain|home\.arpa)$/.test(name)) return `Blocked: internal hostname (${name})`;
+  return null;
+}
+
+/**
  * DNS-resolving SSRF guard. Validates scheme, then resolves the hostname
  * (or parses an IP literal directly — including IPv6 and IPv4-mapped-IPv6
  * forms) and blocks loopback/link-local/private/ULA/metadata addresses.
@@ -130,7 +145,7 @@ function isBlockedIp(ip) {
  * @param {object} [opts.resolver] - dns.promises-compatible resolver (test hook)
  * @returns {Promise<{valid: boolean, error?: string, ips?: string[]}>}
  */
-async function validateOutboundUrlResolved(urlStr, { resolver = dnsPromises } = {}) {
+async function validateOutboundUrlResolved(urlStr, { resolver = dnsPromises, blockInternalNames = false } = {}) {
   let parsed;
   try {
     parsed = new URL(urlStr);
@@ -142,8 +157,8 @@ async function validateOutboundUrlResolved(urlStr, { resolver = dnsPromises } = 
   }
 
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost') return { valid: false, error: 'Blocked: loopback address' };
-  if (host === 'metadata.google.internal') return { valid: false, error: 'Blocked: cloud metadata endpoint' };
+  const hostCheck = literalHostBlocked(host, { blockInternalNames });
+  if (hostCheck) return { valid: false, error: hostCheck };
 
   let ips;
   if (net.isIP(host)) {
@@ -215,15 +230,20 @@ async function fetchWithRedirectValidation(urlStr, fetchOpts = {}, { maxRedirect
 async function sendWebhook(url, payload, options = {}) {
   const { timeout = 10000, headers = {}, skipUrlValidation = false } = options;
 
+  // DNS-resolving check (VULCAN): a hostname that resolves internally, or an
+  // internal literal, is refused before any fetch.
   if (!skipUrlValidation) {
-    const urlCheck = validateOutboundUrl(url);
+    const urlCheck = await validateOutboundUrlResolved(url, { blockInternalNames: true });
     if (!urlCheck.valid) throw new Error(`URL validation failed: ${urlCheck.error}`);
   }
 
+  // redirect:'manual': a 3xx comes back as a non-ok result (failed delivery)
+  // instead of being chased onto an internal Location.
   const resp = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(payload),
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeout)
   });
 
@@ -243,7 +263,7 @@ async function sendWebhook(url, payload, options = {}) {
 async function sendApi(baseUrl, path, payload, auth = null, timeout = 10000, skipUrlValidation = false) {
   const fullUrl = `${baseUrl}${path}`;
   if (!skipUrlValidation) {
-    const urlCheck = validateOutboundUrl(fullUrl);
+    const urlCheck = await validateOutboundUrlResolved(fullUrl, { blockInternalNames: true });
     if (!urlCheck.valid) throw new Error(`URL validation failed: ${urlCheck.error}`);
   }
 
@@ -261,6 +281,7 @@ async function sendApi(baseUrl, path, payload, auth = null, timeout = 10000, ski
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeout)
   });
 

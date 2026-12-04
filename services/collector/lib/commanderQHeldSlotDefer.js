@@ -46,8 +46,48 @@ function checkHeldMatrixSlotDefer({ effectiveSessionId, findSlotByMatrixRoomId }
   return { defer, roomId, slot };
 }
 
+// quox#1985: an explicit mention of CommanderQ in a slot room. Accepted forms:
+//   @quox / @CommanderQ (case-insensitive, not a longer handle like @quoxhat),
+//   a Matrix user id (@quox:server, @_quoxagent_quox:server),
+//   the Element pill fallback body at the start ("CommanderQ: ...", "quox: ...").
+// A bare word ("the quox build") is NOT a mention.
+const AT_MENTION_RE = /(^|[^\w@.])@(?:_quoxagent_)?(?:quox|commanderq)(?![\w.-])/i;
+const PILL_PREFIX_RE = /^\s*(?:quox|commanderq)\s*:/i;
+
+/**
+ * @param {string} text
+ * @returns {boolean}
+ */
+function mentionsCommanderQ(text) {
+  if (typeof text !== 'string' || !text) return false;
+  return AT_MENTION_RE.test(text) || PILL_PREFIX_RE.test(text);
+}
+
+/**
+ * quox#1985: CommanderQ never auto-replies in a dev_slot room unless the
+ * message explicitly @mentions it. A held slot still defers exactly as
+ * checkHeldMatrixSlotDefer decides (unchanged); non-slot rooms and non-Matrix
+ * sessions are unchanged.
+ *
+ * @param {object} p
+ * @param {string} p.effectiveSessionId
+ * @param {Function} p.findSlotByMatrixRoomId
+ * @param {string} [p.prompt] - the inbound message text.
+ * @returns {{defer: boolean, reason: string|null, roomId: string|null, slot: object|null}}
+ */
+function checkSlotRoomDefer({ effectiveSessionId, findSlotByMatrixRoomId, prompt } = {}) {
+  const held = checkHeldMatrixSlotDefer({ effectiveSessionId, findSlotByMatrixRoomId });
+  if (held.defer) return { ...held, reason: 'slot_held' };
+  if (held.slot && !mentionsCommanderQ(prompt)) {
+    return { defer: true, reason: 'slot_room_unmentioned', roomId: held.roomId, slot: held.slot };
+  }
+  return { ...held, defer: false, reason: null };
+}
+
 module.exports = {
   MATRIX_SESSION_PREFIX,
   extractMatrixRoomIdFromSessionId,
   checkHeldMatrixSlotDefer,
+  mentionsCommanderQ,
+  checkSlotRoomDefer,
 };

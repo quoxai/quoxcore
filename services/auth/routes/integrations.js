@@ -54,8 +54,11 @@ import { INTEGRATION_TYPES, getType, getTestConfig, getFieldSchema, listTypes, g
 import { testConnection, lanTargetsAllowed } from '../services/integrationHealthService.js';
 import { evaluatePrivateOllamaAllowance } from '../lib/privateOllamaAllowance.js';
 import { isNonHumanPrincipal } from '../utils/principal.js';
+import { requireStepUpStrict } from '../lib/stepUp.js';
 import { logAudit } from '../utils/audit.js';
 import { isValidKind, isValidReleasePolicy, isReleasePolicyAllowedForKind, validateKindShape } from '../config/credentialKinds.js';
+import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
+import { requireScopedServiceKey } from '../utils/scopedServiceKey.js';
 
 const router = Router();
 
@@ -87,7 +90,7 @@ const vaultTestLimiter = createLimiter({
 // Helpers
 // ============================================================================
 
-function validateCredentials(integrationType, credentials) {
+export function validateCredentials(integrationType, credentials) {
     const type = INTEGRATION_TYPES[integrationType];
     if (!type) {
         return { valid: false, message: `Unknown integration type: ${integrationType}` };
@@ -99,6 +102,13 @@ function validateCredentials(integrationType, credentials) {
         }
         if (field.prefix && credentials[field.key] && !credentials[field.key].startsWith(field.prefix)) {
             return { valid: false, message: `${field.label} should start with ${field.prefix}` };
+        }
+        // Optional shape check for a field that declares a pattern (string, so
+        // the generated frontend copy carries no functions). Only applied when
+        // a value is present; absence is governed by `required` above.
+        if (field.pattern && credentials[field.key]
+            && (typeof credentials[field.key] !== 'string' || !new RegExp(field.pattern).test(credentials[field.key]))) {
+            return { valid: false, message: field.patternMessage || `${field.label} has an invalid format` };
         }
     }
 
@@ -112,7 +122,7 @@ function validateCredentials(integrationType, credentials) {
  * neither field. release_policy is only checked when explicitly provided —
  * P2 stores + validates values only; release_policy BEHAVIOR is P5.
  */
-function validateKindAndPolicy(credentialKind, releasePolicy, credentials) {
+export function validateKindAndPolicy(credentialKind, releasePolicy, credentials) {
     const kind = credentialKind || 'service_api';
 
     if (!isValidKind(kind)) {
@@ -183,7 +193,8 @@ router.post('/orgs/:orgId/integrations/test-credentials', authenticate(), requir
         }
 
         // Test connection without saving
-        const result = await testConnection(integration_type, credentials, endpoint_url);
+        // HYPERION-NEXT P12 (FND_01M84BENW7502ADPTHA2A33C5G): the org is named so a proxmox test runs the shared org egress policy.
+        const result = await testConnection(integration_type, credentials, endpoint_url, { orgId: req.params.orgId });
 
         if (result.success) {
             // VAULT-INTEG P8: pass through result_kind + the real message
@@ -201,7 +212,8 @@ router.post('/orgs/:orgId/integrations/test-credentials', authenticate(), requir
             res.status(422).json({
                 success: false,
                 result_kind: result.result_kind,
-                error: 'connection_failed',
+                // HYPERION-NEXT P12: an egress refusal says so (error_code egress_refused), never 'connection_failed'.
+                error: result.error_code || 'connection_failed',
                 message: result.error || 'Connection test failed'
             });
         }
@@ -592,6 +604,37 @@ router.get('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
     }
 });
 
+/** The three lease-policy fields of a credential row, as numbers or null. */
+function leaseFields(r) {
+    const n = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
+    return { lease_required: r?.lease_required ? 1 : 0, lease_max_duration_minutes: n(r?.lease_max_duration_minutes), lease_max_uses: n(r?.lease_max_uses) };
+}
+
+/**
+ * FND_01M7TZYBYHEN2H8SFWHDV18VD1: would this PUT body relax the existing row's lease policy?
+ * Mirrors the write below: lease fields only change when lease_required is in the body; false
+ * nulls both limits; true defaults the duration to 120 and uses to null (unlimited).
+ * A limit is raised when it goes up, or from a set value to null (unlimited). Only a row that
+ * currently requires a lease can be downgraded. Returns { before, after } or null.
+ */
+function computeLeaseDowngrade(existing, { lease_required, lease_max_duration_minutes, lease_max_uses }) {
+    if (lease_required === undefined) return null;
+    const before = leaseFields(existing);
+    if (!before.lease_required) return null;
+    const after = leaseFields({
+        lease_required: lease_required ? 1 : 0,
+        lease_max_duration_minutes: lease_required ? (lease_max_duration_minutes || 120) : null,
+        lease_max_uses: lease_required && lease_max_uses ? lease_max_uses : null,
+    });
+    const raised = (b, a) => b !== null && (a === null || a > b);
+    if (!after.lease_required
+        || raised(before.lease_max_duration_minutes, after.lease_max_duration_minutes)
+        || raised(before.lease_max_uses, after.lease_max_uses)) {
+        return { before, after };
+    }
+    return null;
+}
+
 /**
  * PUT /orgs/:orgId/integrations/:id
  * Update credential (requires re-entering credentials)
@@ -636,11 +679,89 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
             });
         }
 
+        // FND_01M7TZYBYHEN2H8SFWHDV18VD1 (BROWSERQ-SEC): a lease-policy DOWNGRADE (lease_required
+        // 1 -> 0, or a lease limit raised or cleared to unlimited) defeats the lease, so it needs a
+        // PERSON with a live step-up token and is audited. Agents, attach leases, service accounts
+        // and MCP tokens get 403 human_required and nothing changes. Tightening is unchanged.
+        const leaseDowngrade = computeLeaseDowngrade(existing, { lease_required, lease_max_duration_minutes, lease_max_uses });
+        if (leaseDowngrade) {
+            if (isNonHumanPrincipal(req) || req.serviceAccount) {
+                logAudit({
+                    action: AuditActions.VAULT_LEASE_POLICY_DOWNGRADED,
+                    actor: { type: req.serviceAccount ? 'service_account' : 'user', id: req.serviceAccount?.id || req.user?.id },
+                    orgId,
+                    target: { type: 'integration', id },
+                    status: 'denied',
+                    request: req,
+                    metadata: { refused: 'non_human', ...leaseDowngrade }
+                });
+                return res.status(403).json({
+                    error: 'human_required',
+                    message: 'Only a signed-in person with a step-up PIN can relax a credential lease policy. Agents, attach leases and service accounts cannot.'
+                });
+            }
+            if (!requireStepUpStrict(req, res, { scope: 'override', orgId, what: 'Relaxing a credential lease policy' })) {
+                logAudit({
+                    action: AuditActions.VAULT_LEASE_POLICY_DOWNGRADED,
+                    actor: { type: 'user', id: req.user.id },
+                    orgId,
+                    target: { type: 'integration', id },
+                    status: 'denied',
+                    request: req,
+                    metadata: { refused: 'step_up', reason: res.locals.stepUpRefusal || 'unknown', ...leaseDowngrade }
+                });
+                return;
+            }
+        }
+
         // Credentials are OPTIONAL on update — a metadata-only PUT (label,
         // description, etc.) must not force re-supplying the secret. When
         // credentials ARE re-sent, validate their shape as before.
+        //
+        // quox#1827 / quox#1615: a credentials object on update is a PATCH
+        // (the fields being changed, as `quox vault update --credentials-stdin`
+        // sends). Overlay it on the stored decrypted fields and validate and
+        // store the MERGED credential, so unchanged required fields are not
+        // reported missing and are not dropped. A patch that sets a required
+        // field to '' still fails. The stored values stay server-side and
+        // never enter a response or a log line.
+        //
+        // Merge rules (VULCAN ruling): an omitted field keeps its stored
+        // value; an explicit null removes it (so a required field set to null
+        // fails the required check, same as ''); the integration type never
+        // changes on update, and credential_kind cannot change in the same
+        // request as a credentials merge.
+        const bodyType = req.body.integration_type;
+        if (bodyType !== undefined && bodyType !== existing.integration_type) {
+            return res.status(400).json({
+                error: 'validation_error',
+                message: 'The integration type cannot change on update. A type change needs a full replace: create a new credential of the new type.'
+            });
+        }
+        let mergedCredentials;
         if (credentials !== undefined) {
-            const validation = validateCredentials(existing.integration_type, credentials);
+            if (credentials === null || typeof credentials !== 'object' || Array.isArray(credentials)) {
+                return res.status(400).json({
+                    error: 'validation_error',
+                    message: 'credentials must be an object of field values'
+                });
+            }
+            const storedKind = existing.credential_kind ?? 'service_api';
+            if (credential_kind !== undefined && credential_kind !== storedKind && isValidKind(credential_kind)) {
+                return res.status(400).json({
+                    error: 'validation_error',
+                    message: 'A credentials update merges onto the stored credential and cannot change its credential_kind. A kind change needs a full replace: create a new credential with the new kind.'
+                });
+            }
+            const stored = getDecryptedCredential(id)?.credentials;
+            mergedCredentials = {
+                ...(stored && typeof stored === 'object' ? stored : {}),
+                ...credentials
+            };
+            for (const [key, value] of Object.entries(credentials)) {
+                if (value === null) delete mergedCredentials[key];
+            }
+            const validation = validateCredentials(existing.integration_type, mergedCredentials);
             if (!validation.valid) {
                 return res.status(400).json({
                     error: 'validation_error',
@@ -658,8 +779,8 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
         const effPolicy = release_policy ?? existing.release_policy;
 
         if (credentials !== undefined) {
-            // Credentials were re-sent — validate full shape against effKind.
-            const kindValidation = validateKindAndPolicy(effKind, effPolicy, credentials);
+            // Credentials were re-sent — validate the merged shape against effKind.
+            const kindValidation = validateKindAndPolicy(effKind, effPolicy, mergedCredentials);
             if (!kindValidation.valid) {
                 return res.status(400).json({
                     error: 'validation_error',
@@ -675,6 +796,22 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
                     error: 'validation_error',
                     message: `Unknown credential_kind: ${effKind}`
                 });
+            }
+            // VULCAN ruling on quox#1827: a kind-only change must not let the
+            // stored fields be read as a different kind (a password used as a
+            // token). Allow it only when the stored credential, decrypted
+            // server-side, already satisfies the NEW kind's shape. The stored
+            // values are never returned or logged.
+            const storedKind = existing.credential_kind ?? 'service_api';
+            if (credential_kind !== undefined && credential_kind !== storedKind) {
+                const stored = getDecryptedCredential(id)?.credentials;
+                const fits = validateKindShape(effKind, stored && typeof stored === 'object' ? stored : {});
+                if (!fits.valid) {
+                    return res.status(400).json({
+                        error: 'validation_error',
+                        message: 'The stored credential does not fit the new credential_kind. A kind change needs a full replace: create a new credential with the new kind.'
+                    });
+                }
             }
             if (effPolicy !== undefined && effPolicy !== null) {
                 if (!isValidReleasePolicy(effPolicy)) {
@@ -726,7 +863,7 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
         // Update
         const updated = updateCredential(id, {
             label: label?.trim(),
-            credentials,
+            credentials: mergedCredentials,
             endpoint_url,
             auth_type,
             headers_json: headers ? JSON.stringify(headers) : undefined,
@@ -742,6 +879,17 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
             credential_kind,
             release_policy
         });
+
+        if (leaseDowngrade) {
+            logIntegrationEvent(
+                AuditActions.VAULT_LEASE_POLICY_DOWNGRADED,
+                { type: 'user', id: req.user.id },
+                orgId,
+                id,
+                req,
+                { ...leaseDowngrade, after: leaseFields(updated) }
+            );
+        }
 
         // Audit log
         logIntegrationEvent(
@@ -921,7 +1069,9 @@ router.post('/orgs/:orgId/integrations/:id/rotate', authenticate(), requireOrgMe
                     const testResult = await testConnection(
                         decrypted.integration_type,
                         decrypted.credentials,
-                        decrypted.endpoint_url
+                        decrypted.endpoint_url,
+                        // HYPERION-NEXT P12: the owning org, so a proxmox test runs the shared org egress policy.
+                        { orgId: orgId }
                     );
                     updateTestStatus(id, testResult.success ? 'success' : 'failed');
                     updated.test_status = testResult.success ? 'success' : 'failed';
@@ -995,7 +1145,10 @@ router.post('/orgs/:orgId/integrations/:id/test', authenticate(), requireOrgMemb
         const result = await testConnection(
             credential.integration_type,
             credential.credentials,
-            credential.endpoint_url
+            credential.endpoint_url,
+            // #1327: the origin the org admin confirmed at save time (credentials.allow_private_origin)
+            // HYPERION-NEXT P12: orgId so a proxmox test runs the shared org egress policy.
+            { storedPrivateOrigin: credential.credentials?.allow_private_origin, orgId }
         );
 
         // Update test status
@@ -1022,7 +1175,8 @@ router.post('/orgs/:orgId/integrations/:id/test', authenticate(), requireOrgMemb
             res.status(422).json({
                 success: false,
                 result_kind: result.result_kind,
-                error: 'connection_failed',
+                // HYPERION-NEXT P12: an egress refusal says so (error_code egress_refused), never 'connection_failed'.
+                error: result.error_code || 'connection_failed',
                 message: result.error || 'Connection test failed'
             });
         }
@@ -1350,17 +1504,23 @@ router.post('/internal/integrations/:id/decrypt', authenticateApiKey(), decryptL
  * credential-decrypt's P5.A1 fix). Previously: `if (orgId && ...)` meant
  * omitting org_id silently bypassed the org check entirely (fail-open).
  */
-router.get('/internal/integrations/:id/service-decrypt', decryptLimiter, async (req, res) => {
-    // Service key auth
+// The INTERNAL_SERVICE_KEY gate service-decrypt has always had, as middleware so
+// it can be the fallback of the scoped CREDENTIAL gate below.
+function serviceDecryptInternalKeyGate(req, res, next) {
     const expectedKey = process.env.INTERNAL_SERVICE_KEY;
     if (!expectedKey) {
         return res.status(401).json({ error: 'service_key_not_configured' });
     }
     const serviceKey = req.headers['x-service-key'];
-    if (!serviceKey || serviceKey !== expectedKey) {
+    if (!serviceKeyMatches(serviceKey, expectedKey)) {
         return res.status(401).json({ error: 'unauthorized', message: 'Invalid service key' });
     }
+    return next();
+}
 
+// VULCAN #447 slice 1: CREDENTIAL_SERVICE_KEY once set (plain key then
+// refused); unset, serviceDecryptInternalKeyGate runs exactly as before.
+router.get('/internal/integrations/:id/service-decrypt', decryptLimiter, requireScopedServiceKey('credential', serviceDecryptInternalKeyGate), async (req, res) => {
     try {
         const { id } = req.params;
         const orgId = req.query.org_id || req.headers['x-org-id'];
@@ -1476,7 +1636,7 @@ router.delete('/internal/integrations/:id', decryptLimiter, async (req, res) => 
         return res.status(401).json({ error: 'service_key_not_configured' });
     }
     const serviceKey = req.headers['x-service-key'];
-    if (!serviceKey || serviceKey !== expectedKey) {
+    if (!serviceKeyMatches(serviceKey, expectedKey)) {
         return res.status(401).json({ error: 'unauthorized', message: 'Invalid service key' });
     }
 
@@ -1567,7 +1727,7 @@ router.get('/internal/integrations/by-domain/:domain', decryptLimiter, async (re
         return res.status(401).json({ error: 'service_key_not_configured' });
     }
     const serviceKey = req.headers['x-service-key'];
-    if (!serviceKey || serviceKey !== expectedKey) {
+    if (!serviceKeyMatches(serviceKey, expectedKey)) {
         return res.status(401).json({ error: 'unauthorized' });
     }
 
@@ -1624,7 +1784,7 @@ router.get('/internal/vault-health', (req, res) => {
         return res.status(401).json({ error: 'service_key_not_configured' });
     }
     const serviceKey = req.headers['x-service-key'];
-    if (!serviceKey || serviceKey !== expectedKey) {
+    if (!serviceKeyMatches(serviceKey, expectedKey)) {
         return res.status(401).json({ error: 'unauthorized' });
     }
 

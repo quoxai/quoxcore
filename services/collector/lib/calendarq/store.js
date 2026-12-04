@@ -199,7 +199,8 @@ function initCalendarqStore(db) {
       payload_json               TEXT NOT NULL,
       generation_watermarks_json TEXT NOT NULL DEFAULT '{}',
       created_at                 TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(org_id, workday, schedule_version)
+      principal_user_id          TEXT NOT NULL DEFAULT '',
+      UNIQUE(org_id, principal_user_id, workday, schedule_version)
     );
     CREATE INDEX IF NOT EXISTS idx_calendarq_briefs_org_workday ON calendarq_briefs(org_id, workday, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_calendarq_briefs_org_created ON calendarq_briefs(org_id, created_at DESC);
@@ -239,6 +240,52 @@ function initCalendarqStore(db) {
   // changed after a human was asked to approve it" even when proposal_json
   // itself still looks internally consistent.
   addColumnIfMissing(db, 'calendarq_operations', 'approval_bound_digest', 'TEXT');
+  // AQ-1C (LADON Phase 1c, plan v6.2 sections 2 and 3.1.2): connection ownership. A calendar
+  // is read only by its owner or a listed reader (lib/connectionOwnership.js). This table has
+  // no created_by, so nothing is guessed: EVERY existing connection stays unclaimed (NULL)
+  // and returns nothing personal to anyone until an org admin claims it explicitly.
+  addColumnIfMissing(db, 'calendarq_connections', 'owner_user_id', 'TEXT');
+  addColumnIfMissing(db, 'calendarq_connections', 'readers_json', "TEXT NOT NULL DEFAULT '[]'");
+  // AQ-1C: the person who started an OAuth connect, bound server-side when the state is
+  // minted, so the unauthenticated callback learns who is connecting from the state row
+  // alone (never from its query string).
+  addColumnIfMissing(db, 'calendarq_oauth_states', 'user_id', 'TEXT');
+  // AQ-1C (VULCAN 1c review finding 4): the connect is bound to the BROWSER that began it. The
+  // begin step sets a random nonce cookie and stores only its sha256 here; the callback must
+  // present the matching cookie and marks the row used atomically (single use).
+  addColumnIfMissing(db, 'calendarq_oauth_states', 'nonce_hash', 'TEXT');
+  addColumnIfMissing(db, 'calendarq_oauth_states', 'used', 'INTEGER NOT NULL DEFAULT 0');
+  // AQ-1C: a person's morning-brief input is persisted PER PERSON (built only from the
+  // calendars they own or read), beside the org-level internal build ('' = org-level). The
+  // uniqueness key gains principal_user_id; SQLite cannot alter a UNIQUE constraint in
+  // place, so a pre-existing table is rebuilt once (rows copied unchanged as org-level).
+  scopeBriefsPerPrincipal(db);
+}
+
+function scopeBriefsPerPrincipal(db) {
+  const has = db.prepare(`PRAGMA table_info(calendarq_briefs)`).all().some((c) => c.name === 'principal_user_id');
+  if (has) return;
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE calendarq_briefs_new (
+        id                         TEXT PRIMARY KEY,
+        org_id                     TEXT NOT NULL,
+        workday                    TEXT NOT NULL,
+        schedule_version           TEXT NOT NULL,
+        payload_json               TEXT NOT NULL,
+        generation_watermarks_json TEXT NOT NULL DEFAULT '{}',
+        created_at                 TEXT NOT NULL DEFAULT (datetime('now')),
+        principal_user_id          TEXT NOT NULL DEFAULT '',
+        UNIQUE(org_id, principal_user_id, workday, schedule_version)
+      );
+      INSERT INTO calendarq_briefs_new (id, org_id, workday, schedule_version, payload_json, generation_watermarks_json, created_at, principal_user_id)
+        SELECT id, org_id, workday, schedule_version, payload_json, generation_watermarks_json, created_at, '' FROM calendarq_briefs;
+      DROP TABLE calendarq_briefs;
+      ALTER TABLE calendarq_briefs_new RENAME TO calendarq_briefs;
+      CREATE INDEX IF NOT EXISTS idx_calendarq_briefs_org_workday ON calendarq_briefs(org_id, workday, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_calendarq_briefs_org_created ON calendarq_briefs(org_id, created_at DESC);
+    `);
+  })();
 }
 
 /** Add `column` to `table` only if it does not already exist — see
@@ -308,10 +355,13 @@ function hydrateConnection(row) {
     timezone: row.timezone || 'UTC',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    // AQ-1C: NULL owner = unclaimed (readable by nobody's personal path).
+    ownerUserId: row.owner_user_id ?? null,
+    readers: safeParse(row.readers_json, []),
   };
 }
 
-function createConnection({ orgId, provider, accountLabel = null, resourceId, resourceLabel = null, credentialRef = null, scopes = [], status = 'active', timezone = 'UTC' } = {}) {
+function createConnection({ orgId, provider, accountLabel = null, resourceId, resourceLabel = null, credentialRef = null, scopes = [], status = 'active', timezone = 'UTC', ownerUserId = null } = {}) {
   if (!orgId) throw new Error('createConnection requires orgId');
   if (!provider) throw new Error('createConnection requires provider');
   if (!resourceId) throw new Error('createConnection requires resourceId');
@@ -320,10 +370,66 @@ function createConnection({ orgId, provider, accountLabel = null, resourceId, re
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO calendarq_connections
-      (id, org_id, provider, account_label, resource_id, resource_label, credential_ref, scopes_json, status, timezone, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, orgId, provider, accountLabel, resourceId, resourceLabel, credentialRef, JSON.stringify(scopes || []), status, timezone || 'UTC', now, now);
+      (id, org_id, provider, account_label, resource_id, resource_label, credential_ref, scopes_json, status, timezone, owner_user_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, orgId, provider, accountLabel, resourceId, resourceLabel, credentialRef, JSON.stringify(scopes || []), status, timezone || 'UTC', ownerUserId || null, now, now);
   return getConnection(orgId, id);
+}
+
+/**
+ * AQ-1C: set a calendar connection's owner and/or readers (the store half of the share /
+ * unshare / claim leaves). org-scoped: a cross-org id changes nothing and returns null.
+ * `undefined` leaves a field as it is; `ownerUserId: null` unclaims.
+ */
+function setConnectionOwnership(orgId, id, { ownerUserId, readers } = {}) {
+  if (!orgId) throw new Error('setConnectionOwnership requires orgId');
+  if (!id) throw new Error('setConnectionOwnership requires id');
+  const db = getDb();
+  const sets = [];
+  const params = [];
+  if (ownerUserId !== undefined) { sets.push('owner_user_id = ?'); params.push(ownerUserId || null); }
+  if (readers !== undefined) {
+    if (!Array.isArray(readers) || !readers.every((r) => typeof r === 'string' && r)) throw new Error('readers must be an array of user ids');
+    sets.push('readers_json = ?'); params.push(JSON.stringify([...new Set(readers)]));
+  }
+  if (!sets.length) return getConnection(orgId, id);
+  sets.push('updated_at = ?'); params.push(new Date().toISOString());
+  const info = db.prepare(`UPDATE calendarq_connections SET ${sets.join(', ')} WHERE org_id = ? AND id = ?`).run(...params, orgId, id);
+  if (info.changes === 0) return null;
+  return getConnection(orgId, id);
+}
+
+/**
+ * AQ-1C (VULCAN 1c re-review, lost unshare race): add or remove ONE reader on a FRESH read inside
+ * one transaction, never a whole-list replace built from a read taken before a slow lookup. The
+ * owner must still be expectedOwner (else null: ownership changed meanwhile, nothing written).
+ * Returns the updated row, or null when the row is gone or its owner changed.
+ */
+function changeConnectionReader(orgId, id, { add = null, remove = null, expectedOwner } = {}) {
+  if (!orgId || !id) throw new Error('changeConnectionReader requires orgId and id');
+  const db = getDb();
+  const { readersOf } = require('../connectionOwnership.js');
+  const ok = db.transaction(() => {
+    const row = db.prepare('SELECT owner_user_id, readers_json FROM calendarq_connections WHERE org_id = ? AND id = ?').get(orgId, id);
+    if (!row) return false;
+    if (expectedOwner !== undefined && (row.owner_user_id || null) !== (expectedOwner || null)) return false;
+    let readers = readersOf(row);
+    if (add) readers = [...new Set([...readers, add])];
+    if (remove) readers = readers.filter((r) => r !== remove);
+    db.prepare('UPDATE calendarq_connections SET readers_json = ?, updated_at = ? WHERE org_id = ? AND id = ?')
+      .run(JSON.stringify(readers), new Date().toISOString(), orgId, id);
+    return true;
+  })();
+  return ok ? getConnection(orgId, id) : null;
+}
+
+/** AQ-1C: ids of the calendar connections in this org the user owns or reads. */
+function listReadableConnectionIds(orgId, userId) {
+  if (!orgId) throw new Error('listReadableConnectionIds requires orgId');
+  if (typeof userId !== 'string' || !userId) return [];
+  const { canRead } = require('../connectionOwnership.js');
+  const rows = getDb().prepare(`SELECT id, owner_user_id, readers_json FROM calendarq_connections WHERE org_id = ? ORDER BY created_at ASC`).all(orgId);
+  return rows.filter((r) => canRead(r, userId)).map((r) => r.id);
 }
 
 /** Flip a connection's status (e.g. 'active' -> 'needs_reconnect' on a
@@ -894,17 +1000,17 @@ function resetSyncState(orgId, connectionId) {
 // dance, consumed exactly once.
 // ---------------------------------------------------------------------------
 
-function createOauthState({ orgId, credentialId, ttlMs = 10 * 60 * 1000 } = {}) {
+function createOauthState({ orgId, credentialId, userId = null, nonceHash = null, ttlMs = 10 * 60 * 1000 } = {}) {
   if (!orgId) throw new Error('createOauthState requires orgId');
   if (!credentialId) throw new Error('createOauthState requires credentialId');
   const db = getDb();
   const state = generateId('calstate');
   const now = Date.now();
   db.prepare(`
-    INSERT INTO calendarq_oauth_states (state, org_id, credential_id, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(state, orgId, credentialId, new Date(now).toISOString(), new Date(now + ttlMs).toISOString());
-  return { state, orgId, credentialId, expiresAt: new Date(now + ttlMs).toISOString() };
+    INSERT INTO calendarq_oauth_states (state, org_id, credential_id, user_id, nonce_hash, used, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+  `).run(state, orgId, credentialId, userId || null, nonceHash || null, new Date(now).toISOString(), new Date(now + ttlMs).toISOString());
+  return { state, orgId, credentialId, userId: userId || null, expiresAt: new Date(now + ttlMs).toISOString() };
 }
 
 /**
@@ -913,14 +1019,53 @@ function createOauthState({ orgId, credentialId, ttlMs = 10 * 60 * 1000 } = {}) 
  * row can never be replayed, and the caller (oauth callback) cannot tell an
  * expired state from an unknown one (no existence oracle).
  */
+/** consumeOauthState's original {orgId, credentialId} contract, unchanged. */
 function consumeOauthState(state) {
+  const r = consumeOauthStateWithUser(state);
+  return r ? { orgId: r.orgId, credentialId: r.credentialId } : null;
+}
+
+/** AQ-1C: the same single-use consume, also returning the person bound at mint (userId). */
+function consumeOauthStateWithUser(state) {
   if (!state) return null;
   const db = getDb();
   const row = db.prepare(`SELECT * FROM calendarq_oauth_states WHERE state = ?`).get(state);
   if (row) db.prepare(`DELETE FROM calendarq_oauth_states WHERE state = ?`).run(state);
   if (!row) return null;
   if (new Date(row.expires_at).getTime() < Date.now()) return null;
-  return { orgId: row.org_id, credentialId: row.credential_id };
+  return { orgId: row.org_id, credentialId: row.credential_id, userId: row.user_id ?? null };
+}
+
+/**
+ * AQ-1C (VULCAN 1c review finding 4): consume a state for the OAuth callback, bound to the
+ * browser's nonce cookie. One atomic UPDATE marks the row used only when the nonce hash
+ * matches, it is unused and it is unexpired; anything else returns null and changes nothing.
+ * A state minted without a nonce can never be consumed here.
+ */
+function consumeOauthStateWithNonce(state, nonceHash) {
+  if (!state || typeof nonceHash !== 'string' || !nonceHash) return null;
+  const db = getDb();
+  const nowIso = new Date(Date.now()).toISOString();
+  const r = db.prepare(`
+    UPDATE calendarq_oauth_states SET used = 1
+    WHERE state = ? AND nonce_hash IS NOT NULL AND nonce_hash = ? AND used = 0 AND expires_at > ?
+  `).run(String(state), nonceHash, nowIso);
+  if (r.changes !== 1) return null;
+  const row = db.prepare('SELECT * FROM calendarq_oauth_states WHERE state = ?').get(String(state));
+  return row ? { orgId: row.org_id, credentialId: row.credential_id, userId: row.user_id ?? null } : null;
+}
+
+/** VULCAN 1c round 3: drop used and expired state rows (cheap, run when a connect begins). A
+ * pruned row can never be consumed anyway: consume needs an unused, unexpired row. */
+function pruneOauthStates() {
+  const nowIso = new Date(Date.now()).toISOString();
+  return getDb().prepare('DELETE FROM calendarq_oauth_states WHERE used = 1 OR expires_at <= ?').run(nowIso).changes;
+}
+
+/** Test helper: a state row's binding fields (never the nonce hash). */
+function getOauthStateForTest(state) {
+  const row = getDb().prepare('SELECT * FROM calendarq_oauth_states WHERE state = ?').get(String(state));
+  return row ? { orgId: row.org_id, credentialId: row.credential_id, userId: row.user_id ?? null, used: row.used } : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -943,34 +1088,34 @@ function hydrateBrief(row) {
 
 /** The most recently created brief for THIS workday, any scheduleVersion —
  * the idempotent "already built today" read. Null when none exists yet. */
-function getLatestBriefForWorkday(orgId, workday) {
+function getLatestBriefForWorkday(orgId, workday, { principalUserId = '' } = {}) {
   if (!orgId) throw new Error('getLatestBriefForWorkday requires orgId');
   if (!workday) throw new Error('getLatestBriefForWorkday requires workday');
   const db = getDb();
   const row = db.prepare(`
-    SELECT * FROM calendarq_briefs WHERE org_id = ? AND workday = ?
+    SELECT * FROM calendarq_briefs WHERE org_id = ? AND principal_user_id = ? AND workday = ?
     ORDER BY created_at DESC, id DESC LIMIT 1
-  `).get(orgId, workday);
+  `).get(orgId, principalUserId || '', workday);
   return hydrateBrief(row);
 }
 
 /** The most recently created brief for this org, ACROSS every workday — the
  * "previous brief" a new build diffs its changes against, regardless of
  * which calendar day it was built for. Null for an org's very first brief. */
-function getLatestBriefOverall(orgId) {
+function getLatestBriefOverall(orgId, { principalUserId = '' } = {}) {
   if (!orgId) throw new Error('getLatestBriefOverall requires orgId');
   const db = getDb();
   const row = db.prepare(`
-    SELECT * FROM calendarq_briefs WHERE org_id = ?
+    SELECT * FROM calendarq_briefs WHERE org_id = ? AND principal_user_id = ?
     ORDER BY created_at DESC, id DESC LIMIT 1
-  `).get(orgId);
+  `).get(orgId, principalUserId || '');
   return hydrateBrief(row);
 }
 
 /** Persist one new brief row. Throws on a (org, workday, scheduleVersion)
  * collision rather than silently overwriting — callers are responsible for
  * picking a scheduleVersion that has not been used for this workday yet. */
-function createBrief({ orgId, workday, scheduleVersion, payload, generationWatermarks = {} } = {}) {
+function createBrief({ orgId, workday, scheduleVersion, payload, generationWatermarks = {}, principalUserId = '' } = {}) {
   if (!orgId) throw new Error('createBrief requires orgId');
   if (!workday) throw new Error('createBrief requires workday');
   if (!scheduleVersion) throw new Error('createBrief requires scheduleVersion');
@@ -979,14 +1124,14 @@ function createBrief({ orgId, workday, scheduleVersion, payload, generationWater
   const id = generateId('calbrief');
   try {
     db.prepare(`
-      INSERT INTO calendarq_briefs (id, org_id, workday, schedule_version, payload_json, generation_watermarks_json)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, orgId, workday, scheduleVersion, JSON.stringify(payload), JSON.stringify(generationWatermarks || {}));
+      INSERT INTO calendarq_briefs (id, org_id, workday, schedule_version, payload_json, generation_watermarks_json, principal_user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, orgId, workday, scheduleVersion, JSON.stringify(payload), JSON.stringify(generationWatermarks || {}), principalUserId || '');
   } catch (e) {
     if (String(e.message).includes('UNIQUE')) throw new Error(`createBrief: scheduleVersion "${scheduleVersion}" already exists for ${orgId}/${workday}`);
     throw e;
   }
-  return getLatestBriefForWorkday(orgId, workday);
+  return getLatestBriefForWorkday(orgId, workday, { principalUserId });
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,6 +1184,9 @@ module.exports = {
   _reset,
   // connections
   createConnection,
+  setConnectionOwnership,
+  changeConnectionReader,
+  listReadableConnectionIds,
   getConnection,
   listConnections,
   setConnectionStatus,
@@ -1076,6 +1224,10 @@ module.exports = {
   // oauth connect state (L2-C1)
   createOauthState,
   consumeOauthState,
+  consumeOauthStateWithUser,
+  consumeOauthStateWithNonce,
+  getOauthStateForTest,
+  pruneOauthStates,
   // briefs (L2-C3 U2)
   getLatestBriefForWorkday,
   getLatestBriefOverall,

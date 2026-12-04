@@ -84,7 +84,7 @@ async function indexTools(TOOL_DEFS, deps = {}) {
   if (!corpus.length) return { indexed: 0, skipped: 0, reason: 'empty_corpus' };
 
   // Probe one embedding to learn the vector size + confirm a key resolves.
-  const probe = await embedText(corpus[0].text, providerKeys, {});
+  const probe = await embedText(corpus[0].text, providerKeys, { caller: 'tool_index' });
   if (!probe || !Array.isArray(probe.vector) || !probe.vector.length) {
     return { indexed: 0, skipped: corpus.length, reason: 'no_embedding_key' };
   }
@@ -93,7 +93,7 @@ async function indexTools(TOOL_DEFS, deps = {}) {
   const points = [{ id: pointId(corpus[0].name), vector: probe.vector, payload: { name: corpus[0].name, category: corpus[0].category } }];
   let skipped = 0;
   for (const doc of corpus.slice(1)) {
-    const e = await embedText(doc.text, providerKeys, {});
+    const e = await embedText(doc.text, providerKeys, { caller: 'tool_index' });
     if (!e || !Array.isArray(e.vector) || !e.vector.length) { skipped++; continue; }
     points.push({ id: pointId(doc.name), vector: e.vector, payload: { name: doc.name, category: doc.category } });
   }
@@ -113,7 +113,7 @@ async function indexTools(TOOL_DEFS, deps = {}) {
 async function searchTools(query, deps = {}, k = 12) {
   const { embedText, providerKeys = {}, qdrantUrl = process.env.QDRANT_URL || 'http://qdrant:6333', fetchImpl = fetch } = deps;
   if (typeof embedText !== 'function') return { tools: [], reason: 'no_embedText' };
-  const e = await embedText(String(query || ''), providerKeys, {});
+  const e = await embedText(String(query || ''), providerKeys, { caller: 'tool_index' });
   if (!e || !Array.isArray(e.vector) || !e.vector.length) return { tools: [], reason: 'no_embedding_key' };
   const resp = await fetchImpl(`${qdrantUrl}/collections/${TOOL_COLLECTION}/points/search`, {
     method: 'POST',

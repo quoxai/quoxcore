@@ -44,7 +44,7 @@ const { reciprocalRankFusion } = await import(join(LIB, 'contextAssembler.js'))
 const here = dirname(fileURLToPath(import.meta.url))
 const { org_id: ORG, user_id: USER = null, pairs } = JSON.parse(readFileSync(join(here, 'pairs.json'), 'utf8'))
 const LIMIT = 30
-const BRAIN_URL = process.env.BRAIN_URL || 'http://localhost:3106'
+const BRAIN_URL = process.env.BRAIN_URL || 'http://127.0.0.1:3106'
 const SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || ''
 
 const db = new Database(process.env.DB_PATH || '/var/lib/quox/quoxbrain.db', { readonly: true })

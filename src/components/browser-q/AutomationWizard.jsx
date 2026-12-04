@@ -26,6 +26,7 @@ import {
 } from '../../services/browserQService'
 import { naturalLanguageToCron, cronToHuman } from '../../services/cronHelper'
 import LiveSessionViewer from './LiveSessionViewer'
+import { useStepUp } from '../../hooks/useStepUp.jsx'
 
 // ─── Template Presets ─────────────────────────────────────────────────
 
@@ -383,6 +384,7 @@ function WizardPlanReview({ wizardData, onApprove, onCancel, approving }) {
 // ─── Step 3: Execution Progress ───────────────────────────────────────
 
 function WizardExecution({ wizardData, authFetch, orgId, onComplete, onCancel, screencastSessionId }) {
+  const { stepUpFetch, stepUpModal } = useStepUp(authFetch) // BROWSERQ-P2 S7 VULCAN: approve-step needs the step-up PIN
   const plan = wizardData.plan || {}
   const steps = plan.steps || []
   const [liveSteps, setLiveSteps] = useState(() =>
@@ -528,14 +530,14 @@ function WizardExecution({ wizardData, authFetch, orgId, onComplete, onCancel, s
     if (!hitlPending || !wizardData.objectiveId) return
     setApprovingStep(true)
     try {
-      await approveStep(authFetch, wizardData.objectiveId, hitlPending.id || hitlPending.step_id, orgId)
+      await approveStep(authFetch, wizardData.objectiveId, hitlPending.id || hitlPending.step_id, orgId, { stepUpFetch })
       setHitlPending(null)
     } catch (err) {
       console.error('[AutomationWizard] Approve step error:', err)
     } finally {
       setApprovingStep(false)
     }
-  }, [hitlPending, wizardData.objectiveId, authFetch])
+  }, [hitlPending, wizardData.objectiveId, authFetch, stepUpFetch])
 
   const handleCancel = useCallback(async () => {
     try {
@@ -554,6 +556,7 @@ function WizardExecution({ wizardData, authFetch, orgId, onComplete, onCancel, s
 
   return (
     <div className="bqw-step bqw-step--executing">
+      {stepUpModal}
       <div className="bqw-step__header">
         <span className="bqw-exec-spinner" />
         <h3 className="bqw-step__title">Running: {title}</h3>

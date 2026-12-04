@@ -9,6 +9,7 @@
  */
 import { graphemes } from "./textBuffer.js";
 import { SEMANTIC_DARK, SEMANTIC_LIGHT, stripMarks, MARK } from './palette.js';
+import { safeForeignText } from './foreignText.js';
 
 export const MIN_COLS = 40;
 
@@ -115,6 +116,13 @@ export const c = (name) => {
 };
 
 export function clampCols(n) { return Math.max(MIN_COLS, Number.isFinite(n) ? Math.floor(n) : 80); }
+
+/**
+ * NO-TRUNCATE (owner 2026-11-17): content text on one logical line, whole (whitespace runs become one space). The row wraps it; nothing is cut.
+ * VULCAN: shown in full means foreign escapes are shown in full too, so it is made safe exactly as safeForeignLine does
+ * (escapes with their payloads, C0/C1, DEL, bidi overrides/isolates, zero-width marks); leading space is kept for indents.
+ */
+export const whole = (s) => safeForeignText(s).replace(/\s+/g, ' ');
 
 export const clip = (s, max) => {
   const gs = graphemes(String(s ?? '').replace(/\s+/g, ' '));
@@ -253,6 +261,14 @@ export function paintLine(text, tone) {
   const out = [];
   // The tone colours the GLYPH only. The sentence stays prose, so commands and values inside keep their roles.
   const TONE_GLYPH = { warn: 'warn', error: 'error', fail: 'error', ok: 'ok', accent: 'brand', ask: 'ask' };
+  // AS-20: a numbered sessions row (` 3  ● busy  NAME  2m ago`): the status glyph after the number takes its own
+  // colour (green busy, amber waiting, grey idle or off, red failing); the rest stays prose, padding kept.
+  if (tone === 'row') {
+    const ROW_ROLE = { '●': 'ok', '⏸': 'warn', '○': 'quiet', '✖': 'error', '?': 'quiet' };
+    const rm = s.match(/^(\s*\d*\s*)([●⏸○✖?])( )([\s\S]*)$/u);
+    if (rm) return [...(rm[1] ? [{ text: rm[1], role: undefined }] : []), { text: rm[2], role: ROW_ROLE[rm[2]] }, { text: rm[3], role: undefined }, { text: rm[4], role: 'prose' }];
+    return [{ text: s, role: 'prose' }];
+  }
   // [\s\S]* not .*: a notice can carry a newline (a server error body), and a failed match crashed the TUI
   // ("m is not iterable", 2026-10-15 03:44 while the collector was down).
   const m = s.match(/^(\s*)(?:([●✔◐○?✖⚠⊘◉Ⓠ▸⛔↳»·⬢⬡▶])( ))?([\s\S]*)$/u) || [s, '', undefined, undefined, s];

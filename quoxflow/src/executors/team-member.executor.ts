@@ -40,7 +40,9 @@ import { Node } from '../core/workflow.js';
 import { ExecutionContext } from '../core/execution.js';
 import { Envelope, Intents } from '../core/envelope.js';
 import { processValue } from '../expression/engine.js';
+import { collectorFetch, collectorUnreachableFailure, resolveCollectorRetry, type CollectorRetryOptions } from './lib/collector-client.js';
 import type { EvidenceStore } from '../evidence/types.js';
+import { resolveRunOrg } from './run-org.js';
 
 export interface TeamMemberConfig {
   role: string;
@@ -57,6 +59,8 @@ export interface TeamMemberExecutorOptions {
   collectorUrl?: string;
   serviceKey?: string;
   evidenceStore?: EvidenceStore;
+  /** RUNS: transient collector-unreachable retry budget (default ~3 min). */
+  retry?: Partial<CollectorRetryOptions>;
 }
 
 export class TeamMemberExecutor implements NodeExecutor {
@@ -66,12 +70,14 @@ export class TeamMemberExecutor implements NodeExecutor {
   private collectorUrl: string;
   private serviceKey: string;
   private evidenceStore?: EvidenceStore;
+  private retryOpts: CollectorRetryOptions;
 
   constructor(options?: TeamMemberExecutorOptions) {
     this.tasksUrl = options?.tasksUrl || process.env.TASKS_URL || 'http://tasks:3104';
     this.collectorUrl = options?.collectorUrl || process.env.COLLECTOR_URL || 'http://collector:9848';
     this.serviceKey = options?.serviceKey || process.env.INTERNAL_SERVICE_KEY || '';
     this.evidenceStore = options?.evidenceStore;
+    this.retryOpts = resolveCollectorRetry(options?.retry);
   }
 
   /** AEE-FULL-P2/P3 pattern: post-construction wiring for the singleton
@@ -99,7 +105,13 @@ export class TeamMemberExecutor implements NodeExecutor {
     // Extract org_id/user_id
     const wfMeta = (context.workflow.metadata ?? {}) as Record<string, unknown>;
     const inputData = (typeof input === 'object' && input !== null) ? input as Record<string, unknown> : {};
-    const orgId = (wfMeta.orgId ?? inputData.orgId ?? undefined) as string | undefined;
+    // VULCAN FND_01M7NWBHB39ZQJXAEDJJA891M6: the run's authenticated org wins;
+    // metadata/input naming a different org fails the node before any request.
+    const runOrg = resolveRunOrg(context.orgId, wfMeta.orgId, inputData.orgId);
+    if (!runOrg.ok) {
+      return { success: false, output: null, error: runOrg.error, envelopes: emitted };
+    }
+    const orgId = runOrg.orgId;
     const userId = (wfMeta.userId ?? inputData.userId ?? undefined) as string | undefined;
 
     // Resolve team_id: config > workflow.team_id > variables.team_id
@@ -138,7 +150,7 @@ export class TeamMemberExecutor implements NodeExecutor {
     try {
       // ── Step 1: Fetch team manifest ─────────────────────────────────────
       const teamUrl = `${this.tasksUrl}/api/teams/${teamId}`;
-      const teamResponse = await fetch(teamUrl, {
+      const teamResponse = await collectorFetch(teamUrl, {
         method: 'GET',
         headers: {
           'Content-Type': 'application/json',
@@ -146,7 +158,7 @@ export class TeamMemberExecutor implements NodeExecutor {
           ...(orgId ? { 'X-Org-Id': orgId } : {}),
           ...(userId ? { 'X-User-Id': userId } : {}),
         },
-      });
+      }, { retry: this.retryOpts, signal: context.cancellationSignal });
 
       if (!teamResponse.ok) {
         if (teamResponse.status === 404) {
@@ -248,7 +260,7 @@ export class TeamMemberExecutor implements NodeExecutor {
         body.max_tokens = rawConfig.max_tokens;
       }
 
-      const agentResponse = await fetch(agentUrl, {
+      const agentResponse = await collectorFetch(agentUrl, () => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -256,7 +268,7 @@ export class TeamMemberExecutor implements NodeExecutor {
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
-      });
+      }), { retry: this.retryOpts, signal: context.cancellationSignal });
 
       if (!agentResponse.ok) {
         const errorText = await agentResponse.text();
@@ -331,16 +343,18 @@ export class TeamMemberExecutor implements NodeExecutor {
       };
 
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
+      const unreachable = collectorUnreachableFailure(err);
+      const errorMsg = unreachable ? unreachable.message : err instanceof Error ? err.message : String(err);
+      const failCode = unreachable ? 'COLLECTOR_UNREACHABLE' : 'TEAM_MEMBER_FAILED';
 
       emitted.push(factory.event(Intents.NODE.FAILED, context.correlationId, {
-        nodeId: node.id, code: 'TEAM_MEMBER_FAILED', message: errorMsg,
+        nodeId: node.id, code: failCode, message: errorMsg, ...(unreachable ? { details: unreachable.details } : {}),
       }));
 
       return {
         success: false,
         output: null,
-        error: { code: 'TEAM_MEMBER_FAILED', message: errorMsg },
+        error: { code: failCode, message: errorMsg, ...(unreachable ? { details: unreachable.details } : {}) },
         envelopes: emitted,
       };
     }

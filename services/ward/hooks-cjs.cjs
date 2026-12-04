@@ -172,10 +172,18 @@ function wardHooksStatus() {
   let active = false;
   let signingEnabled = false;
   let witnessErrors = 0;
+  let appendQueue = null;
+  let signer = null;
+  let tipPublishBackfill = null;
   if (_hooks) {
     try { active = typeof _hooks.isWardActive === 'function' ? !!_hooks.isWardActive() : true; } catch { active = false; }
     try { signingEnabled = typeof _hooks.isSigningEnabled === 'function' ? !!_hooks.isSigningEnabled() : false; } catch { signingEnabled = false; }
     try { witnessErrors = typeof _hooks.getWitnessErrorCount === 'function' ? (_hooks.getWitnessErrorCount() || 0) : 0; } catch { witnessErrors = 0; }
+    try { appendQueue = typeof _hooks.getAppendQueueStatus === 'function' ? _hooks.getAppendQueueStatus() : null; } catch { appendQueue = null; }
+    // TRUST-LAYER P2: signer mode and its tip accounting (queued / signed / left unsigned).
+    try { signer = typeof _hooks.getSignerTipStats === 'function' ? _hooks.getSignerTipStats() : null; } catch { signer = null; }
+    // FND_01M85RQW698NNFTKPZFB4V3TRC: the tip publish backfill (running, last tick counts, totals, retired tips).
+    try { tipPublishBackfill = typeof _hooks.getTipPublishBackfillStatus === 'function' ? _hooks.getTipPublishBackfillStatus() : null; } catch { tipPublishBackfill = null; }
   }
   return {
     // A module that imported but failed to initialise (initialized:false) is NOT ready — it is a
@@ -186,7 +194,26 @@ function wardHooksStatus() {
     droppedTotal: _dropped.aee + _dropped.aocl + _dropped.volt,
     witnessErrors,
     signingEnabled,
+    // Group commit: pending appends + flush failures (counted apart from witnessErrors).
+    appendQueue,
+    signer,
+    tipPublishBackfill,
   };
 }
 
-module.exports = { initWardHooks, wardHookAEE, wardHookAOCL, wardHookVOLT, wardBatch, countersignVoltBundle, closeWardHooks, getHookKeypair, wardHooksStatus };
+/**
+ * FND_01M85RQW698NNFTKPZFB4V3TRC: start the server-side WARD tip publish backfill (services/ward/lib/tipPublish.js)
+ * after initWardHooks has resolved. firstDelayMs is the post-boot settle; a restart never triggers the work.
+ * Returns the backfill status, or null when WARD is not initialised.
+ */
+function startTipPublishBackfill(opts) {
+  if (!_hooks || typeof _hooks.startWardTipPublishBackfill !== 'function') return null;
+  try {
+    return _hooks.startWardTipPublishBackfill(opts);
+  } catch (err) {
+    console.warn('[WARD] tip publish backfill start failed:', err.message);
+    return null;
+  }
+}
+
+module.exports = { initWardHooks, wardHookAEE, wardHookAOCL, wardHookVOLT, wardBatch, countersignVoltBundle, closeWardHooks, getHookKeypair, wardHooksStatus, startTipPublishBackfill };

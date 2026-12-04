@@ -73,3 +73,57 @@ export async function reconcileUnsettledDispatchIntents(
 
   return unsettled.length;
 }
+
+export interface DispatchIntentReconcileStats {
+  state: 'running' | 'done' | 'failed';
+  reconciled: number;
+  failures: number;
+  lastError: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export type DispatchIntentReconcileResult =
+  | { ok: true; reconciled: number }
+  | { ok: false; error: string };
+
+/**
+ * quoxai/quoxflow#38: run reconcileUnsettledDispatchIntents in the background so boot never waits on it.
+ * The scan behind it (findUnsettledDispatchIntents) can take minutes on a large envelopes table, and
+ * awaiting it before listen left the server deaf (no /health, no routes) for that long after every restart.
+ *
+ * Returns at once. `done` always resolves, never rejects: a failure is counted in `stats` and logged at error,
+ * so it can never crash boot or surface as an unhandled rejection. No route needs the reconcile to have
+ * finished: it only appends outcome_unknown envelopes for intents older than the threshold left by the
+ * PRIOR process (whose executions failStale() has already marked failed before listen); intents this
+ * process records are younger than the threshold when the scan's cutoff is fixed, so they are never touched.
+ */
+export function startDispatchIntentReconcile(
+  store: EnvelopeStore,
+  olderThanMs: number,
+  logger?: Logger
+): { done: Promise<DispatchIntentReconcileResult>; stats: DispatchIntentReconcileStats } {
+  const stats: DispatchIntentReconcileStats = {
+    state: 'running', reconciled: 0, failures: 0, lastError: null,
+    startedAt: new Date().toISOString(), finishedAt: null,
+  };
+  const t0 = Date.now();
+  const done = (async (): Promise<DispatchIntentReconcileResult> => {
+    try {
+      const reconciled = await reconcileUnsettledDispatchIntents(store, olderThanMs, logger);
+      stats.reconciled = reconciled;
+      stats.state = 'done';
+      stats.finishedAt = new Date().toISOString();
+      logger?.info(`Dispatch-intent reconcile finished in background: ${reconciled} outcome_unknown recorded in ${Date.now() - t0}ms`, { reconciled });
+      return { ok: true, reconciled };
+    } catch (err) {
+      stats.failures++;
+      stats.lastError = err instanceof Error ? err.message : String(err);
+      stats.state = 'failed';
+      stats.finishedAt = new Date().toISOString();
+      logger?.error(`Dispatch-intent reconcile failed after ${Date.now() - t0}ms (boot continues; next boot retries, the pass is idempotent): ${stats.lastError}`, { failures: stats.failures });
+      return { ok: false, error: stats.lastError };
+    }
+  })();
+  return { done, stats };
+}

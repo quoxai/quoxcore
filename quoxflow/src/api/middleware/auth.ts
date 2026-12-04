@@ -120,8 +120,12 @@ function verifyJwt(token: string): AuthUser | null {
       email: payload.email as string | undefined,
       org_id: payload.org_id as string | undefined,
       role: payload.role as string | undefined,
+      session_id: typeof payload.session_id === 'string' ? payload.session_id : undefined,
       type: 'access',
       isAgent: isAgentClaims(payload),
+      // VULCAN: the human behind an attach-lease agent token (same rule as services/shared/principal.cjs).
+      ...(typeof payload.holder_user_id === 'string' && payload.holder_user_id && (payload.attach_lease_id || payload.agent_id)
+        ? { holderUserId: payload.holder_user_id } : {}),
     };
   } catch {
     return null;
