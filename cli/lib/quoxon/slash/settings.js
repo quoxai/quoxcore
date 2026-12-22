@@ -27,6 +27,14 @@ export function settingsList({ sound = true } = {}) {
   ];
 }
 
+/**
+ * quox#2222 follow-up (owner 2026-12-14): where /observe notes go, a visible setting instead of a hardcoded slot.
+ * The /settings card shows it as a read-only row; /observe to <slot> changes it (a slot name is typed, not cycled).
+ * def stays 'quoxon' until the pinned tests that name it change in their own reviewed commit.
+ */
+export const OBSERVE_DEFAULT_SLOT = 'quoxon';
+export const OBSERVE_SETTING = Object.freeze({ id: 'observeSlot', label: 'Observer slot', action: 'observe', def: OBSERVE_DEFAULT_SLOT, help: '/observe to <slot> changes it' });
+
 /** Apply saved look settings to this process. -> { themeFromShell, motionFromShell }. */
 export function applySettings(s = {}, env = process.env, shell = SHELL) {
   if (!shell.theme) {
@@ -46,6 +54,7 @@ export const shellOverrides = () => ({ ...SHELL });
 export function configRows(list, values, { shell = SHELL, model = 'auto' } = {}) {
   return list.map(it => {
     if (it.action === 'model') return { key: it.label, text: model, note: it.help };
+    if (it.action) return { key: it.label, text: String(values[it.id] || it.def || ''), note: it.help }; // a read-only row (OBSERVE_SETTING)
     const v = it.id === 'motion' ? (normaliseLevel(values.motion) || it.def) : (values[it.id] ?? it.def);
     const motionVar = shell.motionVar || 'QUOX_MOTION';
     const forced = (it.id === 'theme' && shell.theme) ? `QUOX_THEME=${shell.theme} in your shell wins`

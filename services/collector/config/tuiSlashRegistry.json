@@ -130,8 +130,18 @@
       "detail": "One server call delivers to every slot held in this org (never another org), or only --slots a,b. --priority urgent marks it red for recipients. --ack asks them to reply /ack <id>; you then see \"Broadcast delivery: delivered N / acknowledged M / awaiting K\" update. You get a framed card: how many sessions have it (stored in the slot, listening sessions see it at once) and a separate chat-rooms count (sent / sending / failed). /broadcast status <id> redraws it. Typing it is your consent. --active (or /broadcast-active) reaches only sessions listening right now (a live slot wait); dormant slots are skipped and not woken, and the card says how many. --dry-run (with --active) lists who would be reached and who is skipped, and sends nothing. --agents a,b sends only to those sessions or agents (a session name, an agent id like forge, or a display name like VULCAN), each resolved to the slot it holds; one that cannot be resolved stops the whole broadcast, and --dry-run shows what each name resolved to. Not yet: --at (schedule), --fleet, --org, --voice."
     },
     {
+      "id": "budget",
+      "usage": "/budget [id]",
+      "desc": "your org's governed spend caps: scope, period end, limits, hard stop; /budget <id> shows one",
+      "status": "active",
+      "aliases": [
+        "budgets"
+      ],
+      "detail": "Read-only. Lists the budgets set for the active org, the same call as quox budget list: each one's scope (org, objective, execution or iteration, with its id), when the period ends, the limits that are set (tool calls, tokens, cost in USD, duration, iterations; a limit nobody set is left out) and whether it hard stops the work when a limit is reached. /budget <id> shows one budget, as quox budget get <id>. No model call, nothing changes. To set or change a budget use quox budget create or quox budget update."
+    },
+    {
       "id": "callmeforapprovals",
-      "usage": "/callmeforapprovals [on|off|status]",
+      "usage": "/callmeforapprovals [on|off|set|status] [--now|--no-now] [--after <minutes>] [--quiet HH:MM-HH:MM] [--questions|--no-questions]",
       "desc": "phone me when a high-risk approval sits unanswered: status, on or off (human org admin only)",
       "status": "active",
       "aliases": [
@@ -173,10 +183,10 @@
     },
     {
       "id": "compact",
-      "usage": "/compact [show]",
-      "desc": "summarise the conversation on the server, keeping decisions",
+      "usage": "/compact [show|<slot>]",
+      "desc": "summarise the conversation on the server, keeping decisions; /compact <slot> compacts the session holding that slot",
       "status": "active",
-      "detail": "The server summarises this conversation with your AI provider, keeping decisions, and the summary becomes the start of the conversation for later turns. Shows the token change and the first lines of the summary; /compact show prints all of it. Refused while a turn runs, and when the org has not given AI processing consent. Asking \"compact this conversation\" in words only suggests it."
+      "detail": "The server summarises this conversation with your AI provider, keeping decisions, and the summary becomes the start of the conversation for later turns. Shows the token change and the first lines of the summary; /compact show prints all of it. Refused while a turn runs, and when the org has not given AI processing consent. Asking \"compact this conversation\" in words only suggests it. /compact <slot> (or /slot compact <slot>) compacts ANOTHER session instead: the session holding that slot, the same call as quox slot control <slot> compact --wait. Only a human org owner or admin may; the slot's keeper runs it and acks within 40 s, and its answer is shown (or that no ack came)."
     },
     {
       "id": "config",
@@ -560,9 +570,9 @@
     {
       "id": "oculus",
       "usage": "/oculus [question | off]",
-      "desc": "OCULUS lane: what waits on you, own conversation",
+      "desc": "OCULUS: share this chat quietly (on/off), or ask once",
       "status": "active",
-      "detail": "/oculus opens a second lane above the composer and focuses it: plain text then goes to OCULUS (its own conversation for this window, never mixed with the main one), Ctrl+] or Esc returns to the main conversation and Ctrl+] goes back. The lane shows rows from the OCULUS feed with no model (needs-owner items, stalls, answers, run requests), polled with a cursor and slowing down while nothing changes; a source it could not read is said, never shown as nothing waiting. OCULUS answers only a question you type, or once for new needs-owner items (at most one such turn every few minutes). /oculus watch NAME... (or all) turns the OCULUS watcher on for the sessions on this machine, as quox oculus on does: only from your own login, and only while you hold OCULUS (quox agent attach oculus); /oculus watch alone says what it watches, /oculus watch off stops it. The header names the slot this window holds, or says requests go to the owner-decider path. /oculus <question> (or @oculus <question> at the start of a line) asks without switching; a bare @oculus opens the lane; /oculus off closes the lane. Also: quox oculus feed, quox oculus ask."
+      "detail": "/oculus on shares this conversation with the OCULUS session, quietly: after each exchange, what you asked and the start of the answer are posted to the oculus slot (as /observe does, without typing). It never opens a lane or takes the input; typing stays on this conversation. A share that is not delivered is said once; three in a row turn it off. /oculus off stops sharing (and closes the lane if it is open). /oculus watch NAME... (or all) turns the OCULUS watcher on for the sessions on this machine, as quox oculus on does: only from your own login, and only while you hold OCULUS (quox agent attach oculus); /oculus watch alone says what it watches, /oculus watch off stops it. /oculus ask <question> asks OCULUS once and prints the answer here, not added to this conversation. To chat with OCULUS, opt in with a bare /oculus (or /oculus open): a second lane above the composer, focused, where plain text goes to OCULUS (its own conversation for this window, never mixed with the main one); Ctrl+] or Esc returns to the main conversation and Ctrl+] goes back; /oculus close closes it. The lane shows rows from the OCULUS feed with no model (needs-owner items, stalls, answers, run requests), polled with a cursor and slowing down while nothing changes; a source it could not read is said, never shown as nothing waiting. OCULUS answers only a question you type, or once for new needs-owner items (at most one such turn every few minutes). The header names the slot this window holds, or says requests go to the owner-decider path. /oculus <question> (or @oculus <question> at the start of a line) asks in the lane without switching; a bare @oculus opens the lane. Also: quox oculus feed, quox oculus ask, quox oculus on."
     },
     {
       "id": "orchestrator",
@@ -773,6 +783,13 @@
       "detail": "/rules shows the precedence: QUOX.md and the dev pack only guide; armed governance policies on the server are enforced and win. /rules files shows the QUOX.md text. QUOX.md in this directory and parents up to the git root, plus ~/.quox/QUOX.md, are sent with each turn as your rules. World-writable files and symlinks leaving your home or repo are ignored. /rules N shows page N."
     },
     {
+      "id": "run",
+      "usage": "/run [N]",
+      "desc": "open waiting run request N (numbered as /waiting lists them) as its y/r/n card",
+      "status": "active",
+      "detail": "/run alone opens the first. It arms the same card the queue does (y in the background, r here, n no), including a run request sent to another window of yours that is still pending on the server; the server still decides who may run it. Opening is not answering: nothing runs until you press y or r on the card. A run request held because it came from another org says so and names the /org that opens it. A bare y right after /waiting or /approvals listed run requests opens the first one. /runs lists the ones already running in the background."
+    },
+    {
       "id": "runs",
       "usage": "/runs [id | kill id]",
       "desc": "run requests running in the background: list, output, stop",
@@ -788,6 +805,13 @@
         "ask"
       ],
       "detail": "Posts straight into the slot, signed as this window (your slot and name), and prints the line with ✔ once it is in the slot. Starting a line with @<slot> does the same."
+    },
+    {
+      "id": "screensaver",
+      "usage": "/screensaver",
+      "desc": "the dragon pantheon full screen; any key returns",
+      "status": "active",
+      "detail": "Takes over the whole terminal on the alternate screen and cycles every lab dragon, the Quox Q first, about 8 seconds each with its name, scaled to fit (never larger than the lab's 120x36) and centred. Argus plays its baked clip; the others are stills. Any key, Ctrl+C included, returns to the conversation exactly as it was (nothing is left in scrollback) and is not typed; Ctrl+C here never quits. A new approval, question or run request closes it so the card shows. It does not change your presence or do not disturb. Needs a real terminal of at least 40x12 (not piped, lite or TERM=dumb); NO_COLOR draws mono silhouettes, reduced motion draws stills."
     },
     {
       "id": "send",
@@ -821,6 +845,13 @@
       "detail": "Command output is not shared with Quox by default, because it can contain secrets. /share attaches the latest ! result to your next message (up to 16 KB, and it says when it was cut); /share 2 picks the one before. A line \"shared with Quox: output of `<command>`\" appears when it is sent."
     },
     {
+      "id": "signal",
+      "usage": "/signal [items [discovered|transcribed|analysed] | ideas | N | help]",
+      "desc": "QuoxSignal, read only: stats and followed sources; items lists the newest 10, N opens one, ideas the pending ideas",
+      "status": "active",
+      "detail": "The same reads as quox signal, through the collector proxy. Bare /signal shows the stats line (items by stage, ideas by status, as quox signal stats) and the followed sources numbered with platform, health and last poll (as quox signal sources list). /signal items [stage] lists the newest 10 items numbered with stage, score, source and title (as quox signal items list --limit 10); /signal N right after it opens item N with its lens scores (as quox signal items show <id>). /signal ideas lists the pending ideas (as quox signal proposals list --status pending). /signal help lists them. Read only: following, unfollowing and deciding stay CLI or dashboard actions. A failed read says so with the error and is never shown as nothing found; an org without the QuoxSignal licence, or a Quox with no QuoxSignal service, is named as such."
+    },
+    {
       "id": "sitrep",
       "usage": "/sitrep",
       "desc": "the situation now: approvals waiting, what needs you, running work, what Quox cannot see",
@@ -850,9 +881,9 @@
     {
       "id": "slot",
       "usage": "/slot <name>",
-      "desc": "give this session a slot address (checks out the slot); /slot list (or all) shows the slots, /slot log the recent messages, /slot say <slot> --at <time> <text> files a message for later",
+      "desc": "give this session a slot address (checks out the slot); /slot list (or all) shows the slots, /slot log the recent messages, /slot say <slot> --at <time> <text> files a message for later, /slot compact <slot> compacts the session holding it",
       "status": "active",
-      "detail": "Checks out the slot, creating it if needed, as `quox slot checkout <name> --create --session <session>` does; typing it is your consent. While you hold it, every message to the slot (other windows, Discord, Matrix) shows here live, above the composer. /slot log [n] shows the last n messages. A start in the same folder offers to reattach the slot you last held. /config sets a bell for incoming lines."
+      "detail": "Checks out the slot, creating it if needed, as `quox slot checkout <name> --create --session <session>` does; typing it is your consent. While you hold it, every message to the slot (other windows, Discord, Matrix) shows here live, above the composer. /slot log [n] shows the last n messages. A start in the same folder offers to reattach the slot you last held. /config sets a bell for incoming lines. /slot compact <slot> asks the session holding that slot to compact (owner or admin only; same as /compact <slot>)."
     },
     {
       "id": "slots",

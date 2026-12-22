@@ -141,6 +141,8 @@ async function dispatchGovernedToolCall({
   // QUOXON scope-refusal fallback: a scope refusal names its governed sibling (and tells the model to run it now) only
   // when this turn already offers it; otherwise the sibling is never named. Nothing runs here, nothing is authorized.
   toolResult = require('./scopeRefusalFallback.js').applyScopeFallback(toolResult, isToolAuthorized);
+  // QINTEL 2026-12-16: the command lookup names quox_cli_write only when this turn offers it (otherwise: hand the command over).
+  if (toolName === 'quox_command_lookup') toolResult = require('./commandGuidance.js').applyWriteOffer(toolResult, isToolAuthorized);
 
   // CRP-AU-4: VOLT, tool executed
   if (voltEmitter && typeof voltEmitter.emit === 'function') {

@@ -23,6 +23,7 @@
       "key",
       "logs",
       "orgs",
+      "protected-hosts",
       "retention",
       "scratch-orgs",
       "service",
@@ -69,6 +70,7 @@
       "human-proof",
       "list",
       "result",
+      "run-ttl",
       "walkthrough",
       "withdraw",
       "workflows"
@@ -190,6 +192,7 @@
       "archive",
       "check",
       "default",
+      "delete",
       "discover",
       "gaps",
       "history",
@@ -199,6 +202,7 @@
       "new",
       "palette",
       "palette-extract",
+      "rename",
       "resolve",
       "rules",
       "show",
@@ -253,7 +257,12 @@
       "status",
       "sync"
     ],
-    "capabilities": [],
+    "capabilities": [
+      "find"
+    ],
+    "capability": [
+      "find"
+    ],
     "chat": [],
     "chat-status": [],
     "claude": [],
@@ -525,11 +534,15 @@
       "generate"
     ],
     "inbox": [
+      "assign",
       "delete",
+      "dismiss",
       "get",
+      "groups",
       "list",
       "respond",
       "show",
+      "snooze",
       "stats",
       "unread",
       "walkthrough"
@@ -553,13 +566,20 @@
     ],
     "intel": [
       "add-target",
+      "changes",
+      "compare",
       "evidence",
       "hypothesis",
       "observe",
       "predict",
+      "refresh",
       "resolve",
       "show",
+      "snapshot",
+      "source",
       "targets",
+      "variable",
+      "variables",
       "withdraw"
     ],
     "inventory": [],
@@ -576,9 +596,13 @@
     ],
     "invites": [
       "accept",
-      "list"
+      "list",
+      "resend",
+      "revoke",
+      "sent"
     ],
     "kuma": [
+      "board",
       "coverage",
       "diagnose",
       "down",
@@ -612,6 +636,7 @@
       "library",
       "list",
       "panel",
+      "remove",
       "show",
       "sweep"
     ],
@@ -645,6 +670,7 @@
     "llama": [
       "bench",
       "benches",
+      "deck",
       "fit",
       "history",
       "hosts",
@@ -714,6 +740,7 @@
       "cleanup",
       "connect",
       "disconnect",
+      "folders",
       "import",
       "junk",
       "list",
@@ -821,7 +848,8 @@
       "channels"
     ],
     "nucleus": [
-      "query"
+      "query",
+      "targets"
     ],
     "objective": [
       "approve",
@@ -907,9 +935,12 @@
       "list",
       "move",
       "note",
+      "park",
       "phase",
       "plan",
+      "protect",
       "rename",
+      "report",
       "roadmap",
       "roadmaps",
       "search",
@@ -917,6 +948,8 @@
       "stats",
       "status",
       "timeline",
+      "unpark",
+      "unprotect",
       "update",
       "watch"
     ],
@@ -1015,12 +1048,14 @@
     ],
     "quoxchat": [
       "availability",
+      "bot-protection",
       "conversations",
       "create",
       "delete",
       "golive",
       "knowledge",
       "knowledge-add",
+      "knowledge-correct",
       "knowledge-remove",
       "knowledge-upload",
       "purges",
@@ -1037,19 +1072,40 @@
       "unused"
     ],
     "reports": [
+      "deliver",
       "generate",
       "list",
+      "render",
       "show"
     ],
     "research": [
       "ask",
       "domains"
     ],
+    "resend-verification": [],
     "restore": [],
     "review": [
       "attest",
       "missing",
       "show"
+    ],
+    "rivals": [
+      "add-target",
+      "changes",
+      "compare",
+      "evidence",
+      "hypothesis",
+      "observe",
+      "predict",
+      "refresh",
+      "resolve",
+      "show",
+      "snapshot",
+      "source",
+      "targets",
+      "variable",
+      "variables",
+      "withdraw"
     ],
     "role": [
       "agent",
@@ -1100,6 +1156,11 @@
       "pending",
       "send",
       "show"
+    ],
+    "runbook": [
+      "check",
+      "run",
+      "verify"
     ],
     "safety": [
       "defcon",
@@ -1225,11 +1286,13 @@
     "slot": [
       "ack",
       "assign",
+      "autocompact",
       "bridge",
       "broadcast",
       "broadcast-status",
       "checkout",
       "claim",
+      "compact-request",
       "control",
       "create",
       "discord",
@@ -1333,11 +1396,19 @@
     ],
     "tui": [],
     "update": [],
+    "users": [
+      "disable",
+      "enable",
+      "list",
+      "reset-password"
+    ],
     "vault": [
       "activity",
       "assign",
       "assignments",
       "connect",
+      "copy",
+      "copy-from",
       "create",
       "cross-org",
       "delete",
@@ -1362,6 +1433,7 @@
       "unassign",
       "update"
     ],
+    "verify-email": [],
     "vm": [
       "agents",
       "backup-status",
@@ -1398,6 +1470,9 @@
       "inspect",
       "summary",
       "verify"
+    ],
+    "waiting": [
+      "show"
     ],
     "watch": [
       "fleet",

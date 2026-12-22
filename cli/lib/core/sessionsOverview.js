@@ -11,7 +11,7 @@ import { loadNames } from '../quoxon/session.js';
 import { slotOf } from './sessionResolve.js';
 import { pickableName, numberLines } from './sessionsPick.js';
 import { lastActiveText, compareIdle } from './sessionLastActive.js';
-import { BUSY_WITHIN_MIN } from './sessionsProgress.js';
+import { BUSY_WITHIN_MIN, utcStamp } from './sessionsProgress.js';
 import { sessionType, isClientHolder, typeContext, typeFooterText, SESSION_TYPES, DEFAULT_VIEW_TYPES, parseTypes, filterIndexByTypes, withRowTypes, loadTypeContext } from './sessionsTypes.js';
 
 export const GLYPH = { working: '◐', waiting: '⏸', resting: '○', failing: '✖' };
@@ -49,6 +49,22 @@ const clip = (v, n) => {
   return a.length > n ? a.slice(0, n - 1).join('') + '…' : String(v ?? '');
 };
 const pad = (v, n) => clip(v, n).padEnd(n);
+
+/**
+ * QUOXIDENTITY AS-34: a session's own status (index row `status: { task, blocker, set_at, set_by, expired }`, null when
+ * none) as the lines shown under its row: `doing: <task>`, `blocked: <blocker>`, or, once expired,
+ * `no update since <HH:MMZ>`. The text is the session's own (untrusted): control and bidi characters become spaces,
+ * so it prints as data, and each line is bounded to STATUS_MAX characters. -> [string]
+ */
+export const STATUS_MAX = 120;
+const asData = (v) => String(v ?? '').replace(/[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩]/g, ' ').replace(/\s+/g, ' ').trim();
+export function ownStatusTexts(r, now = Date.now()) {
+  const s = r && r.status;
+  if (!s || typeof s !== 'object') return [];
+  if (s.expired) return [`no update since ${utcStamp(Date.parse(s.set_at || ''), now)}`];
+  return [s.task ? `doing: ${asData(s.task)}` : null, s.blocker ? `blocked: ${asData(s.blocker)}` : null]
+    .filter(Boolean).map((t) => clip(t, STATUS_MAX));
+}
 
 function kindLabel(r) {
   if (r.kind === 'tmux') return r.backend ? `tmux·${r.backend}` : 'tmux';
@@ -162,6 +178,7 @@ export function overviewLines(index, { now = Date.now(), localHost = null, all =
       const last = 'last_active_at' in r ? `last active ${lastActiveText(r.last_active_at, now).padEnd(16)} ` : '';
       const text = `  ${GLYPH[r.state] || '?'} ${pad(stateWord(r), 8)} ${pad(r.name, 34)} ${pad(kindLabel(r), 13)} ${pad(hostLabel(r, localHost), 12)} ${pad(age, 5)} ${last}${pasteSafeHint(r.attach_hint) || ''}${extra ? `  (${extra})` : ''}`;
       out.push(withPick({ text, tone: TONE[r.state] || 'plain', state: r.state }, rowPick(r, localHost)));
+      for (const st of ownStatusTexts(r, now)) out.push({ text: clip(`      ${st}`, STATUS_MAX), tone: 'plain' }); // AS-34
     }
   }
   if (prepared.hiddenConversations > 0) {
@@ -328,7 +345,7 @@ export function compactSessionLines(index0, { now = Date.now(), localHost = null
   const tc = typeContext(typeCtx || {});
   const items = rows.map((r) => ({
     state: r.state, glyph: ROW_GLYPH[r.state] || '?', type: sessionType(r, tc),
-    name: sessionName(r), at: rowTime(r), pick: rowPick(r, localHost), live: true,
+    name: sessionName(r), at: rowTime(r), pick: rowPick(r, localHost), live: true, status: ownStatusTexts(r, now), // AS-34
   }));
   for (const c of Array.isArray(offRows) ? offRows : []) {
     items.push({ state: 'off', glyph: ROW_GLYPH.off, type: sessionType({ kind: 'off', name: c.name }, tc), name: String(c.name), at: Number.isFinite(c.lastActive) ? c.lastActive : -Infinity, pick: pickableName(c.name) ? { name: c.name, kind: 'off' } : null, live: false });
@@ -362,6 +379,8 @@ export function compactSessionLines(index0, { now = Date.now(), localHost = null
     const lead = x.pick ? '  ' : ' '.repeat(numW + 2);
     const text = fit(`${lead}${x.glyph} ${x.type.padEnd(wordW)}  ${pad(x.name, nameW)}  ${x.ago}`, W - (x.pick ? numW : 0));
     out.push(withPick({ text, tone: 'row', state: x.state, mark: x.glyph, row: true, type: x.type }, x.pick));
+    // AS-34: what the session says it is doing, one line each under its row (no number, never wrapped).
+    for (const st of x.status || []) out.push({ text: fit(`${' '.repeat(numW + 4)}${st}`, Math.min(W, STATUS_MAX)), tone: 'plain', row: true });
   }
   const indent = ' '.repeat(numW + 2);
   if (prepared.hiddenConversations > 0) out.push({ text: fit(`${indent}${S.hidden(prepared.hiddenConversations)}`, W), tone: 'plain', row: true });

@@ -58,23 +58,35 @@ async function bastionListResources(callBastion, host = 'hyp-01', toolRun) {
   return data;
 }
 
-function readRecentOps(aeeDb, orgId, limit = OPS_LIMIT) {
+// -> { ops, unreadable }: a row whose payload cannot be decrypted or parsed stays in the list, flagged
+// payload_unreadable, and is COUNTED, never read as an empty payload (VULCAN note on 5f503f467).
+function readRecentOpsCounted(aeeDb, orgId, limit = OPS_LIMIT) {
   // envelopes.payload is encrypted at rest, so filter on the org_id column, never json_extract.
-  const { decryptField, isEncrypted } = require('../utils/fieldEncryption.js');
+  // New rows store the body once, in raw (AEE retention plan step 1), so read raw too; envelopePayloadFromRow
+  // handles both row shapes.
+  const { envelopePayloadFromRow } = require('../utils/fieldEncryption.js');
   const rs = aeeDb.prepare(
-    `SELECT ts, intent, "from" AS actor, payload FROM envelopes
+    `SELECT id, ts, intent, "from" AS actor, payload, raw FROM envelopes
      WHERE intent LIKE 'quox.proxmox.%' AND org_id = ?
      ORDER BY ts DESC LIMIT ?`,
   ).all(orgId, limit);
-  return rs.map((r) => {
+  let unreadable = 0;
+  const ops = rs.map((r) => {
     let p = {};
+    let bad = false;
     try {
-      const text = isEncrypted(r.payload) ? decryptField(r.payload) : r.payload;
-      p = JSON.parse(text) || {};
-    } catch { /* keep {} : row stays, outcome null */ }
+      p = envelopePayloadFromRow(r) || {};
+    } catch { bad = true; unreadable += 1; } /* row stays, outcome null, counted */
     const outcome = p.outcome !== undefined ? p.outcome : (p.verdict !== undefined ? p.verdict : null);
-    return { ts: r.ts, intent: r.intent, vmid: Number.isInteger(p.vmid) ? p.vmid : null, actor: r.actor, outcome };
+    const op = { ts: r.ts, intent: r.intent, vmid: Number.isInteger(p.vmid) ? p.vmid : null, actor: r.actor, outcome };
+    if (bad) op.payload_unreadable = true;
+    return op;
   });
+  return { ops, unreadable };
+}
+
+function readRecentOps(aeeDb, orgId, limit = OPS_LIMIT) {
+  return readRecentOpsCounted(aeeDb, orgId, limit).ops;
 }
 
 const msg = (e) => String((e && e.message) || e).slice(0, 200);
@@ -167,7 +179,9 @@ async function buildActivity(orgId, {
   // Ops part (AEE)
   try {
     if (!aeeDb) throw new Error('evidence store unavailable');
-    out.recent_ops = readRecentOps(aeeDb, orgId);
+    const { ops, unreadable } = readRecentOpsCounted(aeeDb, orgId);
+    out.recent_ops = ops;
+    out.ops_unreadable = unreadable;
   } catch (e) { out.recent_ops = []; out.ops_error = msg(e); }
   return out;
 }

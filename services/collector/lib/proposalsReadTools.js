@@ -62,6 +62,12 @@ function readerOf(R, row, handle) {
 const NO_ORG = { success: false, error: 'No organization context for this turn; refusing to read.' };
 const DECIDE_NOTE = 'Read-only: chat cannot approve or reject a proposal; a person decides it on its card.';
 const READER_NOTE = 'Answer the way `quox proposals list` reads: lead with the title in plain words, then why, where it came from (source_words), risk_words and state_words. Name a proposal by its handle (a short unique prefix of its id that `quox proposals show <handle>` accepts); never lead with a raw prp_ id or open a line with one, give the full id only when asked.';
+// PRAXIS #6281 (proof proposals-list-readable-scratch, ev_mxbezpyr_557dad): "What proposals are waiting for me?" came
+// back with every title rewritten ("WT-da01c7: Winter e-bike ..." as "**Winter e-bike ...** (WT-da01c7)") and grouped by
+// source, because the description said to follow reader_summary's order. The list result now carries
+// pending_newest_first (handle + title, the store's order) and this constant as its answer_rule: server words only,
+// never store text, so it cannot carry producer instructions.
+const LIST_ORDER_NOTE = 'List the pending proposals newest first, in the order pending_newest_first (and the proposals rows) returns them, before any grouping by source; reader_summary groups by source, so never take its order. Quote the title text inside its fence exactly as returned, character for character, keeping any prefix such as a code before a colon where it is: never bold it, reword it, shorten it or move part of it into brackets.';
 const NOT_A_MEMBER = { success: false, error: 'You are no longer a member of this org, so its proposals cannot be read. Say so.' };
 const MEMBERSHIP_UNAVAILABLE = { success: false, error: 'Membership check unavailable right now, so no proposals were read. Say so; never say there are no proposals.' };
 
@@ -147,7 +153,7 @@ function pageArgs(input) {
 
 const proposals_list = {
   name: 'proposals_list',
-  description: 'QuoxProposals: decisions waiting for a human (opportunity -> proposal revisions with receipts), the org\'s decision engine that `quox proposals list` reads. When the user asks about proposals or decisions in the org generally ("what proposals do we have", "anything waiting for a decision"), use this, not inbox_proposals (which is only InboxQ mail filing suggestions). Optional state filter on the effective state: pending, approved, rejected, superseded, expired (a pending proposal past its expiry counts as expired). Returns total (every proposal in the filter), has_more and next_offset, and per row id, title, summary (one plain line), state, risk, revision, round. Pages: when has_more is true call again with offset next_offset until you have them all; say the total. For what one proposal says (its body), call proposals_show. Each row also carries handle, why, source_words, risk_words and state_words, and the result carries reader_summary: the text `quox proposals list` prints for these rows (open proposals grouped by source, then what is not shown) without the list numbers, which only work in the CLI; follow its order and wording, and name a proposal by its handle, never by a number. ' + READER_NOTE + ' ' + DECIDE_NOTE,
+  description: 'QuoxProposals: decisions waiting for a human (opportunity -> proposal revisions with receipts), the org\'s decision engine that `quox proposals list` reads. When the user asks about proposals or decisions in the org generally ("what proposals do we have", "anything waiting for a decision"), use this, not inbox_proposals (which is only InboxQ mail filing suggestions). Optional state filter on the effective state: pending, approved, rejected, superseded, expired (a pending proposal past its expiry counts as expired). Returns total (every proposal in the filter), has_more and next_offset, and per row id, title, summary (one plain line), state, risk, revision, round. Pages: when has_more is true call again with offset next_offset until you have them all; say the total. For what one proposal says (its body), call proposals_show. Each row also carries handle, why, source_words, risk_words and state_words, and the result carries reader_summary: the text `quox proposals list` prints for these rows (open proposals grouped by source, then what is not shown) without the list numbers, which only work in the CLI; use its wording for why, source, risk and state, and name a proposal by its handle, never by a number. ' + LIST_ORDER_NOTE + ' ' + READER_NOTE + ' ' + DECIDE_NOTE,
   input_schema: {
     type: 'object',
     properties: {
@@ -185,6 +191,8 @@ const proposals_list = {
         has_more: hasMore,
         next_offset: hasMore ? page.offset + proposals.length : null,
         proposals: proposals.map((row) => ({ ...row, title: fence(row.title, 300), summary: fence(row.summary, 300), ...(R ? readerOf(R, row, handles.get(row.id)) : {}) })),
+        pending_newest_first: proposals.filter((row) => (row.effective_state || row.state) === 'pending').map((row) => ({ handle: handles ? handles.get(row.id) || null : null, title: fence(row.title, 300) })),
+        answer_rule: LIST_ORDER_NOTE,
         ...(R ? { reader_summary: summary, reader_summary_truncated: [...lines.join('\n')].length > READER_MAX } : { reader_error: READER_MISSING }),
         untrusted_note: UNTRUSTED_NOTE,
         note: DECIDE_NOTE,

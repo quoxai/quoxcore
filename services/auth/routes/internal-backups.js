@@ -42,6 +42,7 @@ import { safeCompare } from '../utils/crypto.js';
 import { ulid, safeJsonParse } from '../utils/helpers.js';
 import { parseDryRunFlag, INVALID_DRY_RUN_BODY } from '../utils/dryRunFlag.js';
 import { verifyState } from '../lib/backupVerifyState.js';
+import { isVerifiableStatus } from '../lib/backupStatus.js';
 import { runBackupProcess, verifyBackupIntegrity, runRestoreProcess, logBackupAudit, DEFCON_LEVELS, resolveBackupTimeoutMs } from './backups.js';
 import { dispatchBackupToRunner, runnerHostId } from '../lib/backupRunnerDispatch.js';
 import { existsSync, createReadStream, statSync } from 'fs';
@@ -244,9 +245,9 @@ router.get('/backups/status', (req, res) => {
 
   try {
     const lastSuccess = db.prepare(`
-      SELECT id, name, backup_type, archive_size_bytes, completed_at, created_at, archive_path, duration_ms, status, verification_json
+      SELECT id, name, backup_type, archive_size_bytes, completed_at, created_at, archive_path, duration_ms, status, verification_json, error_message
       FROM backups
-      WHERE org_id = ? AND status IN ('completed', 'verified') AND COALESCE(archive_size_bytes, 0) > 0
+      WHERE org_id = ? AND status IN ('completed', 'verified', 'deferred') AND COALESCE(archive_size_bytes, 0) > 0
       ORDER BY completed_at DESC LIMIT 1
     `).get(org_id);
 
@@ -267,7 +268,7 @@ router.get('/backups/status', (req, res) => {
     const totals = db.prepare(`
       SELECT COUNT(*) as count, COALESCE(SUM(archive_size_bytes), 0) as totalBytes
       FROM backups
-      WHERE org_id = ? AND status IN ('completed', 'verified') AND COALESCE(archive_size_bytes, 0) > 0
+      WHERE org_id = ? AND status IN ('completed', 'verified', 'deferred') AND COALESCE(archive_size_bytes, 0) > 0
     `).get(org_id);
 
     let scheduleStats = null;
@@ -297,6 +298,11 @@ router.get('/backups/status', (req, res) => {
         health = 'critical';
         healthReason = `Last backup ${Math.round(hoursAgo / 24)}d ago — overdue`;
       }
+    }
+
+    // HYP-BACKUP-DEFERRED: a deferred run counts as the latest covered backup; say so.
+    if (lastSuccess?.status === 'deferred') {
+      healthReason += ` (latest backup DEFERRED: ${lastSuccess.error_message || 'aee.db is in the verified weekly copy'})`;
     }
 
     if (lastFailed?.completed_at && lastSuccess?.completed_at) {
@@ -472,7 +478,7 @@ router.post('/backups/verify', (req, res) => {
         since: backup.updated_at || null,
       });
     }
-    if (backup.status !== 'completed' && backup.status !== 'verified' && backup.status !== 'degraded') {
+    if (!isVerifiableStatus(backup.status)) {
       return res.status(400).json({ error: 'Can only verify completed backups' });
     }
     if (!backup.archive_path || !existsSync(backup.archive_path)) {

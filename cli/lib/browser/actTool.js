@@ -1,8 +1,10 @@
 /**
  * BROWSERQ P1 S3: one Act plane tool call, answered as a `quox.browser/v1` envelope.
  *
- * Wraps executeGovernedTool (POST /api/v1/tools/execute, the same identity contract as `quox tool exec`) and maps the
- * body through fromToolResult, a thrown error through fromError. Exactly ONE call: the CLI never retries, because a
+ * Calls executeActTool by default: a tool on the collector's person-only route (ACT_ROUTE_TOOLS) goes to
+ * POST /api/v1/browser/act/execute, any other tool (session open's browser_navigate, extract --kind text's
+ * browser_extract) stays on executeGovernedTool (POST /api/v1/tools/execute). The body is mapped through
+ * fromToolResult, a thrown error through fromError (a 403 human_required gets its own plain message). Exactly ONE call: the CLI never retries, because a
  * lost answer on a write (`screencap_timeout`, client timeout) is outcome `unknown` and a retry could do it twice.
  *
  * The tool input carries `session_id` and the verb's own fields only, never an org field: the collector derives the
@@ -47,6 +49,15 @@ export function executeActTool(ctx, name, input, opts = {}) {
   return ACT_ROUTE_TOOL_SET.has(name) ? executeActRoute(ctx, name, input, opts) : executeGovernedTool(ctx, name, input, opts);
 }
 
+export const HUMAN_REQUIRED_MESSAGE = 'this needs a signed-in person; agent tokens are refused';
+
+/** True only for a thrown HTTP 403 whose body (or lifted code) says human_required. Status is checked first. */
+export function isHumanRequired(err) {
+  if (!err || err.status !== 403) return false;
+  const bodyCode = err.body && typeof err.body === 'object' ? err.body.error : undefined;
+  return bodyCode === 'human_required' || err.code === 'human_required';
+}
+
 function orgOf(auth, program) {
   return browserOrgId({ auth, program });
 }
@@ -56,14 +67,20 @@ function orgOf(auth, program) {
  * @param {{client, auth, program}} ctx
  * @param {{verb: string, tool: string, effect: string, input: object, reason?: string, sessionId?: string|null, requestedUrl?: string|null}} call
  */
-export async function runActTool(ctx, { verb, tool, effect, input, reason, sessionId = null, requestedUrl = null }, { executeTool = executeGovernedTool, now = Date.now } = {}) {
+export async function runActTool(ctx, { verb, tool, effect, input, reason, sessionId = null, requestedUrl = null }, { executeTool = executeActTool, now = Date.now } = {}) {
   const started = now();
   let env;
   try {
     const raw = await executeTool(ctx, tool, input, reason ? { reason } : {});
     env = fromToolResult(raw, { verb, tool, effect, sessionId });
   } catch (err) {
-    env = fromError(err, { verb, plane: ACT_PLANE, engine: ACT_ENGINE, effect });
+    env = isHumanRequired(err)
+      ? failure({
+        verb, plane: ACT_PLANE, engine: ACT_ENGINE, code: 'human_required', outcome: 'refused',
+        message: HUMAN_REQUIRED_MESSAGE, hint: 'run it as yourself (quox --as self ...), not from an agent or chat turn',
+        execution: { effect },
+      })
+      : fromError(err, { verb, plane: ACT_PLANE, engine: ACT_ENGINE, effect });
   }
   env.execution = {
     ...env.execution,

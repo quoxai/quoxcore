@@ -77,6 +77,9 @@ const WHY_LABELS = {
 
 const MAX_REASON = 400;
 const MAX_COMMAND = 1200;
+// quox#2263 follow-up: the whole held command is stored (newlines kept) so an approver can read every line.
+// This cap only protects storage; past it the context says command_truncated + command_length, never a silent clip.
+const MAX_COMMAND_STORE = 64 * 1024;
 
 function clip(text, n) {
   const s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
@@ -225,8 +228,10 @@ function buildApprovalContext({ toolName, input = {}, pendingApproval = null, ct
   const target = approvalTarget(input, pendingApproval);
 
   const rawCommand = extractCommand(toolName, input);
-  const command = rawCommand != null
-    ? clip(redactSensitive(String(rawCommand)), MAX_COMMAND)
+  const redactedCommand = rawCommand != null ? redactSensitive(String(rawCommand)) : null;
+  // command: the whole (redacted) text, line breaks exactly as given. command_summary: the one-line clip for titles and lists.
+  const command = redactedCommand != null
+    ? (redactedCommand.length > MAX_COMMAND_STORE ? redactedCommand.slice(0, MAX_COMMAND_STORE) : redactedCommand)
     : null;
   const args = command ? null : (() => { const a = argsPreview(input); return a ? clip(redactSensitive(a), MAX_COMMAND) : null; })();
 
@@ -237,6 +242,11 @@ function buildApprovalContext({ toolName, input = {}, pendingApproval = null, ct
     command,
     args,
   };
+  if (command) method.command_summary = clip(redactedCommand, MAX_COMMAND);
+  if (redactedCommand != null && redactedCommand.length > MAX_COMMAND_STORE) {
+    method.command_truncated = true;
+    method.command_length = redactedCommand.length;
+  }
   // The gate's proposal may say whether the call only reads (read_only) or changes things (write).
   if (pendingApproval && (pendingApproval.access === 'read_only' || pendingApproval.access === 'write')) method.access = pendingApproval.access;
 
@@ -375,7 +385,7 @@ function renderContextMarkdown(c) {
   }
   lines.push(`- **Reason:** ${c.reason.text ? escapeMd(visibleText(c.reason.text)) + (c.reason.source === 'inferred' ? ' _(inferred, not stated by the caller)_' : '') : '_none given_'}`);
   lines.push(`- **Method:** ${escapeMd(methodLabel(c.method))}`);
-  if (c.method.command) lines.push(`- **Command:** \`${String(c.method.command).replace(/`/g, "'").replace(/\r?\n/g, ' ')}\``);
+  if (c.method.command) lines.push(`- **Command:** \`${String(c.method.command_summary || c.method.command).replace(/`/g, "'").replace(/\r?\n/g, ' ')}\``);
   else if (c.method.args) lines.push(`- **Args:** \`${String(c.method.args).replace(/`/g, "'")}\``);
   lines.push(`- **Why approval:** ${escapeMd(c.why_approval.label)}`);
   if (c.risk) lines.push(`- **Risk:** ${escapeMd(c.risk)}`);

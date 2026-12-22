@@ -2889,11 +2889,16 @@ router.post('/message', messageErrorEnvelope, messageSecretScrub, messageRateLim
         return { enabled: c.llm_failover !== false, order: Array.isArray(c.llm_failover_order) ? c.llm_failover_order : null };
       } catch { return { enabled: true, order: null }; }
     })();
+    // OCULUS 2026-12-22: every provider account in the chain is dead (dead key, no credit) and still cooling, so this
+    // turn fails at once instead of paying one rejected call per provider (dev01: 121 expired-key 401s in 26h).
+    let deadChainErr = null;
     {
       const keysNow = { openai: openaiKey, anthropic: anthropicKey, gemini: geminiKey, [COMPAT_PROVIDER]: compatKeyMarker };
       const primaryNow = useCompat ? COMPAT_PROVIDER : useOpenAI ? 'openai' : useAnthropic ? 'anthropic' : useGemini ? 'gemini' : null;
       if (primaryNow && failoverPolicy.enabled) {
-        const chosen = providerCooldowns.pickPrimary(widget_id, failoverOrder({ primary: primaryNow, keys: keysNow, enabled: true, order: failoverPolicy.order }));
+        const chainNow = failoverOrder({ primary: primaryNow, keys: keysNow, enabled: true, order: failoverPolicy.order });
+        deadChainErr = providerCooldowns.deadChainError(widget_id, chainNow);
+        const chosen = providerCooldowns.pickPrimary(widget_id, chainNow);
         if (chosen && chosen !== primaryNow) {
           console.warn(`[QuoxChat] ${primaryNow} cooling down for widget ${widget_id}; answering on ${chosen}`);
           useOpenAI = chosen === 'openai'; useAnthropic = chosen === 'anthropic'; useGemini = chosen === 'gemini'; useCompat = chosen === COMPAT_PROVIDER;
@@ -3721,6 +3726,8 @@ ${groundingRulesText}`;
       // W19: providers in this turn whose ACCOUNT failed (dead key, no credit).
       const accountFailures = isProviderAccountError(failedErr) ? [{ provider, err: failedErr }] : [];
       for (const p of order.slice(1)) {
+        // a provider whose account failed inside its window cannot answer: skip it, no call
+        if (providerCooldowns.isAccountDead(widget_id, p)) continue;
         const fn = loopFnFor(p);
         const model = modelFor(routeDecision.tier, p);
         const label = p === COMPAT_PROVIDER ? SELF_HOSTED_LABEL : p === 'openai' ? 'OpenAI' : p === 'gemini' ? 'Google Gemini' : 'Anthropic';
@@ -3856,6 +3863,7 @@ ${groundingRulesText}`;
       // QCX-1.2: Gemini functionDeclarations loop (previously plain-text —
       // tools were silently dead on this provider).
       try {
+        if (deadChainErr) throw deadChainErr;
         const loopResult = await runGeminiToolLoop({
           apiKey,
           model: selectedModel,
@@ -3888,6 +3896,7 @@ ${groundingRulesText}`;
       // were silently dead on this provider). Also serves the widget-level
       // OpenAI-compatible endpoint (useCompat), same protocol.
       try {
+        if (deadChainErr) throw deadChainErr;
         const loopResult = await runOpenAIToolLoop({
           compat: useCompat ? compatRuntime : undefined,
           apiKey,
@@ -3921,6 +3930,7 @@ ${groundingRulesText}`;
 
     } else {
       try {
+        if (deadChainErr) throw deadChainErr;
         const loopResult = await runAnthropicToolLoop({
           apiKey,
           model: selectedModel,
@@ -4173,6 +4183,11 @@ ${groundingRulesText}`;
             [COMPAT_PROVIDER]: compatKeyMarker,
             [activeProvider]: activeProvider === COMPAT_PROVIDER ? (compatKey || 'no-key') : activeApiKey,
           };
+          // A provider account still cooling for a dead key or no credit cannot verify either: skip it rather than
+          // paying one rejected call per turn (live 2026-12-22: a 402 Gemini account was retried on every turn).
+          for (const p of Object.keys(verifierKeys)) {
+            if (p !== activeProvider && providerCooldowns.isAccountDead(widget_id, p)) delete verifierKeys[p];
+          }
           let vPick = pickVerifierModel({ answerProvider: activeProvider, keys: verifierKeys, pickModel: (t, p) => modelFor(t, p), tier: groundingCfg.verifier_tier });
           const runVerifier = ({ system, user }) => {
             const fn = loopFnFor(vPick.provider);
@@ -4199,6 +4214,9 @@ ${groundingRulesText}`;
               return await runVerifier(prompt);
             } catch (vErr) {
               if (!vPick.cross_family) throw vErr;
+              // A verifier 401/402 starts that account's cooldown, so the next turn does not call it again.
+              // Account errors only: a verifier outage must not cool the provider for the answer path.
+              if (isProviderAccountError(vErr)) markProviderFailure(providerCooldowns, widget_id, vPick.provider, vErr);
               console.warn(`[QuoxChat] cross-family verifier ${vPick.provider} failed (${vErr.message}); falling back to ${activeProvider}`);
               vPick = { ...pickVerifierModel({ answerProvider: activeProvider, keys: { [activeProvider]: activeProvider === COMPAT_PROVIDER ? (compatKey || 'no-key') : activeApiKey }, pickModel: (t, p) => modelFor(t, p), tier: groundingCfg.verifier_tier }), fell_back: true };
               return runVerifier(prompt);
@@ -7744,8 +7762,9 @@ module.exports = {
   // sink setter so tests capture dispatches without real channel drivers.
   notifyWidgetChannels,
   _setAlertNotificationSink,
-  // W19: provider_failing tracker state reset, tests only.
-  _resetProviderFailingForTest: () => { providerFailingTracker.reset(); providerAccountAlerts.reset(); },
+  // W19: provider_failing tracker and provider cooldown state reset, tests only (a cooldown left by one test's dead key
+  // otherwise makes the next test's turn replay that stale error with no provider call).
+  _resetProviderFailingForTest: () => { providerFailingTracker.reset(); providerAccountAlerts.reset(); providerCooldowns.reset(); },
   providerFailingMeta,
   _resetCaptchaFallbackRateLimit,
   _setHardTurnDeadlineMs,

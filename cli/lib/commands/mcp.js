@@ -2,9 +2,11 @@
  * QuoxMCP setup from the CLI (VULCAN): the CLI rung under Settings > MCP credentials.
  *
  *   quox mcp token create --label <text> [--days <1-90>]   mint a personal MCP token (raw token shown ONCE)
+ *   quox mcp token create --label <text> --agent <id>      ... BOUND to one agent (30 days unless --days, max 90)
  *   quox mcp token list                                    your MCP tokens (never the token or its hash)
  *   quox mcp token revoke <id>                             revoke one of your tokens
  *   quox mcp bundle [--out <file>]                         personalised Claude Desktop .mcpb (EMBEDS a fresh token)
+ *   quox mcp bundle --agent <id>                           ... with the embedded token BOUND to one agent
  *
  * Tokens: auth /api/auth/tokens/mcp (services/auth/routes/mcp-tokens.js). Bundle: collector /api/v1/mcp/bundle
  * (services/collector/routes/mcp-bundle.js), which takes the raw token in the body and bakes it into the
@@ -18,6 +20,9 @@ import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxError } from '../core/errors.js';
 
 const MAX_DAYS = 90;
+// MCP-BOUND: a token bound to an agent expires in 30 days unless --days says otherwise (the server applies it).
+const BOUND_DEFAULT_DAYS = 30;
+const AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const OUTPUT_FORMATS = ['table', 'json', 'csv', 'quiet'];
 const DEFAULT_BUNDLE = 'quoxmcp.mcpb';
 
@@ -38,17 +43,26 @@ function parseLabel(raw) {
   return label;
 }
 
+function parseAgent(raw) {
+  if (raw === undefined) return undefined;
+  const a = String(raw).trim().toLowerCase();
+  if (!AGENT_ID_RE.test(a)) {
+    throw new QuoxError(`--agent must be an agent id (letters, digits, - and _, starting with a letter or digit; got "${raw}")`, 1);
+  }
+  return a;
+}
+
 const isJson = (program) => program.opts().output === 'json';
 
 export function registerMcpCommands(program, ctx) {
   const { client, auth, config } = ctx;
 
-  async function mint(label, days) {
+  async function mint(label, days, agent) {
     const ep = resolveEndpoint('mcp.tokens.create');
     return client.post(ep.path, {
       service: ep.service,
       sensitive: true,
-      body: { label, ...(days !== undefined ? { expires_in_days: days } : {}) },
+      body: { label, ...(agent !== undefined ? { agent_id: agent } : {}), ...(days !== undefined ? { expires_in_days: days } : {}) },
     });
   }
 
@@ -65,16 +79,22 @@ export function registerMcpCommands(program, ctx) {
     .description(`Mint a personal MCP token for your active org; the raw token is shown ONCE (expires in ${MAX_DAYS} days unless --days is lower)`)
     .requiredOption('--label <text>', 'what this token is for, e.g. "work laptop" (max 128 chars)')
     .option('--days <n>', `days until it expires, 1 to ${MAX_DAYS} (default ${MAX_DAYS})`)
+    .option('--agent <id>', `bind the token to one agent: it acts only as that agent, within your own rights, and you must already hold every tool the agent has. Expires in ${BOUND_DEFAULT_DAYS} days unless --days (max ${MAX_DAYS})`)
     .action(async (opts) => {
       auth.requireAuth();
       const label = parseLabel(opts.label);
       const days = parseDays(opts.days);
-      const data = await mint(label, days);
+      const agent = parseAgent(opts.agent);
+      const data = await mint(label, days, agent);
       if (isJson(program)) {
         console.log(JSON.stringify(data, null, 2));
         return;
       }
       printSuccess(`MCP token ${data.id} created (label "${data.label ?? label}").`);
+      if (data.agent_id || agent) {
+        const bound = data.agent_id || agent;
+        printInfo(`Bound to agent ${bound}: it only ever acts as ${bound}. Set QUOX_AGENT_ID=${bound} in your MCP client; any other agent id is refused.`);
+      }
       console.log('Token (shown once, store it now; it cannot be shown again):');
       console.log(data.token);
       console.log(`Expires: ${data.expires_at || 'no expiry'}`);
@@ -83,18 +103,19 @@ export function registerMcpCommands(program, ctx) {
 
   token
     .command('list')
-    .description('List your MCP tokens (id, label, created, last used, expiry, revoked); never shows a token value')
+    .description('List your MCP tokens (id, label, bound agent, created, last used, expiry, revoked); never shows a token value')
     .action(async () => {
       auth.requireAuth();
       const ep = resolveEndpoint('mcp.tokens.list');
       const data = await client.get(ep.path, { service: ep.service });
       const tokens = Array.isArray(data?.tokens) ? data.tokens : [];
       formatOutput({
-        columns: ['id', 'label', 'created_at', 'last_used_at', 'expires_at', 'revoked_at'],
-        headers: ['ID', 'Label', 'Created', 'Last used', 'Expires', 'Revoked'],
+        columns: ['id', 'label', 'agent_id', 'created_at', 'last_used_at', 'expires_at', 'revoked_at'],
+        headers: ['ID', 'Label', 'Agent', 'Created', 'Last used', 'Expires', 'Revoked'],
         rows: tokens.map((t) => ({
           id: t.id,
           label: t.label,
+          agent_id: t.agent_id || 'any',
           created_at: t.created_at || '',
           last_used_at: t.last_used_at || 'never',
           expires_at: t.expires_at || 'no expiry',
@@ -125,6 +146,7 @@ export function registerMcpCommands(program, ctx) {
     .option('--out <path>', `where to save it (-o <path> also works); default ./${DEFAULT_BUNDLE}`)
     .option('--label <text>', 'label for the token minted into the bundle', 'Claude Desktop')
     .option('--days <n>', `days until the embedded token expires, 1 to ${MAX_DAYS} (default ${MAX_DAYS})`)
+    .option('--agent <id>', `bind the embedded token to one agent and set the bundle's agent id to match: it acts only as that agent, within your own rights. Expires in ${BOUND_DEFAULT_DAYS} days unless --days (max ${MAX_DAYS})`)
     .option('--collector-url <url>', 'collector URL the bundle will call (default: this profile\'s collector URL)')
     .option('--force', 'overwrite an existing file')
     .addHelpText('after', '\nThe bundle embeds a live MCP token. Anyone holding the file can act as you over MCP until the token\nexpires or you revoke it (quox mcp token revoke <id>). Do not commit or share it.\n')
@@ -132,6 +154,7 @@ export function registerMcpCommands(program, ctx) {
       auth.requireAuth();
       const label = parseLabel(opts.label);
       const days = parseDays(opts.days);
+      const agent = parseAgent(opts.agent);
       const collectorUrl = opts.collectorUrl || config?.getServiceUrl?.('collector');
       try {
         if (!collectorUrl) throw new Error('missing');
@@ -144,7 +167,7 @@ export function registerMcpCommands(program, ctx) {
       const target = resolve(ctx.cwd || process.cwd(), outArg);
       if (existsSync(target) && !opts.force) throw new QuoxError(`${target} already exists. Use --force to overwrite.`, 1);
 
-      const minted = await mint(label, days);
+      const minted = await mint(label, days, agent);
       const revokeMinted = async () => {
         try {
           const rep = resolveEndpoint('mcp.tokens.revoke', { id: minted.id });
@@ -155,6 +178,14 @@ export function registerMcpCommands(program, ctx) {
         }
       };
 
+      // A bound token must be bound to exactly the agent asked for, or the bundle would carry an agent id the
+      // collector refuses (403 mcp_token_agent_mismatch) or, worse, an unbound token the caller thought was narrow.
+      if (agent !== undefined && minted.agent_id !== agent) {
+        await revokeMinted();
+        throw new QuoxError(`The token came back bound to "${minted.agent_id ?? 'any agent'}", not "${agent}"; no bundle was written.`, 1);
+      }
+      const bundleAgent = agent ?? 'quox';
+
       const bep = resolveEndpoint('mcp.bundle');
       let buf;
       try {
@@ -163,7 +194,7 @@ export function registerMcpCommands(program, ctx) {
           raw: true,
           sensitive: true,
           timeout: 120000,
-          body: { token: minted.token, collector_url: collectorUrl, agent_id: 'quox' },
+          body: { token: minted.token, collector_url: collectorUrl, agent_id: bundleAgent },
         });
         if (!res.ok) {
           let detail = '';
@@ -179,11 +210,12 @@ export function registerMcpCommands(program, ctx) {
       writeFileSync(target, buf, { mode: 0o600 });
       chmodSync(target, 0o600); // mode only applies on create; --force over an existing file must tighten it too
       if (isJson(program)) {
-        console.log(JSON.stringify({ path: target, bytes: buf.length, token_id: minted.id, expires_at: minted.expires_at ?? null, collector_url: collectorUrl }, null, 2));
+        console.log(JSON.stringify({ path: target, bytes: buf.length, token_id: minted.id, agent_id: agent ?? null, expires_at: minted.expires_at ?? null, collector_url: collectorUrl }, null, 2));
         return;
       }
       printSuccess(`Saved ${target} (${buf.length} bytes, mode 0600).`);
       console.log(`It embeds MCP token ${minted.id} (expires ${minted.expires_at || 'never'}) and calls ${collectorUrl}.`);
+      if (agent !== undefined) printInfo(`The token is bound to agent ${agent}: the bundle only ever acts as ${agent}.`);
       console.log('Open the file with Claude Desktop to install QuoxMCP. Treat it as a secret.');
       printInfo(`Revoke it any time with: quox mcp token revoke ${minted.id}`);
     });

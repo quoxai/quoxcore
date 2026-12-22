@@ -8,15 +8,21 @@ export const EXIT_ANSWERED = 0;
 export const EXIT_NO_ANSWER = 2;
 export const EXIT_RETURNED = 5;
 
+/** DECISION-OPTION-CUT (finding db642c60903b): the auth server keeps only this many characters of each option label,
+ *  whitespace folded, and cuts the rest with no marker (services/auth/lib/decisions.js). */
+export const LABEL_SERVER_MAX = 120;
+
 /** "a: Ship now|b: Wait|c: Drop" -> [{key,label}]. A bare "a|b" gives key=label. Throws with a usable message. */
 export function parseOptions(text) {
   const parts = String(text || '').split('|').map((s) => s.trim()).filter(Boolean);
   if (parts.length < 2) throw new Error('--options needs at least two, e.g. "a: Ship now|b: Wait for review|c: Drop it" (or use --yn)');
   return parts.map((p) => {
     const m = /^([A-Za-z0-9]{1,8})\s*[:=]\s*(.*)$/.exec(p);
-    if (m) return { key: m[1].toLowerCase(), label: m[2].trim() || m[1] };
-    if (/^[A-Za-z0-9]{1,8}$/.test(p)) return { key: p.toLowerCase(), label: p };
-    throw new Error(`could not read option "${p}": write it as key: label, e.g. "a: Ship now"`);
+    const o = m ? { key: m[1].toLowerCase(), label: m[2].trim() || m[1] } : /^[A-Za-z0-9]{1,8}$/.test(p) ? { key: p.toLowerCase(), label: p } : null;
+    if (!o) throw new Error(`could not read option "${p}": write it as key: label, e.g. "a: Ship now"`);
+    const n = o.label.replace(/\s+/g, ' ').length; // refuse, never cut: the person answering would choose text they cannot see
+    if (n > LABEL_SERVER_MAX) throw new Error(`option ${o.key} is ${n} characters and the server keeps only ${LABEL_SERVER_MAX}: shorten it and put the detail in --why; the server would cut it silently.`);
+    return o;
   });
 }
 

@@ -158,6 +158,137 @@ function isListOrTable(text) {
 }
 
 // ---------------------------------------------------------------------------
+// Display blocks (NQ-KUMA-11)
+// ---------------------------------------------------------------------------
+// Owner 2026-12-16: "how are my sites doing?" went CommanderQ -> VIGIL -> kuma_board, and the plain-text board
+// (heartbeat bars, ping sparklines) was lost in CommanderQ's prose re-summary. A tool opts in by returning
+// `display_block` (plain text). executeTool hands it here (forwardDisplayBlock): when a live turn owns the
+// conversation (the outer turn itself, or the turn a delegate runs under) the turn shows it ONCE, fenced, and the
+// stored answer STARTS with it, whatever the models choose to copy. The field never reaches a model; the result
+// carries display_shown + display_guidance instead. A model that echoes the block anyway is de-duplicated: an
+// echoed fence (half or more of its lines are block lines) and exact long block lines are dropped from its text.
+const DISPLAY_MAX = 20000;
+const ECHO_LINE_MIN = 12; // an unfenced line is dropped as an echo only if it is this long and is a block line
+const ECHO_FENCE_MAX_LINES = 400;
+const DISPLAY_GUIDANCE = 'This result\'s display block has already been shown to the user verbatim, in a code block at the top of the reply. '
+  + 'Do not copy it into your reply and do not restate its figures one by one. Add only what it shows in a few short lines: '
+  + 'patterns (flapping, a slow ping trend, repeat outages), anything down or stale, and what to do next. If all is well, say so in one line.';
+const DELEGATE_DISPLAY_GUIDANCE = 'The specialist\'s display block (for example the uptime board) has already been shown to the user verbatim at the top of your reply. '
+  + 'Do not copy it and do not restate its numbers. Pass on only the specialist\'s observations (patterns, anything down, what to do next) in a few short lines.';
+const ECHO_MARKER = '(display block already shown to the user verbatim above; not repeated here)';
+
+// VULCAN 2026-12-16: opt-in is an explicit allowlist, never a convention a result can claim. A tool not listed here
+// (MCP, connector, plugin, http, quox_cli: remote content) has its display_block stripped and nothing shown.
+const DISPLAY_TOOLS = new Set(['kuma_board']);
+// VULCAN 2026-12-16: the block carries remote strings (Kuma monitor names, a server's last message). C0/C1 control
+// characters (ESC sequences into the TUI) are stripped, newline and tab kept; the fence is longer than any backtick
+// run inside, so a ``` line in a monitor name cannot close it and render the rest as markdown in the reply.
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+function sanitizeBlock(text) { return String(text).replace(/\r\n?/g, '\n').replace(CONTROL_RE, '').replace(/\s+$/, ''); }
+function fenceBlock(text) {
+  const body = sanitizeBlock(text);
+  const longest = (body.match(/`+/g) || []).reduce((m, r) => Math.max(m, r.length), 0);
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return `${fence}text\n${body}\n${fence}`;
+}
+function blockLineSet(blocks) {
+  const set = new Set();
+  for (const b of blocks || []) for (const l of String(b).split(/\r?\n/)) { const t = l.trim(); if (t.length >= 3) set.add(t); }
+  return set;
+}
+const FENCE_LINE_RE = /^\s*```/;
+const GLUED_FENCE_RE = /^(.*[^\s`])(`{3,}[\w-]*)(\s*)$/;
+function isEchoFence(inner, set) {
+  const lines = inner.map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  const hits = lines.filter((l) => set.has(l)).length;
+  return hits > 0 && hits * 2 >= lines.length;
+}
+
+/**
+ * A streaming echo filter: push(delta) -> text to pass on, flush() -> the held tail. Works a line at a time;
+ * a fence is held until it closes, then dropped whole when it echoes a shown block (marker in its place, if set).
+ */
+function createEchoFilter(getSet, { marker = '', onSuppressed = () => {} } = {}) {
+  let acc = '';
+  let fence = null;
+  function decideFence() {
+    const lines = fence; fence = null;
+    const closed = lines.length > 1 && FENCE_LINE_RE.test(lines[lines.length - 1]);
+    const inner = lines.slice(1, closed ? -1 : undefined);
+    if (isEchoFence(inner, getSet())) {
+      onSuppressed(lines.join('').length);
+      return marker ? `${marker}${/\n$/.test(lines[lines.length - 1]) ? '\n' : ''}` : '';
+    }
+    return lines.join('');
+  }
+  function line(l) {
+    const t = l.trim();
+    // Live 2026-12-17: "...right now.```text" then the board. A fence opener at the END of a prose line opens a fence:
+    // the prose keeps its own line and the fence starts on the next, so an echo is still caught and real code still
+    // renders as code. Backticks mid-sentence (text after them) are left alone. VULCAN 2026-12-17: only on a turn that
+    // showed a display block (otherwise byte-identical to before), and never when the prose already holds ```: then
+    // the run closes an inline span ("Run ```npm ci```"), it does not open a fence.
+    if (!fence && getSet().size) {
+      const glued = l.match(GLUED_FENCE_RE);
+      if (glued && !glued[1].includes('```')) return line(`${glued[1]}\n`) + line(`${glued[2]}${glued[3]}`);
+    }
+    if (fence) {
+      fence.push(l);
+      if (FENCE_LINE_RE.test(t) && /^```\s*$/.test(t)) return decideFence();
+      if (fence.length > ECHO_FENCE_MAX_LINES) return decideFence();
+      return '';
+    }
+    if (FENCE_LINE_RE.test(t)) { fence = [l]; return ''; }
+    if (t.length >= ECHO_LINE_MIN && getSet().has(t)) { onSuppressed(l.length); return ''; }
+    return l;
+  }
+  function push(delta) {
+    if (typeof delta !== 'string' || !delta) return '';
+    acc += delta;
+    let out = '';
+    let i;
+    while ((i = acc.indexOf('\n')) !== -1) { out += line(acc.slice(0, i + 1)); acc = acc.slice(i + 1); }
+    return out;
+  }
+  function flush() {
+    let out = '';
+    if (acc) { const l = acc; acc = ''; out += line(l); }
+    if (fence) out += decideFence();
+    return out;
+  }
+  return { push, flush };
+}
+
+/** Remove echoes of shown blocks from a whole text (a delegate's answer), a marker where a fence was. */
+function stripEchoes(text, blocks, marker = ECHO_MARKER) {
+  if (typeof text !== 'string' || !text || !blocks || !blocks.length) return text;
+  const set = blockLineSet(blocks);
+  const f = createEchoFilter(() => set, { marker });
+  return f.push(text) + f.flush();
+}
+
+/**
+ * executeTool hook: a result with `display_block` is shown by the live turn that owns the conversation (any agent
+ * on it, so a delegate's tool reaches the outer turn). Returns the result the model sees: never the raw block;
+ * display_shown + display_guidance only when a live turn really showed it.
+ */
+function forwardDisplayBlock(toolName, ctx = {}, result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.prototype.hasOwnProperty.call(result, 'display_block')) return result;
+  const { display_block: raw, ...rest } = result;
+  if (!DISPLAY_TOOLS.has(toolName)) return rest;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > DISPLAY_MAX || result.success === false || result.error) return rest;
+  const orgId = ctx && ctx.orgId;
+  const conv = ctx && (ctx.session_id || ctx.conversationId);
+  const entry = orgId && conv ? live.get(keyOf(orgId, conv)) : null;
+  if (!entry || !entry.block) return rest;
+  let shown = false;
+  try { shown = entry.block(raw) === true; } catch { shown = false; }
+  return shown ? { ...rest, display_shown: 'verbatim', display_guidance: DISPLAY_GUIDANCE } : rest;
+}
+
+// ---------------------------------------------------------------------------
 // Live-turn registry
 // ---------------------------------------------------------------------------
 const live = new Map(); // `${org}\0${conv}` -> { agentId, show }
@@ -165,10 +296,16 @@ const keyOf = (orgId, conv) => `${orgId}\u0000${conv}`;
 const norm = (s) => String(s || '').trim().toLowerCase();
 
 /** @returns {() => void} unregister */
-function registerLiveTurn({ orgId, agentId, conversationIds = [], show, breach = null, progress = null } = {}) {
+function registerLiveTurn({ orgId, agentId, conversationIds = [], show, breach = null, progress = null, block = null, blocks = null } = {}) {
   if (!orgId || !agentId || typeof show !== 'function') return () => {};
-  const entry = { agentId: norm(agentId), show, breach: typeof breach === 'function' ? breach : null, progress: typeof progress === 'function' ? progress : null };
-  const keys = [...new Set((conversationIds || []).filter((c) => typeof c === 'string' && c))].map((c) => keyOf(orgId, c));
+  const entry = { agentId: norm(agentId), show, breach: typeof breach === 'function' ? breach : null, progress: typeof progress === 'function' ? progress : null,
+    block: typeof block === 'function' ? block : null, blocks: typeof blocks === 'function' ? blocks : null };
+  // NQ-KUMA-11 (live 22:16Z): delegate_to_agent runs the specialist as an internal chat turn on the SAME
+  // conversation, and that turn binds too. It must not take the key from the outer turn of another agent,
+  // or the delegate's display block / progress lands in the inner answer and never reaches the user.
+  // A new turn of the same agent (the next message) still replaces a stale binding.
+  const keys = [...new Set((conversationIds || []).filter((c) => typeof c === 'string' && c))].map((c) => keyOf(orgId, c))
+    .filter((k) => { const held = live.get(k); return !held || held.agentId === entry.agentId; });
   for (const k of keys) live.set(k, entry);
   return () => { for (const k of keys) if (live.get(k) === entry) live.delete(k); };
 }
@@ -239,6 +376,15 @@ function passthroughDelegateResult(result, ctx = {}) {
   if (!result || typeof result !== 'object' || result.success !== true || result.error) return result;
   // A held approval rides on this result: leave it exactly as the approval path expects.
   if (result.pending || result.needs_approval || result.approvalId || result.approval_id || result._approval) return result;
+  // NQ-KUMA-11: a display block the specialist's tools produced is already at the top of the reply; the outer
+  // model gets the answer without it (a marker in its place) and is told not to copy or restate it.
+  const entry = ctx.orgId && (ctx.session_id || ctx.conversationId) ? live.get(keyOf(ctx.orgId, ctx.session_id || ctx.conversationId)) : null;
+  let shownBlocks = [];
+  try { shownBlocks = entry && entry.blocks ? (entry.blocks() || []) : []; } catch { shownBlocks = []; }
+  if (shownBlocks.length) {
+    const response = typeof result.response === 'string' ? stripEchoes(result.response, shownBlocks) : result.response;
+    result = { ...result, response, display_shown: 'verbatim', display_guidance: DELEGATE_DISPLAY_GUIDANCE };
+  }
   if (!isListOrTable(result.response)) return result;
   // SEER ev_mwldz1on_16c907: auditus's table answer said the seal check "only becomes available on your next message";
   // shown verbatim, it contradicted the outer turn's own ward_verify runs below it. An answer that defers part of the ask
@@ -288,7 +434,20 @@ function createPassthroughGate() {
   function releaseLead() { const t = lead; lead = ''; leadState = 'done'; return t ? openText(t) : ''; }
 
   const record = (s) => { if (s) shown += s; return s; };
-  const sep = () => (shown && !/\n\n$/.test(shown) ? (shown.endsWith('\n') ? '\n' : '\n\n') : '');
+  // NQ-KUMA-11: display blocks shown this turn (raw text) and their fenced form; the answer starts with them.
+  const blocks = [];
+  let blocksText = '';
+  let blockSet = new Set();
+  const echo = createEchoFilter(() => blockSet, { onSuppressed: (n) => { suppressed += n; } });
+  const withBlocks = (text) => {
+    if (!blocks.length) return text;
+    const rest = String(text || '').replace(/^\s+/, '');
+    return rest ? `${blocksText}\n\n${rest}` : blocksText;
+  };
+  const sep = () => {
+    const tail = shown || (blocks.length ? '\n\n' : '');
+    return tail && !/\n\n$/.test(tail) ? (tail.endsWith('\n') ? '\n' : '\n\n') : '';
+  };
 
   function attach(fn) { emitRaw = typeof fn === 'function' ? fn : null; }
 
@@ -306,6 +465,30 @@ function createPassthroughGate() {
     used = true;
     phase = 'lead';
     frame = '';
+    return true;
+  }
+
+  /**
+   * NQ-KUMA-11: show a tool's display block once, fenced, without closing the model's text (its notes follow).
+   * Works with no stream attached too (non-streamed clients get it from composeBatch). True when shown or already shown.
+   */
+  function showBlock(text) {
+    if (closed || typeof text !== 'string' || !text.trim()) return false;
+    const body = sanitizeBlock(text);
+    if (!body.trim()) return false;
+    if (blocks.includes(body)) return true;
+    // Opening text still held when a block lands is handoff narration ("Let me check..."): dropped, as for show().
+    if (leadState !== 'done' && lead.trim()) dropLead();
+    else if (leadState !== 'done') leadState = 'done';
+    const fenced = fenceBlock(body);
+    blocks.push(body);
+    blocksText += (blocksText ? '\n\n' : '') + fenced;
+    blockSet = blockLineSet(blocks);
+    if (emitRaw) {
+      const pending = releaseLine();
+      const out = `${pending}${shown || pending ? sep() : ''}${fenced}\n\n`;
+      try { emitRaw(out); } catch { /* client write only */ }
+    }
     return true;
   }
 
@@ -329,6 +512,10 @@ function createPassthroughGate() {
     return record(t);
   }
   function openText(delta) {
+    if (blocks.length) { delta = echo.push(delta); if (!delta) return ''; }
+    return openPlain(delta);
+  }
+  function openPlain(delta) {
     if (partial()) {
       rewrote = true;
       lineBuf += delta;
@@ -385,8 +572,10 @@ function createPassthroughGate() {
   /** End of model text: release a buffered line or an unterminated frame line. */
   function flush() {
     if (lateEnded) { suppressed += lineBuf.length + frame.length; lineBuf = ''; frame = ''; return ''; }
-    return (leadState !== 'done' ? releaseLead() : '') + releaseLine() + releaseFrame();
+    return (leadState !== 'done' ? releaseLead() : '') + releaseEcho() + releaseLine() + releaseFrame();
   }
+  // A line the echo filter still holds is ordinary model text once the model stops or calls a tool.
+  function releaseEcho() { const t = echo.flush(); return t ? openPlain(t) : ''; }
 
   /** A new tool call after a passthrough is new work: its later text is not cut. */
   function onToolStarted(toolName) {
@@ -400,7 +589,7 @@ function createPassthroughGate() {
     }
     if (lateEnded) return;
     if (phase === 'open') {
-      const held = releaseLine();
+      const held = releaseEcho() + releaseLine();
       if (held && emitRaw) { try { emitRaw(held); } catch { /* client write only */ } }
       return;
     }
@@ -411,14 +600,14 @@ function createPassthroughGate() {
   }
 
   /** The answer to store: what the user was shown, when a passthrough happened. */
-  function composeFinal(modelText) { return used || rewrote || narrationDropped ? shown : modelText; }
+  function composeFinal(modelText) { return withBlocks(used || rewrote || narrationDropped || blocks.length ? shown : modelText); }
 
   /** Non-streamed clients: run the whole final model text through the same one-frame-line rule. */
   function composeBatch(modelText) {
-    if (!used) return partial() ? rewriteCompleteness(modelText) : modelText;
+    if (!used && !blocks.length) return partial() ? rewriteCompleteness(modelText) : modelText;
     filter(String(modelText || ''));
     flush();
-    return shown;
+    return withBlocks(shown);
   }
 
   // ---- breach (quox#1044 follow-up) --------------------------------------------------------
@@ -559,13 +748,13 @@ function createPassthroughGate() {
   }
 
   return {
-    attach, show, filter, flush, onToolStarted, composeFinal, composeBatch, close,
+    attach, show, showBlock, displayBlocks: () => blocks.slice(), blockShown: () => blocks.length > 0, filter, flush, onToolStarted, composeFinal, composeBatch, close,
     noteBreach, partialFlag, awaitLate, commit, onStop, onLate, stopRequested: () => lateEnded, breached: () => breaches.length > 0, lateWaiting: () => [...lates.values()].some((l) => l.state === 'waiting' || l.state === 'held'),
-    used: () => used, shownText: () => shown, suppressedChars: () => suppressed, droppedNarration: () => narrationDropped, onNarrationDropped,
+    used: () => used, shownText: () => withBlocks(shown), suppressedChars: () => suppressed, droppedNarration: () => narrationDropped, onNarrationDropped,
   };
 }
 
 module.exports = {
   isListOrTable, defersToLaterMessage, rewriteCompleteness, PARTIAL_WORDING_RULE, registerLiveTurn, publish, notifyBreach, forwardDelegateProgress, passthroughDelegateResult, createPassthroughGate,
-  ANSWER_GUIDANCE, FRAME_MAX,
+  ANSWER_GUIDANCE, FRAME_MAX, forwardDisplayBlock, stripEchoes, createEchoFilter, DISPLAY_TOOLS, fenceBlock, DISPLAY_GUIDANCE, DELEGATE_DISPLAY_GUIDANCE,
 };

@@ -313,6 +313,7 @@ function pruneExpiredChallenges() {
 }
 
 const residentAuthLimiter = createLimiter({
+    name: 'residentAuthLimiter',
     windowMs: 60 * 1000,
     max: 30,
     message: 'Too many resident authentication attempts, please try again later',

@@ -333,7 +333,7 @@ Keep this index the source of truth for "what exists." If a consumer doesn't fin
 | `.qx-card--visible` | Card modifier: `overflow: visible`, so a `.qx-popover` inside it is not clipped. The 4-edge rim still draws. |
 | `.qx-popover` + `__panel` (`--end`) | Anchor wrapper + floating opaque panel (compose the panel with `.qx-menu`). Open/close state is the consumer's (see `contactsq/shared.jsx` `Popover`). `.qx-menu__item-text` + `<small>` gives a menu row a title with a one-line explanation. |
 | `.qx-dot--static` | Status dot with no breathing/alarm animation, for grids of many dots (consent matrix). |
-| `.qx-split--master` | `.qx-split` modifier for ONE card holding a narrow list pane and a wide detail pane, hairline rule between, stacked below 860px. Replaces two side-by-side glass cards. |
+| `.qx-split--master` | `.qx-split` modifier for ONE card holding a narrow list pane and a wide detail pane, hairline rule between, stacked below 860px of viewport, and also below 1200px of its parent `.qx-stack` (a size container), so it stacks inside a narrow column between the nav and a chat sidebar and a list table never runs under the detail pane. Replaces two side-by-side glass cards. |
 | `.qx-table--dense` / `.qx-table__row--muted` | Compact row density / de-emphasised (italic) row, e.g. unreviewed candidates. |
 
 ## Chip hues and avatars (ContactsQ restructure, 2026-10-09)

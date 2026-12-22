@@ -56,7 +56,7 @@ function emitEnvelope(def, op, ctx, input, result, payloadFn) {
 
 /**
  * @param {object} spec { ops: {[op]:{tool,intent,risk,corr}}, buildInput(op,args,ctx,deps)->input|Promise,
- *                        perform(op,input,client)->result, payload(input,result)->object, card?(op,input,ctx,deps)->object|Promise }
+ *                        perform(op,input,client,deps,effectCtx)->result, payload(input,result)->object, card?(op,input,ctx,deps)->object|Promise }
  */
 async function runGated(spec, op, args, ctx, deps = {}) {
   const def = spec.ops[op];
@@ -84,7 +84,7 @@ async function runGated(spec, op, args, ctx, deps = {}) {
     const r = await resolveClient(eCtx, deps);
     if (r.error) return r.error;
     let result;
-    try { result = await spec.perform(op, effectInput, r.client, deps); } catch (err) { return errorResult(err); }
+    try { result = await spec.perform(op, effectInput, r.client, deps, eCtx); } catch (err) { return errorResult(err); }
     emitEnvelope(def, op, eCtx, effectInput, result, spec.payload);
     return { success: true, op, [spec.key || 'result']: result };
   }, gateCtx);

@@ -127,6 +127,30 @@ async function checkProxmoxOrgEgress(url, credentials, deps) {
 }
 
 /**
+ * HYPERION-NEXT P13: may the vault store this base_url for an org's OWN QuoxBastion (type `bastion`)?
+ * A per-org Bastion normally lives on the org's private network, and the generic SSRF check refuses every
+ * private address for a non-lanAllowed type, so no org could store one (found driving the binding live,
+ * 2026-11-28: https://<RFC1918>:9850 -> 400). The rule here is the one the collector's bastion client
+ * already enforces on EVERY call (lib/fleetBastion/client.js -> the shared org egress policy): the vault
+ * admits a private bastion URL exactly when that policy would let the org connect to it. So:
+ *   - validateUrlBasic(allowPrivate) first: loopback, link-local, metadata, bad schemes stay refused;
+ *   - then the org egress policy (services/shared/proxmoxOrgEgress.cjs): https only, the written port, the
+ *     deny list, and the instance infra CIDRs refused unless the instance admin excepted that exact
+ *     org + host:port (env seed or `quox admin egress exceptions`, store unreadable = no exception);
+ *   - any other type: not this path (returns the generic answer unchanged).
+ * Returns { valid: true } or { valid: false, error } (the error never carries a credential).
+ */
+export async function bastionBaseUrlCheck(integrationType, baseUrl, orgId, deps = {}) {
+    if (integrationType !== 'bastion') return { valid: false, error: 'not a bastion credential' };
+    if (!orgId) return { valid: false, error: 'Access to internal/private networks is not allowed' };
+    const basic = validateUrlBasic(baseUrl, { allowPrivate: true });
+    if (!basic.valid) return { valid: false, error: basic.error };
+    const checked = await checkProxmoxOrgEgress(baseUrl, { base_url: baseUrl }, { ...deps, orgId });
+    if (checked.refusal) return { valid: false, error: checked.refusal.error };
+    return { valid: true };
+}
+
+/**
  * HYPERION-NEXT P12: the request half of the vault test for a non-operator org's Proxmox credential. It
  * connects to the address the policy checked (pinned lookup, no second resolution), never follows a
  * redirect, and no result ever carries the token.

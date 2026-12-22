@@ -72,6 +72,13 @@ export function pickSse(ev) {
   return o;
 }
 
+export const MAX_SLOT_TEXT = 2000;
+/** CLI-QUOXON-13: a slot message's text, scrubbed FIRST (a cut never leaves half a token the patterns miss), then capped. */
+function capSlotText(v) {
+  const s = stripMarks(scrub(v == null ? '' : String(v))); // clean() without its own 4000 cap
+  return s.length > MAX_SLOT_TEXT ? `${s.slice(0, MAX_SLOT_TEXT)}…[truncated ${s.length - MAX_SLOT_TEXT} chars]` : s;
+}
+
 /** Map one app dispatch action to a transcript record (or null to skip). */
 export function recordFor(a) {
   switch (a?.type) {
@@ -87,7 +94,7 @@ export function recordFor(a) {
     case 'ask.open': return { t: 'notice', kind: 'note', tone: 'ask', text: clean(a.text), ...(a.answering ? { answering: clean(a.answering) } : {}) }; // ASK-SETTLE: same record as before; the ANSWERING header now lives on the card, so it is kept here
     case 'ask.settle': case 'slotmsg.settle': return { t: 'notice', kind: 'ask.settled', tone: clean(a.tone), text: clean(a.text) };
     case 'restart.countdown': return { t: 'restart.countdown', phase: clean(a.phase), seconds: Number.isFinite(a.seconds) ? a.seconds : null, build: clean(a.build ?? null) }; // started | cancelled | restart-now | timed-out | held: lets a reviewer verify the owner was shown the countdown
-    case 'slotmsg': return a.line?.run?.answering && !a.line.run.settled ? { t: 'notice', kind: 'note', tone: 'accent', text: clean(a.line.run.answering) } : { t: 'action', type: 'slotmsg' }; // QUOXON: the ANSWERING marker now lives on the run card; keep it in the transcript
+    case 'slotmsg': return a.line?.run?.answering && !a.line.run.settled ? { t: 'notice', kind: 'note', tone: 'accent', text: clean(a.line.run.answering) } : { t: 'action', type: 'slotmsg', from: clean(a.line?.who ?? null), text: capSlotText(a.line?.text) }; // CLI-QUOXON-13: who said what (scrubbed, capped). QUOXON: the ANSWERING marker now lives on the run card; keep it in the transcript
     case 'error': return { t: 'error', text: clean(a.text) };
     case 'notify': return { t: 'notify', approvals: a.patch?.approvals ?? null, error: clean(a.patch?.error ?? null) };
     case 'turn.begin': return { t: 'turn.begin', turnId: clean(a.turnId) };

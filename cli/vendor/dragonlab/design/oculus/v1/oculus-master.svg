@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Oculus — the quiet observer</title>
+<g id="tail">
+ <path id="tail-mass" fill="#326681" d="M 353 365 Q 308 408 241 395 Q 182 386 187 347 Q 190 330 209 321 L 193 313 Q 159 325 164 359 Q 172 423 262 430 Q 336 438 392 404 Z"/>
+ <path id="tail-silver" fill="none" stroke="#9bbfce" stroke-width="8" d="M 194 353 Q 195 391 255 406 Q 308 416 349 387"/>
+ <path id="tail-tip" fill="#c9e4ec" d="M 191 319 Q 177 298 194 282 Q 195 301 215 307 L 210 322 Z"/>
+</g>
+<g id="far-wing">
+ <path id="far-sail" fill="#244b63" d="M 427 315 Q 497 261 551 152 Q 548 216 578 227 Q 535 249 543 279 Q 506 276 505 308 Q 469 296 449 335 Z"/>
+ <path id="far-rib" fill="none" stroke="#729caf" stroke-width="9" d="M 444 314 Q 509 248 550 155 M 503 260 L 574 228"/>
+</g>
+<g id="body">
+ <path id="body-mass" fill="#3e7893" d="M 345 258 Q 374 234 409 253 Q 445 287 451 351 L 472 397 Q 458 421 418 426 L 336 420 Q 306 404 316 374 Q 329 338 332 290 Z"/>
+ <path id="breast" fill="#a8c8d4" d="M 376 262 L 406 264 Q 433 300 433 347 L 447 389 Q 430 408 401 409 Q 380 372 383 339 Z"/>
+ <path id="breast-seams" fill="none" stroke="#58849a" stroke-width="7" d="M 383 309 Q 408 317 427 306 M 384 338 Q 409 349 435 335 M 388 368 Q 413 382 439 365"/>
+ <path id="near-thigh" fill="#4b89a3" d="M 332 343 Q 359 327 379 352 Q 388 375 369 397 L 382 414 Q 352 431 309 420 L 297 410 Q 313 393 329 388 Z"/>
+ <path id="near-toes" fill="#d1e6ed" d="M 306 409 L 319 407 L 319 422 L 303 419 Z M 332 412 L 346 410 L 348 426 L 330 424 Z"/>
+ <path id="far-toes" fill="#b5d2df" d="M 434 405 L 457 397 L 477 407 L 470 418 L 436 421 Z"/>
+</g>
+<g id="near-wing">
+ <path id="wing-gap" fill="#080d19" d="M 344 343 Q 278 329 259 293 Q 248 260 203 267 Q 218 230 187 207 Q 218 185 203 130 Q 281 163 326 244 L 359 293 Z"/>
+ <path id="wing-sail" fill="#2f607d" d="M 342 331 Q 286 317 269 285 Q 257 251 219 255 Q 231 225 204 208 Q 233 185 215 147 Q 278 178 315 246 L 350 296 Z"/>
+ <path id="wing-panel" fill="#4789a6" d="M 337 317 Q 288 211 216 149 Q 244 187 236 209 Q 295 239 337 317 Z"/>
+ <path id="wing-spars" fill="none" stroke="#9dbdca" stroke-width="9" d="M 339 318 Q 288 210 216 150 M 332 314 Q 284 239 207 209 M 329 319 Q 284 270 221 256"/>
+</g>
+<g id="neck">
+ <path id="neck-mass" fill="#4a819d" d="M 347 184 L 419 185 Q 409 230 420 278 Q 393 303 359 280 Q 369 231 347 184 Z"/>
+ <path id="throat" fill="#b2d1dc" d="M 392 200 L 422 200 Q 411 241 418 276 L 392 284 Q 396 241 392 200 Z"/>
+ <path id="throat-seams" fill="none" stroke="#5b8da6" stroke-width="7" d="M 394 234 L 416 237 M 395 256 L 415 260"/>
+</g>
+<g id="head">
+ <path id="far-crescent" fill="#83afc2" d="M 357 136 Q 307 124 312 76 Q 314 51 333 42 Q 323 72 340 87 Q 352 96 374 94 L 385 122 Z"/>
+ <path id="near-crescent" fill="#d2e8ee" d="M 420 122 Q 457 102 449 74 Q 445 59 434 50 Q 468 59 475 88 Q 481 126 446 148 Z"/>
+ <path id="far-ear" fill="#548da7" d="M 344 151 L 294 140 L 316 175 L 345 183 Z"/>
+ <path id="near-ear" fill="#75b4cc" d="M 458 151 L 500 134 L 488 167 L 459 185 Z"/>
+ <path id="skull" fill="#5c98b3" d="M 337 122 Q 375 104 416 113 Q 457 118 470 149 L 466 188 Q 478 205 461 219 L 423 237 Q 392 241 363 224 Q 333 215 327 180 Q 321 147 337 122 Z"/>
+ <path id="temple" fill="#85bbcf" d="M 335 144 Q 347 127 372 124 L 382 143 Q 354 159 352 184 L 369 215 L 349 207 Q 329 184 335 144 Z"/>
+ <path id="face-ridge" fill="#b7d7e1" d="M 402 139 L 413 147 L 417 183 L 433 199 L 421 211 L 406 196 L 400 179 Z"/>
+ <path id="muzzle" fill="#a1c8d7" d="M 375 201 Q 392 190 408 197 L 426 195 Q 451 191 466 203 Q 478 215 462 226 Q 428 243 393 228 L 377 218 Z"/>
+ <path id="nose" fill="#315c75" d="M 437 200 Q 454 196 463 204 L 459 213 L 445 214 Z"/>
+ <path id="mouth" fill="none" stroke="#080d19" stroke-width="7" d="M 397 221 Q 423 230 451 220"/>
+ <path id="brow-left" fill="none" stroke="#d7e9ef" stroke-width="10" d="M 343 150 Q 363 130 390 149"/>
+ <path id="brow-right" fill="none" stroke="#d7e9ef" stroke-width="10" d="M 418 149 Q 440 130 460 148"/>
+</g>
+<g id="eyes">
+ <path id="left-eye-socket" fill="#080d19" d="M 341 160 Q 365 144 392 158 L 396 177 Q 386 196 367 194 Q 344 190 341 160 Z"/>
+ <path id="left-eye-white" fill="#f5f9fa" d="M 349 162 Q 367 152 386 162 L 389 175 Q 380 188 367 187 Q 352 185 349 162 Z"/>
+ <path id="left-pupil" fill="#080d19" d="M 372 159 Q 383 157 383 170 Q 383 182 373 182 Q 365 171 372 159 Z"/>
+ <path id="right-eye-socket" fill="#080d19" d="M 414 159 Q 438 143 462 157 L 463 177 Q 455 195 437 193 Q 416 188 414 159 Z"/>
+ <path id="right-eye-white" fill="#f5f9fa" d="M 421 161 Q 438 151 455 161 L 456 175 Q 448 187 438 186 Q 423 183 421 161 Z"/>
+ <path id="right-pupil" fill="#080d19" d="M 440 159 Q 450 158 450 169 Q 450 181 441 181 Q 434 171 440 159 Z"/>
+</g>
+</svg>

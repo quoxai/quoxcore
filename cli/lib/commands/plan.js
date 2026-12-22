@@ -28,13 +28,14 @@ import { printSuccess } from '../core/output.js';
 import { events, printEvent, celebrate, line as glyphLine } from '../core/quoxglyph.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxApiError } from '../core/errors.js';
+import { withStepUp } from '../core/stepUpPrompt.js';
 import {
   statusGlyph, STATUS_LEGEND, pad, truncate, idWidth, relativeAge, humanDate, termWidth,
   renderBrief, renderFocusCapped, diffBriefs, renderTicker, capNotes, capPlan, capNoteBody,
 } from '../render/planBrief.js';
 
 const VALID_LENSES = ['focus', 'tier', 'all'];
-const VALID_STATUSES = ['NOT_STARTED', 'IN_PROGRESS', 'COMPLETE', 'BLOCKED', 'DECISION_NEEDED'];
+const VALID_STATUSES = ['NOT_STARTED', 'IN_PROGRESS', 'COMPLETE', 'BLOCKED', 'DECISION_NEEDED', 'PARKED'];
 
 const ID_WIDTH = 18;
 const NAME_WIDTH = 36;
@@ -465,9 +466,13 @@ function renderStats(doc) {
   const notStarted = streams.filter((s) => s.status === 'NOT_STARTED').length;
   const blocked = streams.filter((s) => s.status === 'BLOCKED').length;
   const decisions = streams.filter((s) => s.status === 'DECISION_NEEDED').length;
+  // PARKED (QUOXPLAN-TERMINAL P13) sits in the export's streams[] but is not
+  // open work: counted on its own line and left out of the open phase bar.
+  const parked = streams.filter((s) => s.status === 'PARKED').length;
+  const openStreams = streams.filter((s) => s.status !== 'PARKED');
 
-  const totalPhases = streams.reduce((a, s) => a + (s.phases_total || 0), 0);
-  const donePhases = streams.reduce((a, s) => a + (s.phases_done || 0), 0);
+  const totalPhases = openStreams.reduce((a, s) => a + (s.phases_total || 0), 0);
+  const donePhases = openStreams.reduce((a, s) => a + (s.phases_done || 0), 0);
   const totalTests = completed.reduce((a, s) => a + (s.tests || 0), 0);
 
   const lines = [];
@@ -479,6 +484,7 @@ function renderStats(doc) {
   lines.push(`  ${chalk.dim('○ Not started')}      ${notStarted} streams`);
   if (blocked) lines.push(`  ${chalk.red('✗ Blocked')}          ${blocked} streams`);
   if (decisions) lines.push(`  ${chalk.magenta('? Needs decision')}   ${decisions} streams`);
+  if (parked) lines.push(`  ${chalk.blue('⏸ Parked')}           ${parked} streams ${chalk.dim('(set aside on purpose, not open work)')}`);
   lines.push('');
   // Label the scope: the export's `streams` are OPEN streams only (completed
   // ones are in `completed`), so this differs from the brief's all-streams
@@ -489,8 +495,8 @@ function renderStats(doc) {
   // An all-streams line only when the completed rows carry phase counts;
   // otherwise it would silently equal the open-streams number.
   if (completed.length && completed.every((s) => Number.isFinite(s.phases_total))) {
-    const allTotal = totalPhases + completed.reduce((a, s) => a + (s.phases_total || 0), 0);
-    const allDone = donePhases + completed.reduce((a, s) => a + (s.phases_done || 0), 0);
+    const allTotal = totalPhases + streams.filter((s) => s.status === 'PARKED').reduce((a, s) => a + (s.phases_total || 0), 0) + completed.reduce((a, s) => a + (s.phases_total || 0), 0);
+    const allDone = donePhases + streams.filter((s) => s.status === 'PARKED').reduce((a, s) => a + (s.phases_done || 0), 0) + completed.reduce((a, s) => a + (s.phases_done || 0), 0);
     lines.push(
       `  Phase progress (all streams)   ${progressBar(allDone, allTotal || 1)} ${chalk.dim(`(${allDone}/${allTotal})`)}`
     );
@@ -675,9 +681,107 @@ async function readProcessStdin() {
   return Buffer.concat(chunks.map((c) => (typeof c === 'string' ? Buffer.from(c) : c))).toString('utf8');
 }
 
+// ── park / report helpers (QUOXPLAN-TERMINAL P14/P16) ─────────────────
+
+// The dry run is a GET with ids in the query string: chunked so a 200-stream
+// park list never builds an oversized URL.
+const PARK_PLAN_CHUNK = 100;
+
+export function parseIdsFile(text) {
+  return String(text)
+    .split(/\r?\n/)
+    .map((l) => l.replace(/#.*$/, '').trim())
+    .filter(Boolean);
+}
+
+function chunk(list, size) {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+}
+
+export function mergeParkPlans(plans) {
+  const out = { op: plans[0]?.op, apply: [], skipped: [], refuse: [], unknown: [] };
+  const seen = new Set();
+  for (const p of plans) {
+    for (const k of ['apply', 'skipped', 'refuse']) {
+      for (const x of p[k] || []) if (!seen.has(x.id)) { seen.add(x.id); out[k].push(x); }
+    }
+    for (const id of p.unknown || []) if (!seen.has(id)) { seen.add(id); out.unknown.push(id); }
+  }
+  return out;
+}
+
+export function renderParkPlan(r, { op, roadmapId, requested }) {
+  const verb = op === 'park' ? 'park' : 'unpark';
+  const lines = [''];
+  const head = r.dry_run
+    ? `  DRY RUN  would ${verb} ${r.apply.length} of ${requested} on ${roadmapId}`
+    : `  ${verb.toUpperCase()}ED  ${r.applied ?? r.apply.length} of ${requested} on ${roadmapId}`;
+  lines.push(r.dry_run ? chalk.yellow.bold(head) : chalk.green.bold(head));
+  lines.push(chalk.dim(`  skip ${r.skipped.length} · refused ${r.refuse.length} · unknown ${r.unknown.length}`));
+  for (const a of r.apply) lines.push(`  ${chalk.cyan(pad(a.id, ID_WIDTH))} ${pad(`${a.from} -> ${a.to}`, 26)} ${truncate(a.name || '', NAME_WIDTH)}`);
+  if (r.refuse.length) {
+    lines.push(chalk.red.bold('  refused'));
+    for (const x of r.refuse) lines.push(`  ${chalk.cyan(pad(x.id, ID_WIDTH))} ${x.why}`);
+  }
+  if (r.skipped.length) {
+    lines.push(chalk.dim('  skipped'));
+    for (const x of r.skipped) lines.push(chalk.dim(`  ${pad(x.id, ID_WIDTH)} ${x.why}`));
+  }
+  if (r.unknown.length) lines.push(chalk.red(`  unknown on ${roadmapId}: ${r.unknown.join(', ')}`));
+  if (r.dry_run && r.apply.length) lines.push('', chalk.dim('  nothing changed; add --yes to apply'));
+  lines.push('');
+  return lines;
+}
+
+export function renderReport(r) {
+  const lines = [''];
+  lines.push(chalk.cyan.bold(`  QUOXPLAN REPORT  ${r.roadmap_id || ''}`) + chalk.dim(`  ${String(r.generated_at || '').slice(0, 16).replace('T', ' ')}Z`));
+  lines.push('  ' + '-'.repeat(56));
+  if ((r.protected || []).length === 0) {
+    lines.push(`  protected  ${chalk.yellow('none flagged')} ${chalk.dim('(quox plan protect <id>)')}`);
+  }
+  for (const p of r.protected || []) {
+    lines.push(`  protected  ${chalk.cyan(p.id)}  ${chalk.bold(`${p.phases_done}/${p.phases_total}`)} phases  ${chalk.dim(p.status)}`);
+  }
+  const al = r.active_lanes || { count: 0, cap: 8, streams: [] };
+  const laneTxt = `${al.count}/${al.cap}`;
+  lines.push(`  active lanes  ${al.over_cap ? chalk.red.bold(laneTxt) : chalk.green.bold(laneTxt)}  ${chalk.dim('top-level IN_PROGRESS, BLOCKED or DECISION_NEEDED')}`);
+  const dnc = r.done_not_closed || [];
+  lines.push(`  100% not closed  ${chalk.bold(String(dnc.length))}${dnc.length ? '  ' + dnc.map((s) => s.id).join(', ') : ''}`);
+  const sip = r.stale_in_progress || { count: 0, days: 14 };
+  lines.push(`  stale IN_PROGRESS >${sip.days}d  ${chalk.bold(String(sip.count))}`);
+  const st = r.stale_not_started || { count: 0, days: 30 };
+  lines.push(`  stale NOT_STARTED >${st.days}d  ${chalk.bold(String(st.count))}`);
+  const mv = r.moved;
+  if (mv) {
+    lines.push(`  moved (${mv.window_days}d)  ${mv.phases_ticked.length} phases ticked · ${mv.status_changes.length} status changes · ${mv.opened.length} opened · ${mv.closed.length} closed`);
+  }
+  const pk = r.parked || { count: 0, resume_due: [] };
+  lines.push(`  parked  ${chalk.bold(String(pk.count))}${pk.resume_due.length ? `  resume due: ${pk.resume_due.map((s) => `${s.id} (${s.parked_until})`).join(', ')}` : ''}`);
+  const oc = r.owner_cards;
+  lines.push(`  owner cards waiting  ${oc && oc.available && Number.isFinite(oc.count) ? chalk.bold(String(oc.count)) : chalk.yellow(`not read (${oc && oc.reason ? oc.reason : 'not in this response'})`)}`);
+  const t = r.totals || {};
+  lines.push(chalk.dim(`  ${t.streams ?? 0} streams, ${t.open ?? 0} open${r.event_high_water != null ? `, as of event ${r.event_high_water}` : ''}`));
+  lines.push('');
+  return lines;
+}
+
 export function registerPlanCommands(program, ctx) {
   const { client, auth } = ctx;
   const readStdin = ctx.readStdin || readProcessStdin;
+
+  // QUOXPLAN-TERMINAL P15 (VULCAN): the collector accepts confirm_owner only
+  // from an org owner with a live step-up PIN. With --confirm-owner the call
+  // runs through withStepUp, which asks for the PIN on a terminal (never from
+  // a flag or env) and retries once; without it nothing changes.
+  const ownerCall = (confirmOwner, what, run) => {
+    if (!confirmOwner) return run({});
+    let orgId = null;
+    try { orgId = auth.getOrgId(program.opts().org) || null; } catch { orgId = null; }
+    return withStepUp(run, { client, orgId, scope: 'override', io: ctx.stepUpIO, what });
+  };
 
   const plan = program
     .command('plan')
@@ -1092,8 +1196,10 @@ export function registerPlanCommands(program, ctx) {
 
   plan
     .command('status <id> <status>')
-    .description('PATCH a stream status (COMPLETE requires --confirm-owner; never auto-confirmed)')
-    .option('--confirm-owner', 'confirm an owner-gated transition to COMPLETE')
+    .description('PATCH a stream status (COMPLETE requires --confirm-owner; PARKED requires --reason; never auto-confirmed)')
+    .option('--confirm-owner', 'confirm an owner-gated transition (COMPLETE, or parking a protected stream)')
+    .option('--reason <text>', 'why it is parked (required for PARKED)')
+    .option('--until <date>', 'PARKED: resume date YYYY-MM-DD (required for a protected stream)')
     .action(async (id, statusArg, options) => {
       auth.requireAuth();
       const status = statusArg.toUpperCase();
@@ -1101,15 +1207,33 @@ export function registerPlanCommands(program, ctx) {
         throw new Error(`invalid status "${statusArg}" (expected one of ${VALID_STATUSES.join(', ')})`);
       }
       const body = { status, actor: 'quox-cli' };
+      if (status === 'PARKED') {
+        if (!options.reason || !String(options.reason).trim()) throw new Error('PARKED needs --reason "<why>"');
+        body.parked_reason = options.reason;
+        if (options.until) body.parked_until = options.until;
+      } else if (options.reason || options.until) {
+        throw new Error('--reason and --until only apply to PARKED');
+      }
       // No auto-confirm: confirm_owner is only ever sent when the caller
       // explicitly passed --confirm-owner. The server rejects COMPLETE
       // without it (403) and that error is surfaced verbatim, not retried.
       if (options.confirmOwner) body.confirm_owner = true;
       const ep = resolveEndpoint('quoxplan.stream.update', { id });
-      const data = await client.patch(ep.path, { service: ep.service, body });
+      const data = await ownerCall(body.confirm_owner === true, `Owner confirmation for ${id}`,
+        (headers) => client.patch(ep.path, { service: ep.service, body, headers }));
       if (isJsonOutput(program)) return printJson(data);
       if (data.stream.status === 'COMPLETE') {
-        printEvent(glyphLine('quoxplan', 'stream', { result: celebrate(`◆ ${id} COMPLETE ◆ every phase done`) }));
+        // ✔ is COMPLETE everywhere (◆ is BLOCKED). The phase count is read from
+        // the response, never assumed: COMPLETE does not require every phase ticked.
+        const ph = Array.isArray(data.phases) ? data.phases : null;
+        const done = ph ? ph.filter((x) => x.status === 'DONE').length : null;
+        const tail = ph ? (done === ph.length ? ` · ${done}/${ph.length} phases` : ` · ${done}/${ph.length} phases, ${ph.length - done} still open`) : '';
+        printEvent(glyphLine('quoxplan', 'stream', { result: celebrate(`✔ ${id} COMPLETE${tail}`) }));
+      } else if (data.stream.status === 'PARKED') {
+        // Short glyph line (it is fitted to the terminal width); the full
+        // reason and resume date go on their own unfitted line, never cut.
+        printEvent(glyphLine('quoxplan', 'status', { result: `${id} -> PARKED${data.stream.parked_until ? ` until ${data.stream.parked_until}` : ''}` }));
+        console.log(`  PARKED: ${data.stream.parked_reason}${data.stream.parked_until ? ` (resume ${data.stream.parked_until})` : ''}`);
       } else {
         printEvent(glyphLine('quoxplan', 'status', { result: `${id} -> ${data.stream.status}` }));
       }
@@ -1284,8 +1408,10 @@ export function registerPlanCommands(program, ctx) {
 
   plan
     .command('move <roadmap> <id> <position>')
-    .description('Reprioritise a top-level stream to a 1-based position')
-    .action(async (roadmapId, id, positionArg) => {
+    .description('Reprioritise a top-level stream to a 1-based position (moving a protected stream down needs --confirm-owner --resume-date)')
+    .option('--confirm-owner', "owner's confirmation to move a protected stream down")
+    .option('--resume-date <date>', 'with --confirm-owner: when the protected stream returns to its place (YYYY-MM-DD)')
+    .action(async (roadmapId, id, positionArg, options) => {
       auth.requireAuth();
       const position = parseInt(positionArg, 10);
       if (!Number.isInteger(position) || position < 1) {
@@ -1305,7 +1431,11 @@ export function registerPlanCommands(program, ctx) {
       order.splice(insertAt, 0, id);
 
       const ep = resolveEndpoint('quoxplan.roadmap.reprioritise', { roadmapId });
-      const data = await client.post(ep.path, { service: ep.service, body: { order, actor: 'quox-cli' } });
+      const moveBody = { order, actor: 'quox-cli' };
+      if (options.confirmOwner) moveBody.confirm_owner = true;
+      if (options.resumeDate) moveBody.resume_date = options.resumeDate;
+      const data = await ownerCall(moveBody.confirm_owner === true, `Moving protected ${id}`,
+        (headers) => client.post(ep.path, { service: ep.service, body: moveBody, headers }));
       if (isJsonOutput(program)) return printJson(data);
       printSuccess(`${id}: moved to position #${insertAt + 1} on ${roadmapId}`);
     });
@@ -1382,6 +1512,96 @@ export function registerPlanCommands(program, ctx) {
       const data = await client.post(ep.path, { service: ep.service, body: { new_id: newId, actor: 'quox-cli' } });
       if (isJsonOutput(program)) return printJson(data);
       printSuccess(`Renamed ${oldId} -> ${data.stream.id}`);
+    });
+
+  // ── park / unpark (QUOXPLAN-TERMINAL P14) ────────────────────────────
+
+  for (const op of ['park', 'unpark']) {
+    plan
+      .command(`${op} [ids...]`)
+      .description(op === 'park'
+        ? 'Park streams (set aside on purpose, never open work): DRY RUN by default, --yes applies; one note per stream'
+        : 'Unpark streams back to the status they were parked from: DRY RUN by default, --yes applies; one note per stream')
+      .option('--ids-file <file>', 'stream ids, one per line (blank lines and # comments ignored)')
+      .option('--reason <text>', op === 'park' ? 'why (required)' : 'optional note text')
+      .option('--until <date>', 'resume date YYYY-MM-DD (park only; required for a protected stream)')
+      .option('--roadmap <roadmap>', 'roadmap id (default: first by name)')
+      .option('--confirm-owner', "owner's confirmation to park a protected stream")
+      .option('--yes', 'apply the plan (without it nothing changes)')
+      .action(async (idArgs, options) => {
+        auth.requireAuth();
+        const ids = [...(idArgs || [])];
+        if (options.idsFile) ids.push(...parseIdsFile(readFileSync(options.idsFile, 'utf8')));
+        if (ids.length === 0) throw new Error(`no stream ids: pass ids or --ids-file <file>`);
+        if (op === 'park' && (!options.reason || !String(options.reason).trim())) throw new Error('park needs --reason "<why>"');
+        if (op === 'unpark' && options.until) throw new Error('--until only applies to park');
+        const roadmapId = await resolveRoadmapId(client, options.roadmap, describeActiveOrg(auth, program));
+        const shared = { op, ...(options.reason ? { reason: options.reason } : {}), ...(options.until ? { until: options.until } : {}) };
+        if (options.confirmOwner) shared.confirm_owner = true;
+
+        // --yes may land on the subcommand or on the program-wide -y/--yes.
+        const apply = options.yes === true || program.opts().yes === true;
+        let result;
+        if (!apply) {
+          const ep = resolveEndpoint('quoxplan.roadmap.park.plan', { roadmapId });
+          result = mergeParkPlans(await Promise.all(chunk(ids, PARK_PLAN_CHUNK).map((part) =>
+            client.get(ep.path, { service: ep.service, query: { ...shared, ids: part.join(',') } }))));
+          result.dry_run = true;
+        } else {
+          const ep = resolveEndpoint('quoxplan.roadmap.park', { roadmapId });
+          result = await ownerCall(shared.confirm_owner === true, `Owner confirmation to ${op} protected streams`,
+            (headers) => client.post(ep.path, { service: ep.service, body: { ...shared, ids, actor: 'quox-cli' }, headers }));
+        }
+        if (isJsonOutput(program)) return printJson(result);
+        console.log(renderParkPlan(result, { op, roadmapId, requested: new Set(ids).size }).join('\n'));
+      });
+  }
+
+  // ── protect / unprotect (QUOXPLAN-TERMINAL P15) ──────────────────────
+
+  plan
+    .command('protect <id>')
+    .description('Protect a stream: it cannot be moved down or parked without the owner confirming and a resume date')
+    .action(async (id) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('quoxplan.stream.update', { id });
+      const data = await client.patch(ep.path, { service: ep.service, body: { protected: true, actor: 'quox-cli' } });
+      if (isJsonOutput(program)) return printJson(data);
+      printEvent(glyphLine('quoxplan', 'protect', { result: `${id} protected` }));
+    });
+
+  plan
+    .command('unprotect <id>')
+    .description('Remove protection from a stream (owner only: needs --confirm-owner)')
+    .option('--confirm-owner', "the owner's confirmation (required)")
+    .action(async (id, options) => {
+      auth.requireAuth();
+      const body = { protected: false, actor: 'quox-cli' };
+      if (options.confirmOwner) body.confirm_owner = true;
+      const ep = resolveEndpoint('quoxplan.stream.update', { id });
+      const data = await ownerCall(body.confirm_owner === true, `Removing protection from ${id}`,
+        (headers) => client.patch(ep.path, { service: ep.service, body, headers }));
+      if (isJsonOutput(program)) return printJson(data);
+      printEvent(glyphLine('quoxplan', 'protect', { result: `${id} no longer protected` }));
+    });
+
+  // ── report (QUOXPLAN-TERMINAL P16) ───────────────────────────────────
+
+  plan
+    .command('report [roadmap]')
+    .description('Monday x/y report from QuoxPlan state: protected lane phases, active lanes x/cap, 100% not closed, stale NOT_STARTED, parked, owner cards waiting')
+    .option('--lanes <n>', 'active lane cap', '8')
+    .option('--stale-days <n>', 'NOT_STARTED with no event or note for this many days is stale', '30')
+    .option('--window-days <n>', 'the "moved" window in days', '7')
+    .action(async (roadmapArg, options) => {
+      auth.requireAuth();
+      const roadmapId = await resolveRoadmapId(client, roadmapArg, describeActiveOrg(auth, program));
+      // ONE reader: the collector route composes QuoxPlan's report with the
+      // owner cards from the inbox; QuoxReports' plan-report reads the same.
+      const ep = resolveEndpoint('quoxplan.roadmap.report.get', { roadmapId });
+      const data = await client.get(ep.path, { service: ep.service, query: { lanes: options.lanes, stale_days: options.staleDays, window_days: options.windowDays } });
+      if (isJsonOutput(program)) return printJson(data);
+      console.log(renderReport(data).join('\n'));
     });
 
   // ── stats ────────────────────────────────────────────────────────────

@@ -60,11 +60,51 @@ async function requestTimestamp(hexHash, tsaUrl) {
 }
 
 /**
+ * Judge a TSA reply before it counts as an anchor (tsrVerify.js, the same checks `quox trust audit` runs).
+ * Hard requirements: it parses as a granted (0) or grantedWithMods (1) TimeStampResp with a token, and the
+ * token's message imprint equals `expectedHashHex` (sha256), and its CMS signature verifies (a token whose
+ * signature fails was not signed by the TSA). The CA chain is hard too when a CA bundle is configured; only when
+ * no bundle can be loaded (missing or empty TSA_CA_CERT_PATH file) is a chain failure kept with a warning that
+ * says so. The request sends no nonce (certReq only, as FreeTSA documents), so there is none to match.
+ *
+ * @returns {Promise<{ok: boolean, error?: string, warning?: string|null}>}
+ */
+async function judgeReceipt(tsrBase64, expectedHashHex) {
+  const { verifyTimestampReceipt, loadTrustedCerts } = await import('../tsrVerify.js');
+  const v = await verifyTimestampReceipt({ tsrBase64OrDer: tsrBase64, expectedHashHex, hashAlgorithm: 'sha256' });
+  const errs = Array.isArray(v.errors) ? v.errors : [];
+  if (!v.checks || !v.checks.parses) {
+    const st = v.status;
+    if (st && st.status !== null && st.status !== 0 && st.status !== 1) {
+      const parts = [`TSA rejected the request: PKIStatus ${st.status} (${st.status_name})`];
+      if (st.status_string.length) parts.push(`statusString ${JSON.stringify(st.status_string.join(' '))}`);
+      if (st.fail_info.length) parts.push(`failInfo ${st.fail_info.join(',')}`);
+      return { ok: false, error: parts.join('; ') };
+    }
+    return { ok: false, error: `TSA reply is not a usable timestamp: ${errs.join('; ') || 'does not parse'}` };
+  }
+  if (!v.checks.imprint_matches) {
+    return { ok: false, error: `TSA token does not stamp this tip: ${errs.filter((e) => e.startsWith('imprint_matches')).join('; ') || 'imprint does not match'}` };
+  }
+  if (!v.checks.cms_signature_valid) {
+    return { ok: false, error: `TSA token signature does not verify (not signed by the TSA): ${errs.filter((e) => e.startsWith('cms_signature_valid')).join('; ') || 'cms_signature_valid false'}` };
+  }
+  if (!v.checks.signer_chains_to_ca) {
+    const chainErr = errs.filter((e) => e.startsWith('signer_chains_to_ca')).join('; ') || 'signer_chains_to_ca false';
+    let bundle = false;
+    try { bundle = loadTrustedCerts().length > 0; } catch { bundle = false; }
+    if (bundle) return { ok: false, error: `TSA token signer does not chain to the configured CA bundle: ${chainErr}` };
+    return { ok: true, warning: `${chainErr} (no CA bundle is configured, so the signer chain was not checked; token kept)` };
+  }
+  return { ok: true, warning: null };
+}
+
+/**
  * Publish a WARD tip to an RFC 3161 TSA.
  *
  * @param {object} tip - Signed WARD tip
  * @param {object} [config] - { tsa_url }
- * @returns {Promise<{success: boolean, sink_ref: string|null, tsr_base64: string|null, error: string|null}>}
+ * @returns {Promise<{success: boolean, sink_ref: string|null, tsr_base64: string|null, error: string|null, warning?: string}>}
  */
 async function publish(tip, config = {}) {
   try {
@@ -78,14 +118,24 @@ async function publish(tip, config = {}) {
       return { success: false, sink_ref: null, tsr_base64: null, error: 'TSA returned empty response' };
     }
 
+    // FND_01M98N2X2H33XYVWVTVG0SDXSK (live 2026-12-07): an HTTP 200 is not a timestamp. FreeTSA answered with
+    // PKIStatus 2 (rejection) and that body was stored as the tip's receipt and logged "published". The body
+    // must parse as a granted TimeStampResp carrying a token whose imprint is this tip's hash.
+    const judged = await judgeReceipt(result.tsr_base64, hash);
+    if (!judged.ok) {
+      return { success: false, sink_ref: null, tsr_base64: null, error: judged.error };
+    }
+
     const host = new URL(tsaUrl).host;
     const sinkRef = `tsa:${host}#${tip.tip_seq}`;
+    if (judged.warning) console.warn(`[WARD] Tip ${tip.tip_seq} TSA token kept with a warning: ${judged.warning}`);
 
     return {
       success: true,
       sink_ref: sinkRef,
       tsr_base64: result.tsr_base64,
-      error: null
+      error: null,
+      ...(judged.warning ? { warning: judged.warning } : {}),
     };
   } catch (err) {
     return { success: false, sink_ref: null, tsr_base64: null, error: err.message };

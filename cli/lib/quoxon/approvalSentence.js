@@ -40,9 +40,10 @@ export function approvalSentence(a, approved) {
   const multi = /^\d+ hosts?:/i.test(where || '');
   const at = where && !(multi && (/\bon \d+ hosts?:/i.test(inf) || /\bon \d+ hosts?:/i.test(ger))) && !(said(inf) || said(ger) || new RegExp(`\\b${where.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(inf)) ? ` on ${where}` : '';
   if (approved) {
-    const tail = a.foreign && !a.approvalId ? ' It runs now; its result isn\'t tracked here.' : '';
+    // Transcript HIGH fp 0ced32f8a1f2: approving is a decision, not an execution; never say it is running.
+    const tail = a.foreign && !a.approvalId ? ' The requester runs it; its result isn\'t tracked here.' : '';
     const head = who ? `${who}${inf ? ` to ${inf}` : ''}` : (ger || 'the request');
-    return `\u2714 You approved ${head}${at}.${tail || (a.foreign ? ' It runs now; the result follows here.' : '')}`;
+    return `\u2714 You approved ${head}${at}.${tail || (a.foreign ? ' Its result shows here once it runs.' : '')}`;
   }
   return `\u2716 You denied ${who ? `${who} ` : ''}${ger || 'the request'}${at}.`;
 }

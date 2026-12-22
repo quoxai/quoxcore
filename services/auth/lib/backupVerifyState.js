@@ -35,11 +35,13 @@ export function verifyState(row, opts = {}) {
   if (status === 'verified') return 'verified';
   // Retention pruned the archive (backup-quox.sh): not a loss, and not "never verified" either.
   // A missing archive inside the window is NOT expired and stays loud via the normal paths.
-  if ((status === 'completed' || status === 'degraded') && isRetentionExpired(row, opts)) return 'expired';
+  if ((status === 'completed' || status === 'degraded' || status === 'deferred') && isRetentionExpired(row, opts)) return 'expired';
   if (v && typeof v === 'object') {
     if (v.valid === null) return 'unverifiable';
-    if (v.valid === true && v.complete === false) return 'degraded';
+    // HYP-BACKUP-DEFERRED: aee.db is in the fresh weekly copy; say so rather than 'degraded'.
+    if (v.valid === true && v.complete === false) return status === 'deferred' ? 'deferred' : 'degraded';
   }
   if (status === 'degraded') return 'degraded';
+  if (status === 'deferred') return 'deferred';
   return 'never_verified';
 }

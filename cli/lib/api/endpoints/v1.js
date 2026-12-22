@@ -581,6 +581,19 @@ export const v1 = {
     path: () => `/api/v1/approvalsq/call-me`,
     tags: ['live-write'],
   },
+  // CLI-QUOXON-13: how long an owner-routed run request stays open (run_request_ttl_min); human org admin only.
+  'v1.approvals.run-ttl.get': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/approvalsq/run-ttl`,
+    tags: ['live-safe'],
+  },
+  'v1.approvals.run-ttl.put': {
+    method: 'PUT',
+    service: 'collector',
+    path: () => `/api/v1/approvalsq/run-ttl`,
+    tags: ['live-write'],
+  },
   'v1.tools.list': {
     method: 'GET',
     service: 'collector',
@@ -700,6 +713,13 @@ export const v1 = {
   },
   // QUOX-CLAUDE-3 (quox#672): remote session control. POST is owner/admin
   // only (server decides); pending + ack are the slot keeper's (voice only).
+  // DEVSUITE-SLOTS-22: the slot holder asks the owner (one y/n card) to compact it. Server decides authority.
+  'v1.slots.compact-request': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ name }) => `/api/v1/slots/${encodeURIComponent(name)}/compact-request`,
+    tags: ['live-write'],
+  },
   'v1.slots.control': {
     method: 'POST',
     service: 'collector',
@@ -717,6 +737,20 @@ export const v1 = {
     service: 'collector',
     path: ({ name, id }) => `/api/v1/slots/${encodeURIComponent(name)}/control/${encodeURIComponent(id)}`,
     tags: ['live-safe'],
+  },
+  // SLOT-AUTOCOMPACT: the owner policy for keeper autocompact. PUT is human owner/admin only (server decides);
+  // GET is the org's status. The keeper reads its own rule from control.pending.
+  'v1.slots.autocompact': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/slots/autocompact`,
+    tags: ['live-safe'],
+  },
+  'v1.slots.autocompact.set': {
+    method: 'PUT',
+    service: 'collector',
+    path: () => `/api/v1/slots/autocompact`,
+    tags: ['live-write'],
   },
   'v1.slots.control.ack': {
     method: 'POST',

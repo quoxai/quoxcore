@@ -30,7 +30,7 @@ if (!Array.isArray(src.rows) || src.rows.length < 100) throw new Error('source p
 const CLASSES = new Set(['read', 'write', 'never']);
 const bad = src.rows.filter((r) => !r || typeof r.path !== 'string' || !CLASSES.has(r.class));
 if (bad.length) throw new Error(`source policy has ${bad.length} malformed rows (first: ${JSON.stringify(bad[0])})`);
-const rows = [...src.rows].sort((a, b) => a.path.localeCompare(b.path)).map((r) => ({ path: r.path, class: r.class, reason: String(r.reason || '') }));
+const rows = [...src.rows].sort((a, b) => a.path.localeCompare(b.path)).map((r) => ({ path: r.path, class: r.class, reason: String(r.reason || ''), ...(r.owner_only === true ? { owner_only: true } : {}) })); // quox#2142: owner-only leaves keep their flag
 const groupActions = (src.groupActions || []).map((r) => ({ path: r.path, class: r.class, reason: String(r.reason || '') }));
 if (groupActions.some((r) => !CLASSES.has(r.class))) throw new Error('source policy has a malformed groupActions entry');
 const header = { vendored_from: 'docs/matrix/sources/cli-leaf-policy.json', cli: src.cli || null, built_at: src.built_at || null, counts: src.counts || null };

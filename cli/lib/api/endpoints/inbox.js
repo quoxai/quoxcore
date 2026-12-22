@@ -36,6 +36,34 @@ export const inbox = {
     path: ({ orgId, itemId }) => `/api/orgs/${orgId}/inbox/${itemId}/withdraw`,
     tags: ['live-write'],
   },
+  // ARBITER-GAPCLOSE: per-user snooze; body { snoozed_until: <future ISO> | null } (null un-snoozes).
+  'inbox.snooze': {
+    method: 'PATCH',
+    service: 'auth',
+    path: ({ orgId, itemId }) => `/api/orgs/${orgId}/inbox/${itemId}/snooze`,
+    tags: ['live-write'],
+  },
+  // ARBITER-GAPCLOSE: triage housekeeping for a person (lib/inboxQueue.js on the auth side; decision items refused).
+  'inbox.groups': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId }) => `/api/orgs/${orgId}/inbox/queue/groups`,
+    tags: ['live-safe'],
+  },
+  // body { mode: 'dismiss' | 'resolve', reason? }
+  'inbox.dismiss': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, itemId }) => `/api/orgs/${orgId}/inbox/${itemId}/dismiss`,
+    tags: ['live-write'],
+  },
+  // body { assignee_user_id } (additive: nobody is removed)
+  'inbox.assign': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, itemId }) => `/api/orgs/${orgId}/inbox/${itemId}/assign`,
+    tags: ['live-write'],
+  },
   // quox ask: a session files a decision request (one inbox item) and waits for the human's answer.
   'inbox.decision.create': {
     method: 'POST',

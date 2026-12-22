@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480"><title>Horus — eagle-headed dragon, right profile</title>
+<g id="far-wing">
+<path id="far-sail" d="M 386 286 Q 458 215 560 229 L 528 262 L 548 300 L 502 288 L 475 331 L 443 302 L 402 323 Z" fill="#254963"/>
+<path id="far-ribs" d="M 386 286 Q 458 215 560 229 M 386 286 L 548 300 M 386 286 L 475 331" fill="none" stroke="#ba944b" stroke-width="7"/>
+</g>
+<g id="tail">
+<path id="tail-mass" d="M 304 344 C 259 345 217 398 170 405 C 104 418 76 370 112 329 Q 56 355 76 410 C 100 466 190 454 233 422 Q 274 394 321 390 Z" fill="#2a5277"/>
+<path id="tail-belly" d="M 293 373 Q 230 431 172 435 Q 104 440 88 399 Q 118 430 171 420 Q 223 409 276 369 Z" fill="#3b9caa"/>
+<path id="tail-tip" d="M 112 329 Q 107 357 120 370 L 100 364 L 88 376 Q 91 344 112 329 Z" fill="#e1b757"/>
+</g>
+<g id="body">
+<path id="body-mass" d="M 316 218 Q 377 199 417 235 Q 453 261 439 302 Q 419 326 391 348 L 389 397 L 310 399 Q 287 372 295 329 L 294 267 Z" fill="#24446d"/>
+<path id="belly" d="M 366 235 Q 411 221 434 258 Q 448 287 425 308 Q 400 327 380 350 L 378 385 L 344 385 L 340 343 Q 359 299 350 267 Z" fill="#39889b"/>
+<path id="pectoral" d="M 359 275 Q 395 294 432 270" fill="none" stroke="#72bec2" stroke-width="7"/>
+<path id="belly-bars" d="M 350 306 Q 387 324 424 304 M 344 331 Q 369 346 394 330 M 344 358 Q 360 366 379 358" fill="none" stroke="#182f50" stroke-width="5"/>
+<path id="haunch" d="M 322 346 Q 293 354 297 391 L 287 421 L 319 432 L 342 390 Z" fill="#345e85"/>
+<path id="near-foot" d="M 365 365 L 391 371 L 389 415 L 423 425 L 431 438 L 365 436 L 352 416 Z" fill="#34658a"/>
+<path id="talons" d="M 289 420 L 280 438 L 297 432 L 308 421 L 305 439 L 322 433 M 385 422 L 380 440 L 397 435 L 411 425 L 407 441 L 433 435" fill="#f6e7be"/>
+</g>
+<g id="near-wing">
+<path id="near-sail" d="M 320 278 Q 272 166 141 92 Q 165 160 117 230 L 175 215 L 200 280 L 249 265 L 294 329 Z" fill="#305a83"/>
+<path id="near-membrane" d="M 320 278 L 141 92 Q 223 188 200 280 L 249 265 L 294 329 Z" fill="#3c7b99"/>
+<path id="near-ribs" d="M 320 278 Q 272 166 141 92 M 320 278 L 117 230 M 320 278 L 200 280 M 320 278 L 249 265" fill="none" stroke="#d6b357" stroke-width="7"/>
+<path id="shoulder" d="M 299 280 C 299 267.8497355 307.954305 258 319 258 C 330.045695 258 339 267.8497355 339 280 C 339 292.1502645 330.045695 302 319 302 C 307.954305 302 299 292.1502645 299 280 Z" fill="#386991"/>
+</g>
+<g id="neck">
+<path id="neck-mass" d="M 333 142 L 390 151 Q 382 193 416 234 L 396 271 L 334 263 Q 337 213 333 142 Z" fill="#315b83"/>
+<path id="throat" d="M 371 161 L 392 166 Q 388 204 416 234 L 398 259 Q 367 220 371 161 Z" fill="#55a6ad"/>
+</g>
+<g id="collar">
+<path id="gold-collar" d="M 329 209 Q 365 231 401 211 L 417 238 Q 372 265 328 239 Z" fill="#d5ad51"/>
+<path id="turquoise-band" d="M 330 225 Q 369 248 409 226" fill="none" stroke="#42bdc2" stroke-width="8"/>
+<path id="pendant" d="M 369 253 L 385 266 L 371 285 L 357 267 Z" fill="#ffe3a1"/>
+</g>
+<g id="arms">
+<path id="far-arm" d="M 416 261 Q 438 273 436 300 L 426 327 L 443 343 L 434 354 L 408 335 L 413 304 Z" fill="#284d73"/>
+<path id="near-arm" d="M 327 260 Q 352 248 364 270 Q 374 288 362 311 L 357 337 L 380 353 L 378 369 L 344 357 Q 329 346 334 322 L 326 294 Z" fill="#447b9b"/>
+<path id="fore-talons" d="M 367 351 L 383 346 L 377 360 L 390 357 L 378 374 L 365 367 M 430 337 L 446 333 L 440 347 L 451 344 L 438 360 L 426 349" fill="#f6e7be"/>
+</g>
+<g id="head">
+<path id="far-horn" d="M 349.0 106.0 Q 312.0 75.0 288.0 32.0 Q 329.0 60.0 374.0 78.0 L 373.0 114.0 Z" fill="#d7ceb1"/>
+<path id="near-horn" d="M 328.0 119.0 Q 287.0 98.0 259.0 59.0 Q 302.0 81.0 348.0 91.0 L 352.0 121.0 Z" fill="#fff0cc"/>
+<path id="head-mass" d="M 328.0 102.0 Q 363.0 79.0 399.0 98.0 Q 428.0 111.0 427.0 143.0 L 404.0 178.0 L 354.0 182.0 L 322.0 157.0 Z" fill="#427b9b"/>
+<path id="crown" d="M 330.0 102.0 Q 364.0 79.0 399.0 98.0 L 425.0 118.0 Q 376.0 100.0 335.0 122.0 Z" fill="#69b6ba"/>
+<path id="upper-beak" d="M 403.0 129.0 Q 450.0 122.0 473.0 148.0 Q 495.0 171.0 468.0 198.0 Q 469.0 174.0 452.0 172.0 L 409.0 161.0 Z" fill="#ebbd58"/>
+<path id="beak-root" d="M 402.0 132.0 L 417.0 131.0 L 421.0 163.0 L 409.0 171.0 Z" fill="#f4d984"/>
+<path id="lower-beak" d="M 410.0 166.0 L 452.0 172.0 Q 444.0 189.0 417.0 183.0 L 403.0 175.0 Z" fill="#d8a342"/>
+<path id="beak-cleft" d="M 414.0 164.0 Q 437.0 171.0 457.0 169.0" fill="none" stroke="#080d19" stroke-width="5"/>
+<path id="nostril" d="M 433.0 137.0 Q 443.0 135.0 443.0 144.0 L 433.0 145.0 Z" fill="#080d19"/>
+<path id="eye-tail" d="M 342.0 145.0 Q 323.0 163.0 308.0 162.0 L 333.0 171.0 L 355.0 155.0 Z" fill="#dfb44f"/>
+<path id="eye-tear" d="M 374.0 160.0 L 377.0 184.0 Q 374.0 198.0 361.0 201.0 L 370.0 182.0 L 364.0 164.0 Z" fill="#dfb44f"/>
+<path id="eye-swoop" d="M 355.0 170.0 Q 342.0 193.0 325.0 182.0" fill="none" stroke="#dfb44f" stroke-width="5"/>
+</g>
+<g id="eyes">
+<path id="near-eye-socket" d="M 335.0 139.0 Q 365.0 107.0 402.0 132.0 Q 398.0 163.0 367.0 169.0 Q 345.0 166.0 335.0 139.0 Z" fill="#080d19"/>
+<path id="near-eye-white" d="M 345.0 139.0 Q 369.0 119.0 392.0 135.0 Q 388.0 155.0 368.0 158.0 Q 352.0 156.0 345.0 139.0 Z" fill="#ffffff"/>
+<path id="near-pupil" d="M 368.0 140.0 C 368.0 134.4771525 371.13400675 130.0 375.0 130.0 C 378.86599325 130.0 382.0 134.4771525 382.0 140.0 C 382.0 145.5228475 378.86599325 150.0 375.0 150.0 C 371.13400675 150.0 368.0 145.5228475 368.0 140.0 Z" fill="#080d19"/>
+</g>
+</svg>

@@ -108,7 +108,7 @@ router.post('/org/:orgId/logo', apiLimiter, authenticate(), upload.single('logo'
         const { orgId } = req.params;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -288,7 +288,7 @@ router.delete('/org/:orgId/logo', authenticate(), async (req, res) => {
         const { orgId } = req.params;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',

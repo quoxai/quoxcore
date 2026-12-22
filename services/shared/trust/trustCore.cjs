@@ -404,7 +404,7 @@ function keysetSignedBytes(doc) {
   return jcsBytes(body, { producerRules: false });
 }
 
-/** Structure, a set signature by a pinned root (re-deriving to its key_id), seq monotonicity. Throws KeysetError. */
+/** Structure, a valid set signature by EVERY pinned root (each re-deriving to its key_id), seq monotonicity. Throws KeysetError. */
 function verifyKeyset(doc, opts = {}) {
   const ks = parseKeyset(doc);
   let bytes;
@@ -414,15 +414,18 @@ function verifyKeyset(doc, opts = {}) {
     throw new KeysetError('KEYSET_INVALID', `not canonicalisable: ${e.message}`);
   }
   const roots = Array.isArray(opts.pinnedRoots) ? opts.pinnedRoots : [];
-  const ok = ks.set_signatures.some((s) =>
-    roots.some((root) => {
-      if (!root || root.alg !== 'Ed25519' || root.key_id !== s.key_id) return false;
-      const raw = decodeBase64Url(root.public_key);
-      if (!raw || raw.length !== 32 || keyIdFromRawPublicKey(raw) !== root.key_id) return false;
-      return verifyEd25519(raw, bytes, s.sig);
-    }),
-  );
-  if (!ok) throw new KeysetError('KEYSET_SIGNATURE_INVALID', 'no set signature verifies against a pinned root');
+  if (roots.length === 0) throw new KeysetError('KEYSET_SIGNATURE_INVALID', 'no set signature verifies against a pinned root');
+  // EVERY pinned root must have a valid set signature (KEYSET.md: a rotation set is signed by the old
+  // root AND the new root). Signatures by keys that are not pinned are ignored.
+  for (const root of roots) {
+    const raw = root && root.alg === 'Ed25519' ? decodeBase64Url(root.public_key) : null;
+    const usable = !!raw && raw.length === 32 && keyIdFromRawPublicKey(raw) === root.key_id;
+    const signed = usable && ks.set_signatures.some((s) => s.key_id === root.key_id && verifyEd25519(raw, bytes, s.sig));
+    if (!signed) {
+      const kid = root && typeof root.key_id === 'string' ? root.key_id : String(root && root.key_id);
+      throw new KeysetError('KEYSET_SIGNATURE_INVALID', `pinned root ${kid} has no valid set signature`);
+    }
+  }
   if (opts.lastSeenSeq !== undefined && opts.lastSeenSeq !== null && ks.seq < opts.lastSeenSeq) {
     throw new KeysetError('KEYSET_ROLLBACK', `seq ${ks.seq} is lower than last seen ${opts.lastSeenSeq}`);
   }

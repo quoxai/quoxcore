@@ -17,6 +17,18 @@
  *
  * POST .../default (write gate) moves the org default brand in one transaction;
  * an archived brand is refused 409 brand_archived; already default is a no-op.
+ *
+ * POST .../rename { name } (write gate) changes the display name only; the slug
+ * (the stable id) never changes. A record change like archive, not a revision.
+ *
+ * DELETE .../:brand (write gate) is the PERMANENT delete: the brand, every
+ * revision and so every rule. Rails: the brand must be archived (409
+ * brand_not_archived; the default can never be archived), the caller must be a
+ * person (403 human_caller_required), and a live ONE-SHOT step-up token (scope
+ * 'override', bound to this org) is required via lib/stepUp.js
+ * requireStepUpStrict, the same boundary as the instance-admin org delete
+ * (routes/admin.js DELETE /orgs/:orgId). Refusals at the person and step-up
+ * rails are audited as denied quox.brand.delete rows.
  */
 
 import { Router } from 'express';
@@ -31,6 +43,9 @@ import { resolveEffectiveBrand } from '../lib/brandCanon/resolve.js';
 import { runBrandCheck } from '../lib/brandCanon/runCheck.js';
 import { coverage, DEPTHS } from '../lib/brandCanon/discovery/coverage.js';
 import { readFileSync } from 'node:fs';
+import { isNonHumanPrincipal } from '../utils/principal.js';
+import { requireStepUpStrict } from '../lib/stepUp.js';
+import { createAuditEvent } from '../utils/helpers.js';
 import {
     listBrands,
     getBrand,
@@ -43,6 +58,9 @@ import {
     archiveBrand,
     unarchiveBrand,
     setDefaultBrand,
+    renameBrand,
+    brandDeleteRefusal,
+    hardDeleteBrand,
 } from './brandCanonStore.js';
 
 export const BRAND_PLUGIN_ID = 'brandq';
@@ -211,6 +229,47 @@ router.post('/orgs/:orgId/brands/:brand/default', ...writeGate, (req, res) => {
     } catch (err) {
         console.error('[brandCanon] default error:', err);
         res.status(500).json({ error: 'failed_to_set_default_brand' });
+    }
+});
+
+// Rename (write gate): display name only, the slug stays. 409 name_taken / name_is_slug / brand_archived.
+router.post('/orgs/:orgId/brands/:brand/rename', ...writeGate, (req, res) => {
+    try {
+        sendStoreResult(res, renameBrand({ ...writer(req), ref: req.params.brand, name: (req.body || {}).name }));
+    } catch (err) {
+        console.error('[brandCanon] rename error:', err);
+        res.status(500).json({ error: 'failed_to_rename_brand' });
+    }
+});
+
+// PERMANENT delete (write gate + archived + person + one-shot step-up token). See the header comment.
+router.delete('/orgs/:orgId/brands/:brand', ...writeGate, (req, res) => {
+    const orgId = req.params.orgId;
+    const denied = (refused, extra = {}) => createAuditEvent({
+        orgId, actorType: 'user', actorId: req.user.id,
+        action: 'quox.brand.delete', targetType: 'brand', targetId: String(req.params.brand).slice(0, 128),
+        status: 'denied', ipAddress: req.ip, userAgent: req.get('user-agent'),
+        metadata: { refused, ...extra },
+    });
+    try {
+        // Record rails first, so nobody is asked for a PIN for a delete that cannot happen.
+        const refusal = brandDeleteRefusal(orgId, req.params.brand);
+        if (refusal) return sendStoreResult(res, refusal);
+        if (isNonHumanPrincipal(req)) {
+            denied('non_human', { http_status: 403 });
+            return res.status(403).json({
+                error: 'human_caller_required',
+                message: 'Agent identities, service keys and MCP tokens cannot permanently delete a brand. A person must run quox brand delete in their own terminal.',
+            });
+        }
+        if (!requireStepUpStrict(req, res, { scope: 'override', orgId, what: 'Permanently deleting a brand' })) {
+            denied('step_up', { reason: res.locals.stepUpRefusal || 'unknown', http_status: 403 });
+            return;
+        }
+        sendStoreResult(res, hardDeleteBrand({ ...writer(req), ref: req.params.brand, extraMeta: { step_up: true } }));
+    } catch (err) {
+        console.error('[brandCanon] delete error:', err);
+        res.status(500).json({ error: 'failed_to_delete_brand' });
     }
 });
 

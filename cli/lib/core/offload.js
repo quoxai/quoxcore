@@ -46,7 +46,12 @@ export function loadState(deps) {
 }
 export function saveState(deps, st) {
   deps.fs.mkdirSync(configDir(deps.home), { recursive: true, mode: 0o700 });
-  deps.fs.writeFileSync(statePath(deps.home, deps.worker), JSON.stringify(st, null, 2), { mode: 0o600 });
+  // Atomic replace: sessions share one worker's state file, and a reader that caught an in-place rewrite got torn
+  // JSON, read it as 'no worker' and tried to lease (agent 403). Write a sibling temp file, then rename over.
+  const live = statePath(deps.home, deps.worker);
+  const tmp = `${live}.${process.pid}.${Date.now()}.tmp`;
+  deps.fs.writeFileSync(tmp, JSON.stringify(st, null, 2), { mode: 0o600 });
+  deps.fs.renameSync(tmp, live);
 }
 
 /** Create the dedicated keypair once; returns the PUBLIC key text only. */
@@ -189,6 +194,67 @@ export async function connect(deps, w) {
   throw new OffloadError(`ssh to the worker never became ready: ssh ${REMOTE_USER}@${w.ip}`);
 }
 
+// Worker load gate (2026-12-07): 4-core workers at load1 ~90 with ~25 concurrent ssh sessions made sshd drop new
+// logins ('Connection timed out during banner exchange'), so every new run failed and added load. A run now probes
+// the load first and waits (bounded) while load1 > BUSY_LOAD_FACTOR x nproc, then fails 'worker busy'.
+export const BUSY_LOAD_FACTOR = 2;
+export const BUSY_POLL_S = 15;
+export const BUSY_WAIT_DEFAULT_S = 600;
+export const LOAD_PROBE_CMD = 'cat /proc/loadavg; nproc';
+// a probe that cannot even finish the ssh handshake in time is a busy worker, not a broken one
+export const PROBE_BUSY_RE = /banner exchange|connection timed out|operation timed out/i;
+
+/** True when load1 exceeds factor x nproc. An unparseable reading is never busy. */
+export function isWorkerBusy({ load1, nproc } = {}, factor = BUSY_LOAD_FACTOR) {
+  if (!Number.isFinite(load1) || !Number.isFinite(nproc) || nproc <= 0) return false;
+  return load1 > factor * nproc;
+}
+
+/** Parse the output of LOAD_PROBE_CMD into {load1, nproc}, or null. */
+export function parseLoadProbe(out) {
+  const lines = String(out || '').trim().split('\n');
+  const load1 = parseFloat((lines[0] || '').split(/\s+/)[0]);
+  const nproc = parseInt((lines[1] || '').trim(), 10);
+  return Number.isFinite(load1) && Number.isFinite(nproc) ? { load1, nproc } : null;
+}
+
+/** Busy-wait bound in seconds: the option, else QUOX_OFFLOAD_BUSY_WAIT_S, else BUSY_WAIT_DEFAULT_S. 0 = no wait. */
+export function busyWaitSeconds(opt, env = process.env) {
+  const raw = opt ?? env?.QUOX_OFFLOAD_BUSY_WAIT_S;
+  if (raw === undefined || raw === null || raw === '') return BUSY_WAIT_DEFAULT_S;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new OffloadError(`busy wait must be a number of seconds (0 or more), got ${JSON.stringify(raw)}`);
+  return n;
+}
+
+/**
+ * Wait while the worker is busy, polling every pollS seconds, for at most maxWaitS; then throw 'worker busy'.
+ * probe() returns an ssh result {status, stdout, stderr} for LOAD_PROBE_CMD. A banner/connect timeout counts as
+ * busy; any other probe failure returns (the connect step reports it with the exact command).
+ */
+export async function waitForWorker(deps, { name, probe, maxWaitS = BUSY_WAIT_DEFAULT_S, pollS = BUSY_POLL_S, factor = BUSY_LOAD_FACTOR }) {
+  const t0 = deps.now();
+  for (;;) {
+    const r = await probe();
+    let why;
+    if (r.status === 0) {
+      const l = parseLoadProbe(r.stdout);
+      if (!l || !isWorkerBusy(l, factor)) return l;
+      why = `load ${l.load1} on ${l.nproc} cores`;
+    } else {
+      const err = `${r.stderr || ''}${r.stdout || ''}`;
+      if (!PROBE_BUSY_RE.test(err)) return null;
+      why = `ssh timed out: ${err.trim().split('\n')[0]}`;
+    }
+    const waited = deps.now() - t0;
+    if (waited + pollS * 1000 > maxWaitS * 1000) {
+      throw new OffloadError(`worker busy: worker ${name} stayed busy (${why}) for ${Math.round(waited / 1000)}s (bound ${maxWaitS}s, threshold load1 > ${factor} x cores); not piling on. Retry later, raise the bound with --busy-wait-s <n> / QUOX_OFFLOAD_BUSY_WAIT_S, or use another worker (--worker <name>)`);
+    }
+    deps.log(`worker ${name} busy (${why}), waiting...`);
+    await deps.sleep(pollS * 1000);
+  }
+}
+
 // --browser: the Chromium system libraries Playwright needs on Ubuntu 24.04 (the pool template). Installed once in
 // setup, so no capture agent ever runs `sudo npx playwright install-deps` by hand on one worker (w2 drift, 2026-11-14).
 export const BROWSER_LIBS = ['libnss3', 'libnspr4', 'libatk1.0-0t64', 'libatk-bridge2.0-0t64', 'libcups2t64', 'libdrm2',
@@ -215,7 +281,8 @@ export function setupScript(nodeMajor, { docker = false, browser = false, go = f
     `for i in $(seq 1 120); do pgrep -x apt-get >/dev/null || pgrep -f ${UPGRADE_RUN_PATTERN} >/dev/null || pgrep -x dpkg >/dev/null || break; sleep 5; done`,
     'APT="$SUDO apt-get -o DPkg::Lock::Timeout=600"',
     'MISSING=""',
-    'for p in git rsync build-essential python3 curl ca-certificates; do dpkg -s $p >/dev/null 2>&1 || MISSING="$MISSING $p"; done',
+    // python3-pytest/venv/pip: the Python suites (quoxproof) run governed on the worker too (FND_01M94FSW3660KZSME43G4ZJ9K4)
+    'for p in git rsync build-essential python3 python3-pytest python3-venv python3-pip curl ca-certificates; do dpkg -s $p >/dev/null 2>&1 || MISSING="$MISSING $p"; done',
     'if [ -n "$MISSING" ]; then { $APT update -qq && $APT install -y -qq $MISSING; } || { echo "offload setup: apt install of$MISSING failed" >&2; exit 1; }; fi',
     'HAVE=$(node -p "process.versions.node.split(\'.\')[0]" 2>/dev/null || echo none)',
     // a worker already on a NEWER major is fine (callers on this box run 20 and 22); never flip it between majors
@@ -289,7 +356,7 @@ export function browserInstallScript(root) {
   ].join('\n');
 }
 
-export const SETUP_REV = 2;
+export const SETUP_REV = 3;
 // setup is recorded as "r<rev>:<node major>[+docker][+browser][+go]"
 const setupFlags = (done) => new Set(String(done).split('+').slice(1));
 
@@ -653,11 +720,18 @@ async function syncSiblingsLocked(deps, w, root, runId) {
 }
 
 /** Full flow. Returns the remote command's exit code. */
-export async function runOffload(deps, { dir, cwd, command, fresh, cores, memoryGb, diskGb, docker = false, browser = false, go = false }) {
+export async function runOffload(deps, { dir, cwd, command, fresh, cores, memoryGb, diskGb, docker = false, browser = false, go = false, busyWaitS }) {
   if (!command?.length) throw new OffloadError('no command given: quox offload [options] -- <command...>');
   const root = path.resolve(dir);
+  const maxWaitS = busyWaitSeconds(busyWaitS, deps.env);
   const w = await ensureWorker(deps, { cores, memoryGb, diskGb, fresh });
   deps.log(w.reused ? `reusing worker VM ${w.vmid}` : `leased worker VM ${w.vmid}`);
+  // probe the load on the current IP before any handshake-heavy step, so a saturated worker is waited on, not piled on
+  await refreshIp(deps, w);
+  await waitForWorker(deps, {
+    name: deps.worker || `vm ${w.vmid}`, maxWaitS, factor: deps.busyLoadFactor ?? BUSY_LOAD_FACTOR,
+    probe: () => ssh(deps, w.ip, LOAD_PROBE_CMD),
+  });
   await connect(deps, w);
   await ensureTooling(deps, w, { docker, browser, go });
   const runId = crypto.randomBytes(4).toString('hex');

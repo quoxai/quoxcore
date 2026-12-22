@@ -51,7 +51,7 @@ import { tryLaunchDetachedBackup, isBackupContainerRunning } from '../lib/backup
 import { verifyState } from '../lib/backupVerifyState.js';
 import { verifiedStatus, integrityFailedMessage } from '../lib/backupVerifyStatus.js';
 import { notifyBackupResult } from '../services/backupScheduler.js';
-import { classifyBackupExit, parseSkippedRequired, degradedMessage, isBackupComplete, emptyArchiveMessage, hasArchive, parseArchivePath } from '../lib/backupStatus.js';
+import { classifyBackupExit, parseSkippedRequired, degradedMessage, parseDeferred, deferredMessage, incompleteStatus, isRestorableStatus, isVerifiableStatus, isBackupComplete, emptyArchiveMessage, hasArchive, parseArchivePath } from '../lib/backupStatus.js';
 const BACKUP_SCRIPT = process.env.BACKUP_SCRIPT || '/app/project/scripts/backup-quox.sh';
 
 // DEFCON levels for operations
@@ -468,7 +468,7 @@ router.post('/orgs/:orgId/backups/:backupId/verify', requireOrgMembership, async
             // #1062: same wording as the internal route for a retry while the verifier still runs.
             return res.status(400).json({ error: 'This backup is still being verified. Try again shortly.' });
         }
-        if (backup.status !== 'completed' && backup.status !== 'verified' && backup.status !== 'degraded') {
+        if (!isVerifiableStatus(backup.status)) {
             return res.status(400).json({ error: 'Can only verify completed backups' });
         }
 
@@ -534,8 +534,8 @@ router.post('/orgs/:orgId/backups/:backupId/restore', requireOrgMembership, asyn
             return res.status(404).json({ error: 'Backup not found' });
         }
 
-        if (backup.status !== 'completed' && backup.status !== 'verified' && backup.status !== 'degraded') {
-            return res.status(400).json({ error: 'Can only restore from completed, verified or degraded backups' });
+        if (!isRestorableStatus(backup.status)) {
+            return res.status(400).json({ error: 'Can only restore from completed, verified, degraded or deferred backups' });
         }
 
         if (!backup.archive_path || !existsSync(backup.archive_path)) {
@@ -1294,12 +1294,20 @@ async function finalizeBackupRun({ backupId, orgId, operator, operatorId, startT
     if (exitClass === 'completed' || exitClass === 'degraded') {
         const isDegraded = exitClass === 'degraded';
         const skippedRequired = isDegraded ? parseSkippedRequired(stdout) : [];
+        // HYP-BACKUP-DEFERRED: aee.db only, covered by the fresh verified weekly copy -> 'deferred'.
+        const deferredReason = isDegraded ? parseDeferred(stdout) : null;
+        const incompleteRowStatus = deferredReason ? 'deferred' : 'degraded';
+        const incompleteMessage = deferredReason ? deferredMessage(deferredReason) : degradedMessage(skippedRequired);
 
         // Generate manifest
         const manifest = await generateManifest(archivePath);
         if (manifest && isDegraded) {
             manifest.degraded = true;
             manifest.skipped_required = skippedRequired;
+            if (deferredReason) {
+                manifest.deferred = true;
+                manifest.deferred_reason = deferredReason;
+            }
         }
 
         // Update backup record.
@@ -1319,10 +1327,10 @@ async function finalizeBackupRun({ backupId, orgId, operator, operatorId, startT
                 error_message = ?
             WHERE id = ?
         `).run(
-            isDegraded ? 'degraded' : 'completed',
+            isDegraded ? incompleteRowStatus : 'completed',
             archivePath, archiveSize, JSON.stringify(manifest), duration,
             isDegraded
-                ? degradedMessage(skippedRequired)
+                ? incompleteMessage
                 : overran
                 ? `Completed, but exceeded the ${staleBackupMinutesLastResolved}-minute stale window (took ${Math.round(duration / 60000)} min) — raise BACKUP_STALE_MINUTES or shrink the backup.`
                 : null,
@@ -1343,7 +1351,8 @@ async function finalizeBackupRun({ backupId, orgId, operator, operatorId, startT
                 archivePath,
                 sizeBytes: archiveSize,
                 filesCount: manifest?.totalFiles || 0,
-                ...(isDegraded ? { degraded: true, skippedRequired } : {})
+                ...(isDegraded ? { degraded: true, skippedRequired } : {}),
+                ...(deferredReason ? { deferred: true, deferredReason } : {})
             }
         });
         createAuditEvent({
@@ -1360,7 +1369,8 @@ async function finalizeBackupRun({ backupId, orgId, operator, operatorId, startT
         if (isDegraded) {
             createBackupNotification(orgId, backupId, false, {
                 degraded: true,
-                error: degradedMessage(skippedRequired)
+                deferred: Boolean(deferredReason),
+                error: incompleteMessage
             });
         } else {
             createBackupNotification(orgId, backupId, true, {
@@ -1470,8 +1480,9 @@ async function verifyBackupIntegrity(backupId, orgId, archivePath, manifest, ope
         const complete = isBackupComplete(manifest);
         const row = prepare(`SELECT name, status, error_message FROM backups WHERE id = ?`).get(backupId);
         // The route stamps 'verifying' before calling us, so the prior status is what the manifest supports.
-        const priorStatus = row?.status === 'verifying' ? (complete ? 'completed' : 'degraded') : row?.status;
-        const nextStatus = verifiedStatus({ hashValid: isValid, hasManifestHash, complete, priorStatus });
+        const incomplete = incompleteStatus(manifest);
+        const priorStatus = row?.status === 'verifying' ? (complete ? 'completed' : incomplete) : row?.status;
+        const nextStatus = verifiedStatus({ hashValid: isValid, hasManifestHash, complete, priorStatus, incompleteStatus: incomplete });
         const verification = {
             // null = could not verify (no manifest hash), never a pass
             valid: hasManifestHash ? isValid : null,
@@ -1532,7 +1543,7 @@ async function verifyBackupIntegrity(backupId, orgId, archivePath, manifest, ope
     } catch (error) {
         prepare(`
             UPDATE backups
-            SET status = CASE WHEN status = 'degraded' THEN 'degraded' ELSE 'completed' END, verification_json = ?, updated_at = datetime('now')
+            SET status = CASE WHEN status IN ('degraded', 'deferred') THEN status ELSE 'completed' END, verification_json = ?, updated_at = datetime('now')
             WHERE id = ?
         `).run(JSON.stringify({ valid: false, error: error.message }), backupId);
     }
@@ -2373,11 +2384,13 @@ function createBackupNotification(orgId, backupId, success, details) {
     try {
         const kind = success ? 'info' : 'incident';
         const priority = success ? 'low' : 'high';
-        const title = success ? 'Backup Completed Successfully' : (details.degraded ? 'Backup DEGRADED (incomplete)' : 'Backup Failed');
+        const title = success ? 'Backup Completed Successfully' : (details.deferred ? 'Backup DEFERRED (aee.db in weekly copy)' : details.degraded ? 'Backup DEGRADED (incomplete)' : 'Backup Failed');
 
         const body = success
             ? `**Backup** completed successfully.\n\n- Name: ${details.name || 'Backup'}\n- Size: ${formatBytes(details.sizeBytes || 0)}\n- Duration: ${details.duration || 0}ms`
-            : (details.degraded
+            : (details.deferred
+                ? `**Backup is deferred**\n\nThe archive was kept without aee.db, which is covered by the verified weekly aee copy. ${details.error || ''}`
+                : details.degraded
                 ? `**Backup is incomplete (degraded)**\n\nThe archive was kept, but ${details.error || 'required components were skipped'}`
                 : `**Backup failed**\n\nError: ${details.error || 'Unknown error'}`);
 
@@ -2497,9 +2510,9 @@ router.get('/orgs/:orgId/backup-status', requireOrgMembership, async (req, res) 
 
         // Last successful backup
         const lastSuccess = prepare(`
-            SELECT id, name, backup_type, archive_size_bytes, completed_at, created_at, archive_path, duration_ms, status, verification_json
+            SELECT id, name, backup_type, archive_size_bytes, completed_at, created_at, archive_path, duration_ms, status, verification_json, error_message
             FROM backups
-            WHERE org_id = ? AND status IN ('completed', 'verified') AND COALESCE(archive_size_bytes, 0) > 0
+            WHERE org_id = ? AND status IN ('completed', 'verified', 'deferred') AND COALESCE(archive_size_bytes, 0) > 0
             ORDER BY completed_at DESC LIMIT 1
         `).get(orgId);
 
@@ -2533,7 +2546,7 @@ router.get('/orgs/:orgId/backup-status', requireOrgMembership, async (req, res) 
                 COUNT(*) as count,
                 COALESCE(SUM(archive_size_bytes), 0) as totalBytes
             FROM backups
-            WHERE org_id = ? AND status IN ('completed', 'verified') AND COALESCE(archive_size_bytes, 0) > 0
+            WHERE org_id = ? AND status IN ('completed', 'verified', 'deferred') AND COALESCE(archive_size_bytes, 0) > 0
         `).get(orgId);
 
         // Schedule stats
@@ -2564,6 +2577,12 @@ router.get('/orgs/:orgId/backup-status', requireOrgMembership, async (req, res) 
                 health = 'critical';
                 healthReason = `Last backup ${Math.round(hoursAgo / 24)}d ago — overdue`;
             }
+        }
+
+        // HYP-BACKUP-DEFERRED: a deferred run counts as the latest covered backup (every other required
+        // component is in the archive, aee.db is in the fresh verified weekly copy); say so.
+        if (lastSuccess?.status === 'deferred') {
+            healthReason += ` (latest backup DEFERRED: ${lastSuccess.error_message || 'aee.db is in the verified weekly copy'})`;
         }
 
         // If the most recent event is a failure after the last success, escalate

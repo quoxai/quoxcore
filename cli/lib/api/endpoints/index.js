@@ -66,6 +66,7 @@ import { lens } from './lens.js';
 import { loops } from './loops.js';
 import { away } from './away.js';
 import { presence } from './presence.js';
+import { tui } from './tui.js';
 import { devbox } from './devbox.js';
 import { oculus } from './oculus.js';
 import { cliSnapshots } from './cliSnapshots.js';
@@ -83,6 +84,7 @@ import { intel } from './intel.js';
 import { outcomes } from './outcomes.js';
 import { ladon } from './ladon.js';
 import { llama } from './llama.js';
+import { nucleus } from './nucleus.js';
 import { reports } from './reports.js';
 import { catalog } from './catalog.js';
 import { chat } from './chat.js';
@@ -182,6 +184,7 @@ export const ENDPOINTS = {
   ...loops,
   ...away,
   ...presence,
+  ...tui,
   ...devbox,
   ...oculus,
   ...cliSnapshots,
@@ -199,6 +202,7 @@ export const ENDPOINTS = {
   ...outcomes,
   ...ladon,
   ...llama,
+  ...nucleus,
   ...reports,
   ...catalog,
   ...chat,

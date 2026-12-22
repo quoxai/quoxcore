@@ -252,8 +252,15 @@ function rankWithIndex(c, message, { k = 5 } = {}) {
   return { source: c.source, candidates: scored.slice(0, Math.max(1, k)), maxScore, terms: q, exact };
 }
 
-function rankCandidateLeaves(message, { k = 5, utterancesDir = null } = {}) {
-  return rankWithIndex(corpus(utterancesDir), message, { k });
+// quox#2142: a caller that passes `ctx` (even undefined) gets owner-only leaves hidden unless ownerOnlyVisible(ctx)
+// (fail-closed: the org owner on a direct, human call). Without the option this stays the pure ranker.
+function rankCandidateLeaves(message, opts = {}) {
+  const { k = 5, utterancesDir = null } = opts;
+  if (!Object.prototype.hasOwnProperty.call(opts, 'ctx')) return rankWithIndex(corpus(utterancesDir), message, { k });
+  const { isOwnerOnly, ownerOnlyLeaves, ownerOnlyVisible } = require('./policy.js');
+  if (ownerOnlyVisible(opts.ctx)) return rankWithIndex(corpus(utterancesDir), message, { k });
+  const r = rankWithIndex(corpus(utterancesDir), message, { k: k + ownerOnlyLeaves().length });
+  return { ...r, candidates: r.candidates.filter((c) => !isOwnerOnly(c.leaf)).slice(0, Math.max(1, k)) };
 }
 
 // One ask is ranked once per turn even though the offer, the catalogue and the hint all ask.
@@ -261,7 +268,9 @@ let _memo = { message: null, k: 0, value: null };
 function topCandidates(message, k = 5) {
   if (_memo.message !== message || _memo.k < k) {
     let value;
-    try { value = rankCandidateLeaves(message, { k: Math.max(k, 5) }); } catch { value = { source: 'none', candidates: [], maxScore: 0, terms: [] }; }
+    // quox#2142 (VULCAN gap 2): the per-turn memo has no caller identity, so it ranks fail-closed (ctx undefined):
+    // strongCliMatch, leafNamedMatch, the suggest-only list, the hint and the lookup's lead never pick an owner-only leaf.
+    try { value = rankCandidateLeaves(message, { k: Math.max(k, 5), ctx: undefined }); } catch { value = { source: 'none', candidates: [], maxScore: 0, terms: [] }; }
     _memo = { message, k: Math.max(k, 5), value };
   }
   return { ..._memo.value, candidates: _memo.value.candidates.slice(0, k) };
@@ -290,7 +299,8 @@ function strongCliMatch(message) {
 }
 
 // Path words people never type: the ask says the human word.
-const PATH_ALIASES = { tg: ['telegram'], sso: ['single', 'signon'], stat: ['statistics'] };
+// quox#2128: "web terminal" is how people say webterm ("which SSH hosts are set up for our web terminal").
+const PATH_ALIASES = { tg: ['telegram'], sso: ['single', 'signon'], stat: ['statistics'], webterm: ['terminal'] };
 const LEAF_VERBS = new Set(['list', 'show', 'get', 'status', 'read', 'view', 'ls', 'info']);
 const sameWord = (a, b) => a === b || (a.length >= 6 && b.length >= 6 && a.slice(0, 6) === b.slice(0, 6));
 /**
@@ -329,7 +339,9 @@ const CONNECT_LINK_LEAF = 'vault connect';
 // Mining is how people say "go and find new ones": scan, comb or hunt our data for new opportunities or prospects.
 // Find, pull and dig are read verbs too ("find opportunity 12", "pull up our opportunities", "dig into this
 // investigation"), so they are not mine's synonyms.
-const SUGGEST_VERB_ALIASES = { connect: ['hook', 'link', 'plug', 'attach'], mine: ['scan', 'comb', 'hunt', 'unearth', 'uncover', 'prospect'] };
+const SUGGEST_VERB_ALIASES = { connect: ['hook', 'link', 'plug', 'attach'], mine: ['scan', 'comb', 'hunt', 'unearth', 'uncover', 'prospect'],
+  // LADON gap-close 2026-12-12: "walk me through my approvals" names walkthrough by its plain words
+  walkthrough: ['walk', 'step'] };
 function suggestOnlyCandidates(message, { utterancesDir = null } = {}) {
   try {
     const c = corpus(utterancesDir);
@@ -379,6 +391,7 @@ function suggestOnlyNote(message) {
  * name with their usage and class, so the model calls the right leaf on its first try.
  */
 function candidateHint(message, { k = 5 } = {}) {
+  // quox#2142: topCandidates is fail-closed (no caller identity), so the hint never names an owner-only leaf.
   const r = topCandidates(message, k);
   const suggest = suggestOnlyNote(message);
   if (!r.candidates.length) return suggest.trim();

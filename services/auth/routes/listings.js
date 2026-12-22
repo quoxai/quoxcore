@@ -75,7 +75,7 @@ router.post('/orgs/:orgId/listings', authenticate(), async (req, res) => {
         const { orgId } = req.params;
         const { title, description, product_type, price_cents, price_model, category, tags } = req.body;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.BUILDER)) {
             return res.status(403).json({ error: 'forbidden', message: 'Builder role required' });
         }
@@ -146,7 +146,7 @@ router.get('/orgs/:orgId/listings', authenticate(), async (req, res) => {
         const { orgId } = req.params;
         const { status, product_type, limit, offset } = req.query;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -171,7 +171,7 @@ router.get('/orgs/:orgId/listings/:id', authenticate(), async (req, res) => {
     try {
         const { orgId, id } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -198,7 +198,7 @@ router.patch('/orgs/:orgId/listings/:id', authenticate(), async (req, res) => {
     try {
         const { orgId, id } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.BUILDER)) {
             return res.status(403).json({ error: 'forbidden', message: 'Builder role required' });
         }
@@ -250,7 +250,7 @@ router.delete('/orgs/:orgId/listings/:id', authenticate(), async (req, res) => {
     try {
         const { orgId, id } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({ error: 'forbidden', message: 'Admin role required' });
         }
@@ -281,7 +281,7 @@ router.post('/orgs/:orgId/listings/:id/versions', authenticate(), pluginUpload.s
         const { orgId, id } = req.params;
         const { version, changelog } = req.body;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.BUILDER)) {
             return res.status(403).json({ error: 'forbidden', message: 'Builder role required' });
         }
@@ -358,7 +358,7 @@ router.get('/orgs/:orgId/listings/:id/versions', authenticate(), async (req, res
     try {
         const { orgId, id } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -383,7 +383,7 @@ router.patch('/orgs/:orgId/listings/:id/versions/:vid/yank', authenticate(), asy
     try {
         const { orgId, id, vid } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({ error: 'forbidden', message: 'Admin role required' });
         }

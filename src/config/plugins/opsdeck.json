@@ -11,7 +11,7 @@
   "priceDisplay": "$8",
   "priceModel": "one-time",
   "tier": "starter",
-  "featured": true,
+  "featured": false,
   "badge": "NEW",
   "icon": "activity",
   "accentColor": "#6366f1",

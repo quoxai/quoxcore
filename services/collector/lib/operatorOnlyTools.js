@@ -25,7 +25,9 @@ async function isInstanceAdminUser(userId) {
   });
   if (!res.ok) throw new Error(`auth answered ${res.status}`);
   const body = await res.json();
-  return body && body.isAdmin === true;
+  // quox#2261: auth says isAdmin for ANY instance_admins row, incl. role 'readonly'. Only admin/superadmin
+  // count; a missing or unknown role fails closed.
+  return !!(body && body.isAdmin === true && (body.role === 'admin' || body.role === 'superadmin'));
 }
 
 /**
@@ -164,18 +166,21 @@ async function instanceFleetActionRefusal(ctx = {}, deps = {}) {
  * emptyBody(req) -> the route's honest empty body for an org with no fleet here; null -> answer 404 not found
  * (a single-host read must not say whether the operator has that host).
  */
+/**
+ * The caller an HTTP fleet route acts for: a signed-in user's org and id, a service call's X-Org-Id, else nothing.
+ * instanceFleetRouteGate checks this caller, and the route hands the SAME ctx to its fleet tool (the tool's own
+ * per-org check, P13 S3, refuses a call with no org), so the gate and the tool always judge one caller.
+ */
+function fleetCallerCtx(req) {
+  if (req.user) return { orgId: req.user.org_id || req.user.orgId, userId: req.user.id };
+  const hdr = req.service && req.headers && req.headers['x-org-id'];
+  return hdr ? { orgId: String(hdr) } : {};
+}
+
 function instanceFleetRouteGate(emptyBody, deps = {}) {
   return async function instanceFleetGate(req, res, next) {
-    let ctx;
-    if (req.user) {
-      ctx = { orgId: req.user.org_id || req.user.orgId, userId: req.user.id };
-    } else if (req.service) {
-      const hdr = req.headers && req.headers['x-org-id'];
-      if (!hdr) return next();
-      ctx = { orgId: String(hdr) };
-    } else {
-      ctx = {};
-    }
+    if (!req.user && req.service && !(req.headers && req.headers['x-org-id'])) return next();
+    const ctx = fleetCallerCtx(req);
     let r;
     try {
       r = await instanceFleetRefusal(ctx, deps);
@@ -345,4 +350,46 @@ async function instanceHostExecRefusal(toolName, ctx = {}, deps = {}) {
   return instanceFleetActionRefusal(ctx, deps);
 }
 
-module.exports = { fleetRefusalForVerdict, NO_FLEET_MESSAGE, isInstanceAdminUser, INSTANCE_HOST_EXEC_TOOLS, instanceHostExecRefusal, OPERATOR_ONLY_TOOLS, operatorOnlyRefusal, instanceOperatorVerdict, operatorOrgVerdict, instanceFleetRefusal, instanceFleetActionRefusal, instanceFleetRouteGate, instanceOperatorRouteGate, PROXMOX_PURE_READS, instanceProxmoxRefusal, proxmoxEnvFallbackAllowed, instanceProxmoxRouteGate };
+/**
+ * quox#2174: the tools that can only ever read the INSTANCE Prometheus (env PROMETHEUS_URL / legacy
+ * monitoring-config.json). Prometheus has no per-org setting, so lib/alertmanagerConfig.js resolvePrometheusTarget
+ * serves it to the operator ORG only and every other org gets MONITORING_NOT_CONFIGURED_FOR_ORG. Offering them to
+ * another org only buys refused calls (monitoring/mon-firing-alerts: two refused metrics_query calls before
+ * alerts_active answered). Derived from the code (test/operatorOnlyPrometheusOffer.test.js drift tests):
+ *   - metrics_query: lib/toolExecutors/monitoring.js metricsQuery -> prometheusFor -> resolvePrometheusTarget;
+ *   - prometheus_query / prometheus_range / prometheus_alerts / prometheus_targets: the prometheus.* entity tools,
+ *     run by lib/prometheusExecutor.js (resolvePrometheusTarget first). query and range are retired (#1062) aliases;
+ *     listed so a revival cannot reopen the offer.
+ * Alertmanager-backed alerts_* tools are NOT here: they resolve the org's own ALERTMANAGER_URL setting.
+ * A separate set from OPERATOR_ONLY_TOOLS on purpose: that set also gates ASSIGNING a tool in auth
+ * (routes/agents.js) and admits an instance admin of any org, while the Prometheus boundary is the operator ORG
+ * only (isMonitoringOperatorOrg); an instance admin in another org is refused there, so must not be offered them.
+ */
+const OPERATOR_ONLY_PROMETHEUS_TOOLS = new Set(['metrics_query', 'prometheus_query', 'prometheus_range', 'prometheus_alerts', 'prometheus_targets']);
+
+/**
+ * The per-turn OFFER question for OPERATOR_ONLY_PROMETHEUS_TOOLS: true only when the caller's org IS the configured
+ * operator org (operatorOrgVerdict, the same rule as resolvePrometheusTarget). No org, no operator org set, auth
+ * down or any error: false (fail closed).
+ */
+async function prometheusOfferAllowed(ctx = {}, deps = {}) {
+  try {
+    return (await operatorOrgVerdict({ orgId: ctx && ctx.orgId }, deps)).verdict === 'operator';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Execute-time defence in depth for OPERATOR_ONLY_PROMETHEUS_TOOLS (executeTool, before the executor): null for an
+ * unlisted tool or the operator org; otherwise the executor's own answer (MONITORING_NOT_CONFIGURED_FOR_ORG, which
+ * stays the authority), with nothing fetched.
+ */
+async function operatorOnlyPrometheusRefusal(toolName, ctx = {}, deps = {}) {
+  if (!OPERATOR_ONLY_PROMETHEUS_TOOLS.has(toolName)) return null;
+  if (await prometheusOfferAllowed(ctx, deps)) return null;
+  const { MONITORING_NOT_CONFIGURED_FOR_ORG } = require('./alertmanagerConfig.js');
+  return { success: false, error: MONITORING_NOT_CONFIGURED_FOR_ORG, operator_only: true, error_code: 'not_monitoring_operator' };
+}
+
+module.exports = { fleetCallerCtx, fleetRefusalForVerdict, NO_FLEET_MESSAGE, isInstanceAdminUser, INSTANCE_HOST_EXEC_TOOLS, instanceHostExecRefusal, OPERATOR_ONLY_TOOLS, operatorOnlyRefusal, instanceOperatorVerdict, operatorOrgVerdict, instanceFleetRefusal, instanceFleetActionRefusal, instanceFleetRouteGate, instanceOperatorRouteGate, PROXMOX_PURE_READS, instanceProxmoxRefusal, proxmoxEnvFallbackAllowed, instanceProxmoxRouteGate, OPERATOR_ONLY_PROMETHEUS_TOOLS, prometheusOfferAllowed, operatorOnlyPrometheusRefusal };

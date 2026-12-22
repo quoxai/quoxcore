@@ -1,0 +1,30 @@
+{
+  "id": "brandq",
+  "name": "brandq",
+  "displayName": "BrandQ",
+  "version": "0.1.0",
+  "author": "Quox",
+  "official": true,
+  "tier": "paid",
+  "license": "paid",
+  "badge": "PAID",
+  "category": "Productivity",
+  "accentColor": "#f59e0b",
+  "description": "BrandQ holds an org's brand profile: identity, voice and visual facets, plus the rules your writing must follow. The Brand page shows each brand's current revision, its facets (confirmed and guessed), the rules by layer for any channel, the revision history, the coverage gaps with the next questions, and a check that runs any text against the brand. The page itself only reads; BRANDO, the brand strategist in its sidebar, can write through chat tools (ingest a page or text, record facts you state or accept, create a brand). Rule changes, archive and the default brand stay human CLI or admin actions.",
+  "permissions": [
+    "sidebar",
+    "network"
+  ],
+  "sidebar": [
+    {
+      "path": "/brand",
+      "label": "Brand",
+      "icon": "award",
+      "badge": "NEW"
+    }
+  ],
+  "routes": {
+    "/brand": "BrandQView"
+  },
+  "minQuoxVersion": "1.0.0"
+}

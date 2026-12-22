@@ -16,7 +16,8 @@
 'use strict';
 
 const { deriveActorType } = require('../utils/httpAuth.js');
-const { getAssistant, getAssistantPrompt, HOUSE_VOICE } = require('./entityAssistantLoader.js');
+const { getAssistant, getAssistantPrompt, renderHouseVoice } = require('./entityAssistantLoader.js');
+const brandCanonClient = require('./brandCanonClient.js');
 // AGENT_TOOLS[agentId] is already an array of LLM-safe tool NAMES (no dots —
 // see [llm-tool-name-vs-storage-id] gotcha in the contract); used verbatim,
 // no name transform needed.
@@ -360,6 +361,7 @@ async function resolveKitSlot({ orgId, agentId, getSlotBinding, getSlot, isPlugi
  * @param {Function} [deps.getSlotBinding] - QUOXIDENTITY P3: agentSlotBindings.getBinding
  * @param {Function} [deps.getSlot] - QUOXIDENTITY P3: devSlotsStore.getSlot
  * @param {Function} [deps.isPluginLicensed] - QUOXIDENTITY P3: (orgId, pluginId) => Promise<boolean>
+ * @param {Function} [deps.getEffectiveBrand] - Brand Canon: (orgId) => Promise<effective|null> (tests; default brandCanonClient)
  */
 function createAgentAttachKitHandler(deps = {}) {
   const audit = deps.audit || (() => {});
@@ -369,6 +371,7 @@ function createAgentAttachKitHandler(deps = {}) {
   const getSlotBinding = deps.getSlotBinding;
   const getSlot = deps.getSlot;
   const isPluginLicensed = deps.isPluginLicensed;
+  const getEffectiveBrand = typeof deps.getEffectiveBrand === 'function' ? deps.getEffectiveBrand : brandCanonClient.getEffectiveBrand;
 
   return async function agentAttachKitHandler(req, res) {
     // Mounted behind requireServiceOrUserAuth() in server.js (like siblings).
@@ -388,6 +391,10 @@ function createAgentAttachKitHandler(deps = {}) {
     const agentId = normalizeAttachAgentId(req.user.agent_id);
     const assistant = agentId ? getAssistant(agentId) : null;
     const orgId = req.user.org_id || null;
+    // Brand Canon: the org's effective brand shapes the house voice, from the
+    // verified token's org only. Started now, awaited at prompt build; null
+    // (no org, unlicensed, no brand, resolver threw) keeps the fixed voice.
+    const effectiveBrandPromise = brandCanonClient.resolveBrandForPrompt(orgId, { getEffectiveBrand });
 
     // QuoxIdentity custom-attach fix Part A (#487): ADDITIVE fallback. A
     // static core agent (assistant truthy) never reaches this fetch — the
@@ -404,10 +411,11 @@ function createAgentAttachKitHandler(deps = {}) {
       return res.status(404).json({ error: 'unknown_agent', message: `No registered assistant for agent_id '${agentId}'` });
     }
 
+    const effectiveBrand = await effectiveBrandPromise;
     let systemPrompt = '';
     if (assistant) {
       try {
-        systemPrompt = (await getAssistantPrompt(agentId)) || '';
+        systemPrompt = (await (effectiveBrand ? getAssistantPrompt(agentId, { effectiveBrand }) : getAssistantPrompt(agentId))) || '';
       } catch (err) {
         console.error(`[AgentAttachKit] system prompt load failed for agent=${agentId}: ${err.message}`);
       }
@@ -415,7 +423,7 @@ function createAgentAttachKitHandler(deps = {}) {
       // Custom assistants have no persona.md file — use the DB system_prompt
       // directly, still appending the same house-voice rules the static
       // path appends via getAssistantPrompt().
-      systemPrompt = [customAssistant.system_prompt || '', HOUSE_VOICE].filter(Boolean).join('\n');
+      systemPrompt = [customAssistant.system_prompt || '', renderHouseVoice(effectiveBrand)].filter(Boolean).join('\n');
     }
 
     const tools = assistant

@@ -30,7 +30,7 @@
  * the trust audit gives a fresh tip to publish). A tick with nothing due does no writes.
  */
 
-import { getDb, updateTipReceipt, updateTipOts } from './store.js';
+import { getDb, updateTipReceipt, updateTipOts, recordTipPublishEvent, getTipPublishEventStats } from './store.js';
 
 export const TIP_PUBLISH_BACKFILL = Object.freeze({
   BATCH: 20,                         // most tips one tick publishes
@@ -55,6 +55,8 @@ let _publisher = null; // test seam (setTipPublisher); null = the real sinks
 const _inFlight = new Map();
 let _inFlightReleased = 0;
 export function inFlightReleasedCount() { return _inFlightReleased; }
+// Releases whose durable event row could not be written (per process; the release itself still goes ahead).
+let _releaseRecordFailures = 0;
 
 /** Point every publish at `fn(tip) => results[]` (tests: a fake sink); null restores the real sinks. */
 export function setTipPublisher(fn) { _publisher = typeof fn === 'function' ? fn : null; }
@@ -96,7 +98,16 @@ export async function publishTipAndStore(tip, { publish, now = Date.now() } = {}
     if (now - held.started <= TIP_PUBLISH_BACKFILL.INFLIGHT_MAX_MS) return { outcome: 'skipped', sink_ref: null, tsr_stored: false, error: 'publish already in flight', results: [] };
     _inFlightReleased += 1;
     releasedStale = true;
+    const reason = `in-flight publish started ${Math.round((now - held.started) / 60000)} min ago, past the ${Math.round(TIP_PUBLISH_BACKFILL.INFLIGHT_MAX_MS / 60000)} min cap`;
     console.warn(`[WARD] tip ${tip.tip_seq} released a stuck in-flight publish (started ${Math.round((now - held.started) / 60000)} min ago, cap ${Math.round(TIP_PUBLISH_BACKFILL.INFLIGHT_MAX_MS / 60000)} min); publishing again`);
+    // Durable event (survives a restart, so a 7-day clean window can be proven). Never throws: a failed insert is
+    // counted and logged, and the release goes ahead.
+    try {
+      recordTipPublishEvent({ tip_id: tip.tip_id, chain_id: tip.chain_id || null, tip_seq: tip.tip_seq, event: 'stuck_released', reason, at: new Date(now).toISOString() });
+    } catch (err) {
+      _releaseRecordFailures += 1;
+      console.warn(`[WARD] tip ${tip.tip_seq} stuck release event not recorded (${errText(err)}); failures so far ${_releaseRecordFailures}`);
+    }
   }
   const token = Symbol('publish');
   _inFlight.set(tip.tip_id, { started: now, token });
@@ -344,6 +355,17 @@ export function stopTipPublishBackfill() {
   _sched.nextTickAt = null;
 }
 
+/**
+ * FND_01M8Q0PCFS3WCRQWM2W0BCR06A: the durable stuck-release numbers from ward.db (survive restarts), beside the
+ * per-process counts. A read failure reports nulls plus stuck_released_error, never a false zero.
+ */
+function durableStuckReleases() {
+  const base = { stuck_released_total: null, stuck_released_last_at: null, stuck_released_7d: null, stuck_released_since: null };
+  let out;
+  try { out = { ...getTipPublishEventStats({ now: Date.now() }), stuck_released_error: null }; } catch (err) { out = { ...base, stuck_released_error: errText(err) }; }
+  return { ...out, stuck_released_record_failures: _releaseRecordFailures };
+}
+
 /** For /health: running, cadence, last tick counts, running totals, retired tips (as of the last tick). */
 export function getTipPublishBackfillStatus() {
   return {
@@ -355,6 +377,7 @@ export function getTipPublishBackfillStatus() {
     totals: { ..._sched.totals },
     out_of_window: _sched.lastCounts ? _sched.lastCounts.out_of_window : null,
     out_of_window_complete: _sched.lastCounts ? _sched.lastCounts.out_of_window_complete : false,
+    ...durableStuckReleases(),
     limits: { batch: TIP_PUBLISH_BACKFILL.BATCH, grace_ms: TIP_PUBLISH_BACKFILL.GRACE_MS, max_attempts: TIP_PUBLISH_BACKFILL.MAX_ATTEMPTS, window_ms: TIP_PUBLISH_BACKFILL.WINDOW_MS, tsa_requests_per_hour: TIP_PUBLISH_BACKFILL.TSA_REQUESTS_PER_HOUR },
   };
 }

@@ -19,12 +19,13 @@ import { Router } from 'express';
 import { authenticate, requireOrg, authenticateApiKey } from '../middleware/authenticate.js';
 import { requireCapability, requireAdmin, requireOrgScope } from '../middleware/authorize.js';
 import { requireOrgMembership } from '../middleware/org.js';
-import { Capabilities } from '../utils/policy.js';
+import { Capabilities, hasCapability } from '../utils/policy.js';
 import { logIntegrationEvent, AuditActions } from '../utils/audit.js';
 import { validateApiKeyFormat } from '../utils/encryption.js';
 import { validateUrlForSSRF, validateUrlBasic, safeFetch, DEFAULT_TIMEOUT_MS } from '../utils/urlValidation.js';
 import { createLimiter } from '../middleware/rateLimit.js';
 import { clearCache as clearResolverCache } from '../services/credentialResolver.js';
+import { applyWatchOnlyDefaults } from '../lib/inferenceHostDefaults.js';
 import {
     createCredential,
     listCredentials,
@@ -51,19 +52,21 @@ import { writeCredentialReleaseAudit, writeLeaseAccessAudit } from '../lib/crede
 import { evaluateLeaseGate } from '../lib/leaseGate.js';
 import { getVaultStats, runHealthScan, getVaultActivity } from '../services/credentialHealthScanner.js';
 import { INTEGRATION_TYPES, getType, getTestConfig, getFieldSchema, listTypes, getTypesByCategory, getTestDepth, INTEGRATION_CATEGORIES } from '../config/integrationTypeRegistry.js';
-import { testConnection, lanTargetsAllowed } from '../services/integrationHealthService.js';
+import { testConnection, lanTargetsAllowed, bastionBaseUrlCheck } from '../services/integrationHealthService.js';
 import { evaluatePrivateOllamaAllowance } from '../lib/privateOllamaAllowance.js';
 import { isNonHumanPrincipal } from '../utils/principal.js';
 import { requireStepUpStrict } from '../lib/stepUp.js';
 import { logAudit } from '../utils/audit.js';
 import { isValidKind, isValidReleasePolicy, isReleasePolicyAllowedForKind, validateKindShape } from '../config/credentialKinds.js';
-import { serviceKeyMatches } from '../utils/internalServiceAuth.js';
+import { serviceKeyMatches, hasValidInternalServiceKey } from '../utils/internalServiceAuth.js';
+import { liftedWatchOnlyFlags, carryWatchOnlyFlags, authorizeWatchOnlyLift } from '../lib/inferenceHostLift.js';
 import { requireScopedServiceKey } from '../utils/scopedServiceKey.js';
 
 const router = Router();
 
 // Rate limiter for internal decrypt endpoint: 10 req/min per service account
 const decryptLimiter = createLimiter({
+    name: 'decryptLimiter',
     windowMs: 60 * 1000,
     max: 10,
     message: 'Too many decrypt requests — rate limited',
@@ -72,6 +75,7 @@ const decryptLimiter = createLimiter({
 
 // Rate limiter for vault write operations: 30 req/min per user
 const vaultWriteLimiter = createLimiter({
+    name: 'vaultWriteLimiter',
     windowMs: 60 * 1000,
     max: 30,
     message: 'Too many vault write requests — rate limited',
@@ -80,6 +84,7 @@ const vaultWriteLimiter = createLimiter({
 
 // Rate limiter for vault test/rotate operations: 10 req/min per user
 const vaultTestLimiter = createLimiter({
+    name: 'vaultTestLimiter',
     windowMs: 60 * 1000,
     max: 10,
     message: 'Too many vault test/rotate requests — rate limited',
@@ -375,7 +380,7 @@ router.post('/orgs/:orgId/integrations', authenticate(), requireOrgMembership, r
         const {
             integration_type,
             label,
-            credentials,
+            credentials: bodyCredentials,
             endpoint_url,
             auth_type,
             headers,
@@ -399,6 +404,10 @@ router.post('/orgs/:orgId/integrations', authenticate(), requireOrgMembership, r
                 message: `Invalid integration type: ${integration_type}`
             });
         }
+
+        // quox#2212: a local inference host stored here (provider connect, TUI /connect) starts
+        // watch-only, the same as `quox llama hosts add`.
+        const credentials = applyWatchOnlyDefaults(integration_type, bodyCredentials);
 
         // Default credential_kind from the integration type's declared
         // credentialKind when the caller didn't specify one, so every
@@ -477,7 +486,9 @@ router.post('/orgs/:orgId/integrations', authenticate(), requireOrgMembership, r
         // SSRF Protection: Validate base_url in credentials if provided
         let privateOllama = null;
         if (credentials && credentials.base_url) {
-            const baseUrlValidation = validateUrlBasic(credentials.base_url, { allowPrivate: lanTargetsAllowed(integration_type) });
+            let baseUrlValidation = validateUrlBasic(credentials.base_url, { allowPrivate: lanTargetsAllowed(integration_type) });
+            // HYPERION-NEXT P13: an org's own Bastion on its private network, admitted exactly when the org egress policy is
+            if (!baseUrlValidation.valid && integration_type === 'bastion') baseUrlValidation = await bastionBaseUrlCheck(integration_type, credentials.base_url, orgId);
             if (!baseUrlValidation.valid) {
                 privateOllama = await privateOllamaGate(req, res, { orgId, integrationType: integration_type, credentials, baseUrlError: baseUrlValidation.error });
                 if (!privateOllama) return;
@@ -639,6 +650,38 @@ function computeLeaseDowngrade(existing, { lease_required, lease_max_duration_mi
  * PUT /orgs/:orgId/integrations/:id
  * Update credential (requires re-entering credentials)
  */
+/**
+ * quox#2293: a vault write that would lift a local inference host's watch-only flags (read_only,
+ * no_auto_route) is allowed only from a signed-in org owner or admin through the collector's flags route
+ * (it alone sends the internal service key, after its protected-host check). Writes the 403 and audits the
+ * refusal; -> true when the caller was refused.
+ */
+function refuseWatchOnlyLift(req, res, { orgId, id, integrationType, stored, next }) {
+    const lifted = liftedWatchOnlyFlags(integrationType, stored, next);
+    if (lifted.length === 0) return false;
+    const verdict = authorizeWatchOnlyLift({
+        lifted,
+        viaFlagsRoute: hasValidInternalServiceKey(req),
+        nonHuman: isNonHumanPrincipal(req) || !!req.serviceAccount,
+        role: req.orgMembership?.role
+    });
+    logAudit({
+        action: AuditActions.VAULT_WATCH_ONLY_LIFT,
+        actor: { type: req.serviceAccount ? 'service_account' : 'user', id: req.serviceAccount?.id || req.user?.id },
+        orgId,
+        target: { type: 'integration', id },
+        status: verdict.allowed ? 'success' : 'denied',
+        request: req,
+        metadata: { integration_type: integrationType, lifted, ...(verdict.allowed ? {} : { refused: verdict.reason }) }
+    });
+    if (verdict.allowed) return false;
+    res.status(403).json({
+        error: verdict.reason,
+        message: 'Lifting a local inference host\'s watch-only flags needs an org owner or admin, through `quox llama access <host-id>` (PUT /api/v1/llama/hosts/:id/flags), which also checks the protected-host list. A direct vault write cannot lift them.'
+    });
+    return true;
+}
+
 router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership, requireCapability(Capabilities.SECRETS_WRITE), vaultWriteLimiter, async (req, res) => {
     try {
         const { orgId, id } = req.params;
@@ -768,6 +811,7 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
                     message: validation.message
                 });
             }
+            if (refuseWatchOnlyLift(req, res, { orgId, id, integrationType: existing.integration_type, stored, next: mergedCredentials })) return;
         }
 
         // VAULT-AUDIT P2 (FIX 1): validate against the EFFECTIVE credential_kind
@@ -843,7 +887,9 @@ router.put('/orgs/:orgId/integrations/:id', authenticate(), requireOrgMembership
         // SSRF Protection: Validate base_url in credentials if provided
         let privateOllama = null;
         if (credentials && credentials.base_url) {
-            const baseUrlValidation = validateUrlBasic(credentials.base_url, { allowPrivate: lanTargetsAllowed(existing.integration_type) });
+            let baseUrlValidation = validateUrlBasic(credentials.base_url, { allowPrivate: lanTargetsAllowed(existing.integration_type) });
+            // HYPERION-NEXT P13: an org's own Bastion on its private network, admitted exactly when the org egress policy is
+            if (!baseUrlValidation.valid && existing.integration_type === 'bastion') baseUrlValidation = await bastionBaseUrlCheck(existing.integration_type, credentials.base_url, orgId);
             if (!baseUrlValidation.valid) {
                 privateOllama = await privateOllamaGate(req, res, { orgId, integrationType: existing.integration_type, credentials, integrationId: id, baseUrlError: baseUrlValidation.error });
                 if (!privateOllama) return;
@@ -1044,15 +1090,22 @@ router.post('/orgs/:orgId/integrations/:id/rotate', authenticate(), requireOrgMe
         // SSRF Protection: Validate base_url in credentials if provided
         let privateOllama = null;
         if (credentials.base_url) {
-            const baseUrlValidation = validateUrlBasic(credentials.base_url, { allowPrivate: lanTargetsAllowed(existing.integration_type) });
+            let baseUrlValidation = validateUrlBasic(credentials.base_url, { allowPrivate: lanTargetsAllowed(existing.integration_type) });
+            // HYPERION-NEXT P13: an org's own Bastion on its private network, admitted exactly when the org egress policy is
+            if (!baseUrlValidation.valid && existing.integration_type === 'bastion') baseUrlValidation = await bastionBaseUrlCheck(existing.integration_type, credentials.base_url, orgId);
             if (!baseUrlValidation.valid) {
                 privateOllama = await privateOllamaGate(req, res, { orgId, integrationType: existing.integration_type, credentials, integrationId: id, baseUrlError: baseUrlValidation.error });
                 if (!privateOllama) return;
             }
         }
 
+        // quox#2293: a rotation keeps the stored watch-only flags it leaves out, and may not lift them.
+        const storedForRotate = getDecryptedCredential(id)?.credentials;
+        const rotated = carryWatchOnlyFlags(existing.integration_type, storedForRotate, credentials);
+        if (refuseWatchOnlyLift(req, res, { orgId, id, integrationType: existing.integration_type, stored: storedForRotate, next: rotated })) return;
+
         // Rotate credential (re-encrypts with new IV + authTag)
-        const updated = rotateCredential(id, credentials, expires_at);
+        const updated = rotateCredential(id, rotated, expires_at);
 
         if (!updated) {
             return res.status(500).json({
@@ -1275,14 +1328,20 @@ router.get('/me/cross-org-credentials', authenticate(), (req, res) => {
 });
 
 /**
- * POST /orgs/:targetOrgId/integrations/copy-from/:sourceCredentialId
+ * POST /orgs/:orgId/integrations/copy-from/:sourceCredentialId
  *
  * Copy an existing credential from a sibling org into the active org.
  * The caller must:
  *   - belong to the target org with SECRETS_WRITE (enforced by middleware)
- *   - belong to the source org (verified inline — no SECRETS_VIEW gate
- *     because the user is only re-using their own access, not exposing
- *     the secret material outside this trust boundary).
+ *   - hold SECRETS_WRITE in the source org too (verified inline; the
+ *     secret is never revealed, but a copy lets the target org's agents
+ *     USE it, so a viewer of the source may not copy). Only an ACTIVE,
+ *     unexpired membership in a live org counts, the getUserOrgs rule (db/index.js):
+ *     a removed, suspended, invited or left member copies nothing
+ *     (VULCAN FND_01M94XJGSS7WF1PH0ZATG60KHE).
+ *
+ * The target org is :orgId, the param requireOrgMembership reads: the route
+ * declared :targetOrgId, so every call answered 400 org_id_required.
  *
  * The new credential is encrypted under the same instance key. Defaults
  * to is_default=true only when the target org has no existing default
@@ -1290,14 +1349,14 @@ router.get('/me/cross-org-credentials', authenticate(), (req, res) => {
  * existing default.
  */
 router.post(
-    '/orgs/:targetOrgId/integrations/copy-from/:sourceCredentialId',
+    '/orgs/:orgId/integrations/copy-from/:sourceCredentialId',
     authenticate(),
     requireOrgMembership,
     requireCapability(Capabilities.SECRETS_WRITE),
     vaultWriteLimiter,
     async (req, res) => {
         try {
-            const { targetOrgId, sourceCredentialId } = req.params;
+            const { orgId: targetOrgId, sourceCredentialId } = req.params;
             const { label, makeDefault } = req.body || {};
 
             // Confirm source exists and the caller is a member of its org.
@@ -1316,12 +1375,22 @@ router.post(
             }
 
             const membership = getDb().prepare(
-                'SELECT 1 FROM org_memberships WHERE org_id = ? AND user_id = ?'
+                `SELECT om.role, om.custom_role_id, om.expires_at FROM org_memberships om JOIN orgs o ON o.id = om.org_id
+                 WHERE om.org_id = ? AND om.user_id = ? AND om.status = 'active' AND o.deleted_at IS NULL`
             ).get(source.org_id, req.user.id);
-            if (!membership) {
+            const expired = membership?.expires_at && Date.parse(membership.expires_at) <= Date.now();
+            // The source side needs secrets.write too, the capability the target side requires (VULCAN on 22c43ee38):
+            // without it an active viewer could copy a credential into an org they admin and use it there. Same
+            // resolution as requireOrgMembership's req.hasCap: built-in role caps plus any custom role overlay.
+            const canWriteSource = membership && !expired && hasCapability(
+                { type: 'user', id: req.user.id, orgRole: membership.role, customRoleId: membership.custom_role_id || null },
+                Capabilities.SECRETS_WRITE,
+                { db: getDb(), orgId: source.org_id },
+            );
+            if (!canWriteSource) {
                 return res.status(403).json({
                     error: 'forbidden',
-                    message: 'You are not a member of the source organization'
+                    message: 'You need permission to manage secrets in the source organization to copy from it'
                 });
             }
 
@@ -1356,6 +1425,31 @@ router.post(
                     via: 'cross-org-copy',
                 }
             );
+
+            // HERALD-2149 (quoxai/quox#2149): a cross-org copy is AEE-witnessed like every other vault
+            // write (the delete route's quox.vault.credential.deleted, above). Fire-and-forget; ids,
+            // orgs, type and label only, never a value, key_preview or ciphertext.
+            try {
+                const { emitEnvelope } = await import('../lib/aeeClient.js');
+                emitEnvelope({
+                    from: `human.${req.user.id}`,
+                    to: 'audit.system',
+                    intent: 'quox.vault.credential.copied',
+                    corr: `VAULT_${created.id}`,
+                    org_id: targetOrgId,
+                    payload: {
+                        credential_id: created.id,
+                        org_id: targetOrgId,
+                        source_credential_id: sourceCredentialId,
+                        source_org_id: source.org_id,
+                        actor_id: req.user.id,
+                        integration_type: created.integration_type,
+                        label: created.label,
+                        credential_kind: created.credential_kind || undefined,
+                        via: 'integrations-copy-from-route',
+                    },
+                });
+            } catch (e) { /* audit is fire-and-forget */ }
 
             res.status(201).json({
                 ...created,

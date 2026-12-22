@@ -43,7 +43,9 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-const TARGET_KINDS = Object.freeze(['competitor', 'supplier', 'market', 'other']);
+// QINTEL-INTEL phase 1: `self` is the org itself (at most one live per org), so a comparison has an "us" row.
+const TARGET_KINDS = Object.freeze(['competitor', 'supplier', 'market', 'other', 'self']);
+const { VALUE_TYPES, parseTyped, typedValue } = require('./values.js');
 const HYPOTHESIS_STATUSES = Object.freeze(['open', 'supported', 'contradicted', 'retired']);
 const BANDS = Object.freeze(['low', 'medium', 'high']);
 const STANCES = Object.freeze(['supports', 'contradicts']);
@@ -102,7 +104,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS intel_targets (
     org_id TEXT NOT NULL,
     id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('competitor','supplier','market','other')),
+    kind TEXT NOT NULL CHECK (kind IN ('competitor','supplier','market','other','self')),
     name TEXT NOT NULL,
     why_watched TEXT,
     created_by_kind TEXT NOT NULL,
@@ -225,14 +227,122 @@ const SCHEMA = `
     PRIMARY KEY (org_id, id),
     UNIQUE (org_id, kind, row_id)
   );
+  CREATE TABLE IF NOT EXISTS intel_catalogue (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('number','money','text','bool')),
+    unit TEXT,
+    currency TEXT,
+    created_by_kind TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, id),
+    UNIQUE (org_id, name)
+  );
+  ${appendOnly('intel_catalogue')}
+  CREATE TABLE IF NOT EXISTS intel_sources (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    variable TEXT NOT NULL,
+    anchor TEXT,
+    created_by_kind TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, id)
+  );
+  CREATE INDEX IF NOT EXISTS intel_sources_t ON intel_sources (org_id, target_id);
+  CREATE TABLE IF NOT EXISTS intel_source_removals (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, id),
+    UNIQUE (org_id, source_id)
+  );
+  CREATE TABLE IF NOT EXISTS intel_snapshots (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    research_read_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    final_url TEXT,
+    title TEXT,
+    content_hash TEXT NOT NULL,
+    content TEXT NOT NULL,
+    truncated INTEGER NOT NULL,
+    envelope_id TEXT,
+    fetched_at TEXT NOT NULL,
+    recorded_by_kind TEXT NOT NULL,
+    recorded_by TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, id)
+  );
+  CREATE INDEX IF NOT EXISTS intel_snapshots_s ON intel_snapshots (org_id, source_id, recorded_at);
+  -- The saved page text, once per distinct version of a source's page (QINTEL-INTEL phase 3 retention cap). Deliberately
+  -- NOT append-only: sources.js keeps only the newest MAX_COPIES_PER_SOURCE versions per source and deletes older text,
+  -- witnessed as quox.intel.snapshot.prune. The intel_snapshots row (read id, content hash, when) is never touched.
+  CREATE TABLE IF NOT EXISTS intel_snapshot_bodies (
+    org_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    content TEXT NOT NULL,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, source_id, content_hash)
+  );
+  CREATE INDEX IF NOT EXISTS intel_snapshot_bodies_s ON intel_snapshot_bodies (org_id, source_id, last_seen_at);
+  CREATE TABLE IF NOT EXISTS intel_changes (
+    org_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    variable TEXT NOT NULL,
+    source_id TEXT,
+    snapshot_id TEXT,
+    from_state_id TEXT NOT NULL,
+    to_state_id TEXT NOT NULL,
+    from_value TEXT NOT NULL,
+    to_value TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (org_id, id)
+  );
+  CREATE INDEX IF NOT EXISTS intel_changes_t ON intel_changes (org_id, target_id, at);
+  ${appendOnly('intel_sources')}
+  ${appendOnly('intel_source_removals')}
+  ${appendOnly('intel_snapshots')}
+  ${appendOnly('intel_changes')}
   ${appendOnly('intel_states')}
   ${appendOnly('intel_hypothesis_evidence')}
   ${appendOnly('intel_hypothesis_events')}
   ${appendOnly('intel_withdrawals')}
 `;
 
+/**
+ * QINTEL-INTEL phase 1 migration: an intel.db made before the `self` kind has intel_targets with the old kind CHECK,
+ * which SQLite cannot alter. The table (no triggers, no indexes beyond its key) is rebuilt once, every row copied as
+ * is. Existing observations are untouched: a variable name with no catalogue entry reads as text.
+ */
+function migrateTargetKinds(db) {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'intel_targets'").get();
+  if (!row || /'self'/.test(row.sql)) return false;
+  db.transaction(() => {
+    db.exec('ALTER TABLE intel_targets RENAME TO intel_targets_pre_self');
+    db.exec(SCHEMA.slice(SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS intel_targets'), SCHEMA.indexOf('CREATE TABLE IF NOT EXISTS intel_variables')));
+    db.exec('INSERT INTO intel_targets (org_id, id, kind, name, why_watched, created_by_kind, created_by, created_at) SELECT org_id, id, kind, name, why_watched, created_by_kind, created_by, created_at FROM intel_targets_pre_self ORDER BY rowid');
+    db.exec('DROP TABLE intel_targets_pre_self');
+  })();
+  return true;
+}
+
 function ensure(db) {
   db.exec(SCHEMA);
+  migrateTargetKinds(db);
   _db = db;
   return db;
 }
@@ -482,8 +592,14 @@ function createTarget(db, ctx, input, { now = Date.now() } = {}) {
   const name = str(body.name, 'name', 200, { required: true });
   const why = str(body.why_watched, 'why_watched', 2000);
   const id = newId('tgt');
-  db.prepare('INSERT INTO intel_targets (org_id, id, kind, name, why_watched, created_by_kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(ctx.orgId, id, kind, name, why, ctx.actorKind, actorOf(ctx), now);
+  db.transaction(() => {
+    if (kind === 'self') {
+      const mine = db.prepare(`SELECT id FROM intel_targets t WHERE t.org_id = ? AND t.kind = 'self' AND ${liveSql('t', 'target')}`).get(ctx.orgId);
+      if (mine) throw new IntelError('self_exists', 409, `your org already has its own row (${mine.id}); there is one self target per org`, { target_id: mine.id });
+    }
+    db.prepare('INSERT INTO intel_targets (org_id, id, kind, name, why_watched, created_by_kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ctx.orgId, id, kind, name, why, ctx.actorKind, actorOf(ctx), now);
+  }).immediate();
   witness(ctx, 'quox.intel.target.create', { target_id: id, kind });
   return targetView(targetRow(db, ctx, id));
 }
@@ -495,7 +611,14 @@ function observe(db, ctx, targetId, input, { now = Date.now() } = {}) {
   const t = targetRow(db, ctx, targetId);
   assertNotWithdrawn(db, ctx, 'target', t.id);
   const name = str(body.variable, 'variable', 120, { required: true });
-  const value = str(body.value, 'value', 4000, { required: true });
+  let value = str(body.value, 'value', 4000, { required: true });
+  // A catalogued variable keeps its type: the value is parsed and stored in canonical form, or refused.
+  const def = catalogueRow(db, ctx, name);
+  if (def && def.type !== 'text') {
+    const p = parseTyped(def.type, value, { currency: def.currency });
+    if (!p.ok) throw new IntelError('invalid_value', 400, `${name} is a ${def.type} variable: ${p.reason}`, { variable: name, type: def.type });
+    value = p.value;
+  }
   const observedAt = timeOf(body.observed_at, 'observed_at', now);
   const refs = checkRefs(ctx, body.evidence);
   const actor = actorOf(ctx);
@@ -641,6 +764,126 @@ function resolvePrediction(db, ctx, predictionId, input, { now = Date.now() } = 
   return predictionView(predictionRow(db, ctx, p.id));
 }
 
+// ── variable catalogue and comparison (QINTEL-INTEL phase 1) ───────────────
+// One catalogue per org: a variable name means the same thing on every target, with a type (number, money, text,
+// bool), an optional unit and, for money, a currency. Append-only like the states: a definition is never edited.
+const CURRENCY_RE = /^[A-Z]{3}$/;
+const COMPARE_MAX_VARS = 50;
+function catalogueRow(db, ctx, name) {
+  return db.prepare('SELECT * FROM intel_catalogue WHERE org_id = ? AND name = ?').get(ctx.orgId, String(name || '')) || null;
+}
+const catalogueView = (r) => ({
+  id: r.id, name: r.name, type: r.type, unit: r.unit, currency: r.currency,
+  created_by_kind: r.created_by_kind, created_by: r.created_by, created_at: iso(r.created_at),
+});
+
+function listCatalogue(db, ctx) {
+  requireCtx(ctx);
+  return db.prepare('SELECT * FROM intel_catalogue WHERE org_id = ? ORDER BY created_at, rowid LIMIT ?').all(ctx.orgId, LIST_MAX).map(catalogueView);
+}
+
+/** Define a variable in the org's catalogue. A name already defined is 409; a name whose live observations do not
+ *  parse as the new type is 409 with the count (nothing is rewritten). */
+function defineVariable(db, ctx, input, { now = Date.now() } = {}) {
+  requireCtx(ctx);
+  const body = input || {};
+  const name = str(body.name, 'name', 120, { required: true });
+  const type = oneOf(typeof body.type === 'string' ? body.type.trim() : body.type, 'type', VALUE_TYPES);
+  const unit = str(body.unit, 'unit', 40);
+  const cur = str(body.currency, 'currency', 3);
+  const currency = cur ? cur.toUpperCase() : null;
+  if (currency && !CURRENCY_RE.test(currency)) throw new IntelError('invalid_input', 400, 'currency is a three-letter ISO code, e.g. USD');
+  if (type === 'money' && !currency) throw new IntelError('invalid_input', 400, 'a money variable needs a currency (a three-letter ISO code, e.g. USD)');
+  if (currency && type !== 'money') throw new IntelError('invalid_input', 400, 'only a money variable has a currency');
+  const id = newId('cv');
+  db.transaction(() => {
+    const had = catalogueRow(db, ctx, name);
+    if (had) throw new IntelError('already_defined', 409, `${name} is already defined as ${had.type}; a definition is never edited`, { variable: name, type: had.type });
+    if (type !== 'text') {
+      const values = db.prepare(`SELECT s.value FROM intel_states s JOIN intel_variables v ON v.org_id = s.org_id AND v.id = s.variable_id
+        WHERE s.org_id = ? AND v.name = ? AND ${liveSql('s', 'state')}`).all(ctx.orgId, name);
+      const bad = values.filter((r) => !parseTyped(type, r.value, { currency }).ok).length;
+      if (bad) throw new IntelError('incompatible_values', 409, `${bad} recorded value(s) of ${name} are not ${type} values; withdraw or keep them as text`, { variable: name, count: bad });
+    }
+    db.prepare('INSERT INTO intel_catalogue (org_id, id, name, type, unit, currency, created_by_kind, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ctx.orgId, id, name, type, unit, currency, ctx.actorKind, actorOf(ctx), now);
+  }).immediate();
+  witness(ctx, 'quox.intel.variable.define', { catalogue_id: id, type });
+  return catalogueView(db.prepare('SELECT * FROM intel_catalogue WHERE org_id = ? AND id = ?').get(ctx.orgId, id));
+}
+
+/**
+ * The comparison matrix: rows are live targets (the org's own `self` row first, always included), columns are
+ * variables, each cell the newest live observation with its typed value, raw text, last-seen time and sources.
+ * kind narrows the other rows; vars picks and orders the columns (an unknown name is 400). For number and money
+ * columns a cell carries delta_vs_self when the self row has a value.
+ */
+function compare(db, ctx, { kind, vars } = {}) {
+  requireCtx(ctx);
+  if (kind !== undefined) oneOf(kind, 'kind', TARGET_KINDS);
+  let wanted = null;
+  if (vars !== undefined && vars !== null) {
+    if (!Array.isArray(vars)) throw new IntelError('invalid_input', 400, 'vars is a list of variable names');
+    wanted = [...new Set(vars.map((v) => str(v, 'variable', 120)).filter(Boolean))];
+    if (wanted.length > COMPARE_MAX_VARS) throw new IntelError('invalid_input', 400, `at most ${COMPARE_MAX_VARS} variables`);
+    if (!wanted.length) wanted = null;
+  }
+  const live = liveSql('t', 'target');
+  const targets = (kind
+    ? db.prepare(`SELECT * FROM intel_targets t WHERE t.org_id = ? AND (t.kind = ? OR t.kind = 'self') AND ${live} LIMIT ?`).all(ctx.orgId, kind, LIST_MAX)
+    : db.prepare(`SELECT * FROM intel_targets t WHERE t.org_id = ? AND ${live} LIMIT ?`).all(ctx.orgId, LIST_MAX))
+    .sort((a, b) => (a.kind === 'self') !== (b.kind === 'self') ? (a.kind === 'self' ? -1 : 1)
+      : a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.created_at - b.created_at);
+  const ids = new Set(targets.map((t) => t.id));
+  const latest = new Map();
+  const observedNames = new Set();
+  for (const s of db.prepare(`SELECT s.*, v.name AS variable FROM intel_states s JOIN intel_variables v ON v.org_id = s.org_id AND v.id = s.variable_id
+      WHERE s.org_id = ? AND ${liveSql('s', 'state')} ORDER BY s.observed_at DESC, s.recorded_at DESC, s.rowid DESC`).all(ctx.orgId)) {
+    if (!ids.has(s.target_id)) continue;
+    observedNames.add(s.variable);
+    const k = `${s.target_id}\u0000${s.variable}`;
+    if (!latest.has(k)) latest.set(k, s);
+  }
+  const catalogue = new Map(listCatalogue(db, ctx).map((c) => [c.name, c]));
+  let names;
+  if (wanted) {
+    const unknown = wanted.filter((n) => !catalogue.has(n) && !observedNames.has(n));
+    if (unknown.length) throw new IntelError('unknown_variable', 400, `no variable named ${unknown.join(', ')} is defined or observed in this org`, { variables: unknown });
+    names = wanted;
+  } else {
+    names = [...catalogue.keys(), ...[...observedNames].filter((n) => !catalogue.has(n)).sort()];
+  }
+  const variables = names.map((n) => {
+    const c = catalogue.get(n);
+    return c ? { name: n, type: c.type, unit: c.unit, currency: c.currency, defined: true } : { name: n, type: 'text', unit: null, currency: null, defined: false };
+  });
+  const cellOf = (t, v) => {
+    const s = latest.get(`${t.id}\u0000${v.name}`);
+    if (!s) return null;
+    return {
+      value: typedValue(v.type, s.value, { currency: v.currency }), raw: s.value,
+      observed_at: iso(s.observed_at), recorded_at: iso(s.recorded_at), state_id: s.id, sources: JSON.parse(s.evidence_json),
+    };
+  };
+  const self = targets.find((t) => t.kind === 'self') || null;
+  const rows = targets.map((t) => {
+    const cells = {};
+    for (const v of variables) cells[v.name] = cellOf(t, v);
+    return { target: { id: t.id, kind: t.kind, name: t.name }, cells };
+  });
+  if (self) {
+    const selfCells = rows[0].cells;
+    for (const r of rows.slice(1)) {
+      for (const v of variables) {
+        if (v.type !== 'number' && v.type !== 'money') continue;
+        const c = r.cells[v.name]; const sc = selfCells[v.name];
+        if (c && sc && typeof c.value === 'number' && typeof sc.value === 'number') c.delta_vs_self = Number((c.value - sc.value).toFixed(6));
+      }
+    }
+  }
+  return { as_of: new Date().toISOString(), kind: kind || 'all', self_target_id: self ? self.id : null, variables, rows };
+}
+
 // ── withdraw (undo an add) ─────────────────────────────────────────────────
 const WITHDRAW_TABLES = Object.freeze({
   target: { table: 'intel_targets', byKind: 'created_by_kind', by: 'created_by' },
@@ -698,5 +941,7 @@ module.exports = {
   TARGET_KINDS, HYPOTHESIS_STATUSES, BANDS, STANCES, OUTCOMES, REF_KINDS, WITHDRAW_KINDS, withdrawItem,
   IntelError, ensure, openIntelDb, isReady, handle, setAudit, setRefCheck, setAsyncRefCheck, preverifyRefs, _setDbForTest,
   listTargets, getModel, createTarget, observe, addHypothesis, addEvidence, reassessHypothesis, addPrediction, resolvePrediction,
-  afterEvidence,
+  afterEvidence, VALUE_TYPES, defineVariable, listCatalogue, compare, migrateTargetKinds,
+  // QINTEL-INTEL phase 2 (lib/intel/sources.js): the same input, scoping and witness helpers, never a second copy.
+  _h: { requireCtx, str, oneOf, newId, witness, liveSql, targetRow, assertNotWithdrawn, actorOf, iso, catalogueRow, isPersonAdmin },
 };

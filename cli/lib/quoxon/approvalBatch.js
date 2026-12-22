@@ -46,19 +46,24 @@ const cardBatchable = (c) => Boolean(c && c.inboxItemId && c.tool && cardAgent(c
  * The batch the head card belongs to, or null (a lone card). `cards` is the queue in the order shown.
  * -> { head, agent, tool, cards, heldDeletes, heldOther }. heldDeletes / heldOther count the same agent's destructive
  * and other risky cards inside the same window: they are NOT in `cards` and keep their own card.
+ * `hold(card)` (quox#2263): true for a card that would hide part of its command; it is never in the batch, so one y
+ * never approves lines nobody saw, and it is counted in heldHidden.
  */
-export function batchFor(cards, head) {
-  if (!cardBatchable(head)) return null;
+export function batchFor(cards, head, { hold = null } = {}) {
+  const hidden = (c) => Boolean(hold && hold(c));
+  const ok = (c) => cardBatchable(c) && !hidden(c);
+  if (!ok(head)) return null;
   const k = key(cardAgent(head), head.tool);
-  const mates = cards.filter(c => cardBatchable(c) && key(cardAgent(c), c.tool) === k).map(c => ({ c, t: cardTime(c) }));
+  const mates = cards.filter(c => ok(c) && key(cardAgent(c), c.tool) === k).map(c => ({ c, t: cardTime(c) }));
   const me = mates.find(m => m.c === head) || mates.find(m => m.c.callId === head.callId);
   if (!me) return null;
   const chain = chainFrom(mates, me, BATCH_WINDOW_MS);
   if (chain.length < 2) return null;
   const members = chain.map(m => m.c);
   const lo = chain[0].t - BATCH_WINDOW_MS; const hi = chain[chain.length - 1].t + BATCH_WINDOW_MS;
-  const held = cards.filter(c => c !== head && !members.includes(c) && cardAgent(c) && String(cardAgent(c)).trim().toLowerCase() === String(cardAgent(head)).trim().toLowerCase() && cardHeld(c) && cardTime(c) >= lo && cardTime(c) <= hi);
-  return { head, agent: cardAgent(head), tool: head.tool, cards: members, heldDeletes: held.filter(c => c.destructive).length, heldOther: held.filter(c => !c.destructive).length };
+  const held = cards.filter(c => c !== head && !members.includes(c) && cardAgent(c) && String(cardAgent(c)).trim().toLowerCase() === String(cardAgent(head)).trim().toLowerCase() && (cardHeld(c) || hidden(c)) && cardTime(c) >= lo && cardTime(c) <= hi);
+  const cut = held.filter(c => !cardHeld(c));
+  return { head, agent: cardAgent(head), tool: head.tool, cards: members, heldDeletes: held.filter(c => c.destructive).length, heldOther: held.filter(c => !c.destructive && cardHeld(c)).length, heldHidden: cut.length };
 }
 
 /** The card's text: title, the item lines (at most 8, then "+K more"), the held-back note and the footer. */
@@ -69,6 +74,7 @@ export function batchModel(b) {
   const notes = [];
   if (b.heldDeletes) notes.push(`+${b.heldDeletes} delete${b.heldDeletes === 1 ? '' : 's'} held for you one by one`);
   if (b.heldOther) notes.push(`+${b.heldOther} held for you one by one (risky)`);
+  if (b.heldHidden) notes.push(`+${b.heldHidden} held for you one by one (too long to show here, v shows all of it)`);
   return { n, title: `⚠ ${b.agent} wants to run ${b.tool} on ${n} items`, lines, more: more > 0 ? `+${more} more · p to see all` : null, notes, keys: `y approve all ${n} · n deny all ${n} · p pick one by one · Tab later` };
 }
 

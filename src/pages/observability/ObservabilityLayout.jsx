@@ -14,7 +14,7 @@ import { Link, NavLink, Outlet } from 'react-router-dom'
 import { useFeedbackStats } from '../../hooks/useFeedbackStats'
 import {
     LayoutDashboard, Activity, ScrollText, MessageSquare,
-    AlertTriangle, BookOpen, ArrowLeft,
+    AlertTriangle, BookOpen, ArrowLeft, Server,
 } from 'lucide-react'
 import './observability.css'
 
@@ -27,6 +27,9 @@ const NAV_ITEMS = [
     { path: '',         label: 'Overview',      icon: LayoutDashboard, end: true },
     { path: 'health',   label: 'Service Health', icon: Activity },
     { path: 'logs',     label: 'System Logs',   icon: ScrollText },
+    // COLLECTOR-RES P4: the collector's own runtime (boot state, loop lag,
+    // jobs), the dashboard face of `quox collector status | jobs`.
+    { path: 'collector', label: 'Collector',    icon: Server },
 ]
 
 const SUPPORT_ITEMS = [

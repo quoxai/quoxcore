@@ -17,6 +17,14 @@ const URGENCY_ORDER = { now: 0, today: 1, 'this week': 2, whenever: 3, fyi: 4 };
 // The office brief's answer_rule when it cannot see a source. A constant (it rides delegate_to_agent to the parent).
 const OFFICE_BLIND_RULE = "Start the answer with what the brief could not check: name each source exactly as the brief's first line does (for example: I couldn't check your approvals), before anything else. Never fold them into a count like 'four sources'. Never say nothing needs you: do not use the phrases 'nothing needs you', 'all clear', 'everything is fine' or 'you're all caught up' at all, not even to deny them; say what you could not check instead.";
 
+// The ranked brief's answer_rule (proof lucid/lucid-goal-ranking-explained ev_mxev54j5_391747, 2026-12-08): chat reworded
+// an item's value reasons ("LUCID guessed that"), so the guess was said only by luck. A constant, like OFFICE_BLIND_RULE.
+const VALUE_REASONS_RULE = `When you give an item's score or say why it scores what it does, quote its value reasons word for word (for example: ${require('./intelligence/valueScorer.js').GUESS_REASON}). Never reword a reason.`;
+
+// Proof lucid/lucid-goal-ranking-explained ev_mxlyks2q_922761 (2026-12-13): a ranking question was answered from the
+// office brief, which is never ranked. With goal ranking on, the office read says where the ranking is. A constant.
+const OFFICE_RANKING_NOTE = 'This office brief is not ranked by goals and carries no scores. For goal ranking, a score or why an item ranks where it does, call lucid_brief again without a profile.';
+
 function requireOrg(ctx) {
   if (!ctx || !ctx.orgId) throw new Error('org_context_required: LUCID tools need an authenticated org context.');
   return ctx.orgId;
@@ -240,7 +248,7 @@ function describeSettingsProposal(input, ctx = {}) {
 const LUCID_TOOLS = {
   lucid_brief: {
     name: 'lucid_brief',
-    description: "START HERE for 'what's going on', 'what needs me', 'anything I should know'. LUCID's short brief for the person: one conclusion and at most three items, goals they set first, then what is waiting on them, then what went wrong today, then what LUCID cannot see. Already in plain words with no ids. Relay it as it is; do not add counts, ids or the backlog. Repeat every source it says it cannot see, in full, and never fill one of those in from another tool in the same reply (if the brief could not check approvals, say approvals could not be checked, not 'no approvals waiting'). Use lucid_situation only when they ask for detail. Read-only, never moves a cursor. surface 'voice' for the phone. profile 'office' for the person's own office brief (what Ladon briefs on): use profile 'office' whenever the person asks about their own day ('anything need me today?', 'what does today look like?', 'what's on my plate?'), because only that brief says which of their own sources (approvals, promises, tasks, goals, mail, calendar) it could not read.",
+    description: "START HERE for 'what's going on', 'what needs me', 'anything I should know'. LUCID's short brief for the person: one conclusion and at most three items, goals they set first, then what is waiting on them, then what went wrong today, then what LUCID cannot see. Already in plain words with no ids. Relay it as it is; do not add counts, ids or the backlog. Repeat every source it says it cannot see, in full, and never fill one of those in from another tool in the same reply (if the brief could not check approvals, say approvals could not be checked, not 'no approvals waiting'). Use lucid_situation only when they ask for detail. Never give a count of what needs the person from the brief (it holds at most three items): that count is lucid_situation's needs_you_total. When ranking is 'value' (the Pro goal-ranking switch is on), each item carries value: score, safety (a safety item always leads and has no score) and reasons; give a score or its reasons only when the person asks how the brief is ranked. For goal ranking, a score or why an item ranks where it does, call it WITHOUT a profile: the office brief is never ranked and carries no scores. Read-only, never moves a cursor. surface 'voice' for the phone. profile 'office' for the person's own office brief (what Ladon briefs on): use profile 'office' whenever the person asks about their own day ('anything need me today?', 'what does today look like?', 'what's on my plate?'), because only that brief says which of their own sources (approvals, promises, tasks, goals, mail, calendar) it could not read.",
     input_schema: {
       type: 'object',
       properties: {
@@ -261,13 +269,18 @@ const LUCID_TOOLS = {
           // journey-ladon-honest-when-blind ev_mwzdcau9_33d029 (2026-11-27): the unseen sources were relayed as "four
           // sources". KEEP IT CONSTANT: delegateAnswerRules lifts it to the delegating turn (no store text in here).
           const blind = b.cannot_see.names.length ? { answer_rule: OFFICE_BLIND_RULE } : {};
-          return { success: true, profile: 'office', brief: b.text, headline: b.headline, items: b.items.map(({ say, why, refs }) => ({ say, why, sources: refs })), more_available: b.more_available, cannot_see: b.cannot_see.names, state: b.state, ...blind };
+          const ranked = require('./intelligence/briefService.js').valueScorerEnabled(orgId) ? { ranking_note: OFFICE_RANKING_NOTE } : {};
+          return { success: true, profile: 'office', brief: b.text, headline: b.headline, items: b.items.map(({ say, why, refs }) => ({ say, why, sources: refs })), more_available: b.more_available, cannot_see: b.cannot_see.names, state: b.state, ...blind, ...ranked };
         }
         const { briefFor, warmPlanFor } = require('./intelligence/briefService.js');
         await warmPlanFor(orgId); // LI-4 tiers: confirm the plan before a Pro switch shapes the brief
         const b = briefFor({ orgId, userId: ctx.userId ? String(ctx.userId) : null, actorKind: 'agent', actorId: ctx.agentId || 'lucid' },
           { surface: (input && input.surface) || 'chat', detail: input && input.detail });
-        return { success: true, brief: b.text, headline: b.headline, items: b.items.map(({ say, why }) => ({ say, why })), more_available: b.more_available, cannot_see: b.cannot_see.names, degraded: b.degraded };
+        // LI-4 (proof lucid/lucid-goal-ranking-explained, 2026-12-07): with goal ranking on, each item's value (score,
+        // safety, reasons) and the ranking mode reach chat, so "what does the top item score and why" has an answer.
+        return { success: true, brief: b.text, headline: b.headline, ...(b.ranking ? { ranking: b.ranking, answer_rule: VALUE_REASONS_RULE } : {}),
+          items: b.items.map(({ say, why, value }) => ({ say, why, ...(value ? { value } : {}) })),
+          more_available: b.more_available, cannot_see: b.cannot_see.names, degraded: b.degraded };
       } catch (e) {
         return { success: false, error: e.message };
       }
@@ -378,7 +391,7 @@ const LUCID_TOOLS = {
 
   lucid_settings: {
     name: SETTINGS_TOOL,
-    description: "LUCID's Herald switches for this org, and changing them. Goal ranking (value_scorer: ranks the brief by the person's confirmed goals) and the interruption budget (focus_budget on or off, focus_daily_budget a whole number a day) are real switches, and they are Pro features (QuoxMind Pro or Complete). action 'get' returns the current settings and whether this org's plan includes each switch; always call get before saying a switch exists, does not exist, is on or is off, and never say ranking is automatic. action 'set' with settings {value_scorer?, focus_budget?, focus_daily_budget?}: only an org admin or owner may change them; in an org without the plan, turning one on is refused, and you must say so plainly in the refusal's own words (it is a Pro feature, the plan does not include it) and not file anything else; otherwise it files ONE approval card and nothing changes until a person approves it. Turning a switch off is always allowed.",
+    description: "LUCID's Herald switches for this org, and changing them. Goal ranking (value_scorer: ranks the brief by the person's confirmed goals) and the interruption budget (focus_budget on or off, focus_daily_budget a whole number a day) are real switches, and they are Pro features (QuoxMind Pro or Complete). action 'get' returns the current settings and whether this org's plan includes each switch; always call get before saying a switch exists, does not exist, is on or is off, and never say ranking is automatic. action 'set' with settings {value_scorer?, focus_budget?, focus_daily_budget?}: only an org admin or owner may change them; in an org without the plan, turning one on is refused, and you must say so plainly in the refusal's own words (it is a Pro feature, the plan does not include it) and not file anything else; otherwise it files ONE approval card and nothing changes until a person approves it. Turning a switch off is always allowed. get also returns focus_today, today's interruption budget use for the asking person (enabled, budget, spent_today, held_today): use it for 'how much of my interruption budget is left' or 'how many things were held for my brief today', and give those numbers as they are.",
     input_schema: {
       type: 'object',
       properties: {
@@ -403,7 +416,9 @@ const LUCID_TOOLS = {
       if (action === 'get') {
         try {
           const v = await HS.view(orgId);
-          return { success: true, settings: v.settings, plan: v.plan };
+          // Today's budget use for the asking person: counts only, never a held item's text (outside text).
+          const focus_today = require('./herald.js').focusStatus(orgId, { userId: ctx.userId ? String(ctx.userId) : null });
+          return { success: true, settings: v.settings, plan: v.plan, focus_today };
         } catch (e) { return { success: false, error: e.message }; }
       }
       if (action !== 'set') return { success: false, error: 'invalid_action', message: "action must be 'get' or 'set'" };
@@ -540,7 +555,7 @@ const LUCID_TOOLS = {
 
   lucid_situation: {
     name: 'lucid_situation',
-    description: "LUCID's situational awareness for this org: a one-line briefing, what needs the person (who/what/why/when/how, names not ids), the state of each area, and what LUCID cannot see (silent or unconnected sources). Read-only, free, never moves a read cursor. Always report cannot_see; never say a bare 'all clear'. Not the first call when the person asks what needs them today: that is lucid_brief with profile 'office'; use this for the org's operations or when they ask for more detail.",
+    description: "LUCID's situational awareness for this org: a one-line briefing, what needs the person (who/what/why/when/how, names not ids), the state of each area, and what LUCID cannot see (silent or unconnected sources). Read-only, free, never moves a read cursor. Always report cannot_see; never say a bare 'all clear'. Not the first call when the person asks what needs them today: that is lucid_brief with profile 'office'; use this for the org's operations or when they ask for more detail. needs_you_total is LUCID's count of what needs the person. It carries no changed total: for what changed since the person last looked, run `quox lucid since-last`; for what LUCID has told them, use lucid_told.",
     input_schema: {
       type: 'object',
       properties: {
@@ -584,6 +599,43 @@ const LUCID_TOOLS = {
           // Proof lucid/lucid-feed-coverage: the feed count the question asks for, stated outright (live of expected, and which are missing).
           coverage: s.coverage,
           cannot_see: s.cannot_see,
+        };
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+    },
+  },
+
+  // quox#2165 (proof lucid/chatgen-lucid-told ev_mxdwj352_e6bc1e): "what has LUCID told me lately" was answered from
+  // lucid_situation (what needs you now), a different record. Same read and window as `quox lucid told` (replay.toldAt).
+  lucid_told: {
+    name: 'lucid_told',
+    description: "What LUCID has told the person: each step it took to tell them something (in plain words, gist) and how many briefings it gave, over a window (default the last 24 hours, like `quox lucid told`). Use it for 'what has LUCID told me', 'what did LUCID tell me today'. 'Lately' or 'recently' is the default window: leave since unset. This is LUCID's record of what it said, not what is waiting on the person (that is lucid_situation). Name things by their gist as written. Read-only, free.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        since: { type: 'string', description: "Optional window, set only when the person names a window ('this week' is 7d, 'today' is 24h): '24h' (default), '6h', '30m', '2d'." },
+      },
+      required: [],
+    },
+    execute: async (input, ctx) => {
+      try {
+        const orgId = requireOrg(ctx);
+        const since = (input && typeof input.since === 'string' && input.since.trim()) || '24h';
+        const m = /^(\d+)\s*(m|h|d)$/.exec(since);
+        if (!m) return { success: false, error: `'${since.slice(0, 40)}' is not a window: use 24h, 6h, 30m or 2d.` };
+        const to = Date.now();
+        const from = to - Number(m[1]) * { m: 60000, h: 3600000, d: 86400000 }[m[2]];
+        const r = require('./replay.js').toldAt(orgId, from, to);
+        return {
+          success: true,
+          window: since,
+          // ev_mxeqffvt_f58860: every step was paraphrased; the gist is already in plain words.
+          answer_rule: 'Name a few of the things LUCID told the person by quoting their gist word for word, and give the briefing count for this window.',
+          counts: r.counts,
+          told: r.told.map((x) => (x.type === 'herald_step'
+            ? { type: x.type, at: new Date(x.ts).toISOString(), status: x.status, gist: x.gist }
+            : { type: x.type, at: new Date(x.ts).toISOString(), surface: x.surface, kind: x.kind })),
         };
       } catch (e) {
         return { success: false, error: e.message };
@@ -658,4 +710,4 @@ const LUCID_TOOLS = {
   },
 };
 
-module.exports = { LUCID_TOOLS, describeFeedbackProposal, canonicalFeedbackInput, describeSettingsProposal, _setGateForTest };
+module.exports = { LUCID_TOOLS, VALUE_REASONS_RULE, OFFICE_RANKING_NOTE, describeFeedbackProposal, canonicalFeedbackInput, describeSettingsProposal, _setGateForTest };

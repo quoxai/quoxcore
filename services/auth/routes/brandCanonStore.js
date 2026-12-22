@@ -6,7 +6,13 @@
  * query filters org_id; a brand in another org reads as not found. Every write
  * is validated first and audited (createAuditEvent, the quoxhat evidence path)
  * with intents quox.brand.create | update | rule.add | rule.disable | rule.enable
- * | archive | unarchive | default.
+ * | archive | unarchive | default | rename | delete.
+ *
+ * Rename changes the display name on the brand row only (a record change like
+ * archive, never a revision); the slug is the stable id and never changes.
+ * Hard delete (hardDeleteBrand) is the one path that removes rows: an ARCHIVED,
+ * non-default brand plus every revision. The route puts a person and a one-shot
+ * step-up token in front of it (routes/brandCanon.js).
  *
  * Archive is soft and undoable (archived_at/archived_by on the brand row, no
  * row or revision is deleted). An archived brand still reads (show, history,
@@ -23,6 +29,7 @@ import { validateBrandDefinition, validateRule, parseLayer, normaliseBrandDefini
 import { isDefaultRuleId } from '../lib/brandCanon/defaults.js';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_NAME = 120; // display name limit, shared by create and rename
 
 function nowIso() { return new Date().toISOString(); }
 
@@ -139,7 +146,7 @@ export function getBrandHistory(orgId, ref) {
  */
 export function createBrand({ orgId, userId, name, slug, domains, definition, changeReason = null, isDefault = false, ipAddress = null, userAgent = null }) {
     if (typeof name !== 'string' || !name.trim()) return { ok: false, status: 400, errors: ['name is required'] };
-    if (name.trim().length > 120) return { ok: false, status: 400, errors: ['name must be at most 120 characters'] };
+    if (name.trim().length > MAX_NAME) return { ok: false, status: 400, errors: [`name must be at most ${MAX_NAME} characters`] };
     const finalSlug = slug === undefined || slug === null || slug === '' ? slugify(name) : slug;
     if (typeof finalSlug !== 'string' || !SLUG_RE.test(finalSlug)) {
         return { ok: false, status: 400, errors: ['slug must be lowercase letters, digits and hyphens (max 64), starting with a letter or digit'] };
@@ -318,6 +325,103 @@ export function setDefaultBrand({ orgId, userId, ref, ipAddress = null, userAgen
         metadata: { slug: row.slug, revision: row.current_revision, previous_default: prev ? prev.slug : null },
     });
     return { ok: true, result: { ...getBrand(orgId, row.id), changed: true, previous_default: previousDefault } };
+}
+
+/**
+ * Change the brand's display name only. The slug, id, revision and definition stay.
+ * Refused: a blank name or one over MAX_NAME (400), an archived brand (409 brand_archived),
+ * a name another LIVE brand in the org carries, case-insensitive (409 name_taken, since a
+ * brand can be addressed by its exact display name), and a name equal to another brand's
+ * slug (409 name_is_slug: findRow would then refuse that slug as ambiguous). The same name
+ * again answers ok with changed:false and writes no audit event.
+ */
+export function renameBrand({ orgId, userId, ref, name, ipAddress = null, userAgent = null }) {
+    if (typeof name !== 'string' || !name.trim()) return { ok: false, status: 400, errors: ['name is required'] };
+    const next = name.trim();
+    if (next.length > MAX_NAME) return { ok: false, status: 400, errors: [`name must be at most ${MAX_NAME} characters`] };
+    const row = findRow(orgId, ref);
+    if (!row) return notFound();
+    if (row.archived_at) {
+        return { ok: false, status: 409, code: 'brand_archived', errors: [`brand '${row.slug}' is archived; unarchive it (quox brand unarchive ${row.slug}) before renaming it`] };
+    }
+    if (row.name === next) return { ok: true, result: { ...getBrand(orgId, row.id), changed: false, previous_name: row.name } };
+    const taken = prepare('SELECT slug FROM brands WHERE org_id = ? AND id != ? AND archived_at IS NULL AND lower(trim(name)) = lower(?) LIMIT 1').get(orgId, row.id, next);
+    if (taken) {
+        return { ok: false, status: 409, code: 'name_taken', errors: [`another brand in this org (${taken.slug}) is already called '${next}'; pick a different name`] };
+    }
+    const slugClash = prepare('SELECT slug FROM brands WHERE org_id = ? AND id != ? AND slug = lower(?) LIMIT 1').get(orgId, row.id, next);
+    if (slugClash) {
+        return { ok: false, status: 409, code: 'name_is_slug', errors: [`'${next}' is the slug of another brand (${slugClash.slug}); a brand named that would make the slug ambiguous, pick a different name`] };
+    }
+    const now = nowIso();
+    const changed = prepare('UPDATE brands SET name = ?, updated_at = ? WHERE id = ? AND org_id = ? AND archived_at IS NULL AND name = ?')
+        .run(next, now, row.id, orgId, row.name);
+    if (!changed.changes) return { ok: false, status: 409, code: 'conflict', errors: ['brand changed while renaming, retry'] };
+    audit({
+        orgId, userId, action: 'quox.brand.rename', brandId: row.id, ipAddress, userAgent,
+        metadata: { slug: row.slug, revision: row.current_revision, old_name: row.name, new_name: next },
+    });
+    return { ok: true, result: { ...getBrand(orgId, row.id), changed: true, previous_name: row.name } };
+}
+
+/** Rules across the brand layer and every audience/channel layer of a definition. */
+function countRules(def) {
+    let n = Array.isArray(def?.rules) ? def.rules.length : 0;
+    for (const group of Object.values(def?.layers || {})) {
+        for (const layer of Object.values(group || {})) n += Array.isArray(layer?.rules) ? layer.rules.length : 0;
+    }
+    return n;
+}
+
+/**
+ * The refusal (or null) for hard-deleting `ref`, without changing anything. The route calls this
+ * BEFORE asking for a step-up token, so a person is never asked for their PIN for a delete that
+ * cannot happen. hardDeleteBrand re-checks the same rails inside its transaction.
+ */
+export function brandDeleteRefusal(orgId, ref) {
+    const row = findRow(orgId, ref);
+    if (!row) return notFound();
+    if (!row.archived_at) {
+        return { ok: false, status: 409, code: 'brand_not_archived', errors: [`brand '${row.slug}' is not archived. Archive it first (quox brand archive ${row.slug}); only an archived brand can be permanently deleted`] };
+    }
+    if (row.is_default === 1) {
+        return { ok: false, status: 409, code: 'default_brand', errors: [`brand '${row.slug}' is the organisation's default brand and can never be deleted`] };
+    }
+    return null;
+}
+
+/**
+ * PERMANENT delete: the brand row and every revision (so every rule) go, in one transaction.
+ * Only an archived, non-default brand. Callers must have put a person and a step-up token in front
+ * of this (routes/brandCanon.js); the store itself only enforces the record rails.
+ */
+export function hardDeleteBrand({ orgId, userId, ref, ipAddress = null, userAgent = null, extraMeta = {} }) {
+    const refusal = brandDeleteRefusal(orgId, ref);
+    if (refusal) return refusal;
+    const row = findRow(orgId, ref);
+    const rulesRemoved = countRules(currentDefinition(row));
+    let revisionsRemoved = 0;
+    let gone = true;
+    try {
+        transaction(() => {
+            const revs = prepare('DELETE FROM brand_revisions WHERE brand_id = ? AND org_id = ?').run(row.id, orgId);
+            const del = prepare('DELETE FROM brands WHERE id = ? AND org_id = ? AND archived_at IS NOT NULL AND is_default = 0').run(row.id, orgId);
+            if (!del.changes) { gone = false; throw new Error('brand_delete_target_changed'); }
+            revisionsRemoved = revs.changes;
+        });
+    } catch (err) {
+        if (!gone) return { ok: false, status: 409, code: 'conflict', errors: ['brand changed while deleting, retry'] };
+        throw err;
+    }
+    const brand = { id: row.id, slug: row.slug, name: row.name };
+    audit({
+        orgId, userId, action: 'quox.brand.delete', brandId: row.id, ipAddress, userAgent,
+        metadata: {
+            slug: row.slug, name: row.name, revisions_removed: revisionsRemoved, rules_removed: rulesRemoved,
+            last_revision: row.current_revision, archived_at: row.archived_at, archived_by: row.archived_by || null, ...extraMeta,
+        },
+    });
+    return { ok: true, result: { deleted: true, brand, revisions_removed: revisionsRemoved, rules_removed: rulesRemoved } };
 }
 
 export function updateBrandDefinition({ orgId, userId, ref, definition, changeReason = null, ipAddress = null, userAgent = null }) {

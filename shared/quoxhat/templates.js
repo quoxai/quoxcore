@@ -14,7 +14,11 @@
 
 import { QUOXHAT_SCHEMA_VERSION } from './contract.js'
 
-export const TEMPLATE_VERSION = 70
+export const TEMPLATE_VERSION = 72
+
+// QUOXPLAN-TERMINAL P18 v72 (ev_mxo1n2z2_f14b4f): quox holds quoxplan_timeline (the server's schedule and critical path,
+// the data `quox plan timeline` draws) beside quoxplan_stream_brief, so chat stops inferring the schedule from depends_on.
+// A read, on demand on Default (outside the 128 cap); the D3 roadmap-schedule route offers it.
 
 // QINTEL R5 chat rung v70 (2026-11-28, owner 2026-11-27 "report for approval or decisions"): quox holds reports_list and
 // reports_show (the org's QuoxReports, inert-data digests; reads, on demand on Default, outside the 128 cap) and
@@ -236,6 +240,8 @@ export const DEFAULT_ON_DEMAND_READS = [
   'lucid_goals',
   // lucid_insights (2026-11-14): LUCID's insights with their confidence, read on demand for the same cap.
   'lucid_insights',
+  // lucid_told (quox#2165): what LUCID told the person (`quox lucid told`), read on demand for the same cap.
+  'lucid_told',
   // lucid_brief (2026-11-18): the person's office brief, read on demand for the same cap.
   'lucid_brief',
   'security_check_policy', 'security_get_engagement', 'security_list_findings', 'security_verify_engagement',
@@ -321,6 +327,8 @@ export const DEFAULT_ON_DEMAND_READS = [
   'quoxplan_followups',
   // QINTEL 1b v40: a stream's full plan doc + versions, offered by the D3 plan-critique route.
   'quoxplan_read_plan',
+  // QUOXPLAN-TERMINAL P18 v72: the roadmap schedule and critical path, offered by the D3 roadmap-schedule route.
+  'quoxplan_timeline',
   // QUOXPROPOSALS-CHAT v47: the org's decision proposals (QuoxProposals), offered by the D3 quoxproposals route.
   'proposals_list', 'proposals_show', 'proposals_receipts',
   // QINTEL-R2 v56: the org's opportunities (read-only), offered by the D3 opportunities route.

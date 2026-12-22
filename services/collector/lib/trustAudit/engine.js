@@ -11,6 +11,8 @@
  *  - `not_built` checks are listed with the phase that builds them and excluded from the score denominator.
  *  - `pinned` (covered by a named regression test, not probed live) counts as a pass but stays labelled.
  *  - score = (pass + pinned) / (pass + pinned + fail + error); null when nothing was scored.
+ *  - engine checks (opts.engineChecks, TRUST-LAYER P3) run after the scored checks and are appended to results with
+ *    scope 'engine' and a label; they never enter counts or score (they prove the rule engine, not this deployment).
  */
 
 const STATUSES = Object.freeze(['pass', 'pinned', 'fail', 'error', 'not_built']);
@@ -18,6 +20,7 @@ const RUNTIME_STATUSES = new Set(['pass', 'pinned', 'fail', 'error']);
 const PASSING = new Set(['pass', 'pinned']);
 const CHECK_TIMEOUT_MS = 30_000;
 const PINNED_LABEL = 'pinned by a named regression test (not probed live)';
+const ENGINE_LABEL = 'engine check with throwaway keys (not scored)';
 
 function errText(err) {
   if (!err) return 'unknown error';
@@ -74,8 +77,12 @@ async function runAudit(checks, ctx, opts = {}) {
     // Sequential on purpose: the checks share the collector's public verify rate limit and outbound fetches.
     results.push(await runCheck(check, ctx, opts));
   }
+  const scored = scoreResults(results);
+  for (const check of Array.isArray(opts.engineChecks) ? opts.engineChecks : []) {
+    results.push({ ...(await runCheck(check, ctx, opts)), scope: 'engine', label: ENGINE_LABEL });
+  }
   const finished_at = new Date().toISOString();
-  return { started_at, finished_at, results, ...scoreResults(results) };
+  return { started_at, finished_at, results, ...scored };
 }
 
-module.exports = { STATUSES, PASSING, CHECK_TIMEOUT_MS, PINNED_LABEL, runCheck, runAudit, scoreResults };
+module.exports = { STATUSES, PASSING, CHECK_TIMEOUT_MS, PINNED_LABEL, ENGINE_LABEL, runCheck, runAudit, scoreResults };

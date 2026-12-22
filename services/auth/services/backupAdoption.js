@@ -42,7 +42,7 @@ export async function adoptDetachedBackups(deps = {}) {
         const labels = c.labels;
         const origin = labels[`${BACKUP_LABEL}.origin`] || 'route';
         const startTime = c.startedAt || Date.now();
-        const container = { name: c.name, deadline: c.deadline, statusFile: statusFileFor(BACKUP_ROOT, backupId) };
+        const container = { name: c.name, deadline: c.deadline, startedAt: c.startedAt, statusFile: statusFileFor(BACKUP_ROOT, backupId) };
         monitored.add(c.name);
         const proc = new EventEmitter();
         proc.stdout = new EventEmitter(); proc.stderr = new EventEmitter();

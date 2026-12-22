@@ -405,7 +405,10 @@ function assembleTrace(envelopes, voltRun, voltEvents) {
   const taskEnvelope = parsed.find(e => e.type === 'task')
   const resultEnvelope = parsed.find(e => e.type === 'result')
   const runStartEnvelope = parsed.find(e => e.intent === 'aocl.run.start')
-  const runCompleteEnvelope = parsed.find(e => e.intent === 'aocl.run.complete')
+  // A conversation can hold two aocl.run.complete envelopes (system.aocl's without duration_ms, the agent's with it).
+  // Prefer the one that carries the run's duration, so the trace never depends on the order the store returns rows in.
+  const runCompletes = parsed.filter(e => e.intent === 'aocl.run.complete')
+  const runCompleteEnvelope = runCompletes.find(e => e.payload?.duration_ms != null) || runCompletes[0]
   const aoclLayerEvents = parsed.filter(e => e.intent?.startsWith('aocl.layer.'))
 
   // Determine corr and run_id

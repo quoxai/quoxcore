@@ -12,4 +12,7 @@ export const reports = {
   'reports.list': { method: 'GET', service: 'collector', path: () => R, tags: ['live-safe'] },
   'reports.get': { method: 'GET', service: 'collector', path: ({ id }) => `${R}/${encodeURIComponent(id)}`, tags: ['live-safe'] },
   'reports.generate': { method: 'POST', service: 'collector', path: () => R, tags: ['live-write'] },
+  // QINTEL-R5: the report as HTML or PDF (?format=html|pdf), and email it as a PDF to the caller's own address.
+  'reports.render': { method: 'GET', service: 'collector', path: ({ id }) => `${R}/${encodeURIComponent(id)}/render`, tags: ['live-safe'] },
+  'reports.deliver': { method: 'POST', service: 'collector', path: ({ id }) => `${R}/${encodeURIComponent(id)}/deliver`, tags: ['live-write'] },
 };

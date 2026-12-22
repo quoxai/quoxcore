@@ -515,8 +515,27 @@ function computeMaturityRollup(deps = {}) {
 // Express handlers
 // ---------------------------------------------------------------------------
 
+// FND_01MACKMCW9D3EVYPX79XNTRSN6: the repo list and every CODEBASE_MAP.md
+// describe the instance's own sibling repos, so only the instance owner org
+// may read them. Fails closed: no caller org, or no owner id configured,
+// refuses too. Checked before any disk read.
+const OWNER_ONLY_ERROR = 'The docs browser is limited to the instance owner organisation';
+
+function isInstanceOwnerCaller(req, deps = {}) {
+  const { resolveCallerOrgId } = require('./docsRepobrainProxy.js');
+  const { instanceOwnerOrgId } = require('./nucleusTargetScope.js');
+  const ownerOrgId = String(
+    deps.ownerOrgId !== undefined ? (deps.ownerOrgId == null ? '' : deps.ownerOrgId) : instanceOwnerOrgId(),
+  ).trim();
+  const orgId = String((deps.resolveOrgId || resolveCallerOrgId)(req || {}) || '').trim();
+  return Boolean(ownerOrgId) && Boolean(orgId) && orgId === ownerOrgId;
+}
+
 function createDocsReposListHandler(deps = {}) {
   return function docsReposListHandler(req, res) {
+    if (!isInstanceOwnerCaller(req, deps)) {
+      return res.status(403).json({ error: OWNER_ONLY_ERROR });
+    }
     try {
       const repos = discoverRepoMaps(deps);
       const withDrift = repos.map((repo) => {
@@ -535,6 +554,9 @@ function createDocsReposListHandler(deps = {}) {
 
 function createDocsRepoMapHandler(deps = {}) {
   return function docsRepoMapHandler(req, res) {
+    if (!isInstanceOwnerCaller(req, deps)) {
+      return res.status(403).json({ error: OWNER_ONLY_ERROR });
+    }
     const { repo } = req.params;
     try {
       const mapPath = resolveRepoMapPath(repo, deps);

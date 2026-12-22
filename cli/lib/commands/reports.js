@@ -8,6 +8,9 @@
  *   generate --kind plan-progress (--stream <id> | --roadmap <id>)
  *   list [--kind] [--subject]                        newest first
  *   show <id>                                        the report as written, each cite resolved at its revision
+ *   render <id> [--pdf] [--out <file>]               the report as HTML (stdout or --out) or a PDF (--pdf needs --out)
+ *   deliver <id> [--yes]                             email the report as a PDF to YOUR OWN account address (the
+ *                                                    server picks the address from the token; no recipient is sent)
  *
  * A report RENDERS its sources at the revisions it cites; it is never the source of truth and never changes once
  * written. Generating again makes a NEW report linked to the previous one. Each verb maps 1:1 to a collector route
@@ -17,7 +20,9 @@
  */
 
 import { formatOutput, formatDetail } from '../core/output.js';
-import { QuoxError } from '../core/errors.js';
+import { writeFileSync } from 'node:fs';
+import { QuoxError, QuoxApiError } from '../core/errors.js';
+import { confirmInteractive } from '../core/confirm.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { announce, announceFailure } from '../core/announce.js';
 import { inertChars } from '../quoxon/hiddenChars.js';
@@ -155,6 +160,44 @@ async function postGenerate(ctx, body) {
     return await client.post(ep.path, { service: ep.service, body });
   } catch (err) {
     announceFailure('quox', `generate ${body.kind} report`, err);
+    throw err;
+  }
+}
+
+// QINTEL 12-13: a PDF render on a cold renderer can take longer than the client's default 30 s (the owner's run needed a
+// warm-up render first), so render --pdf and deliver wait up to 120 s. deliver never retries: a timed-out POST may
+// still have mailed the PDF server-side, and a retry would send it twice.
+const PDF_TIMEOUT_MS = 120000;
+
+// QINTEL-R5: GET the rendered report. raw, so the status is checked BEFORE the body is read: a non-2xx is the
+// server's error (its JSON message), never HTML or PDF bytes.
+async function getRender(ctx, id, format) {
+  const { client, auth } = ctx;
+  auth.requireAuth();
+  const ep = resolveEndpoint('reports.render', { id });
+  const res = await client.get(ep.path, { service: ep.service, raw: true, query: { format }, timeout: format === 'pdf' ? PDF_TIMEOUT_MS : undefined });
+  if (!res || !res.ok) {
+    const status = res ? res.status : 0;
+    let data = null;
+    try { data = await res.json(); } catch { data = null; }
+    const code = (data && data.error) || 'render_failed';
+    const err = new QuoxApiError(status, code, (data && data.message) || code || `render failed with status ${status}`, undefined, data || undefined);
+    announceFailure('quox', `render report ${id}`, err);
+    throw err;
+  }
+  return format === 'pdf' ? Buffer.from(await res.arrayBuffer()) : res.text();
+}
+
+// Top-level helper with no default parameters, so the leaf-method scan sees the POST. The body is ALWAYS empty: the
+// server mails the caller's own verified address and refuses any field.
+async function postDeliver(ctx, id) {
+  const { client, auth } = ctx;
+  auth.requireAuth();
+  const ep = resolveEndpoint('reports.deliver', { id });
+  try {
+    return await client.post(ep.path, { service: ep.service, body: {}, timeout: PDF_TIMEOUT_MS, retries: 0 });
+  } catch (err) {
+    announceFailure('quox', `deliver report ${id}`, err);
     throw err;
   }
 }
@@ -308,6 +351,44 @@ export function registerReportsCommands(program, ctx) {
       const data = await client.get(ep.path, { service: ep.service });
       if (isJson(program)) return printJson(data);
       printReport((data && data.report) || {}, data && data.cite_resolution);
+      return undefined;
+    });
+
+  rep
+    .command('render')
+    .description('Render one report in the QuoxReports print look: HTML to stdout (or --out), or a PDF with --pdf --out <file>')
+    .argument('<id>', 'report id')
+    .option('--pdf', 'render a PDF (needs --out)')
+    .option('--out <file>', 'write to this file instead of stdout')
+    .action(async (id, options) => {
+      const out = str(options.out);
+      if (options.pdf && !out) throw new QuoxError('--pdf needs --out <file>: a PDF is not printed to the terminal');
+      const format = options.pdf ? 'pdf' : 'html';
+      const body = await getRender(vctx, id, format);
+      if (!out) { console.log(body); return undefined; }
+      writeFileSync(out, body);
+      const bytes = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(body);
+      if (isJson(program)) return printJson({ report_id: id, format, path: out, bytes });
+      announce('quox', `render report ${id}`, { result: `${format} · ${bytes} bytes` });
+      console.log(`Wrote ${out} (${bytes} bytes)`);
+      return undefined;
+    });
+
+  rep
+    .command('deliver')
+    .description('Email one report as a PDF to your own account email address (the only recipient allowed)')
+    .argument('<id>', 'report id')
+    .option('--yes', 'send without asking first')
+    .action(async (id, options) => {
+      if (!(options.yes === true || program.opts().yes === true)) {
+        const ok = await confirmInteractive(`Email report ${safe(id)} as a PDF to your own account address?`, { flag: '--yes', purpose: 'send it' });
+        if (!ok) { console.log('Not sent.'); return undefined; }
+      }
+      const data = await postDeliver(vctx, id);
+      if (isJson(program)) return printJson(data);
+      if (!data || data.delivered !== true) throw new QuoxError(`report ${safe(id)} was not delivered`);
+      announce('quox', `deliver report ${safe(id)}`, { result: `${safe(data.recipient)} · ${safe(data.pdf_bytes)} bytes` });
+      console.log(`Sent ${safe(data.report_id || id)} to ${safe(data.recipient)} (PDF ${safe(data.pdf_bytes)} bytes)`);
       return undefined;
     });
 }

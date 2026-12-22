@@ -94,6 +94,13 @@ const ENV_REGISTRY = [
         note: "NQ-KUMA P5: org setting kuma.auto_diagnose (default on); env is the instance default only. Resolved by services/collector/lib/uptimeKuma/kumaDiagnose.js.",
     },
     {
+        name: "QUOX_WEB_PTY",
+        services: ["cli"],
+        classification: "infra",
+        surface: null,
+        note: "Set to 1 by the browser terminal server (services/shared/webPty.cjs buildWebPtySpawn) for the Quox CLI it starts on /cli; the CLI then takes the person's org from QUOX_ORG_ID (cli/lib/core/auth.js getOrgId). A process marker the server sets, never operator-configured.",
+    },
+    {
         name: "QUOX_EXT_LIST",
         services: ["cli"],
         classification: "infra",
@@ -2131,6 +2138,20 @@ const ENV_REGISTRY = [
         services: ["collector"],
         classification: "infra",
         surface: null,
+    },
+    {
+        name: "QUOX_BUILD_COMMIT",
+        services: ["collector"],
+        classification: "infra",
+        surface: null,
+        note: "COLLECTOR-RES P0b: the image's build commit, recorded with each boot in collector-runtime.db (lib/jobs/runtimeStore.js recordBoot) so a block or job run names the code that ran it. Set by the build, not a setting.",
+    },
+    {
+        name: "QUOX_COLLECTOR_ROLE",
+        services: ["collector"],
+        classification: "infra",
+        surface: null,
+        note: "COLLECTOR-RES P1a: compose topology, not a setting. all (default, one process) | api | worker; read once at boot by services/collector/lib/jobs/collectorRole.js, unknown values throw before listen. Visible on GET /api/v1/collector/runtime (role) and the role line of quox collector status.",
     },
     {
         name: "QUOX_COLLECTOR_URL",

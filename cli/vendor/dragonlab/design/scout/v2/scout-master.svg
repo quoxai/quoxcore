@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Scout — angular dragon snout</title>
+<g id="tail">
+<path id="tail-mass" fill="#257b70" d="M 455 348 Q 501 403 568 406 Q 633 407 643 358 Q 644 336 627 323 Q 669 332 668 366 Q 666 426 595 435 Q 513 441 449 389 Z"/>
+<path id="tail-line" fill="none" stroke="#64d2c1" stroke-width="8" d="M 483 379 Q 546 430 605 414 Q 648 405 652 365"/>
+<path id="tail-tip" fill="#eca959" d="M 631 338 L 609 316 L 635 310 L 656 321 L 657 346 L 644 361 Z"/>
+</g>
+<g id="far-wing">
+<path id="far-sail" fill="#193e50" d="M 429 304 Q 476 223 521 163 L 518 208 L 552 215 L 531 248 L 552 271 Q 493 254 458 324 Z"/>
+<path id="far-ribs" fill="none" stroke="#58b8bb" stroke-width="7" d="M 449 305 Q 477 235 521 163 M 472 266 L 550 215 M 465 283 L 547 269"/>
+</g>
+<g id="body">
+<path id="torso" fill="#277e73" d="M 331 268 Q 376 245 421 261 Q 468 286 488 339 L 476 382 Q 427 412 361 400 L 316 365 Q 307 319 331 268 Z"/>
+<path id="breast" fill="#c7dfcb" d="M 333 276 Q 361 280 371 319 L 383 372 L 358 390 L 327 360 Q 317 317 333 276 Z"/>
+<path id="breast-cuts" fill="none" stroke="#457e77" stroke-width="7" d="M 325 310 L 365 324 M 328 336 L 374 349 M 338 362 L 379 373"/>
+<path id="far-haunch" fill="#205f5b" d="M 450 331 Q 491 323 508 361 L 496 393 L 520 411 L 507 426 L 451 424 L 427 397 Z"/>
+<path id="near-haunch" fill="#39a28d" d="M 405 335 Q 452 320 469 360 Q 477 385 451 400 L 462 420 L 405 432 L 374 416 L 399 389 Z"/>
+<path id="far-toes" fill="#e8d9ae" d="M 485 411 L 495 406 L 509 423 L 499 428 Z M 501 412 L 512 410 L 525 422 L 515 427 Z"/>
+<path id="near-toes" fill="#eee0b7" d="M 397 416 L 409 415 L 414 432 L 400 434 Z M 418 418 L 431 416 L 436 430 L 421 433 Z"/>
+</g>
+<g id="near-wing">
+<path id="wing-gap" fill="#080d19" d="M 414 331 Q 413 264 451 215 Q 474 180 482 135 Q 529 174 548 226 L 526 225 L 546 262 L 513 254 L 525 294 Q 469 279 436 345 Z"/>
+<path id="wing-sail" fill="#246574" d="M 420 324 Q 420 267 458 219 Q 478 188 483 147 Q 518 182 536 216 L 514 217 L 534 251 L 502 243 L 514 283 Q 468 272 432 332 Z"/>
+<path id="wing-panel" fill="#49a5a3" d="M 424 315 Q 438 245 483 147 Q 477 204 500 241 L 464 260 Z"/>
+<path id="wing-ribs" fill="none" stroke="#8ad9cb" stroke-width="7" d="M 425 322 Q 441 248 483 147 M 428 316 L 534 216 M 431 320 L 534 251 M 431 325 L 514 283"/>
+</g>
+<g id="neck">
+<path id="neck-mass" fill="#309487" d="M 319 217 L 381 208 Q 368 250 405 282 L 373 317 L 318 281 Q 339 255 319 217 Z"/>
+<path id="throat" fill="#bbd6bd" d="M 326 233 L 344 235 Q 344 259 367 282 L 354 291 L 325 276 Z"/>
+</g>
+<g id="head">
+<path id="far-horn" fill="#e3d3a2" d="M 304 143 Q 270 125 272 91 Q 284 109 320 112 Z"/>
+<path id="near-horn" fill="#f2dfa8" d="M 369 142 Q 402 105 390 68 Q 427 98 402 145 L 385 159 Z"/>
+<path id="skull" fill="#52b69c" d="M 291 142 Q 333 113 383 137 Q 412 156 406 190 L 383 227 Q 354 245 309 225 L 280 199 Z"/>
+<path id="cheek-ridge" fill="#247d77" d="M 389 173 L 429 151 L 416 182 L 434 194 L 401 207 L 408 229 L 374 221 Z"/>
+<path id="muzzle" fill="#8fc7ac" d="M 305 194 L 281 193 L 263 201 L 255 212 L 263 232 L 294 241 L 326 236 L 350 216 L 333 200 Z"/>
+<path id="snout-bridge" fill="#a4d3b7" d="M 281 193 L 263 201 L 256 211 L 284 207 L 307 212 L 331 202 L 305 194 Z"/>
+<path id="nostrils" fill="#080d19" d="M 265 210 L 275 208 L 273 216 L 267 217 Z M 299 212 L 308 212 L 305 219 L 300 219 Z"/>
+<path id="mouth" fill="none" stroke="#080d19" stroke-width="6" d="M 263 228 L 288 235 Q 309 238 326 224"/>
+<path id="near-brow" fill="none" stroke="#194b4e" stroke-width="9" d="M 326 160 Q 351 145 378 158"/>
+<path id="far-brow" fill="none" stroke="#194b4e" stroke-width="7" d="M 282 160 L 307 155"/>
+<path id="chin" fill="#d4e4ca" d="M 298 239 L 315 258 L 333 232 Z"/>
+</g>
+<g id="ear">
+<path id="listening-ear" fill="#52b69c" d="M 373 145 Q 416 139 454 105 L 442 151 L 402 174 Z"/>
+<path id="ear-inner" fill="#d0b968" d="M 393 149 L 444 116 L 429 146 L 404 161 Z"/>
+</g>
+<g id="scarf">
+<path id="scarf-tail" fill="#c98440" d="M 357 267 Q 411 261 441 278 L 429 292 L 447 309 L 409 302 L 367 285 Z"/>
+<path id="scarf-collar" fill="#efad59" d="M 314 253 Q 350 270 381 251 L 390 267 Q 359 293 318 275 Z"/>
+<path id="scarf-knot" fill="#ffe0a0" d="M 362 267 L 379 261 L 389 274 L 375 289 L 363 282 Z"/>
+</g>
+<g id="far-arm">
+<path id="far-arm-mass" fill="#205f5b" d="M 379 302 L 399 307 L 387 376 L 356 399 L 345 386 L 367 365 Z"/>
+<path id="far-claws" fill="#dfd7b5" d="M 349 382 L 357 384 L 348 400 L 339 398 Z M 362 380 L 371 382 L 365 396 L 355 399 Z"/>
+</g>
+<g id="near-arm">
+<path id="near-arm-rim" fill="none" stroke="#080d19" stroke-width="26" d="M 334 304 Q 306 337 308 373 L 286 394"/>
+<path id="near-arm-mass" fill="none" stroke="#68b9a0" stroke-width="18" d="M 334 304 Q 306 337 308 373 L 286 394"/>
+<path id="near-hand" fill="#83cbb0" d="M 292 380 L 304 392 L 292 410 L 272 404 L 276 389 Z"/>
+<path id="near-claws" fill="#efe3bd" d="M 275 394 L 282 393 L 276 411 L 268 405 Z M 286 399 L 293 398 L 289 414 L 281 411 Z"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 280 170 Q 290 156 309 163 L 314 185 Q 299 198 281 189 Z"/>
+<path id="far-eye-white" fill="#ffffff" d="M 285 171 Q 294 163 305 168 L 308 182 Q 297 191 286 185 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 292 170 Q 299 168 299 176 Q 299 185 293 184 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 321 177 Q 323 154 346 152 Q 375 148 386 169 L 382 198 Q 352 216 328 197 Z"/>
+<path id="near-eye-white" fill="#ffffff" d="M 328 176 Q 330 161 348 160 Q 369 157 378 172 L 375 192 Q 353 205 334 192 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 344 171 Q 353 167 355 177 Q 358 192 349 194 Q 342 190 344 171 Z"/>
+</g>
+</svg>

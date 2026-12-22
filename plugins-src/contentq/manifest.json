@@ -1,0 +1,31 @@
+{
+  "id": "contentq",
+  "name": "contentq",
+  "displayName": "ContentQ",
+  "version": "0.1.0",
+  "author": "Quox",
+  "official": true,
+  "tier": "paid",
+  "license": "paid",
+  "badge": "PAID",
+  "category": "Productivity",
+  "accentColor": "#fb923c",
+  "description": "Drafts written in your brand's voice with a brand receipt on every one (passed, failed with the rules named, or not checked, which is never shown as a pass), structured briefs, and one governed publish queue a person approves. SCRIBE writes; HERALD queues; approving, scheduling and cancelling stay with a person.",
+  "permissions": [
+    "sidebar",
+    "storage",
+    "network"
+  ],
+  "sidebar": [
+    {
+      "path": "/content",
+      "label": "Content",
+      "icon": "file-text",
+      "badge": "NEW"
+    }
+  ],
+  "routes": {
+    "/content/*": "ContentQView"
+  },
+  "minQuoxVersion": "1.0.0"
+}

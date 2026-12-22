@@ -9,6 +9,7 @@
  *   ctx.verifyTimestampReceipt   lib/tsrVerifier.cjs verifyTimestampReceipt (RFC 3161, pinned FreeTSA CA)
  *   ctx.readPinnedTest()         the text of the regression test that pins public verify failing closed
  *   ctx.signerStatus()           TRUST-LAYER P2: lib/trust/signerStatus.js signerStatus() (mode, reachability, log vs tips)
+ *   ctx.trustCore                TRUST-LAYER P3: optional shared trust core override for rotation_drill (tests only)
  *   ctx.now()                    ms clock
  *
  * A check returns { status, detail, evidence }. Anything it cannot establish (WARD not loaded, a non-2xx, a
@@ -157,6 +158,11 @@ const wardKeyServed = {
   },
 };
 
+function stuckReleased(ward, now) {
+  if (typeof ward.getTipPublishEventStats !== 'function') return null;
+  try { return ward.getTipPublishEventStats({ now }); } catch (err) { return { error: String((err && err.message) || err) }; }
+}
+
 // 3. Tips are anchored at an RFC 3161 TSA, the newest receipt verifies, and the anchor is recent.
 const wardTipTsa = {
   id: 'ward_tip_tsa',
@@ -183,6 +189,9 @@ const wardTipTsa = {
       anchor_age_seconds: ageMs === null ? null : Math.round(ageMs / 1000),
       max_age_hours: TSA_MAX_ANCHOR_AGE_MS / 3600000,
       tsa_sink_ref: anchored ? (anchored.sink_ref.split(',').find((r) => r.startsWith('tsa:')) || null) : null,
+      // FND_01M8Q0PCFS3WCRQWM2W0BCR06A: durable stuck in-flight publish releases (ward.db, survive restarts), so a
+      // reader can see whether the 7-day zero-release window holds. Evidence only; it never changes the verdict.
+      stuck_released: stuckReleased(ward, now),
     };
     if (!settled && !anchored) return fail('The chain has no tips old enough to have been published, so nothing is TSA-anchored.', evidence);
     if (!anchored) return fail(`None of the newest ${TSA_SCAN_TIPS} tips carries a tsa sink_ref: nothing recent is anchored at an RFC 3161 TSA.`, evidence);
@@ -283,12 +292,43 @@ const signerBoundary = {
   },
 };
 
+// TRUST-LAYER P3, ENGINE check (not scored): the rotation + revocation rules, run with throwaway keys through the same
+// rule engine every verifier uses (lib/trust/rotationDrill.js). It proves the engine, not this deployment's key set, so
+// it is reported beside the audit and never moves its score. The scored rotation_drill (a drill on the real key set)
+// stays not_built until key custody is decided.
+const ENGINE_SCOPE_NOTE = 'engine check with throwaway keys, not scored; the real key set is not rotated';
+const rotationRulesEngine = {
+  id: 'rotation_rules_engine',
+  title: 'Key rotation + revocation rules (engine, throwaway keys)',
+  phase: 'P3',
+  scope: 'engine',
+  run(ctx) {
+    const { runRotationDrill } = require('../trust/rotationDrill.js');
+    const r = runRotationDrill({ now: typeof ctx.now === 'function' ? ctx.now : Date.now, ...(ctx.trustCore ? { core: ctx.trustCore } : {}) });
+    const evidence = {
+      steps: r.steps.map((s) => ({ id: s.id, expect: s.expect, got: s.got, ok: s.ok, ...(s.warnings.length ? { warnings: s.warnings } : {}) })),
+      key_ids: r.key_ids, keyset_seqs: r.keyset_seqs, ran_at: r.ran_at,
+    };
+    const failed = r.steps.filter((s) => !s.ok);
+    if (failed.length) {
+      return fail(`Rotation rules (${ENGINE_SCOPE_NOTE}): ${failed.length} of ${r.steps.length} step(s) answered differently from the key set spec: ${failed.map((s) => `${s.id} expected ${s.expect}, got ${s.got}`).join('; ')}.`, evidence);
+    }
+    return pass(`Rotation rules (${ENGINE_SCOPE_NOTE}): all ${r.steps.length} steps match the key set spec. Old tips still verify after a rotation; a revoked key, a rolled-back or tampered key set and an unknown key are refused; a root rotation signed by both roots verifies for either pinned root. Limit: key windows are judged on the tip's own created_at, which the signer writes, so retiring a key does not stop whoever still holds it from backdating a tip. Only revocation stops a holder of the key.`, evidence);
+  },
+};
+
+/** Engine checks: reported beside the audit, never scored (lib/trustAudit/engine.js runAudit opts.engineChecks). */
+function buildEngineChecks() {
+  return [rotationRulesEngine];
+}
+
 function buildChecks() {
   return [wardPublicVerify, wardKeyServed, wardTipTsa, factsReceiptPublic, wardPublicFailClosed, signerBoundary, ...NOT_BUILT];
 }
 
 module.exports = {
   buildChecks,
+  buildEngineChecks,
   keyIdFromPublicKey,
   NOT_BUILT,
   TSA_MAX_ANCHOR_AGE_MS,

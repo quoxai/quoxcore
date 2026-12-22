@@ -172,6 +172,13 @@ const FS_LEAF_REVIEWED = {
   // file when one exists at that path); both are refused by name (last word file/root), so chat gets the bare read only.
   // TRUST-LAYER DI-1: chat asks "has <sha> had an independent review?" through review show with a bare commit id.
   "review show": { gates: ["--key","--repo"], via: ["commands/review.js#loadKeyText"], reason: "without --key and --repo (both refused by name) loadKeyText reads only fixed paths: the review key at its fixed path in the repo the CLI already resolved from the working folder, else the copy bundled with the CLI; never a path from the call" },
+  // quox#2210 (WEB-TERMINAL), VULCAN reviewed 2026-12-13: the action's only fs calls are writeFileSync + chmodSync, both
+  // inside `if (options.out)`; without --out the cast is written to stdout. --out is refused by name (last word out).
+  // BROWSERQ 2026-12-16 (proof seer3-browser-session-list-none-open, ev_mxq9mggu_cf7f18), PENDING VULCAN REVIEW: the list
+  // reads only the fixed name cache (browserSessionsFile: ~/.local/share/quox/browser-sessions.json) to label rows; no
+  // option or value from the ask reaches that path, and it writes nothing (open/close write the cache and stay refused).
+  "browser session list": { gates: [], via: ["browser/actSessions.js#readActSessions"], reason: "reads only the fixed local session-name cache (~/.local/share/quox/browser-sessions.json) to label rows; nothing from the ask reaches the path and it writes nothing" },
+  "terminal recording": { gates: ["--out"], via: ["commands/terminal.js#action"], reason: "writes (and chmods) only the --out file, refused by name; otherwise prints the cast to stdout" },
   "trust keys list": { gates: ["--file","--root"], via: ["commands/trust.js#action","trust/offline.js#parseRootPublicKey"], reason: "without --file and --root (both refused by name) it only fetches the served key set from the collector; readFileSync is reached only through --file, and parseRootPublicKey's existsSync/readFileSync only through --root" },
   "skills library add": { gates: ["--file"], via: ["commands/skills.js#action"], reason: "reads only options.file (--file); --definition carries the JSON inline" },
   "skills sealed invoke": { gates: ["--input-file"], via: ["commands/skills.js#action"], reason: "reads only options.inputFile (--input-file); --input carries the text inline" },

@@ -9,6 +9,7 @@ import { computeBoardReorder } from '../lib/dragOrder.js';
 import AsyncBoundary from '../components/AsyncBoundary.jsx';
 import BoardCard from '../components/BoardCard.jsx';
 import ConfirmCompleteDialog from '../components/ConfirmCompleteDialog.jsx';
+import { useOwnerConfirm } from '../lib/useOwnerConfirm.jsx';
 import { TierRead, StatusRead } from '../components/Chips.jsx';
 
 const STATUS_ORDER = ['NOT_STARTED', 'IN_PROGRESS', 'BLOCKED', 'DECISION_NEEDED', 'COMPLETE'];
@@ -61,6 +62,7 @@ export default function BoardView() {
   const { roadmapId } = useParams();
   const { editMode } = useEditMode();
   const { activeScope } = useRoadmapCtx();
+  const { ownerFetch, stepUpModal } = useOwnerConfirm();
   const [mode, setMode] = useState('tier');
 
   const { loading, error, data, retry } = useAsync(
@@ -196,7 +198,7 @@ export default function BoardView() {
     if (!pendingComplete) return;
     setCompleteBusy(true);
     api
-      .patchStream(pendingComplete.streamId, { status: 'COMPLETE', confirm_owner: true })
+      .patchStream(pendingComplete.streamId, { status: 'COMPLETE', confirm_owner: true }, { fetchImpl: ownerFetch })
       .then(() => retry())
       .then(() => {
         clearOverrides();
@@ -264,6 +266,7 @@ export default function BoardView() {
         </div>
       </AsyncBoundary>
 
+      {stepUpModal}
       {pendingComplete && (
         <ConfirmCompleteDialog
           streamName={pendingStream?.name || pendingComplete.streamId}

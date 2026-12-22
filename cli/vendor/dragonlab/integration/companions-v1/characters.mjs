@@ -18,6 +18,34 @@ export const CHARACTERS=Object.freeze({
   daedalus:{name:'Daedalus',version:'V6 companion Starforge (V3 wings approved, motion review pending)',review:'../../design/daedalus/v6/review.mjs',power:'assemble',powerName:'Starforge',powerDuration:10000,arrival:{scene:'attach',duration:3000}},
   roady:{name:'Roady',version:'V3 chart (V1 approved anatomy, motion review pending)',review:'../../design/roady/v3/review.mjs',power:'chart',powerName:'Chart',powerDuration:7000,arrival:{scene:'attach',duration:3400}},
   weaver:{name:'Weaver',version:'V6 thread (V3 approved anatomy, motion review pending)',review:'../../design/weaver/v6/review.mjs',power:'thread',powerName:'Thread',powerDuration:7000,arrival:{scene:'attach',duration:3200}},
+  // ---- Quox reconciliation 2026-12-13 (DRAGONS-TUI): new lab art from design/visuals-lab-v1@f67c5b349, one entry per native
+  // identity. `quiet` is the one clip every generic host mood rests on and `power` is the working flourish; both are the quiet
+  // clip here, so a finished turn, an approval or an issue never draws a role-specific outcome (a published brand, a healthy
+  // monitor, a passed review). `art` names the module the generic loader below adapts: `rig` = the older poseRig/render(rig,
+  // scene,ms) shape with its master SVG, `descriptor` = the newer {id,clips,render(ms,{scene})} export. Clip titles are never shown.
+  dockeragent:{name:'Dockula',version:'V2 midnight vigil (lab visuals-lab-v1; owner visual review pending)',quiet:'idle',power:'idle',powerName:'Midnight vigil',powerDuration:8000,arrival:{scene:'attach',duration:3000},art:{kind:'rig',module:'../../design/dockula/v2/character.mjs',fn:'renderDockula',clips:'DOCKULA_CLIPS',svg:'../../design/dockula/v2/dockula-master.svg'}},
+  keeper:{name:'Keeper',version:'V4 vault guard (lab visuals-lab-v1; owner visual review pending)',quiet:'idle',power:'idle',powerName:'Guard',powerDuration:10000,arrival:{scene:'attach',duration:3000},art:{kind:'rig',module:'../../design/keeper/v4/character.mjs',fn:'renderKeeper',clips:'KEEPER_CLIPS',svg:'../../design/keeper/v4/keeper-master.svg'}},
+  horus:{name:'Horus',version:'V5 watchful stillness (lab visuals-lab-v1; owner visual review pending)',quiet:'idle',power:'idle',powerName:'Watchful stillness',powerDuration:10000,arrival:{scene:'idle',duration:3000},art:{kind:'rig',module:'../../design/horus/v5/character.mjs',fn:'renderHorus',clips:'HORUS_CLIPS',svg:'../../design/horus/v2/horus-master.svg'}},
+  'loop-q':{name:'LOOP-Q',version:'V1 living trefoil (lab visuals-lab-v1; owner visual review pending)',quiet:'idle',power:'idle',powerName:'Living trefoil',powerDuration:18000,arrival:{scene:'idle',duration:3000},art:{kind:'rig',module:'../../design/loop-q/v1/character.mjs',fn:'renderLoop',clips:'LOOP_CLIPS',svg:null}},
+  gripe:{name:'Gripe',version:'V3 (lab visuals-lab-v1; owner visual review pending)',quiet:'idle',power:'idle',powerName:'The long wait',powerDuration:3200,arrival:{scene:'idle',duration:3000},art:{kind:'descriptor',module:'../../design/gripe/v3/character.mjs',export:'gripe'}},
+  oculus:{name:'Oculus',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'watch',power:'watch',powerName:'Quiet watch',powerDuration:3600,arrival:{scene:'watch',duration:3000},art:{kind:'descriptor',module:'../../design/oculus/v2/character.mjs',export:'oculus'}},
+  praxis:{name:'Praxis',version:'V3 (lab visuals-lab-v1; owner visual review pending)',quiet:'consider',power:'consider',powerName:'Consider',powerDuration:5200,arrival:{scene:'consider',duration:3000},art:{kind:'descriptor',module:'../../design/praxis/v3/character.mjs',export:'praxis'}},
+  auditus:{name:'Auditus',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'settle',power:'settle',powerName:'A considered pause',powerDuration:4000,arrival:{scene:'settle',duration:3000},art:{kind:'descriptor',module:'../../design/auditus/v2/character.mjs',export:'auditus'}},
+  scout:{name:'Scout',version:'V3 (lab visuals-lab-v1; owner visual review pending)',quiet:'listen',power:'listen',powerName:'Listen',powerDuration:5600,arrival:{scene:'listen',duration:3000},art:{kind:'descriptor',module:'../../design/scout/v3/character.mjs',export:'scout'}},
+  herald:{name:'Herald',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'wait',power:'wait',powerName:'Ready when you are',powerDuration:5800,arrival:{scene:'wait',duration:3000},art:{kind:'descriptor',module:'../../design/herald/v2/character.mjs',export:'herald'}},
+  scribe:{name:'Scribe',version:'V1 (lab visuals-lab-v1; owner visual review pending)',quiet:'consider',power:'consider',powerName:'Consider',powerDuration:4600,arrival:{scene:'consider',duration:3000},art:{kind:'descriptor',module:'../../design/scribe/v1/character.mjs',export:'scribe'}},
+  brando:{name:'Brando',version:'V6 (lab visuals-lab-v1; owner visual review pending)',quiet:'flair',power:'flair',powerName:'Flair',powerDuration:5000,arrival:{scene:'flair',duration:3000},art:{kind:'descriptor',module:'../../design/brando/v6/character.mjs',export:'brando'}},
+  quartermaster:{name:'Quartermaster',version:'V1 (lab visuals-lab-v1; owner visual review pending)',quiet:'briefing',power:'briefing',powerName:'Briefing',powerDuration:4800,arrival:{scene:'briefing',duration:3000},art:{kind:'descriptor',module:'../../design/quartermaster/v1/character.mjs',export:'quartermaster'}},
+  vigil:{name:'Vigil',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'watch',power:'watch',powerName:'Quiet watch',powerDuration:6200,arrival:{scene:'watch',duration:3000},art:{kind:'descriptor',module:'../../design/vigil/v2/character.mjs',export:'vigil'}},
+  concierge:{name:'Concierge',version:'V1 (lab visuals-lab-v1; owner visual review pending)',quiet:'listen',power:'listen',powerName:'Listen',powerDuration:5600,arrival:{scene:'welcome',duration:3000},art:{kind:'descriptor',module:'../../design/concierge/v1/character.mjs',export:'concierge'}},
+  sesha:{name:'Sesha',version:'V1 (lab visuals-lab-v1; owner visual review pending)',quiet:'listen',power:'listen',powerName:'Listen',powerDuration:6200,arrival:{scene:'here',duration:3000},art:{kind:'descriptor',module:'../../design/sesha/v1/character.mjs',export:'sesha'}},
+  nucleus:{name:'Nucleus',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'survey',power:'survey',powerName:'Survey',powerDuration:5200,arrival:{scene:'survey',duration:3000},art:{kind:'descriptor',module:'../../design/nucleus/v2/character.mjs',export:'nucleus'}},
+  regula:{name:'Regula',version:'V1 (lab visuals-lab-v1; owner visual review pending)',quiet:'consider',power:'consider',powerName:'Consider',powerDuration:5600,arrival:{scene:'consider',duration:3000},art:{kind:'descriptor',module:'../../design/regula/v1/character.mjs',export:'regula'}},
+  toolsmith:{name:'Toolsmith',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'ready',power:'ready',powerName:'Ready',powerDuration:4800,arrival:{scene:'ready',duration:3000},art:{kind:'descriptor',module:'../../design/toolsmith/v2/character.mjs',export:'toolsmith'}},
+  meshnet:{name:'Meshnet',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'watch',power:'watch',powerName:'Watch',powerDuration:5000,arrival:{scene:'watch',duration:3000},art:{kind:'descriptor',module:'../../design/meshnet/v2/character.mjs',export:'meshnet'}},
+  scholar:{name:'Scholar',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'consider',power:'consider',powerName:'Consider',powerDuration:5200,arrival:{scene:'consider',duration:3000},art:{kind:'descriptor',module:'../../design/scholar/v2/character.mjs',export:'scholar'}},
+  arbiter:{name:'Arbiter',version:'V1 (lab visuals-lab-v1; owner visual review pending)',quiet:'observe',power:'observe',powerName:'Observe',powerDuration:4800,arrival:{scene:'observe',duration:3000},art:{kind:'descriptor',module:'../../design/arbiter/v1/character.mjs',export:'arbiter'}},
+  corey:{name:'Corey',version:'V2 (lab visuals-lab-v1; owner visual review pending)',quiet:'reflect',power:'reflect',powerName:'Reflect',powerDuration:7600,arrival:{scene:'reflect',duration:3000},art:{kind:'descriptor',module:'../../design/corey/v2/character.mjs',export:'corey'}},
 });
 const ids=Object.keys(CHARACTERS);
 // Host scene -> art clip. Sentinel never shows 'all-clear' (needs verified evidence); Drago has no 'proud'/'curious'/'focus' clips.
@@ -53,6 +81,9 @@ const SCENES=Object.freeze({
   // Weave (a knot, then a run) and Repair (a snapped connection) claim workflow outcomes, so they stay offline.
   weaver:{curious:'idle',focus:'idle',standby:'idle',concerned:'idle',proud:'idle'},
 });
+// New lab entries (art.kind set): every generic host mood, and the 'idle' host scene, rests on the quiet clip.
+const HOST_MOODS=['idle','curious','focus','standby','concerned','proud'];
+const QUIET_SCENES=Object.freeze(Object.fromEntries(Object.entries(CHARACTERS).filter(([,c])=>c.art).map(([id,c])=>[id,Object.freeze(Object.fromEntries(HOST_MOODS.map(m=>[m,c.quiet])))])));
 const SENTINEL_MOOD=Object.freeze({idle:'cute',greeting:'cute',standby:'cute',scan:'alert',approval:'alert',failure:'alert',warden:'warden',brace:'warden',scorch:'warden'});
 export function character(id){
   if(!Object.hasOwn(CHARACTERS,id))throw new Error(`Choose ${ids.slice(0,-1).join(', ')} or ${ids.at(-1)}.`);
@@ -76,10 +107,38 @@ export function activityView(id,state,now,{arrival=false}={}){
   if(id==='lucid')return {...v,scene:({concerned:'uncertain',proud:'delighted'})[v.scene]??v.scene};
   if(id==='janus'&&state.approvals.length)return {...v,scene:'hold'};
   if(SCENES[id])return {...v,scene:(id==='sentinel'&&state.approvals.length?'approval':SCENES[id][v.scene])??v.scene};
+  if(QUIET_SCENES[id])return {...v,scene:QUIET_SCENES[id][v.scene]??spec.quiet};
   return v;
+}
+/**
+ * Clip lengths (clip id -> ms) through the adapter contract, so a host does not have to scrape a review launcher for them.
+ * null for the original fifteen, whose hosts still read their review module's _CLIPS table.
+ */
+export async function clipPeriods(id){
+  const {art}=character(id);
+  if(!art)return null;
+  const mod=await import(art.module),table=art.kind==='rig'?mod[art.clips]:mod[art.export]?.clips;
+  if(!Array.isArray(table))return null;
+  const out={};
+  for(const c of table)if(c&&typeof c.id==='string'&&Number(c.duration)>0)out[c.id]=Number(c.duration);
+  return out;
+}
+/** The generic adapter for the new lab entries: both module shapes become render(scene,time,options); 'idle' means the quiet clip. */
+async function loadArt(spec){
+  const {art}=spec,mod=await import(art.module);
+  const scene=s=>s==='idle'?spec.quiet:s;
+  if(art.kind==='rig'){
+    const render=mod[art.fn];
+    let rig={};
+    if(art.svg){const {parseSvgRig}=await import('../../factory/svg-rig-contour.mjs');rig=parseSvgRig(await readFile(new URL(art.svg,import.meta.url),'utf8'));}
+    return {...spec,render:(s,time,options)=>render(rig,scene(s),time,options)};
+  }
+  const d=mod[art.export];
+  return {...spec,render:(s,time,options={})=>d.render(time,{...options,scene:scene(s)})};
 }
 export async function loadCharacter(id){
   const spec=character(id);
+  if(spec.art)return loadArt(spec);
   if(id==='lucid'){
     const [{parseMaster},{renderLucidCharacter}]=await Promise.all([
       import('../../design/lucid/recovery/render.mjs'),import('../../design/lucid/recovery/character.mjs'),

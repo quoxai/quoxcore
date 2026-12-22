@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Sesha — the amber relay</title>
+<g id="tail">
+<path id="coil" fill="#c77936" d="M 356 355 C 414 379 506 427 585 399 C 668 369 669 282 610 244 C 565 215 514 234 507 276 C 500 312 525 335 551 319 C 525 321 523 294 540 279 C 564 257 597 275 604 306 C 619 371 523 406 417 350 Z"/>
+<path id="coil-lit" fill="#f1ae53" d="M 370 366 C 433 398 521 433 587 401 C 653 370 663 307 633 268 C 679 354 574 430 478 399 L 394 373 Z"/>
+<path id="coil-belly" fill="#edce9a" d="M 402 361 C 483 404 560 394 592 352 C 611 325 596 280 569 275 C 604 273 623 316 607 347 C 570 411 470 420 392 376 Z"/>
+<path id="coil-grooves" fill="#9c663b" d="M 448 390 L 454 402 L 460 401 L 456 392 Z M 482 399 L 486 411 L 493 411 L 490 400 Z M 522 400 L 526 411 L 532 409 L 529 399 Z M 564 387 L 571 399 L 577 396 L 570 384 Z M 593 361 L 603 370 L 608 364 L 599 355 Z"/>
+<path id="tail-fin" fill="#ad4c63" d="M 511 295 L 478 273 L 494 273 L 475 243 L 508 259 L 502 226 L 526 251 L 548 227 L 539 269 L 527 302 Z"/>
+<path id="tail-fin-light" fill="#ee8d77" d="M 520 290 L 493 258 L 514 268 L 512 245 L 525 263 L 538 247 L 530 281 Z"/>
+<path id="tail-fin-rib" fill="#f6ce91" d="M 519 294 L 517 259 L 522 264 L 525 294 Z"/>
+<path id="coil-inlay" fill="#bb5870" d="M 620 269 L 634 280 L 637 296 L 626 286 Z M 638 310 L 645 325 L 641 343 L 634 329 Z M 620 367 L 626 377 L 608 392 L 600 383 Z"/>
+</g>
+<g id="body">
+<path id="body" fill="#de9140" d="M 310 258 Q 349 247 375 279 L 389 331 L 425 375 Q 408 417 353 427 L 291 424 Q 258 405 269 371 L 295 328 Z"/>
+<path id="flank" fill="#a96435" d="M 358 285 Q 380 293 382 334 L 407 373 Q 376 405 339 400 L 328 359 Z"/>
+<path id="belly" fill="#ffe0a2" d="M 313 276 Q 338 269 350 291 L 345 326 Q 331 355 339 386 L 317 412 L 284 399 Q 299 353 302 316 Z"/>
+<path id="belly-grooves" fill="#bd8550" d="M 304 311 L 345 313 L 344 319 L 303 317 Z M 300 339 L 335 343 L 333 349 L 299 345 Z M 294 369 L 333 375 L 334 381 L 293 376 Z"/>
+<path id="haunch" fill="#eaa24c" d="M 287 350 Q 323 342 329 369 Q 326 397 300 407 L 317 428 L 252 435 L 227 419 Q 244 407 260 400 Q 252 369 287 350 Z"/>
+<path id="haunch-light" fill="#ffc373" d="M 272 363 Q 297 348 312 371 Q 295 360 279 378 L 271 396 Q 262 384 272 363 Z"/>
+<path id="far-foot" fill="#b9743d" d="M 369 390 L 391 388 L 417 415 L 404 432 L 350 427 Z"/>
+<path id="near-claws" fill="#fff0cb" d="M 236 420 L 247 414 L 255 434 L 242 434 Z M 261 420 L 272 417 L 280 435 L 266 436 Z M 287 420 L 298 417 L 308 432 L 293 433 Z"/>
+<path id="far-claws" fill="#e9d9b1" d="M 382 415 L 394 412 L 410 427 L 397 432 Z"/>
+<path id="back-spines" fill="#af4e65" d="M 371 286 L 392 278 L 385 307 Z M 385 315 L 407 310 L 395 336 Z M 401 344 L 425 343 L 416 364 Z"/>
+</g>
+<g id="neck">
+<path id="neck" fill="#e8a24b" d="M 305 208 L 357 216 Q 345 242 368 273 L 346 297 L 308 276 Q 322 247 305 208 Z"/>
+<path id="neck-belly" fill="#ffdb98" d="M 306 221 L 324 228 Q 338 257 324 282 L 308 276 Q 321 250 306 221 Z"/>
+<path id="collar" fill="#95485c" d="M 307 266 Q 334 281 359 261 L 369 275 Q 339 303 303 282 Z"/>
+<path id="collar-edge" fill="#f5c575" d="M 306 273 Q 338 291 364 269 L 367 274 Q 337 300 305 280 Z"/>
+</g>
+<g id="head">
+<path id="far-ear" fill="#9c4961" d="M 282 179 Q 235 160 225 113 L 248 124 L 241 91 Q 280 116 301 156 Z"/>
+<path id="far-ear-light" fill="#dd8774" d="M 278 166 L 241 121 L 259 135 L 254 114 Q 283 140 286 159 Z"/>
+<path id="near-ear" fill="#ac4e68" d="M 376 164 Q 408 106 454 88 L 434 128 L 455 124 Q 433 179 390 195 Z"/>
+<path id="near-ear-light" fill="#ed9e83" d="M 392 161 Q 412 122 441 105 L 422 140 L 439 136 Q 416 165 395 179 Z"/>
+<path id="far-horn" fill="#eee0b6" d="M 288 133 Q 267 97 286 61 Q 279 96 311 120 Z"/>
+<path id="near-horn" fill="#fff0c6" d="M 348 124 Q 362 83 389 49 Q 380 93 370 141 Z"/>
+<path id="horn-cut" fill="#b98c56" d="M 359 115 L 380 69 L 369 118 Z"/>
+<path id="skull" fill="#f4b55f" d="M 286 139 Q 312 115 354 128 Q 387 133 396 171 L 389 207 L 350 234 L 300 225 Q 273 202 275 176 Z"/>
+<path id="temple" fill="#d28942" d="M 354 131 Q 386 139 391 174 L 382 208 L 366 218 L 371 183 Z"/>
+<path id="crest" fill="#be5e6d" d="M 302 137 L 306 113 L 321 125 L 331 104 L 344 129 L 342 143 Z"/>
+<path id="forehead" fill="#ffd28a" d="M 308 138 L 323 130 L 338 143 L 325 153 Z"/>
+<path id="far-brow" fill="#9a5c3b" d="M 280 159 Q 299 145 318 157 L 317 163 Q 300 154 282 166 Z"/>
+<path id="near-brow" fill="#99543a" d="M 337 153 Q 357 137 378 153 L 380 160 Q 360 149 340 160 Z"/>
+<path id="cheek-fin" fill="#b44f66" d="M 380 191 L 422 180 L 409 201 L 424 206 L 386 222 L 368 217 Z"/>
+<path id="cheek-light" fill="#f5b186" d="M 388 201 L 410 191 L 399 205 L 411 207 L 386 215 Z"/>
+<path id="muzzle" fill="#ffdfab" d="M 292 191 L 330 197 L 353 214 L 346 237 L 305 247 L 270 230 L 257 212 L 264 199 Z"/>
+<path id="muzzle-light" fill="#fff0cb" d="M 267 204 L 289 201 L 314 211 L 306 221 L 274 220 L 263 214 Z"/>
+<path id="nostril" fill="#080d19" d="M 271 205 L 279 204 L 276 210 Z M 303 211 L 310 213 L 304 217 Z"/>
+<path id="mouth" fill="#080d19" d="M 271 226 Q 309 244 342 222 L 339 228 Q 310 252 275 233 Z"/>
+<path id="chin" fill="#cb7d40" d="M 308 246 L 319 263 L 334 241 Z"/>
+</g>
+<g id="far-arm">
+<path id="far-arm" fill="#ba793e" d="M 364 289 Q 386 306 409 317 L 427 303 L 440 317 Q 425 344 407 338 L 365 318 Z"/>
+<path id="far-hand" fill="#f5be74" d="M 423 309 L 424 292 L 431 288 L 434 303 L 444 290 L 450 293 L 445 308 L 457 301 L 461 308 L 447 322 L 431 324 Z"/>
+<path id="far-hand-cut" fill="#b77945" d="M 434 309 L 437 307 L 443 317 L 439 319 Z"/>
+</g>
+<g id="near-arm">
+<path id="near-arm-gap" fill="#080d19" d="M 317 283 Q 287 279 266 304 L 226 291 L 215 319 Q 267 345 288 328 L 324 310 Z"/>
+<path id="near-arm" fill="#edaa58" d="M 314 291 Q 291 287 270 313 L 228 300 L 223 315 Q 267 334 283 321 L 317 308 Z"/>
+<path id="cuff" fill="#a45063" d="M 230 297 L 245 301 L 238 322 L 222 317 Z"/>
+<path id="near-hand" fill="#ffe0a5" d="M 229 300 L 215 287 L 207 270 L 199 272 L 204 292 L 191 282 L 185 286 L 201 302 L 186 299 L 183 306 L 204 315 L 222 316 Z"/>
+<path id="finger-cut" fill="#b9834d" d="M 208 297 L 220 304 L 218 309 L 206 302 Z"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 284 169 Q 299 158 315 169 L 319 187 Q 304 203 289 194 Z"/>
+<path id="far-eye-white" fill="#fff4d9" d="M 289 173 Q 300 165 310 173 L 314 186 Q 304 196 293 190 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 296 174 Q 304 170 306 180 Q 307 190 300 191 Q 293 187 296 174 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 335 167 Q 352 153 369 165 L 377 185 Q 364 204 344 197 Z"/>
+<path id="near-eye-white" fill="#fff4d9" d="M 341 170 Q 354 161 365 169 L 371 184 Q 363 197 348 191 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 348 171 Q 355 168 358 177 Q 361 190 354 192 Q 345 187 348 171 Z"/>
+</g>
+</svg>

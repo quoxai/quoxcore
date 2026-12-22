@@ -24,6 +24,7 @@ import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import * as fsp from 'fs/promises';
 import { EventEmitter } from 'events';
+import { timeoutMessage } from './backupStatus.js';
 
 export const BACKUP_CONTAINER_PREFIX = 'quox-backup-';
 export const BACKUP_LABEL = 'quox.backup';
@@ -106,7 +107,7 @@ async function inspectSelf(d) {
  */
 export async function startBackupContainer(opts, deps = {}) {
     const d = realDeps(deps);
-    const { backupId, mode, orgId, origin, scheduleId, operator, operatorId, timeoutMs, backupScript, backupRoot } = opts;
+    const { backupId, mode, orgId, origin, scheduleId, operator, operatorId, timeoutMs, backupScript, backupRoot, extraEnv } = opts;
     const name = containerNameFor(backupId);
     const self = await inspectSelf(d);
     const startedAt = d.now();
@@ -139,8 +140,9 @@ export async function startBackupContainer(opts, deps = {}) {
         args.push('-v', `${m.Source}:${m.Destination}${m.RW === false ? ':ro' : ''}`);
     }
     // Env by NAME only: the value comes from the docker CLI's own environment.
-    const runEnv = { ...d.env, BACKUP_ID: backupId };
-    const names = new Set(['BACKUP_ID']);
+    // extraEnv (HYP-WEEKLY-FULL: BACKUP_OFFBOX=1 for a scheduled full) goes the same way.
+    const runEnv = { ...d.env, ...(extraEnv || {}), BACKUP_ID: backupId };
+    const names = new Set(['BACKUP_ID', ...Object.keys(extraEnv || {})]);
     for (const k of Object.keys(runEnv)) if (ENV_PASSTHROUGH.test(k)) names.add(k);
     for (const k of names) args.push('-e', k);
 
@@ -184,7 +186,8 @@ export async function stopAndRemove(name, deps = {}) {
  */
 export async function monitorBackupContainer(opts, deps = {}) {
     const d = realDeps(deps);
-    const { name, deadline, statusFile, pollMs = 5000, maxPollMs = 30000 } = opts;
+    const { name, deadline, statusFile, startedAt, pollMs = 5000, maxPollMs = 30000 } = opts;
+    const timeoutMs = deadline && startedAt ? deadline - startedAt : null;
     let delay = pollMs;
     let consecutiveErrors = 0;
     let timedOut = false;
@@ -201,7 +204,7 @@ export async function monitorBackupContainer(opts, deps = {}) {
                 await stopAndRemoveKeepingLogs(d, name);
                 timedOut = true;
                 const st2 = await inspectState(d, name);
-                return finish(d, name, statusFile, st2.state || { ExitCode: 137 }, timedOut);
+                return finish(d, name, statusFile, st2.state || { ExitCode: 137 }, timedOut, timeoutMs);
             }
         } else if (st.gone) {
             // Container vanished (someone rm'd it). The status file is the last witness.
@@ -232,12 +235,14 @@ async function readStatusExit(d, statusFile) {
     } catch { return null; }
 }
 
-async function finish(d, name, statusFile, state, timedOut) {
+async function finish(d, name, statusFile, state, timedOut, timeoutMs = null) {
     const logs = await d.docker(['logs', '--tail', '5000', name], { timeoutMs: 60000 });
     const fileCode = await readStatusExit(d, statusFile);
     const code = timedOut ? 137 : (fileCode ?? (Number.isInteger(state.ExitCode) ? state.ExitCode : -1));
     let stderr = tail(logs.stderr);
-    if (timedOut) stderr = `Backup timed out and its container was stopped\n${stderr}`;
+    // HYP-WEEKLY-FULL: the failed row used to keep one bare line here (the script logs to stdout).
+    // Now it names the running component, the completed components' timings and the log tail.
+    if (timedOut) stderr = timeoutMessage(`${logs.stdout || ''}\n${logs.stderr || ''}`, { timeoutMs });
     else if (state.OOMKilled) stderr = `Backup container was OOM killed\n${stderr}`;
     // Do NOT remove the container or the status file here. They are the only
     // witnesses that the run finished, and finalising (hashing a multi-GB
@@ -279,7 +284,7 @@ export async function launchDetachedBackup(opts, deps = {}) {
 
 /** Run the monitor and translate its result into proc events. Also used on adoption. */
 export function attachMonitor(proc, container, deps = {}, monitorOpts = {}) {
-    monitorBackupContainer({ name: container.name, deadline: container.deadline, statusFile: container.statusFile, ...monitorOpts }, deps)
+    monitorBackupContainer({ name: container.name, deadline: container.deadline, statusFile: container.statusFile, startedAt: container.startedAt, ...monitorOpts }, deps)
         .then((res) => {
             if (res.stdout) proc.stdout.emit('data', res.stdout);
             if (res.stderr) proc.stderr.emit('data', res.stderr);

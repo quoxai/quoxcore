@@ -32,29 +32,16 @@ function loadTree() {
   return _tree;
 }
 
-const STOP = new Set(('a an the and or but if then so to of in on at by for with from as is are was were be it its this that i me my we our you your '
-  + 'what which who how when where why can could would should will do does did please just also there here about into up out only one get give show tell ok '
-  // QINTEL (main red 2026-11-23, qintelPlanReadsOffered): pronouns are not command words. 'them' scored a /sessions
-  // match on a plan ask once that entry's detail named stream types, offering the lookup and pushing quoxplan_roadmaps out.
-  + 'they them their '
-  + 'yes no not said say it\'s im i\'m use using want need like let quox command commands cli tui terminal').split(/\s+/));
-const SYN = {
-  new: 'create', make: 'create', add: 'create', creat: 'create', created: 'create', creating: 'create', setup: 'create',
-  join: 'checkout', claim: 'checkout', take: 'checkout', hold: 'checkout',
-  remove: 'delete', rm: 'delete', del: 'delete',
-  show: 'list', ls: 'list', view: 'list',
-  // CONTACTS-Q 2026-11-23: "which calendars have I got connected" means the `connections` subcommand.
-  connected: 'connection',
-  slots: 'slot', agents: 'agent', approvals: 'approval', grants: 'grant', skills: 'skill',
-  // #913: the roadmap is the `plan` CLI group; users say QuoxPlan, roadmap or stream.
-  quoxplan: 'plan', roadmap: 'plan', stream: 'plan',
-  // CONTACTS-Q 2026-11-19: users say ContactsQ for the `contacts` group (norm strips the plural, so map to 'contact').
-  contactsq: 'contact',
-  // quox#1505: "I can't prove the engagement is witnessed" is about `verify` (no CLI leaf is named prove).
-  prove: 'verify',
-  // QINTEL 4a: the `investigate` group is asked for by its noun ("open an investigation", "list my investigations").
-  investigation: 'investigate', investigating: 'investigate',
-};
+// CLI-QUOXON-13: the word tokeniser (stop words, synonyms, plural and product-name rules) lives in
+// services/shared/capabilityIndex.cjs so `quox capabilities find` ranks with the same words; one matcher, not two.
+// ../../shared in the source tree, /app/services-shared in the collector image (same layout as readCold).
+function loadCapabilityIndex() {
+  for (const p of ['../../shared/capabilityIndex.cjs', '../services-shared/capabilityIndex.cjs']) {
+    try { return require(p); } catch { /* try next layout */ }
+  }
+  throw new Error('capabilityIndex.cjs not found (services/shared missing from the image?)');
+}
+const { STOP, SYN, makeTokeniser } = loadCapabilityIndex();
 // journey-wazuh-incident-loop (run_mwgcfdfh, 2026-11-14): governance incidents live under `quox monitoring incidents`,
 // and nobody says "monitoring": "claim the incident" found no CLI form and the turn told the user it had no tool.
 const GROUP_ALIAS = { monitoring: ['incident'] };
@@ -63,6 +50,11 @@ const GROUP_ALIAS = { monitoring: ['incident'] };
 // `lucid herald set` (the interruption budget is focus_budget / focus_daily_budget there too; both Pro).
 const SETTING_LEAF = [
   { re: /\bgoal[\s-]+ranking\b|\bvalue[_\s-]?scorer\b|\binterruption[\s-]+budget\b|\bfocus[_\s-]+(?:daily[_\s-]+)?budget\b/i, command: 'quox lucid herald set' },
+  // identity/clitrust-settings-capabilities-aocl-ratelimit (ev_mxb7zlhh_a8f8aa, 2026-12-06): "what mode are AOCL layer 1
+  // and layer 8 running in ... how many sign-in attempts does the auth rate limit allow" met only /aocl (the last turn's
+  // outcomes) and no CLI leaf. An AOCL layer's mode and the auth rate limit are capability values (AOCL_L1_MODE,
+  // RATE_LIMIT_AUTH_MAX) in `quox settings capabilities`. What AOCL decided on a turn names no mode and stays on /aocl.
+  { re: /\baocl\b[^.?!]{0,60}?\bmodes?\b|\bmodes?\b[^.?!]{0,60}?\baocl\b|\b(?:auth|sign[\s-]?in|log[\s-]?in)\b[^.?!]{0,30}?\brate[\s-]+limit|\brate[\s-]+limit[^.?!]{0,40}?\b(?:auth|sign[\s-]?in|log[\s-]?in)\b/i, command: 'quox settings capabilities' },
 ];
 // SEER Lane B journey-mailbox-is-mine (ev_mwp61gls_6deb1f, 2026-11-20): `mail accounts share` is three words deep and
 // nobody says "accounts", so "share my mailbox" / "let my assistant read my mailbox" found `quox rows` or only the
@@ -79,26 +71,36 @@ function mailShareLeaf(text) {
   if (MAILBOX_GRANT.test(t)) return 'quox mail accounts share';
   return null;
 }
+// Marking or moving mail as junk/spam names `quox mail junk` as a noun ("mark them as junk"), which the unique-sub
+// index never reads: it only takes a subcommand used as a verb. Reading the junk folder ("what's in my junk") is not it.
+const MAIL_JUNK_ACT = /\b(?:mark|flag|report|treat|move|send|file|put)\b[^.?!\n]{0,60}?\b(?:as|to|into|in)\s+(?:the\s+|my\s+)?(?:junk|spam)\b/i;
+/** -> `quox mail junk` when the ask marks or moves mail as junk or spam, else null. */
+function mailJunkLeaf(text) {
+  return MAIL_JUNK_ACT.test(String(text || '')) ? 'quox mail junk' : null;
+}
+// Watching for an email to arrive is `quox mail watch add`, three words deep. "email" is not the mail group (it is also
+// `quox admin email` and `quox notes from-email`), so an ask that says email, not mail, found no CLI form at all.
+const MAIL_WATCH_TRIGGER = /\b(?:watch|alert(?:ed)?|notify|notified|tell\s+me\s+when|let\s+me\s+know\s+when|ping\s+me\s+when|waiting\s+(?:on|for))\b/i;
+// Only email or mail itself: "a message from QUOXON in my slot" or "a Telegram message from the owner" is another channel.
+const MAIL_WATCH_NOUN = /\b(?:e-?mails?|mail)\b/i;
+const MAIL_WATCH_ARRIVAL = /\b(?:arriv\w*|comes?\s+in|lands?|from)\b/i;
+/** -> `quox mail watch add` when the ask wants to be told when an email arrives, else null. */
+function mailWatchLeaf(text) {
+  const t = String(text || '');
+  return MAIL_WATCH_TRIGGER.test(t) && MAIL_WATCH_NOUN.test(t) && MAIL_WATCH_ARRIVAL.test(t) ? 'quox mail watch add' : null;
+}
 /** -> the leaf that switches a setting the text names, or null. */
 function settingLeaf(text) {
   const hit = SETTING_LEAF.find((x) => x.re.test(String(text || '')));
   return hit ? hit.command : null;
 }
-function norm(w) {
-  let s = String(w || '').toLowerCase();
-  if (SYN[s]) return SYN[s];
-  // SCOUT 2026-11-23: a product name is quox + its CLI group (QuoxSignal -> signal, QuoxLens -> lens). Only when that
-  // group really exists in the command tree, so quoxify or quoxon stay as they are.
-  if (s.length > 5 && s.startsWith('quox') && Object.prototype.hasOwnProperty.call(loadTree(), s.slice(4))) return s.slice(4);
-  if (s.length > 4 && s.endsWith('s') && !s.endsWith('ss')) s = s.slice(0, -1);
-  return SYN[s] || s;
-}
+const { norm, toks } = makeTokeniser({ isGroup: (g) => Object.prototype.hasOwnProperty.call(loadTree(), g) });
 const READ_INTENT = /\b(?:read|reading|details?|describe|inspect|look(?:ing)?\s+up|lookup|who\s+created|created\s+by)\b/i;
-// quox#1505: "that new one" / "the new finding" is an adjective, not the verb create ("make a new slot" still is).
-const ADJ_NEW = /\b(the|that|this|these|those|its|their|our|my|your|his|her)\s+new\b/gi;
-function toks(text) {
-  return String(text || '').replace(ADJ_NEW, '$1').toLowerCase().split(/[^a-z0-9-]+/).filter((w) => w && w.length > 1 && !STOP.has(w)).map(norm);
-}
+// identity/chatgen8-tag-list: "What tags do we have set up ... how many are there?" names the `tag` group and none of its
+// subcommands, so nothing came back and the turn listed notes. Asking what exists or how many is that group's list leaf.
+const LIST_INTENT = /\bhow\s+many\b|\b(?:what|which)\b[^.?!]{0,60}?\b(?:do|does|did)\s+(?:we|i|you|they)\s+(?:have|hold|keep|own)\b|\b(?:what|which)\b[^.?!]{0,60}?\b(?:exist|exists|are\s+there)\b/i;
+// ...and only for the group the "what / which / how many" is about ("what tags exist in this org" lists tags, not orgs).
+const listAskedOf = (verb, query) => [verb, ...(GROUP_ALIAS[verb] || [])].some((w) => new RegExp(`\\b(?:how\\s+many|what|which)\\s+(?:[a-z-]+\\s+){0,2}?${w}s?\\b`, 'i').test(String(query || '')));
 
 /** A name the user gave ("slot QUOX1", "make the slot quox1"): the word after a known noun. */
 function nameArg(query, noun) {
@@ -321,6 +323,10 @@ function lookupCommands(query, { max = 3 } = {}) {
   if (setting && realCli(setting, tree)) return { tui: [], cli: [{ command: setting, source: 'setting' }], matched: true };
   const share = mailShareLeaf(query);
   if (share && realCli(share, tree)) return { tui: [], cli: [{ command: share, source: 'mail-share' }], matched: true };
+  const junk = mailJunkLeaf(query);
+  if (junk && realCli(junk, tree)) return { tui: [], cli: [{ command: junk, source: 'mail-junk' }], matched: true };
+  const mailWatch = mailWatchLeaf(query);
+  if (mailWatch && realCli(mailWatch, tree)) return { tui: [], cli: [{ command: mailWatch, source: 'mail-watch' }], matched: true };
   const tui = loadTuiRegistry().filter((e) => e.status === 'active');
   const scored = [];
   // Domain nouns the user named that are CLI groups (calendar, slot...): a TUI match must be
@@ -375,7 +381,12 @@ function lookupCommands(query, { max = 3 } = {}) {
   const ownsId = (verb) => askIds.some((p) => verb.toLowerCase().startsWith(p));
   const saidAsPair = (verb, sub) => rawWords.some((w, i) => i > 0 && w === norm(sub) && rawWords[i - 1] === norm(verb));
   for (const [verb, subs] of Object.entries(tree)) {
-    if (!qs.has(norm(verb)) && !(GROUP_ALIAS[verb] || []).some((w) => qs.has(w))) continue;
+    // identity/chatgen8-tag-list: the plural rule only strips words over four letters, so "tags" never meets the `tag`
+    // group. The plural reaches a group only through a list ask about it, never its writes ("remove the tags from the
+    // contact" is not `quox tag delete`).
+    const byPluralList = !qs.has(norm(verb)) && qs.has(`${norm(verb)}s`) && LIST_INTENT.test(String(query || '')) && listAskedOf(verb, query);
+    if (!qs.has(norm(verb)) && !(GROUP_ALIAS[verb] || []).some((w) => qs.has(w)) && !byPluralList) continue;
+    if (byPluralList) { if (Array.isArray(subs) && subs.includes('list')) leaves.push({ verb, sub: 'list', s: 1, noName: true }); continue; }
     const list = Array.isArray(subs) && subs.length ? subs : [null];
     let anySub = false;
     for (const sub of list) {
@@ -408,6 +419,9 @@ function lookupCommands(query, { max = 3 } = {}) {
     // guessed `quox tool custom get`. A read-intent ask on a matched group offers its real read leaves, get first.
     if (list[0] !== null && !anySub && READ_INTENT.test(String(query || ''))) {
       for (const [sub, s] of [['get', 2], ['list', 1]]) if (list.includes(sub)) leaves.push({ verb, sub, s, noName: true });
+    }
+    else if (list[0] !== null && !anySub && list.includes('list') && !productGroups.has(norm(verb)) && LIST_INTENT.test(String(query || '')) && listAskedOf(verb, query)) {
+      leaves.push({ verb, sub: 'list', s: 1, noName: true });
     }
     // SCOUT 2026-11-23 (signal proofs ev_mwtmjpqm, ev_mwtmi2ug): "What has QuoxSignal picked up lately?" names the
     // product but no subcommand word, so nothing came back and chat guessed agents and malformed paths. A group named
@@ -506,17 +520,22 @@ function leafDetails(leafPath) {
     const leaf = lt().leaves[key];
     if (!leaf) return null;
     const cls = classifyLeaf(key);
-    if (cls.class === 'never') return { leaf: `quox ${key}`, class: 'never', reason: cls.reason };
     const { refusedOption } = require('./quoxCli/validate.js');
+    if (cls.class === 'never') {
+      // AQ-9H GAP-CLOSE: chat never runs a never leaf, but the user runs it in their own terminal, so its real flags
+      // (with their help text) are listed there; `options` stays absent. Credential and identity flags stay unlisted.
+      const neverTerm = (leaf.options || []).filter((o) => { if (!o.long) return false; const r = refusedOption(o.long, key); return !r || /filesystem|own terminal/.test(r); }).map((o) => ({ flag: o.long, takes: o.value === 'none' ? 'nothing (a true/false flag)' : o.value, required: !!o.mandatory, ...(o.description ? { description: o.description } : {}), why: 'a real flag the user can run in their own terminal; chat never runs this command' }));
+      return { leaf: `quox ${key}`, class: 'never', reason: cls.reason, ...(neverTerm.length ? { terminal_only_options: neverTerm } : {}) };
+    }
     // Path-valued flags (--out, --file ...) are real CLI flags that quox_cli will not pass from chat. Say so, so chat
     // never claims the flag does not exist (probe #51); credential and identity flags stay unlisted.
-    const termOnly = (leaf.options || []).filter((o) => o.long && /filesystem/.test(refusedOption(o.long, key) || '')).map((o) => ({ flag: o.long, takes: o.value === 'none' ? 'nothing (a true/false flag)' : o.value, why: 'a real flag the user can run in their own terminal; chat cannot pass it (it names a file path on the server)' }));
+    const termOnly = (leaf.options || []).filter((o) => o.long && /filesystem/.test(refusedOption(o.long, key) || '')).map((o) => ({ flag: o.long, takes: o.value === 'none' ? 'nothing (a true/false flag)' : o.value, ...(o.description ? { description: o.description } : {}), why: 'a real flag the user can run in their own terminal; chat cannot pass it (it names a file path on the server)' }));
     return {
       leaf: `quox ${key}`,
       class: cls.class,
       description: leaf.description || '',
       arguments: (leaf.args || []).map((a) => ({ name: a.name, required: !!a.required, variadic: !!a.variadic })),
-      options: (leaf.options || []).filter((o) => o.long && !refusedOption(o.long, key)).map((o) => ({ flag: o.long, takes: o.value === 'none' ? 'nothing (a true/false flag)' : o.value, required: !!o.mandatory })),
+      options: (leaf.options || []).filter((o) => o.long && !refusedOption(o.long, key)).map((o) => ({ flag: o.long, takes: o.value === 'none' ? 'nothing (a true/false flag)' : o.value, required: !!o.mandatory, ...(o.description ? { description: o.description } : {}) })),
       ...(termOnly.length ? { terminal_only_options: termOnly } : {}),
       ...(CONNECT_FACT_LEAVES.has(key) ? { facts: connectLinkFacts() } : {}),
     };
@@ -560,22 +579,52 @@ const quox_command_lookup = {
     },
     required: [],
   },
-  execute: async (input) => {
+  // quox#2142: ctx is optional (callers and tests that pass only input get the fail-closed view: no owner-only leaves).
+  execute: async (input, ctx) => {
     const q = input && typeof input.query === 'string' && !(input && input.leaf) && !(input && input.domain) ? input.query.slice(0, 300) : '';
-    return withSuggestOnly(q, withRunnableLeaves(await lookupResult(input)));
+    return hideOwnerOnly(withSuggestOnly(q, withRunnableLeaves(await lookupResult(input))), ctx);
   },
 };
+
+// quox#2142 (VULCAN 2026-12-07): an owner-only leaf (policy owner_only) is named only to the org owner on a direct,
+// human call (fail-closed, policy.ownerOnlyVisible). The server's 403 owner_only stays the authority.
+function hideOwnerOnly(r, ctx) {
+  if (!r || typeof r !== 'object') return r;
+  const { isOwnerOnly, ownerOnlyVisible } = require('./quoxCli/policy.js');
+  if (ownerOnlyVisible(ctx)) return r;
+  const leafOf = (s) => String(s || '').replace(/^quox\s+/, '').trim();
+  const out = { ...r };
+  let hid = false;
+  if (Array.isArray(r.cli)) { out.cli = r.cli.filter((c) => !isOwnerOnly(leafOf(c && c.command))); hid = hid || out.cli.length !== r.cli.length; }
+  if (Array.isArray(r.leaf_details)) { out.leaf_details = r.leaf_details.filter((d) => !isOwnerOnly(leafOf(d && d.leaf))); hid = hid || out.leaf_details.length !== r.leaf_details.length; if (!out.leaf_details.length) delete out.leaf_details; }
+  if (hid) out.owner_only_note = 'A command that only the org owner can run on their own login was left out; the open alternative is usually its list command.';
+  return out;
+}
 
 // QUOXON CHAT-LEAF (2026-11-10): the lookup found the right READ leaf and chat handed it to the user instead of running it
 // (qortex/chatgen-brain-status: "Running `quox brain sources` in your terminal will give you..."). A read leaf is runnable
 // here through quox_cli; the offer widens to quox_cli on that signal (turnToolSelection noteToolResult). Writes never
 // auto-run: they get no run_with and go through quox_cli_write's approval card.
-const RUN_NOTE = 'A command of class read here runs in chat: call quox_cli with its run_with input now and answer the user from its output (hand the command over only when they asked how to run it themselves). A write command is never run directly: quox_cli_write raises the approval card for the user.';
+const RUN_NOTE_WRITE_TAIL = 'A write command is never run directly: quox_cli_write raises the approval card for the user.';
+const RUN_NOTE = `A command of class read here runs in chat: call quox_cli with its run_with input now and answer the user from its output (hand the command over only when they asked how to run it themselves). ${RUN_NOTE_WRITE_TAIL}`;
 // journey-wazuh-incident-loop (run_mwgem9wg, 2026-11-14): the lookup returned the claim WRITE leaf with only "Give the
 // user these exact commands", so chat said it was read-only and handed over `quox monitoring incidents claim`. A write
 // leaf names its governed path (write_with: quox_cli_write, which runs it as the user or raises their approval card);
 // it is never run_with, and the leaf policy and approval gate still decide.
 const WRITE_NOTE = 'A command of class write is a change: when the user asked for that change, call quox_cli_write with its write_with input (plus the positionals and args the leaf needs) now. It runs as them or raises their approval card; do not say you are read-only and do not hand them the command (only when they asked how to run it themselves).';
+// QINTEL 2026-12-16 (ARBITER outcomes-record/define-refused-scratch): the lookup ran on a turn that never offered
+// quox_cli_write (the outcomes route offers reads only), yet named it, so chat called a tool it did not have. The TURN
+// decides: when quox_cli_write is not offered the write path is removed and the note says to hand the command over.
+// Nothing is authorized or run here; the offer gate and the leaf policy stay the authority.
+const WRITE_HANDOVER_NOTE = 'A command of class write is a change that is not available in this chat (no write tool on this turn). Tell the user you cannot make that change here and give them the exact command to run themselves.';
+function applyWriteOffer(r, isToolAuthorized) {
+  if (typeof isToolAuthorized !== 'function' || !r || !Array.isArray(r.leaf_details)) return r;
+  if (!r.leaf_details.some((d) => d && d.write_with) || isToolAuthorized('quox_cli_write')) return r;
+  const out = { ...r, leaf_details: r.leaf_details.map((d) => { if (!d || !d.write_with) return d; const { write_with: _w, ...rest } = d; return rest; }) };
+  if (typeof out.note === 'string') out.note = out.note.replace(WRITE_NOTE, WRITE_HANDOVER_NOTE).replace(` ${RUN_NOTE_WRITE_TAIL}`, '');
+  return out;
+}
+
 function withRunnableLeaves(r) {
   if (!r || !Array.isArray(r.leaf_details) || r.handoff === 'terminal') return r;
   let any = false;
@@ -672,6 +721,23 @@ async function lookupResult(input) {
     const xp = require('./quoxpertSkills.js');
     if (domIn) {
       const b = xp.domainBody(domIn, q);
+      // INBOX-Q gc-mail-block-howto (2026-12-13): chat passed domain 'mail', a real `quox` command group with no
+      // quoxpert skill, and the hard error left a failed tool on the turn. A command group falls back to the registry.
+      const tree = b ? null : loadTree();
+      const group = tree && /^[a-z][a-z-]*$/.test(domIn) && Object.prototype.hasOwnProperty.call(tree, domIn) ? domIn : null;
+      if (group) {
+        const why = `'${group}' is not a quoxpert domain; it is the \`quox ${group}\` command group.`;
+        if (!q && !leafIn) {
+          const subs = Array.isArray(tree[group]) ? tree[group] : [];
+          const cli = (subs.length ? subs.map((s) => `quox ${group} ${s}`) : [`quox ${group}`]).map((command) => ({ command, source: 'group' }));
+          return { success: true, matched: true, tui: [], cli, note: `${why} These are its commands; give the user only these exact forms.` };
+        }
+        // The domain says which group the ask is about, so the query is looked up inside it ("block a sender from
+        // the terminal" alone matches nothing; with the group word it finds quox mail block).
+        const scoped = q && !new RegExp(`\\b${group}\\b`, 'i').test(q) ? `${group} ${q}` : q;
+        const r = await lookupResult({ ...input, query: scoped, domain: undefined });
+        return r && r.success !== false ? { ...r, note: `${why} ${r.note || ''}`.trim() } : r;
+      }
       if (!b) return { success: false, error: `unknown quoxpert domain '${domIn}'. Valid domains: ${xp.listDomains().map((d) => d.domain).join(', ')}` };
       return { success: true, matched: true, tui: [], cli: [], quoxpert: [b], note: 'This is the quoxpert skill for the domain. Give the user the exact verbs from it; never name a command it does not show.' };
     }
@@ -709,4 +775,4 @@ async function lookupResult(input) {
     return { success: true, matched: true, ...r, note: 'Give the user these exact commands. Never name a command that is not listed here or in another tool result.' };
 }
 
-module.exports = { utteranceReadLead, asksWithId, credentialHandoff, PASSWORD_POLICY, lookupCommands, settingLeaf, loadTuiRegistry, nameArg, realCli, quox_command_lookup, tokens: toks, normWord: norm };
+module.exports = { utteranceReadLead, asksWithId, credentialHandoff, PASSWORD_POLICY, lookupCommands, settingLeaf, loadTuiRegistry, nameArg, realCli, quox_command_lookup, applyWriteOffer, tokens: toks, normWord: norm };

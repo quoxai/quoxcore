@@ -14,9 +14,12 @@ import { toRepoRelative, LOOSENING_HINT } from '../core/repoPath.js';
 import { parseOptions, parseDuration, YN_OPTIONS, waitForDecision, EXIT_NO_ANSWER, EXIT_RETURNED, withdrawnLine, returnedLine } from '../core/askDecision.js';
 import { QuoxUserError } from '../core/errors.js';
 import { announce } from '../core/announce.js';
+import { shortRef } from '../core/shortRef.js';
 import readCold from '../core/readCold.cjs';
 
 const { readColdGaps } = readCold;
+// Mirrors the server cap: services/auth/lib/decisions.js buildDecision, `clip(body.why, 1000)` (folds whitespace, then slices).
+const WHY_SERVER_MAX = 1000;
 
 function heldSlotFor(session) {
   try {
@@ -85,6 +88,14 @@ export function registerAskCommands(program, { client, auth }) {
         process.exitCode = 2;
         return;
       }
+      // APPROVAL-WIDTH (finding d8aa735db6c6): the server keeps only the first WHY_SERVER_MAX chars of the why, whitespace
+      // folded, and cuts the rest with no marker, so a loosening card lost its BEFORE/AFTER evidence. Refuse, never cut here.
+      const whyLen = String(options.why ?? '').replace(/\s+/g, ' ').trim().length;
+      if (whyLen > WHY_SERVER_MAX) {
+        err(`Not filed: the why is ${whyLen} characters and the server keeps only ${WHY_SERVER_MAX}: shorten --justify / --why or split the files into separate cards; the server would cut the evidence silently.`);
+        process.exitCode = 1;
+        return;
+      }
       const body = {
         session, title: options.title, why: options.why, options: opts,
         ...(options.justify ? { justification: options.justify } : {}),
@@ -102,8 +113,9 @@ export function registerAskCommands(program, { client, auth }) {
       // something else instead of waiting. The question is filed and queued exactly as before.
       const presence = approvalPresenceFields(await readPresence(client, orgId));
       const d = { ...data.decision, ...presence };
-      if (program.opts().output === 'json' && !options.wait) { console.log(JSON.stringify(d, null, 2)); return; }
-      err(`asked: ${d.id} (${session}: ${d.title}); it shows in /approvals${d.expires_at ? `, open until ${d.expires_at}` : ''}`);
+      const ref = shortRef(d.id); // quox#2308: the same ref /approvals and /inbox show beside the card
+      if (program.opts().output === 'json' && !options.wait) { console.log(JSON.stringify(ref ? { ...d, short_ref: ref } : d, null, 2)); return; }
+      err(`asked: ${d.id}${ref ? ` · ref ${ref}` : ''} (${session}: ${d.title}); it shows in /approvals${d.expires_at ? `, open until ${d.expires_at}` : ''}`);
       if (presence.owner_away) err(`${presence.owner_away_notice}. Expect a wait: work on something else meanwhile.`);
       if (!options.wait) { console.log(d.id); return; }
       await waitAndPrint(orgId, d.id, { timeoutSec: options.timeout ? parseDuration(options.timeout) : null });

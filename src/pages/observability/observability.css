@@ -1798,3 +1798,33 @@
   justify-content: center;
   font-variant-numeric: tabular-nums;
 }
+
+/* ── Collector (COLLECTOR-RES P4) ─────────────────────────────────────────
+   Read-only runtime page, the dashboard face of `quox collector status | jobs`. */
+.collector-page code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+.collector-state__row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.collector-chip {
+  display: inline-block; padding: 2px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase;
+  color: #0b1220; background: #94a3b8;
+}
+.collector-chip--ok { background: #22c55e; }
+.collector-chip--busy { background: #f59e0b; }
+.collector-chip--warn { background: #ef4444; color: #fff; }
+.collector-chip--muted { background: #475569; color: #e2e8f0; }
+.collector-chip--unknown { background: #64748b; color: #fff; }
+.collector-reasons { margin: 10px 0 0 18px; padding: 0; color: #fca5a5; }
+.collector-reasons li { margin: 2px 0; }
+.collector-muted { color: rgba(255, 255, 255, 0.6); font-size: 13px; margin-top: 8px; }
+.collector-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+.collector-table th, .collector-table td {
+  text-align: left; padding: 6px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  vertical-align: top;
+}
+.collector-table th { color: rgba(255, 255, 255, 0.6); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+.collector-table--compact { width: auto; min-width: 360px; }
+.collector-error-cell { color: #fca5a5; max-width: 420px; word-break: break-word; }
+.collector-joblist { margin-top: 12px; }
+.collector-joblist h3 { font-size: 13px; margin: 0 0 4px; color: rgba(255, 255, 255, 0.8); }
+.collector-joblist ul { margin: 0; padding-left: 18px; }
+.collector-joblist li { margin: 2px 0; font-size: 13px; }

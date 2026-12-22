@@ -8,7 +8,9 @@
  *   pin   <model>  POST /api/generate {model, prompt:"", stream:false, keep_alive:-1} stays loaded
  *   unpin <model>  POST /api/generate {model, prompt:"", stream:false}                 back to the host default keep-alive
  *   unload <model> POST /api/generate {model, keep_alive:0}
- *   pull  <model>  POST /api/pull {model, stream:false}   (long time limit; size accounted from /api/tags after)
+ *   pull  <model>  POST /api/pull {model, stream:true}    (long time limit; progress lines read as they come, so the
+ *                  answer starts at once: with stream:false no header came until the download ended and fetch gave up
+ *                  after 300 s, UND_ERR_HEADERS_TIMEOUT, 2026-12-07; size accounted from /api/tags after)
  *   rm    <model>  DELETE /api/delete {model}
  *   bench <model>  QLLAMA P8: the fixed workload of lib/qllama/bench.js (3 x POST /api/generate or 3 x POST /api/embed),
  *                  one bench per host at a time; each rep goes to the flight recorder (kind bench_generate|bench_embed)
@@ -32,7 +34,10 @@
 
 const TIMEOUT_MS = 5000;
 const LOAD_TIMEOUT_MS = 120 * 1000; // a warm or pin waits for the model to load
-const PULL_TIMEOUT_MS = 30 * 60 * 1000;
+// A pull fails when its progress stream goes quiet for PULL_IDLE_MS; PULL_TIMEOUT_MS is only the outer cap. The old
+// 30 min total cap failed a 20 GB pull that was still downloading on a slower link (2026-12-08).
+const PULL_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+const PULL_IDLE_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const FRESH_MS = 30 * 1000; // same as lib/qllama/pushRoutes.js FRESH_MS
 const MODEL_MAX = 200;
@@ -42,6 +47,13 @@ const DIGEST_RE = /^(?:sha256:)?([0-9a-f]{64})$/;
 const PIN_HORIZON_MS = 10 * 365 * 24 * 60 * 60 * 1000; // expires_at further out than this = pinned (keep_alive -1)
 const KV_ALLOWANCE_MIN = 512 * 1024 * 1024;
 const KV_ALLOWANCE_FRACTION = 0.1;
+
+// quox#2161: the fit read for a model that is not installed takes its size from the Ollama registry manifest.
+const REGISTRY_ORIGIN = 'https://registry.ollama.ai';
+const REGISTRY_HOST = 'registry.ollama.ai';
+const REGISTRY_TIMEOUT_MS = 10 * 1000;
+const REGISTRY_MAX_HOPS = 3;
+const MANIFEST_ACCEPT = 'application/vnd.docker.distribution.manifest.v2+json';
 
 const ALLOWLIST_KEY = 'QLLAMA_MODEL_ALLOWLIST';
 const ALLOW_CLOUD_KEY = 'QLLAMA_ALLOW_CLOUD_MODELS';
@@ -153,7 +165,9 @@ function computeFit({ model, action = 'warm', loaded = [], installed = null, tel
     return { ...base, fits: false, fits_with_swap: false, reason: `needs ${needed} bytes, more than this machine has in total (${total} bytes)` };
   }
   if (free === null) {
-    return { ...base, fits: null, reason: telemetry ? 'the last hardware push is older than 30 s, so free memory is unknown' : 'no hardware telemetry from this host (qllama --push), so free memory is unknown' };
+    const why = !telemetry ? 'no hardware telemetry from this host (qllama --push), so free memory is unknown'
+      : (fresh ? 'the latest hardware push carries no memory figures, so free memory is unknown' : 'the last hardware push is older than 30 s, so free memory is unknown');
+    return { ...base, fits: null, reason: why };
   }
 
   const evictable = ps
@@ -197,12 +211,59 @@ function computeFit({ model, action = 'warm', loaded = [], installed = null, tel
 function fitWords(fit) {
   if (!fit) return 'Fit check: not run.';
   const gib = (b) => (b === null || b === undefined ? '?' : `${(b / 2 ** 30).toFixed(1)} GiB`);
+  const reg = fit.source === 'registry_manifest';
+  if (reg && fit.checked === false) return `Fit check: not checked, ${fit.reason}.`;
+  const from = reg ? ' (size from the Ollama registry; the model is not installed yet)' : '';
   if (fit.fits === true && fit.needed_bytes === 0) return 'Fit check: already loaded.';
   if (fit.fits === true) {
-    return `Fit check: fits (needs ${gib(fit.needed_bytes)}, ${gib(fit.free_bytes)} free)${fit.would_evict.length ? `; Ollama will unload ${fit.would_evict.join(', ')} to make room` : ''}.`;
+    return `Fit check: fits (needs ${gib(fit.needed_bytes)}, ${gib(fit.free_bytes)} free)${fit.would_evict.length ? `; Ollama will unload ${fit.would_evict.join(', ')} to make room` : ''}${from}.`;
   }
-  if (fit.fits === false) return `Fit check: does NOT fit: ${fit.reason}.`;
-  return `Fit check: unknown, ${fit.reason}.`;
+  if (fit.fits === false) return `Fit check: does NOT fit: ${fit.reason}${from}.`;
+  return `Fit check: unknown, ${fit.reason}${from}.`;
+}
+
+// quox#2161: the registry fetch goes through the collector egress guard (lib/securityDomainVerification.js
+// assertSafeEgressHost, the same guard geminiImageExecutor uses for external URLs). Tests swap the guard here; the
+// createQllamaLifecycle parameters are left alone.
+let registryEgress = {};
+function _setRegistryEgressForTest(deps) { registryEgress = deps || {}; }
+function registryGuard(host) {
+  return (registryEgress.assertSafeEgressHost || require('../securityDomainVerification.js').assertSafeEgressHost)(host);
+}
+
+/**
+ * The registry manifest path for an Ollama model name. -> { ok:true, path } | { ok:false, why }
+ * "gemma3:4b" -> /v2/library/gemma3/manifests/4b; "user/model" -> /v2/user/model/manifests/latest. A name that names
+ * another registry (a dot in its first part, e.g. hf.co/...) or has more than two parts is not on registry.ollama.ai.
+ */
+function registryManifestPath(model) {
+  const s = String(model || '').trim();
+  const colon = s.indexOf(':');
+  const name = colon >= 0 ? s.slice(0, colon) : s;
+  const tag = colon >= 0 ? s.slice(colon + 1) : 'latest';
+  const parts = name.split('/').filter(Boolean);
+  if (!parts.length || !tag || parts.length > 2 || (parts.length === 2 && parts[0].includes('.'))) {
+    return { ok: false, why: 'the name is not an ollama.com registry model' };
+  }
+  const repo = parts.length === 1 ? ['library', parts[0]] : parts;
+  return { ok: true, path: `/v2/${repo.map(encodeURIComponent).join('/')}/manifests/${encodeURIComponent(tag)}` };
+}
+
+/** Sum layers[].size + config.size of an image manifest. -> bytes | null (never a guess). */
+function manifestBytes(m) {
+  if (!isObj(m) || !Array.isArray(m.layers) || !m.layers.length) return null;
+  let total = 0;
+  for (const l of m.layers) {
+    const n = isObj(l) ? num(l.size) : null;
+    if (n === null || n < 0 || !Number.isInteger(n)) return null;
+    total += n;
+  }
+  if (m.config !== undefined) {
+    const c = isObj(m.config) ? num(m.config.size) : null;
+    if (c === null || c < 0 || !Number.isInteger(c)) return null;
+    total += c;
+  }
+  return total;
 }
 
 /**
@@ -210,9 +271,10 @@ function fitWords(fit) {
  * @param {{ getForOrg(id, orgId) }} deps.hosts  lib/inferenceHosts.js instance (org-verified, egress-checked)
  * @param {{ latest(orgId, hostId) }|null} [deps.telemetry]  lib/qllama/telemetry.js store
  * @param {(orgId, key) => { value, on, invalidSetting? }} [deps.getSetting]  configResolver.getSetting
+ * @param {{ assertNotProtectedResolved(ctx, action) }|null} [deps.protectedHosts]  lib/protectedHosts.js (lazy default)
  */
 function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fetchImpl = fetch, now = Date.now,
-  timeoutMs = TIMEOUT_MS, loadTimeoutMs = LOAD_TIMEOUT_MS, pullTimeoutMs = PULL_TIMEOUT_MS, recordCall = null } = {}) {
+  timeoutMs = TIMEOUT_MS, loadTimeoutMs = LOAD_TIMEOUT_MS, pullTimeoutMs = PULL_TIMEOUT_MS, pullIdleMs = PULL_IDLE_MS, recordCall = null, protectedHosts = null } = {}) {
   if (!hosts || typeof hosts.getForOrg !== 'function') throw new TypeError('createQllamaLifecycle needs an inferenceHosts instance');
   const settingOf = getSetting || ((orgId, key) => require('../configResolver.js').getSetting(orgId, key));
   // QLLAMA P8: the flight recorder for bench reps (fire-and-forget, never throws).
@@ -261,6 +323,96 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
       return { ok: false, answered: true, status: resp.status, error: `${method} ${path}: HTTP ${resp.status}${msg}` };
     }
     return { ok: true, answered: true, status: resp.status, data, ...(tooLarge ? { tooLarge: true } : {}) };
+  }
+
+  /**
+   * POST /api/pull with stream:true. Ollama answers at once and sends one JSON line per progress step, ending in
+   * {"status":"success"} or {"error":"..."}. Only the last line is kept (a 20 GB pull sends thousands). A stream that
+   * ends without success is a failure. -> same shape as call(): { ok, answered, status, error? }
+   */
+  async function pullStream(baseUrl, model, limitMs, idleMs = pullIdleMs) {
+    const path = '/api/pull';
+    // Two limits on one controller: idleMs with no progress line (reset on every chunk), limitMs overall.
+    const ctl = new AbortController();
+    let why = null;
+    const stop = (kind) => { if (!why) { why = kind; ctl.abort(Object.assign(new Error(kind), { name: 'AbortError' })); } };
+    const total = setTimeout(() => stop('total'), limitMs);
+    let idle = setTimeout(() => stop('idle'), idleMs);
+    const poke = () => { clearTimeout(idle); idle = setTimeout(() => stop('idle'), idleMs); };
+    try {
+      return await pullStreamRun(url0(baseUrl, path), path, model, limitMs, idleMs, ctl.signal, poke, () => why);
+    } finally {
+      clearTimeout(total);
+      clearTimeout(idle);
+    }
+  }
+
+  function url0(baseUrl, path) { return `${String(baseUrl).replace(/\/+$/, '')}${path}`; }
+
+  /** How far a pull got, from its last progress line: ' (last step: pulling ab, 25% of 20.0 GB)'. */
+  function pullProgress(last) {
+    if (!last || !last.status) return ' (last step: none)';
+    const t = Number(last.total);
+    const c = Number(last.completed);
+    const pct = t > 0 && Number.isFinite(c) ? `, ${Math.floor((c / t) * 100)}% of ${(t / 1e9).toFixed(1)} GB` : '';
+    return ` (last step: ${String(last.status).slice(0, 80)}${pct})`;
+  }
+
+  async function pullStreamRun(url, path, model, limitMs, idleMs, signal, poke, stoppedBy) {
+    let resp;
+    const limitText = () => (stoppedBy() === 'idle' ? `no progress for ${idleMs} ms` : `not finished within ${limitMs} ms`);
+    try {
+      resp = await fetchImpl(url, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { Accept: 'application/x-ndjson, application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, stream: true }),
+        signal,
+      });
+    } catch (e) {
+      const timedOut = !!(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      const why = timedOut ? (stoppedBy() === 'idle' ? `no answer within ${idleMs} ms` : `no answer within ${limitMs} ms`) : ((e && e.cause && e.cause.code) || (e && e.message) || 'connection failed');
+      return { ok: false, answered: false, status: null, timedOut, error: `POST ${path}: ${why}` };
+    }
+    if (resp.status >= 300 && resp.status < 400) return { ok: false, answered: true, status: resp.status, error: `POST ${path}: answered with a redirect (HTTP ${resp.status}); redirects are not followed` };
+    const fail = (why) => ({ ok: false, answered: true, status: resp.status, error: `POST ${path}: ${resp.ok ? '' : `HTTP ${resp.status}: `}${String(why).slice(0, 200)}` });
+    let last = null;
+    const take = (line) => {
+      const t = line.trim();
+      if (!t) return;
+      try { last = JSON.parse(t); } catch { /* a torn or non-JSON line is skipped; only the last whole line counts */ }
+    };
+    try {
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          poke();
+          buf += dec.decode(value, { stream: true });
+          let i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            take(buf.slice(0, i));
+            buf = buf.slice(i + 1);
+            if (last && typeof last.error === 'string') { try { await reader.cancel(); } catch { /* closed */ } return fail(last.error); }
+          }
+          if (buf.length > MAX_BODY_BYTES) return fail('a progress line was too long');
+        }
+        take(buf + dec.decode());
+      } else {
+        last = await resp.json();
+      }
+    } catch (e) {
+      const timedOut = !!(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      const how = timedOut ? limitText() : `the progress stream broke (${(e && e.cause && e.cause.code) || (e && e.message) || 'read failed'})`;
+      return { ok: false, answered: true, status: resp.status, timedOut, error: `POST ${path}: ${how}${pullProgress(last)}` };
+    }
+    if (last && typeof last.error === 'string') return fail(last.error);
+    if (!resp.ok) return fail('no reason given');
+    if (!last || last.status !== 'success') return fail(`the progress stream ended before success${pullProgress(last)}`);
+    return { ok: true, answered: true, status: resp.status, data: last };
   }
 
   async function resolveHost(orgId, hostId) {
@@ -330,10 +482,30 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
   }
 
   /**
-   * GETs only. -> { success:true, host:{id,name}, action, model, digest, installed, loaded, cloud, fit } or a refusal
-   * (refused before any card: unknown host, egress, policy, a model that will not fit, nothing to do).
+   * Watch-only hosts. A write (every action, bench included) is refused right after the host resolves, before any call
+   * to it: a host marked readOnly, then a host on the protected list (lib/protectedHosts.js, matched on the URL host and
+   * its resolved addresses). An unreadable list or a name that cannot be resolved refuses too. -> refusal | null
    */
-  async function plan(orgId, hostId, action, model, { keepAlive, workload } = {}) {
+  async function writeGuard(src, ctx) {
+    const label = src.name || src.id;
+    if (src.readOnly === true) {
+      return refusal('host_watch_only', `${label} is watch only: Quox will not pull, remove, load, unload, pin or bench models there. An org admin can lift it with quox llama hosts set ${src.id} --writable.`, ctx);
+    }
+    const r = await require('./protectedCheck.js').checkProtected({ url: src.baseUrl, action: 'write', protectedHosts });
+    if (r.ok) return null;
+    if (r.error === 'host_protected') return refusal('host_protected', `${label} is a protected host (watch only by the owner's policy); nothing was sent.`, ctx);
+    if (r.error === 'protected_host_unresolvable') {
+      return refusal('protected_host_unresolvable', `The name of ${label} could not be resolved, so it could not be checked against the protected-host list; nothing was sent. Try again.`, ctx);
+    }
+    return refusal('protected_list_unavailable', 'The protected-host list could not be read, so no change was made. Try again.', ctx);
+  }
+
+  /**
+   * GETs only. -> { success:true, host:{id,name}, action, model, digest, installed, loaded, cloud, fit } or a refusal
+   * (refused before any card: unknown host, egress, watch only or protected, policy, a model that will not fit,
+   * nothing to do). purpose 'write' (default) applies the watch-only guard; 'read' (the fit read) does not.
+   */
+  async function plan(orgId, hostId, action, model, { keepAlive, workload, purpose = 'write', registryFit = false } = {}) {
     if (!ACTIONS.includes(action)) return refusal('invalid_action', `action must be one of ${ACTIONS.join(', ')}`);
     const vm = validateModel(model);
     if (!vm.ok) return refusal('invalid_model', vm.message);
@@ -344,6 +516,10 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
     const h = await resolveHost(orgId, hostId);
     if (!h.success) return h;
     const { src } = h;
+    if (purpose !== 'read') {
+      const guarded = await writeGuard(src, { host: { id: src.id, name: src.name || null }, model: vm.model, action });
+      if (guarded) return guarded;
+    }
     const seen = await inspect(src);
     if (!seen.success) return seen;
     const entry = find(seen.installed, vm.model);
@@ -366,6 +542,8 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
       return refusal('bench_in_progress', `A bench is already running on ${src.name || src.id}; one bench per host at a time, try again when it finishes.`, ctx);
     }
     if ((action === 'warm' || action === 'pin' || action === 'rm' || action === 'bench') && !entry) {
+      // quox#2161: only the fit read (fitReport) asks the registry; warm itself still needs the model installed.
+      if (registryFit && action === 'warm') return fitFromRegistry(orgId, src, seen, out, ctx);
       return refusal('model_not_installed', `${vm.model} is not installed on ${src.name || src.id}${action === 'rm' ? '' : '; pull it first'}.`, ctx);
     }
     if ((action === 'unload' || action === 'unpin') && !loadedEntry) {
@@ -384,14 +562,108 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
     return out;
   }
 
+  /**
+   * quox#2161: GET the registry manifest of a model (https://registry.ollama.ai only, the collector egress guard on
+   * every hop, redirects followed by hand and re-guarded, 10 s for the whole read, 1 MB cap, no credential sent).
+   * -> { ok:true, bytes } (sum of layers[].size + config.size) | { ok:false, why }. Never a size guessed from the name.
+   */
+  async function registrySize(model) {
+    const mp = registryManifestPath(model);
+    if (!mp.ok) return { ok: false, why: mp.why };
+    let current = new URL(`${REGISTRY_ORIGIN}${mp.path}`);
+    const signal = AbortSignal.timeout(REGISTRY_TIMEOUT_MS);
+    let resp;
+    try {
+      for (let hop = 0; ; hop++) {
+        if (current.protocol !== 'https:') return { ok: false, why: 'the registry redirected to an address that is not https' };
+        await registryGuard(current.hostname.replace(/^\[|\]$/g, ''));
+        resp = await fetchImpl(current.toString(), { method: 'GET', redirect: 'manual', headers: { Accept: MANIFEST_ACCEPT }, signal });
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('location') : null;
+          if (!loc) return { ok: false, why: `${REGISTRY_HOST} answered HTTP ${resp.status} with no redirect location` };
+          if (hop >= REGISTRY_MAX_HOPS) return { ok: false, why: `${REGISTRY_HOST} redirected too many times` };
+          current = new URL(loc, current);
+          continue;
+        }
+        break;
+      }
+    } catch (e) {
+      const timedOut = !!(e && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+      const why = timedOut ? `no answer within ${REGISTRY_TIMEOUT_MS} ms` : ((e && e.cause && e.cause.code) || (e && e.message) || 'connection failed');
+      return { ok: false, why: String(why).slice(0, 200) };
+    }
+    if (!resp.ok) return { ok: false, why: `${REGISTRY_HOST} answered HTTP ${resp.status}` };
+    let data;
+    try {
+      const r = await readCapped(resp);
+      if (r.tooLarge) return { ok: false, why: 'the manifest was larger than 1 MB' };
+      data = r.data;
+    } catch {
+      return { ok: false, why: 'the registry answer was not JSON' };
+    }
+    const bytes = manifestBytes(data);
+    if (bytes === null) return { ok: false, why: 'the manifest lists no layer sizes' };
+    return { ok: true, bytes };
+  }
+
+  /**
+   * quox#2161: the fit read for a model that is not installed. Policy first (cloud and allowlist refusals as for a pull,
+   * the registry is not contacted), then the registry size through the same computeFit. A registry that cannot be read
+   * is "not checked" with the reason, never a yes.
+   */
+  async function fitFromRegistry(orgId, src, seen, out, ctx) {
+    const policy = policyFor(orgId);
+    if (!policy.ok) return { ...policy, ...ctx };
+    const refused = checkPolicy('pull', out.model, null, policy);
+    if (refused) return { ...refused, ...ctx };
+    const reg = await registrySize(out.model);
+    const telem = latestTelemetry(orgId, src.id);
+    if (!reg.ok) {
+      const base = computeFit({ model: out.model, action: 'warm', loaded: seen.loaded, installed: null, telemetry: telem, now: now() });
+      out.fit = { ...base, fits: null, checked: false, needed_bytes: null, would_evict: [], fits_with_swap: null, swap_bytes: null, source: 'registry_manifest', registry_bytes: null, reason: `registry size unavailable (${reg.why})` };
+    } else {
+      out.fit = { ...computeFit({ model: out.model, action: 'warm', loaded: seen.loaded, installed: { size: reg.bytes }, telemetry: telem, now: now() }), source: 'registry_manifest', registry_bytes: reg.bytes };
+      if (out.fit.fits === false) return refusal('model_does_not_fit', `${out.model} will not fit on ${src.name || src.id}: ${out.fit.reason} (size from the Ollama registry).`, { ...ctx, fit: out.fit });
+    }
+    out._src = src;
+    out._entry = null;
+    return out;
+  }
+
+  /**
+   * QLLAMA P6 (proof case qllama-fit-registry-scratch, 2026-12-13): with free memory unknown the agent still said
+   * "My guess ... is that it will fit". The result itself now says the verdict, and when it is unknown it carries the
+   * instruction not to guess, so the rule travels with the data and not only in the tool description.
+   */
+  function withFitVerdict(r) {
+    const fit = r && r.fit;
+    if (!fit || typeof fit !== 'object') return r;
+    if (fit.fits === true) return { ...r, verdict: 'fits' };
+    if (fit.fits === false) return { ...r, verdict: 'does_not_fit' };
+    if (fit.fits === null) {
+      // Name the unknown honestly: free memory, or (registry or size unread) the fit itself.
+      const memUnknown = fit.free_bytes === null || fit.free_bytes === undefined;
+      const what = memUnknown ? 'Free memory is unknown' : 'Whether it fits is unknown';
+      // No read failed when the host simply never pushed telemetry: "couldn't get" would claim one (proof run 2026-12-15).
+      const state = fit.telemetry === 'stale' ? 'the host has not reported its memory in the last 30 seconds'
+        : fit.telemetry === 'fresh' ? 'its latest report carries no memory figures' : 'the host has not reported its memory';
+      const said = memUnknown ? ` Say ${state}; never say you could not get, read or reach it, because no read failed.` : '';
+      return { ...r, verdict: 'unknown', instruction: `${what} (${fit.reason || 'no reason given'}). Say you cannot tell whether it fits; give no verdict or guess.${said}` };
+    }
+    return r;
+  }
+
   function strip(p) { const { _src, _entry, ...rest } = p; return rest; }
 
-  /** The read behind `quox llama fit` / llama_fit: policy and fit for loading a model, nothing sent. */
+  /**
+   * The read behind `quox llama fit` / llama_fit: policy and fit for loading a model, nothing sent. A model that is
+   * not installed is sized from the Ollama registry manifest (fit.source registry_manifest), quox#2161.
+   */
   async function fitReport(orgId, hostId, model) {
-    const p = await plan(orgId, hostId, 'warm', model);
-    if (p.success) return { ...strip(p), allowed: true };
+    const p = await plan(orgId, hostId, 'warm', model, { purpose: 'read', registryFit: true });
+    if (p.success) return withFitVerdict({ ...strip(p), allowed: true });
     if (['model_does_not_fit', 'model_not_allowlisted', 'cloud_model_refused', 'model_not_installed', 'policy_unavailable'].includes(p.error)) {
-      return { success: true, host: p.host, model: p.model, allowed: false, refused: { error: p.error, message: p.message }, fit: p.fit || null };
+      return withFitVerdict({ success: true, host: p.host, model: p.model, allowed: false, refused: { error: p.error, message: p.message }, fit: p.fit || null });
     }
     return p;
   }
@@ -401,7 +673,7 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
    * (sent:false). The caller emits the evidence envelope when sent is true.
    */
   async function execute(orgId, hostId, action, model, { keepAlive, workload } = {}) {
-    const p = await plan(orgId, hostId, action, model, { keepAlive, workload });
+    const p = await plan(orgId, hostId, action, model, { keepAlive, workload, purpose: 'write' });
     if (!p.success) return { ...p, sent: false };
     const src = p._src;
     const base = { action, host: p.host, model: p.model, digest: p.digest, fit: p.fit };
@@ -421,7 +693,7 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
       extra = { bytes_freed: p._entry ? num(p._entry.size) : null };
     } else if (action === 'pull') {
       const before = p._entry ? num(p._entry.size) : 0;
-      r = await call(src.baseUrl, 'POST', '/api/pull', { model: p.model, stream: false }, pullTimeoutMs);
+      r = await pullStream(src.baseUrl, p.model, pullTimeoutMs);
       if (r.ok) {
         const after = await call(src.baseUrl, 'GET', '/api/tags', undefined, timeoutMs);
         const entry = after.ok && isObj(after.data) && Array.isArray(after.data.models) ? find(after.data.models.filter(isObj), p.model) : null;
@@ -486,6 +758,6 @@ function createQllamaLifecycle({ hosts, telemetry = null, getSetting = null, fet
 }
 
 module.exports = {
-  createQllamaLifecycle, computeFit, fitWords, parseAllowlist, isCloudModel, validateModel, validateKeepAlive, canonicalName,
-  ACTIONS, ALLOWLIST_KEY, ALLOW_CLOUD_KEY, FRESH_MS, PULL_TIMEOUT_MS,
+  createQllamaLifecycle, computeFit, fitWords, parseAllowlist, registryManifestPath, manifestBytes, _setRegistryEgressForTest, isCloudModel, validateModel, validateKeepAlive, canonicalName,
+  ACTIONS, ALLOWLIST_KEY, ALLOW_CLOUD_KEY, FRESH_MS, PULL_TIMEOUT_MS, PULL_IDLE_MS,
 };

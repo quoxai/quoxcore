@@ -31,7 +31,7 @@
  */
 
 const crypto = require('node:crypto');
-const { loadTree, loadPolicy, classifyLeaf, classifyCall } = require('./quoxCli/policy.js');
+const { loadTree, loadPolicy, classifyLeaf, classifyCall, classifyPositionalRead } = require('./quoxCli/policy.js');
 const { buildCall, displayCommand } = require('./quoxCli/validate.js');
 const { runCli } = require('./quoxCli/runner.js');
 const { redactOutput, scrubString } = require('./quoxCli/redact.js');
@@ -191,6 +191,13 @@ function failureText(text) {
   return lines.slice(-3).join(' ').replace(/^(?:Error|error):\s*/, '');
 }
 
+// WAZ 2026-12-13 (kuma-whats-down ev_mxliw0mb_d1eef0): a leaf whose non-zero exit IS its answer. `kuma down` exits 3
+// when any monitor is not up and still prints the full list; that is the reply to "what's down?", not a failure.
+// Exit 2 (Kuma could not be read, state unknown) is not listed, so it stays a failure.
+const ANSWER_EXIT = {
+  'kuma down': { 3: 'Exit code 3 means at least one monitor is not up: the output lists them.' },
+};
+
 /**
  * quox#882: a failed run always says which command, how it ended and why, so the model and
  * the tool.finished receipt never read an empty "failed".
@@ -262,7 +269,10 @@ function planCall(input, { tree = loadTree(), policy = loadPolicy() } = {}) {
     if (leafCls.class === 'never') return { ok: true, built, cls: leafCls, argv: [...built.leafArgv] };
     return { ok: true, built, cls: { class: 'read', reason: 'prints the command\'s help only', source: 'help' }, argv: [...built.leafArgv] };
   }
-  const cls = classifyCall(leafCls, built.leafArgv, built.pathKey);
+  // CONTENT-OPS 2026-12-07: a write leaf whose action is a positional (brand rules list|why) runs as a read only in
+  // its provable read forms; classifyCall still re-escalates on a mutating option word.
+  const posCls = classifyPositionalRead(leafCls, built.pathKey, built.leafArgv.slice(built.pathKey.split(' ').length));
+  const cls = classifyCall(posCls, built.leafArgv, built.pathKey);
   return { ok: true, built, cls, argv: fullArgv(built, cls) };
 }
 
@@ -296,12 +306,19 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
     let candidates = plan.groupLeaves || [];
     if (!candidates.length) try {
       const ask = [...((input && input.path) || []), ...((input && input.positional) || [])].join(' ');
-      candidates = require('./quoxCli/candidates.js').rankCandidateLeaves(ask, { k: 5 }).candidates.map(({ leaf, class: cls, description }) => ({ leaf, class: cls, description }));
+      candidates = require('./quoxCli/candidates.js').rankCandidateLeaves(ask, { k: 5, ctx }).candidates.map(({ leaf, class: cls, description }) => ({ leaf, class: cls, description }));
     } catch { /* suggestions are best-effort */ }
     return refuse(toolName, ctx, { error: plan.error, reason: 'invalid', extra: candidates.length ? { candidates } : {} });
   }
   const { built, cls, argv } = plan;
   const cmd = displayCommand(argv);
+  // quox#2142 (VULCAN 2026-12-07): defence in depth only. An owner-only leaf is refused before the CLI runs unless the
+  // caller is the org owner on a direct, human call; the server's 403 owner_only stays the authority, and the route gate
+  // is untouched.
+  { const op = require('./quoxCli/policy.js');
+    if (op.isOwnerOnly(built.pathKey) && !op.ownerOnlyVisible(ctx)) {
+      return refuse(toolName, ctx, { built, cls, argv, error: `quox ${built.pathKey} is only for the org owner on their own login. Use the open list command instead (for run requests: quox run-request list).`, reason: 'owner_only', extra: { reason: 'owner_only' } });
+    } }
 
   if (cls.class === 'never') {
     return refuse(toolName, ctx, { built, cls, argv, error: `quox ${built.pathKey} is not available from a conversation: ${cls.reason}.`, reason: cls.reason });
@@ -340,7 +357,8 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
       // complete-enough read with a narrow-it note, not a failure (quox#882: `voice calls` failed first, then
       // the model retried narrower).
       const cappedByRunner = r.truncated && r.exitCode == null && r.signal === 'SIGKILL';
-      const ok = (r.exitCode === 0 || cappedByRunner) && !r.timedOut && !r.error;
+      const answerNote = r.exitCode != null && !r.timedOut && !r.error ? (ANSWER_EXIT[built.pathKey] || {})[r.exitCode] : null;
+      const ok = (r.exitCode === 0 || cappedByRunner || Boolean(answerNote)) && !r.timedOut && !r.error;
       const failure = ok ? null : failureReason(built, r, secrets, { sessionLapsed: bearerExpiredNow(ctx) });
       const scrubLeaf = ADDRESS_SCRUBBED_LEAF.test(built.pathKey) ? hideAddresses : (x) => x;
       return scrubLeaf({
@@ -352,7 +370,7 @@ async function executeQuoxCli(toolName, input, ctx = {}, deps = {}) {
         output: red.output,
         format: red.format,
         ...(() => { if (!ok) return {}; const cp = require('./countPhrase.js').countPhraseFor(built.pathKey, red.output); return cp ? { count_phrase: cp } : {}; })(),
-        ...(r.truncated ? { truncated: true, note: truncatedNote(built, red.bytes) } : {}),
+        ...(r.truncated ? { truncated: true, note: truncatedNote(built, red.bytes) } : (answerNote ? { note: answerNote } : {})),
         ...(failure ? { error: failure } : {}),
         ...(!ok && r.stderr ? { stderr: scrubString(r.stderr, secrets).slice(0, STDERR_RETURN) } : {}),
         ...(approvalId ? { _approval: { id: approvalId, status: 'approved' } } : {}),
@@ -471,8 +489,44 @@ function cliLeafOf(input, { tree, tool } = {}) {
   } catch { return null; }
 }
 
+// cli_args (WEB-TERMINAL 2026-12-20): the argument values of a quox_cli call that a proof case may bind to (the id the
+// user asked about), for tool.started. An ALLOWLIST of value shapes, never "everything except": a value is kept only when
+// the whole string is an identifier this codebase mints (the input_ids shapes, plus the 24-hex terminal session id that
+// recordings are keyed by). The value after a secret-named flag is never kept, id-shaped or not. At most 10, de-duplicated.
+const CLI_ARG_ID_SHAPES = [...require('./toolInputIds.js').ID_SHAPES, /^[0-9a-f]{24}$/];
+const CLI_ARG_SECRET_FLAG = /secret|token|passw|pwd|key|auth|cookie|credential|session|bearer|private|signature/i;
+function cliArgsFromArgv(argv) {
+  if (!Array.isArray(argv)) return null;
+  const out = [];
+  let flag = null;
+  for (const raw of argv) {
+    if (out.length >= 10) break;
+    const w = String(raw);
+    if (w.startsWith('-')) {
+      const eq = w.indexOf('=');
+      flag = eq > 0 ? null : w;
+      if (eq > 0 && !CLI_ARG_SECRET_FLAG.test(w.slice(0, eq))) { const v = w.slice(eq + 1); if (CLI_ARG_ID_SHAPES.some((re) => re.test(v)) && !out.includes(v)) out.push(v); }
+      continue;
+    }
+    const secret = flag && CLI_ARG_SECRET_FLAG.test(flag);
+    flag = null;
+    if (!secret && w.length <= 80 && CLI_ARG_ID_SHAPES.some((re) => re.test(w)) && !out.includes(w)) out.push(w);
+  }
+  return out.length ? out : null;
+}
+function cliArgsOf(input, { tree } = {}) {
+  try {
+    if (!input || typeof input !== 'object') return null;
+    const built = buildCall(stripControl(input), { tree: tree || loadTree() });
+    if (!built || !built.ok || typeof built.pathKey !== 'string' || !Array.isArray(built.leafArgv)) return null;
+    return cliArgsFromArgv(built.leafArgv.slice(built.pathKey.split(' ').length));
+  } catch { return null; }
+}
+
 module.exports = {
   cliLeafOf,
+  cliArgsOf,
+  _cliArgsFromArgv: cliArgsFromArgv,
   summarizeWriteCall,
   QUOX_CLI_TOOLS,
   READ_TOOL,

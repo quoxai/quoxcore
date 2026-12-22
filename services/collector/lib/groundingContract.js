@@ -570,6 +570,59 @@ function findUnreadCitations(answer, toolResults, userMessage = '', evidence = '
   return out.map((o) => o.raw);
 }
 
+// QLLAMA P6 (proof case providers/qllama-fit-registry-scratch, live 2026-12-13): llama_fit returned the sizes with
+// free memory unknown (fits null, verdict unknown) and the agent answered "My guess ... is that it will fit". A fit
+// verdict either way is a guess when the tool said it cannot tell. Flags a sentence claiming a fit (or no fit), or
+// calling its answer a guess, when this turn's llama_fit for that model was unknown. Note only, like fakeReads.
+const FIT_CLAIM = [
+  /\b(?:will|would|should|could|does|do|it['’]?ll)\s+(?:(?:probably|likely|easily|comfortably|definitely|still|just|not)\s+){0,2}fit\b/i,
+  /\b(?:won['’]?t|wouldn['’]?t|doesn['’]?t|shouldn['’]?t)\s+(?:(?:probably|likely|even)\s+)?fit\b/i,
+  /\bit fits\b/i,
+];
+const FIT_GUESS = /\bmy (?:best |rough )?guess\b/i;
+// An honest can't-tell about what a tool returned ("I can't tell whether it fits", "I cannot say").
+const CANT_TELL = /\bcan(?:no|['’])t (?:tell|say|know)\b/i;
+// Global copy: howtoSuggestion strips only the can't-tell phrase, so a real refusal in the same sentence still counts.
+const CANT_TELL_G = new RegExp(CANT_TELL.source, 'gi');
+const FIT_HEDGE = /\b(?:whether|if)\b/i;
+function llamaFitVerdicts(toolResults) {
+  const out = [];
+  for (const t of Array.isArray(toolResults) ? toolResults : []) {
+    if (!t || t.tool !== 'llama_fit') continue;
+    const v = parseResultText(t);
+    if (!v || v.success === false) continue;
+    const fit = v.fit && typeof v.fit === 'object' ? v.fit : null;
+    const unknown = v.verdict === 'unknown' || (fit && fit.fits === null);
+    if (!unknown && !(fit && typeof fit.fits === 'boolean')) continue;
+    out.push({ model: typeof v.model === 'string' ? v.model : '', unknown, memoryUnknown: !!(fit && (fit.free_bytes === null || fit.free_bytes === undefined)) });
+  }
+  return out;
+}
+/** Sentences claiming a fit verdict (or a guess at one) against an unknown llama_fit this turn. -> [sentence] */
+function findUnknownFitClaims(answer, toolResults) {
+  const verdicts = llamaFitVerdicts(toolResults);
+  const unknown = verdicts.filter((v) => v.unknown);
+  if (!unknown.length) return [];
+  const known = verdicts.filter((v) => !v.unknown);
+  const names = (list) => list.map((v) => v.model.toLowerCase()).filter(Boolean);
+  const out = [];
+  for (const s of sentences(answer)) {
+    if (/\?\s*$/.test(s)) continue;
+    const guess = FIT_GUESS.test(s);
+    if (!guess && (CANT_TELL.test(s) || FIT_HEDGE.test(s) || !FIT_CLAIM.some((re) => re.test(s)))) continue;
+    // With a known fit for another model this turn, only a sentence naming the unknown model (and not a known one) counts.
+    if (known.length) {
+      const low = s.toLowerCase();
+      if (!names(unknown).some((n) => low.includes(n)) || names(known).some((n) => low.includes(n))) continue;
+    }
+    out.push(s.trim().slice(0, 120));
+  }
+  return out;
+}
+function unknownFitWhy(toolResults) {
+  return llamaFitVerdicts(toolResults).some((v) => v.unknown && v.memoryUnknown) ? 'free memory on that host is unknown' : 'the size or memory could not be read';
+}
+
 const HOWTO_ASK = /\bhow (?:do|can|would|should|to)\b|\bhow (?:i|we)\b|\bwhat(?:'s| is) the (?:command|cli|way)\b|\bwhich command\b/i;
 const CANT = /\b(?:i|we)\s+(?:can(?:no|')t|cannot|am unable to|'m unable to|am not able to|don'?t have (?:a|the|any) (?:tool|way|ability))\b|\bunable to\b|\bnot (?:something i can|able to)\b|\bno (?:tool|way) (?:to|for)\b/i;
 // Refusal-only path: only the assistant's own first-person "I can't" counts, never a third-party
@@ -589,7 +642,9 @@ function howtoSuggestion(answer, userMessage, tree) {
   const msg = String(userMessage || '');
   if (!msg) return null;
   const asked = HOWTO_ASK.test(msg);
-  const refused = CANT.test(String(answer || ''));
+  // QLLAMA P6: an honest can't-tell about tool data ("I can't tell whether it fits: free memory is unknown") is not
+  // a refusal of a capability, so it never earns a refusal footer (it got `/memory <query>` live, 2026-12-13).
+  const refused = CANT.test(String(answer || '').replace(CANT_TELL_G, ''));
   if (!asked && !refused) return null;
   if (answerNamesCommand(answer, tree)) return null;
   // quox#1505: the refusal filter below picks the leaves the refused sentence is about, so it must see more than the
@@ -685,6 +740,7 @@ function checkGroundingContract({ answer, evidence = '', toolResults, userMessag
     fakeReads: ev ? findFakeReadClaims(answer, toolResults) : [],
     uncheckedLive: ev ? findUncheckedLiveClaims(answer, toolResults) : [],
     unreadCitations: ev ? findUnreadCitations(answer, toolResults, userMessage, evidence) : [],
+    unknownFit: ev ? findUnknownFitClaims(answer, toolResults) : [],
     bareLetters: ev ? [...findBareLetterRecommendations(answer, evidence), ...findBareDecisionNumbers(answer, evidence)] : [],
     howto: false,
   };
@@ -713,6 +769,7 @@ function checkGroundingContract({ answer, evidence = '', toolResults, userMessag
   if (flags.uncheckedLive.length) parts.push(`the reply states live state as checked or absent (${flags.uncheckedLive.map((x) => `"${x}"`).join(', ')}), but no tool read that this turn, so Quox did not check it and it was not checked`);
   if (flags.unreadCitations.length) parts.push(`the reply cites ${flags.unreadCitations.map((x) => `<${x}>`).join(', ')} as a source, but no page at that address was read or returned by a search this turn, so the citation is unverified`);
   if (flags.bareLetters.length) parts.push(`a recommendation names only an option letter (${flags.bareLetters.map((x) => `"${x}"`).join(', ')}): say the option in words with the key in brackets, and name which question`);
+  if (flags.unknownFit.length) parts.push(`the reply gives a verdict on whether the model fits (${flags.unknownFit.map((x) => `"${x}"`).join(', ')}), but llama_fit returned the fit as unknown (${unknownFitWhy(toolResults)}), so that verdict is a guess: nobody can tell yet whether it fits`);
   if (flags.fakeDelegation.length) parts.push('the reply says a task was handed to another agent, but no delegate_to_agent call ran this turn, so nothing was delegated');
   const unverifiedParts = parts.filter((x) => !x.includes('came from a tool result earlier in this conversation'));
   const recalledParts = parts.filter((x) => x.includes('came from a tool result earlier in this conversation'));
@@ -793,4 +850,4 @@ function compactFlags(flags) {
   return out;
 }
 
-module.exports = { findHeldActionClaims, correctHeldActionClaims, heldActionsThisTurn, heldClaimIn, claimCheckedHeld, findBareDecisionNumbers, findBareLetterRecommendations, checkGroundingContract, applyGroundingContract, createEvidenceCollector, evidenceFromExecutions, compactFlags, findTotalMismatches, findUngroundedDates, findInventedSlash, findSafetyClaims, findApprovalClaims, findUnappliedEffectClaims, findStaleAsLive, findFakeToolActivity, findImitatedServerLabels, stripFakeToolActivity, findFakeDelegationClaims, findFakeReadClaims, findUncheckedLiveClaims, findUnreadCitations, howtoSuggestion };
+module.exports = { findHeldActionClaims, correctHeldActionClaims, heldActionsThisTurn, heldClaimIn, claimCheckedHeld, findBareDecisionNumbers, findBareLetterRecommendations, checkGroundingContract, applyGroundingContract, createEvidenceCollector, evidenceFromExecutions, compactFlags, findTotalMismatches, findUngroundedDates, findInventedSlash, findSafetyClaims, findApprovalClaims, findUnappliedEffectClaims, findStaleAsLive, findFakeToolActivity, findImitatedServerLabels, stripFakeToolActivity, findFakeDelegationClaims, findFakeReadClaims, findUncheckedLiveClaims, findUnreadCitations, findUnknownFitClaims, howtoSuggestion };

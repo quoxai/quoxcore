@@ -1,0 +1,171 @@
+{
+  "repository": "quoxai/quox",
+  "revision": "ca20f95daa2f789e194e182d755f77efc5afd728",
+  "sourcePath": "src/config/cognitiveImplants.js",
+  "sourceBlob": "ceb33573d8c4eed91027b3b7523278bd4bbae0d3",
+  "checked": "2026-12-11",
+  "note": "Declared registry relationships and descriptions; not a live implant-health inventory. Counts belong to this pinned snapshot.",
+  "implants": [
+    {
+      "id": "quox-sense",
+      "name": "QuoxSense",
+      "kind": "faculty",
+      "description": "Perceives the operational environment — events, alerts, state changes, telemetry — and structures them into observations.",
+      "row": 1,
+      "col": 2,
+      "connectedTo": []
+    },
+    {
+      "id": "quox-nucleus",
+      "name": "RepoBrain",
+      "kind": "product",
+      "description": "Understands its own codebase — structure, connections, definitions, flows. Grounded self-awareness from actual code, not inference.",
+      "row": 5,
+      "col": 2,
+      "connectedTo": [
+        "quox-sense"
+      ]
+    },
+    {
+      "id": "quox-memory",
+      "name": "QuoxMemory",
+      "kind": "faculty",
+      "description": "Retains and recalls facts, episodes, entities, decisions, preferences, and history across sessions.",
+      "row": 1,
+      "col": 1,
+      "connectedTo": [
+        "quox-sense"
+      ]
+    },
+    {
+      "id": "quox-temporal",
+      "name": "QuoxTemporal",
+      "kind": "faculty",
+      "description": "Understands time, sequence, recency, rhythm, duration, deadlines, and the significance of timing.",
+      "row": 1,
+      "col": 3,
+      "connectedTo": [
+        "quox-sense"
+      ]
+    },
+    {
+      "id": "quox-focus",
+      "name": "QuoxFocus",
+      "kind": "faculty",
+      "description": "Allocates cognitive attention to what matters most, managing signal-to-noise across the system.",
+      "row": 2,
+      "col": 1,
+      "connectedTo": [
+        "quox-sense"
+      ]
+    },
+    {
+      "id": "quox-value",
+      "name": "QuoxValue",
+      "kind": "faculty",
+      "description": "Assigns importance, relevance, and priority to competing concerns based on goals and organisational context.",
+      "row": 2,
+      "col": 3,
+      "connectedTo": [
+        "quox-sense"
+      ]
+    },
+    {
+      "id": "quox-guard",
+      "name": "QuoxGuard",
+      "kind": "faculty",
+      "description": "Detects threats, enforces policies, monitors for risk, and intervenes when operations are dangerous.",
+      "row": 3,
+      "col": 3,
+      "connectedTo": [
+        "quox-sense"
+      ]
+    },
+    {
+      "id": "quox-brain2",
+      "name": "Qortex",
+      "kind": "product",
+      "description": "Builds a self-feeding, provenanced knowledge graph from connected sources — dev sessions, notes, vaults, team conversations — that every agent can search and cite directly.",
+      "row": 5,
+      "col": 3,
+      "connectedTo": [
+        "quox-memory",
+        "quox-nucleus"
+      ]
+    },
+    {
+      "id": "quox-insight",
+      "name": "QuoxInsight",
+      "kind": "faculty",
+      "description": "Recognises significance, detects patterns, synthesises information, and interprets meaning in events and memory.",
+      "row": 3,
+      "col": 1,
+      "connectedTo": [
+        "quox-sense",
+        "quox-memory"
+      ]
+    },
+    {
+      "id": "quox-executive",
+      "name": "QuoxExecutive",
+      "kind": "faculty",
+      "description": "Directs purposeful action — objective decomposition, task sequencing, agent delegation, and behavioural inhibition.",
+      "row": 4,
+      "col": 2,
+      "connectedTo": [
+        "quox-sense",
+        "quox-insight",
+        "quox-predict"
+      ]
+    },
+    {
+      "id": "quox-predict",
+      "name": "QuoxPredict",
+      "kind": "faculty",
+      "description": "Estimates likely outcomes, forecasts execution success, anticipates failures, and provides pre-flight intelligence.",
+      "row": 4,
+      "col": 1,
+      "connectedTo": [
+        "quox-insight",
+        "quox-memory"
+      ]
+    },
+    {
+      "id": "quox-reflect",
+      "name": "QuoxReflect",
+      "kind": "faculty",
+      "description": "Evaluates past actions — what worked, what failed, what was unexpected, and what should change next time.",
+      "row": 4,
+      "col": 3,
+      "connectedTo": [
+        "quox-insight",
+        "quox-executive"
+      ]
+    },
+    {
+      "id": "quox-dream",
+      "name": "QuoxDream",
+      "kind": "faculty",
+      "description": "Consolidates memory — merges duplicates, resolves contradictions, elevates patterns, and converts experience into knowledge.",
+      "row": 3,
+      "col": 2,
+      "connectedTo": [
+        "quox-memory",
+        "quox-reflect"
+      ]
+    },
+    {
+      "id": "quox-learn",
+      "name": "QuoxLearn",
+      "kind": "faculty",
+      "description": "Adapts behaviour based on experience — changes decomposition, delegation, prediction, and communication over time.",
+      "row": 2,
+      "col": 2,
+      "connectedTo": [
+        "quox-dream",
+        "quox-reflect",
+        "quox-memory"
+      ]
+    }
+  ]
+}

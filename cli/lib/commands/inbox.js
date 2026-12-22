@@ -11,6 +11,7 @@ import { QuoxUserError } from '../core/errors.js';
 import { resolutionFromItem, alreadyResolvedError } from '../core/inboxResolution.js';
 import { withStepUp } from '../core/stepUpPrompt.js';
 import { announce, announceFailure } from '../core/announce.js';
+import { shortRef } from '../core/shortRef.js';
 import chalk from 'chalk';
 
 // `inbox list --q`: pages of the server list scanned for title words (the server list has no text filter).
@@ -109,13 +110,13 @@ export function registerInboxCommands(program, ctx) {
       if (wantsHumanView(program) && items.length > 0) {
         // QUOXON-OUTPUT (owner 2026-11-20): a person at a terminal gets no full-id column (it pushed the title off the
         // row), a relative age, and the title fitted at a word. Piped output, -o table and --json keep the ids.
-        const cols = ['kind', 'priority', 'source', 'reason', 'status', 'age'];
-        const rows = items.map((it) => ({ ...it, age: ageText(it.created_at) || it.created_at || '' }));
+        const cols = ['ref', 'kind', 'priority', 'source', 'reason', 'status', 'age'];
+        const rows = items.map((it) => ({ ...it, ref: shortRef(it.id) || '-', age: ageText(it.created_at) || it.created_at || '' })); // quox#2308: the short ref sessions name a card by
         const others = cols.reduce((n, c) => n + Math.min(60, Math.max(c.length, ...rows.map((r) => String(r[c] ?? '-').length))) + 2, 0);
         const tw = Math.max(24, Math.min(80, (process.stdout.columns || 120) - others - 2));
         formatOutput({
-          columns: ['kind', 'priority', 'title', 'source', 'reason', 'status', 'age'],
-          headers: ['Kind', 'Priority', 'Title', 'Source', 'Reason', 'Status', 'Age'],
+          columns: ['ref', 'kind', 'priority', 'title', 'source', 'reason', 'status', 'age'],
+          headers: ['Ref', 'Kind', 'Priority', 'Title', 'Source', 'Reason', 'Status', 'Age'],
           rows: rows.map((r) => ({ ...r, title: clipWords(r.title, tw) })),
         }, { format: 'table', full: true });
         console.log(chalk.dim('ids: quox inbox list -o table, or --json'));
@@ -267,6 +268,140 @@ export function registerInboxCommands(program, ctx) {
         throw err.status === 404 ? notFound(id, err) : err;
       }
       announce('inbox', `deleted ${id}`, { result: 'cancelled, hidden from lists' });
+    });
+
+  // ARBITER-GAPCLOSE: snooze hides an item from YOUR queue until a time (PATCH .../snooze, per user); --clear brings it back.
+  const SNOOZE_MAX_HOURS = 2160; // 90 days
+  inbox
+    .command('snooze')
+    .description('Snooze an inbox item: hide it from your queue until a time (for you only); --clear brings it back')
+    .argument('<itemId>', 'inbox item ID')
+    .option('--until <iso>', 'snooze until this ISO 8601 time (future, at most 90 days ahead)')
+    .option('--hours <n>', 'snooze for this many hours (more than 0, at most 2160)')
+    .option('--clear', 'un-snooze: show the item in your queue again')
+    .action(async (id, opts) => {
+      const given = ['until', 'hours', 'clear'].filter((k) => opts[k] !== undefined);
+      if (given.length === 0) throw new QuoxUserError('Say how long: --until <iso>, --hours <n>, or --clear to un-snooze.', { exitCode: 2, code: 'usage' });
+      if (given.length > 1) throw new QuoxUserError('Use only one of --until, --hours, --clear.', { exitCode: 2, code: 'usage' });
+      let until = null;
+      if (opts.hours !== undefined) {
+        const h = Number(opts.hours);
+        if (!Number.isFinite(h) || h <= 0 || h > SNOOZE_MAX_HOURS) {
+          throw new QuoxUserError(`--hours must be a number more than 0 and at most ${SNOOZE_MAX_HOURS} (90 days); got ${opts.hours}.`, { exitCode: 2, code: 'usage' });
+        }
+        until = new Date(Date.now() + h * 3600000).toISOString();
+      } else if (opts.until !== undefined) {
+        const t = Date.parse(opts.until);
+        if (!Number.isFinite(t)) throw new QuoxUserError(`--until must be an ISO 8601 time, e.g. 2026-12-31T09:00:00Z; got ${opts.until}.`, { exitCode: 2, code: 'usage' });
+        if (t <= Date.now()) throw new QuoxUserError(`--until must be in the future; got ${opts.until}.`, { exitCode: 2, code: 'usage' });
+        if (t > Date.now() + SNOOZE_MAX_HOURS * 3600000) throw new QuoxUserError(`--until must be at most 90 days (${SNOOZE_MAX_HOURS} hours) ahead; got ${opts.until}.`, { exitCode: 2, code: 'usage' });
+        until = opts.until;
+      }
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('inbox.snooze', { orgId, itemId: encodeURIComponent(id) });
+      let data;
+      try {
+        data = await client.patch(ep.path, { service: ep.service, body: { snoozed_until: until } });
+      } catch (err) {
+        announceFailure('inbox', `snooze ${id}`, err);
+        if (err.status === 404) {
+          throw new QuoxUserError(`Inbox item ${id} is not in your queue in this org (snooze is per person, on items assigned to you).`, {
+            next: '`quox inbox list` lists your items; if it came from another org, switch with `quox org switch <org>`.',
+            exitCode: 5, code: 'not_found', status: 404, body: err.body,
+          });
+        }
+        throw err;
+      }
+      const snoozedUntil = data && data.snoozed_until !== undefined ? data.snoozed_until : until;
+      const result = { id, snoozed: Boolean(snoozedUntil), snoozed_until: snoozedUntil || null };
+      if (program.opts().output === 'json') formatDetail(result, { format: 'json' });
+      if (snoozedUntil) announce('inbox', `snoozed ${id}`, { result: `hidden until ${snoozedUntil}` });
+      else announce('inbox', `un-snoozed ${id}`, { result: 'back in your queue' });
+    });
+
+  // OCULUS 2026-12-15: the empty-queue hint offers only the widening flags the caller has not already passed.
+  function groupsEmptyHint(opts) {
+    const minOne = opts.minCount !== undefined && Number(opts.minCount) <= 1;
+    const allStatus = String(opts.status || '').split(',').map((x) => x.trim()).includes('all');
+    const tries = [];
+    if (!minOne) tries.push('--min-count 1');
+    if (!allStatus) tries.push('--status all');
+    if (!tries.length) return 'No items in your queue.';
+    return `No ${minOne ? 'items' : 'repeated titles'} in your queue. Try ${tries.join(' or ')}.`;
+  }
+
+  // ARBITER-GAPCLOSE: triage housekeeping a person can drive (the server refuses approvals, overrides and questions).
+  inbox
+    .command('groups')
+    .description('Group your inbox items by title, to find repeated noise (your own view)')
+    .option('--status <status>', 'open (default), active, all, or a comma list of statuses')
+    .option('--kind <kinds>', 'filter: comma list of info, incident, task, approval, question, override_required')
+    .option('--min-count <n>', 'only titles seen at least this many times (default 2)')
+    .option('--limit <n>', 'max groups (default 25, at most 100)')
+    .action(async (opts) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('inbox.groups', { orgId });
+      const query = {};
+      if (opts.status) query.status = opts.status;
+      if (opts.kind) query.kind = opts.kind;
+      if (opts.minCount) query.min_count = opts.minCount;
+      if (opts.limit) query.limit = opts.limit;
+      const data = await client.get(ep.path, { service: ep.service, query });
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      const rows = ((data && data.groups) || []).map((g) => ({ ...g, kinds: (g.kinds || []).join(','), newest: ageText(g.newest) || g.newest || '' }));
+      formatOutput({
+        columns: ['count', 'title', 'kinds', 'top_priority', 'newest'],
+        headers: ['Count', 'Title', 'Kinds', 'Top priority', 'Newest'],
+        rows,
+      }, { format: program.opts().output, emptyMessage: groupsEmptyHint(opts) });
+    });
+
+  inbox
+    .command('dismiss')
+    .description('Dismiss one info, incident or task item as noise (--resolve marks it done instead); never approvals or questions')
+    .argument('<itemId>', 'inbox item ID')
+    .option('--resolve', 'mark it resolved (done) rather than dismissed')
+    .option('--reason <text>', 'why (kept on the item)')
+    .action(async (id, opts) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const mode = opts.resolve ? 'resolve' : 'dismiss';
+      const ep = resolveEndpoint('inbox.dismiss', { orgId, itemId: encodeURIComponent(id) });
+      const body = { mode };
+      if (opts.reason) body.reason = opts.reason;
+      let data;
+      try {
+        data = await client.post(ep.path, { service: ep.service, body });
+      } catch (err) {
+        announceFailure('inbox', `${mode} ${id}`, err);
+        throw err.status === 404 ? notFound(id, err) : err;
+      }
+      if (program.opts().output === 'json') formatDetail(data, { format: 'json' });
+      if (data && data.changed === false) announce('inbox', `${mode} ${id}`, { result: data.note || `already ${data.status}`, status: 'warn' });
+      else announce('inbox', `${mode === 'resolve' ? 'resolved' : 'dismissed'} ${id}`, { result: (data && data.status) || (mode === 'resolve' ? 'resolved' : 'cancelled') });
+    });
+
+  inbox
+    .command('assign')
+    .description('Add an org member as an assignee of one info, incident or task item (nobody is removed)')
+    .argument('<itemId>', 'inbox item ID')
+    .argument('<userId>', 'user ID of an active member of this org')
+    .action(async (id, userId) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('inbox.assign', { orgId, itemId: encodeURIComponent(id) });
+      let data;
+      try {
+        data = await client.post(ep.path, { service: ep.service, body: { assignee_user_id: userId } });
+      } catch (err) {
+        announceFailure('inbox', `assign ${id}`, err);
+        throw err.status === 404 ? notFound(id, err) : err;
+      }
+      if (program.opts().output === 'json') formatDetail(data, { format: 'json' });
+      if (data && data.changed === false) announce('inbox', `assign ${id}`, { result: data.note || 'no change', status: 'warn' });
+      else announce('inbox', `assigned ${id}`, { result: `to ${userId}` });
     });
 
   inbox

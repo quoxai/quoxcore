@@ -16,7 +16,7 @@ import { Router } from 'express';
 import contentDisposition from 'content-disposition';
 import { generateId, generateToken } from '../utils/crypto.js';
 import { queries, getDb, prepare } from '../db/index.js';
-import { logOrgEvent, logMembershipEvent, AuditActions } from '../utils/audit.js';
+import { logOrgEvent, logMembershipEvent, logAudit, AuditActions } from '../utils/audit.js';
 import { createScope, getScopeForEntity } from '../utils/scopes.js';
 import { resolveAppBaseUrl } from '../lib/instanceConfigOverrides.js';
 // GTM-A1/B3: the org-creation imports (ulid, scope assistant templates,
@@ -34,7 +34,8 @@ import { softDeleteOrg } from '../lib/orgDelete.js';
 import { authenticate, requireOrg } from '../middleware/authenticate.js';
 import { requireCapability, requireAdmin, requireOrgScope } from '../middleware/authorize.js';
 import { Capabilities, OrgRoles, hasRoleLevel } from '../utils/policy.js';
-import { orgCreationLimiter, inviteLimiter } from '../middleware/rateLimit.js';
+import { orgCreationLimiter, inviteLimiter, memberPasswordResetLimiter } from '../middleware/rateLimit.js';
+import { issuePasswordReset } from '../lib/passwordReset.js';
 import {
     buildAuditQuery,
     renderAuditCsv,
@@ -242,7 +243,7 @@ router.get('/:orgId', authenticate(), async (req, res) => {
         const { orgId } = req.params;
 
         // Check membership
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || membership.status !== 'active') {
             return res.status(403).json({
                 error: 'not_member',
@@ -303,7 +304,7 @@ router.patch('/:orgId', authenticate(), async (req, res) => {
         const { name, description, logo_url, mfa_policy, settings } = req.body;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -415,7 +416,7 @@ router.delete('/:orgId', authenticate(), async (req, res) => {
         const { orgId } = req.params;
 
         // Check ownership (only owner can delete)
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || membership.role !== OrgRoles.OWNER) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -457,7 +458,7 @@ router.get('/:orgId/members', authenticate(), async (req, res) => {
         const { orgId } = req.params;
 
         // Check membership
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || membership.status !== 'active') {
             return res.status(403).json({
                 error: 'not_member',
@@ -467,9 +468,25 @@ router.get('/:orgId/members', authenticate(), async (req, res) => {
 
         const members = queries.getOrgMembers(orgId);
 
-        // Get pending invites if admin
+        // GAP-CLOSE: ?include=suspended adds suspended members, for admins only
+        // (`quox users list`). The default list keeps its meaning (active + invited).
+        if (req.query.include === 'suspended' && hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
+            members.push(...getDb().prepare(`
+                SELECT u.id, u.primary_email, u.display_name, u.status as user_status,
+                       om.role, om.status, om.created_at as joined_at,
+                       om.custom_role_id, NULL as custom_role_name
+                FROM users u
+                JOIN org_memberships om ON u.id = om.user_id
+                WHERE om.org_id = ? AND om.status = 'suspended'
+                ORDER BY om.role, u.display_name
+            `).all(orgId));
+        }
+
+        // Get pending invites if admin. invites_visible tells a non-admin caller that the
+        // empty list means "not shown to your role", not "none pending" (FND_01M9ZRA90JCZA18NME262Q3NVM).
         let invites = [];
-        if (hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
+        const invitesVisible = hasRoleLevel(membership.role, OrgRoles.ADMIN);
+        if (invitesVisible) {
             const db = getDb();
             invites = db.prepare(`
                 SELECT email, role, status, created_at, expires_at
@@ -493,10 +510,11 @@ router.get('/:orgId/members', authenticate(), async (req, res) => {
             invites: invites.map(i => ({
                 email: i.email,
                 role: i.role,
-                status: i.status,
+                status: inviteStatus(i),
                 created_at: i.created_at,
                 expires_at: i.expires_at
-            }))
+            })),
+            invites_visible: invitesVisible,
         });
 
     } catch (err) {
@@ -518,7 +536,7 @@ router.post('/:orgId/members', authenticate(), humanGrantorOnly, inviteLimiter, 
         const { email, role = OrgRoles.VIEWER } = req.body;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -643,7 +661,7 @@ router.post('/:orgId/auditor-invites', authenticate(), inviteLimiter, async (req
         const { email, duration_days = 30 } = req.body;
 
         // Admin or owner only
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -761,7 +779,7 @@ router.patch('/:orgId/members/:userId', authenticate(), humanGrantorOnly, async 
         const { role } = req.body;
 
         // Check admin permissions
-        const myMembership = queries.getOrgMembership(orgId, req.user.id);
+        const myMembership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!myMembership || !hasRoleLevel(myMembership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -844,7 +862,13 @@ router.delete('/:orgId/members/:userId', authenticate(), async (req, res) => {
     try {
         const { orgId, userId } = req.params;
 
-        const myMembership = queries.getOrgMembership(orgId, req.user.id);
+        const myMembership = queries.getActiveOrgMembership(orgId, req.user.id);
+        if (!myMembership) {
+            return res.status(403).json({
+                error: 'not_member',
+                message: 'You are not a member of this organization'
+            });
+        }
 
         // Self-leave
         if (userId === req.user.id) {
@@ -916,6 +940,305 @@ router.delete('/:orgId/members/:userId', authenticate(), async (req, res) => {
 });
 
 // ============================================================================
+// GAP-CLOSE: invites this org sent, and admin actions on members
+// (org-scoped: an org admin acts on membership in THEIR org, never on the
+// account instance-wide)
+// ============================================================================
+
+const INVITE_STATUSES = ['pending', 'accepted', 'expired', 'revoked', 'superseded'];
+
+/** Caller must be an ACTIVE admin (or owner) of :orgId. Returns the membership or null (403 sent). */
+function requireOrgAdmin(req, res, orgId) {
+    const m = queries.getActiveOrgMembership(orgId, req.user.id);
+    if (!m || !hasRoleLevel(m.role, OrgRoles.ADMIN)) {
+        res.status(403).json({ error: 'forbidden', message: 'Admin role required' });
+        return null;
+    }
+    return m;
+}
+
+/**
+ * The status an invite IS: nothing sweeps the stored column, so a pending invite past expires_at reads expired
+ * (invites-sent-admin ev_mxwc6lxq_a5a1ef: lapsed invites read "pending").
+ */
+function inviteStatus(i, now = Date.now()) {
+    if (i.status === 'pending' && i.expires_at && Date.parse(i.expires_at) <= now) return 'expired';
+    return i.status;
+}
+
+/** Allowlisted invite view: the token column never leaves the server. */
+function inviteView(i) {
+    return {
+        id: i.id,
+        email: i.email,
+        role: i.role,
+        status: inviteStatus(i),
+        invite_type: i.invite_type || 'regular',
+        team_id: i.team_id || null,
+        invited_by: i.invited_by,
+        invited_by_name: i.invited_by_name || null,
+        created_at: i.created_at,
+        expires_at: i.expires_at,
+        accepted_at: i.accepted_at || null,
+    };
+}
+
+/** The invite only when it belongs to :orgId; another org's invite is "not found" here. */
+function orgInvite(db, orgId, inviteId) {
+    return db.prepare(`SELECT * FROM invites WHERE id = ? AND org_id = ?`).get(inviteId, orgId) || null;
+}
+
+/**
+ * GET /orgs/:orgId/invites?status=
+ * Invites this org sent (admin only). Never returns the token.
+ */
+router.get('/:orgId/invites', authenticate(), async (req, res) => {
+    try {
+        const { orgId } = req.params;
+        if (!requireOrgAdmin(req, res, orgId)) return;
+        const { status } = req.query;
+        if (status !== undefined && !INVITE_STATUSES.includes(status)) {
+            return res.status(400).json({
+                error: 'invalid_status',
+                message: `status must be one of: ${INVITE_STATUSES.join(', ')}`
+            });
+        }
+        const db = getDb();
+        const rows = db.prepare(`
+            SELECT i.*, u.display_name AS invited_by_name
+            FROM invites i
+            LEFT JOIN users u ON u.id = i.invited_by
+            WHERE i.org_id = ?
+            ORDER BY i.created_at DESC
+        `).all(orgId);
+        const invites = rows.map(inviteView);
+        res.json({ invites: status ? invites.filter(i => i.status === status) : invites });
+    } catch (err) {
+        console.error('List sent invites error:', err);
+        res.status(500).json({ error: 'fetch_failed', message: 'Failed to fetch invites' });
+    }
+});
+
+/**
+ * POST /orgs/:orgId/invites/:inviteId/resend
+ * Pending only. Rotates the token (the old link stops working), extends the
+ * expiry to 7 days from now and re-sends the invite email.
+ */
+router.post('/:orgId/invites/:inviteId/resend', authenticate(), humanGrantorOnly, inviteLimiter, async (req, res) => {
+    try {
+        const { orgId, inviteId } = req.params;
+        if (!requireOrgAdmin(req, res, orgId)) return;
+        const db = getDb();
+        const invite = orgInvite(db, orgId, inviteId);
+        if (!invite) {
+            return res.status(404).json({ error: 'not_found', message: 'Invite not found' });
+        }
+        if (invite.status !== 'pending') {
+            return res.status(409).json({
+                error: 'invite_not_pending',
+                message: `Only a pending invite can be resent (this one is ${invite.status})`
+            });
+        }
+        const token = generateToken(32);
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(); // 7 days
+        const upd = db.prepare(`UPDATE invites SET token = ?, expires_at = ? WHERE id = ? AND status = 'pending'`)
+            .run(token, expiresAt, invite.id);
+        if (upd.changes === 0) {
+            return res.status(409).json({ error: 'invite_not_pending', message: 'The invite is no longer pending' });
+        }
+
+        const org = queries.getOrgById(orgId);
+        const inviter = queries.getUserById(req.user.id);
+        await sendInviteEmail(invite.email, inviter?.display_name, org.name, token);
+
+        logAudit({
+            action: AuditActions.ORG_INVITE_RESEND,
+            actor: { type: 'user', id: req.user.id },
+            orgId,
+            target: { type: 'invite', id: invite.id },
+            request: req,
+            metadata: { email: invite.email, role: invite.role, expires_at: expiresAt },
+        });
+
+        res.json({
+            success: true,
+            invite: inviteView({ ...invite, expires_at: expiresAt })
+        });
+    } catch (err) {
+        console.error('Resend invite error:', err);
+        res.status(500).json({ error: 'resend_failed', message: 'Failed to resend invite' });
+    }
+});
+
+/**
+ * POST /orgs/:orgId/invites/:inviteId/revoke
+ * Pending only. status=revoked; every accept path refuses a non-pending invite.
+ */
+router.post('/:orgId/invites/:inviteId/revoke', authenticate(), humanGrantorOnly, async (req, res) => {
+    try {
+        const { orgId, inviteId } = req.params;
+        if (!requireOrgAdmin(req, res, orgId)) return;
+        const db = getDb();
+        const invite = orgInvite(db, orgId, inviteId);
+        if (!invite) {
+            return res.status(404).json({ error: 'not_found', message: 'Invite not found' });
+        }
+        const upd = db.prepare(`UPDATE invites SET status = 'revoked' WHERE id = ? AND status = 'pending'`).run(invite.id);
+        if (upd.changes === 0) {
+            return res.status(409).json({
+                error: 'invite_not_pending',
+                message: `Only a pending invite can be revoked (this one is ${invite.status})`
+            });
+        }
+
+        logAudit({
+            action: AuditActions.ORG_INVITE_REVOKE,
+            actor: { type: 'user', id: req.user.id },
+            orgId,
+            target: { type: 'invite', id: invite.id },
+            request: req,
+            metadata: { email: invite.email, role: invite.role },
+        });
+
+        res.json({ success: true, invite: inviteView({ ...invite, status: 'revoked' }) });
+    } catch (err) {
+        console.error('Revoke invite error:', err);
+        res.status(500).json({ error: 'revoke_failed', message: 'Failed to revoke invite' });
+    }
+});
+
+/**
+ * Shared target checks for admin actions on another member: not self, a real
+ * membership in this org. Returns the target membership or null (response sent).
+ */
+function targetMembership(req, res, orgId, userId) {
+    if (userId === req.user.id) {
+        res.status(400).json({ error: 'self_modification', message: 'Cannot do this to your own membership' });
+        return null;
+    }
+    const target = queries.getOrgMembership(orgId, userId);
+    if (!target) {
+        res.status(404).json({ error: 'not_found', message: 'Member not found' });
+        return null;
+    }
+    return target;
+}
+
+/**
+ * POST /orgs/:orgId/members/:userId/suspend
+ * Active membership -> suspended. authenticate() then refuses the member's
+ * tokens for this org (membership_revoked), switch-org refuses it, login skips
+ * it, and no accept path revives it (membership_suspended).
+ */
+router.post('/:orgId/members/:userId/suspend', authenticate(), humanGrantorOnly, async (req, res) => {
+    try {
+        const { orgId, userId } = req.params;
+        if (!requireOrgAdmin(req, res, orgId)) return;
+        const target = targetMembership(req, res, orgId, userId);
+        if (!target) return;
+        if (target.role === OrgRoles.OWNER) {
+            return res.status(400).json({ error: 'cannot_suspend_owner', message: 'Cannot suspend the organization owner' });
+        }
+        if (target.status !== 'active') {
+            return res.status(409).json({
+                error: 'not_active',
+                message: `Only an active member can be suspended (this membership is ${target.status})`
+            });
+        }
+        queries.updateOrgMembership(target.id, { status: 'suspended' });
+        logMembershipEvent(AuditActions.ORG_MEMBER_SUSPEND, {
+            type: 'user',
+            id: req.user.id
+        }, orgId, userId, req, { role: target.role });
+        res.json({ success: true, message: 'Member suspended', member: { id: userId, status: 'suspended' } });
+    } catch (err) {
+        console.error('Suspend member error:', err);
+        res.status(500).json({ error: 'suspend_failed', message: 'Failed to suspend member' });
+    }
+});
+
+/**
+ * POST /orgs/:orgId/members/:userId/unsuspend
+ * Suspended membership -> active. Never revives removed or left memberships.
+ */
+router.post('/:orgId/members/:userId/unsuspend', authenticate(), humanGrantorOnly, async (req, res) => {
+    try {
+        const { orgId, userId } = req.params;
+        if (!requireOrgAdmin(req, res, orgId)) return;
+        const target = targetMembership(req, res, orgId, userId);
+        if (!target) return;
+        if (target.status !== 'suspended') {
+            return res.status(409).json({
+                error: 'not_suspended',
+                message: `Only a suspended member can be unsuspended (this membership is ${target.status})`
+            });
+        }
+        queries.updateOrgMembership(target.id, { status: 'active' });
+        logMembershipEvent(AuditActions.ORG_MEMBER_UNSUSPEND, {
+            type: 'user',
+            id: req.user.id
+        }, orgId, userId, req, { role: target.role });
+        res.json({ success: true, message: 'Member unsuspended', member: { id: userId, status: 'active' } });
+    } catch (err) {
+        console.error('Unsuspend member error:', err);
+        res.status(500).json({ error: 'unsuspend_failed', message: 'Failed to unsuspend member' });
+    }
+});
+
+/**
+ * POST /orgs/:orgId/members/:userId/password-reset
+ * Sends the member the EXISTING password-reset email (lib/passwordReset.js).
+ * Never sets, returns or logs a password or reset token. Only the owner may
+ * target the owner.
+ */
+// Admin check runs BEFORE the limiter: refused callers must never spend the member's 3/hr quota (VULCAN 12-11).
+function orgAdminFirst(req, res, next) {
+    try {
+        const me = requireOrgAdmin(req, res, req.params.orgId);
+        if (!me) return;
+        req.orgAdminMembership = me;
+        next();
+    } catch (error) {
+        console.error('Org admin check error:', error);
+        res.status(500).json({ error: 'internal_error', message: 'Failed to check admin role' });
+    }
+}
+
+router.post('/:orgId/members/:userId/password-reset', authenticate(), humanGrantorOnly, orgAdminFirst, memberPasswordResetLimiter, async (req, res) => {
+    try {
+        const { orgId, userId } = req.params;
+        const me = req.orgAdminMembership;
+        const target = queries.getOrgMembership(orgId, userId);
+        if (!target || !['active', 'suspended'].includes(target.status)) {
+            return res.status(404).json({ error: 'not_found', message: 'Member not found' });
+        }
+        if (target.role === OrgRoles.OWNER && me.role !== OrgRoles.OWNER) {
+            return res.status(403).json({ error: 'forbidden', message: 'Only the owner can reset the owner\'s password' });
+        }
+        const user = queries.getUserById(userId);
+        const db = getDb();
+        const hasPassword = user && db.prepare(
+            `SELECT 1 FROM auth_identities WHERE user_id = ? AND provider = 'password'`,
+        ).get(userId);
+        if (!hasPassword) {
+            return res.status(409).json({
+                error: 'no_password_identity',
+                message: 'This member signs in without a password (for example SSO), so there is nothing to reset'
+            });
+        }
+        await issuePasswordReset(db, { userId, email: user.primary_email });
+        logMembershipEvent(AuditActions.ORG_MEMBER_PASSWORD_RESET, {
+            type: 'user',
+            id: req.user.id
+        }, orgId, userId, req, { delivered_to: 'primary_email' });
+        res.json({ success: true, message: 'Password reset email sent to the member' });
+    } catch (err) {
+        console.error('Member password reset error:', err);
+        res.status(500).json({ error: 'reset_failed', message: 'Failed to send password reset' });
+    }
+});
+
+// ============================================================================
 // Division Routes
 // ============================================================================
 
@@ -928,7 +1251,7 @@ router.get('/:orgId/divisions', authenticate(), async (req, res) => {
         const { orgId } = req.params;
 
         // Check membership
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || membership.status !== 'active') {
             return res.status(403).json({
                 error: 'not_member',
@@ -968,7 +1291,7 @@ router.post('/:orgId/divisions', authenticate(), async (req, res) => {
         const { name, description } = req.body;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -1055,7 +1378,7 @@ router.patch('/:orgId/divisions/:divisionId', authenticate(), async (req, res) =
         const { name, description } = req.body;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',
@@ -1111,7 +1434,7 @@ router.delete('/:orgId/divisions/:divisionId', authenticate(), async (req, res) 
         const { orgId, divisionId } = req.params;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({
                 error: 'forbidden',

@@ -6,6 +6,7 @@
  * a source the index could not read is named in one line. Pure: activeLines(index, opts) -> [{ text, tone }].
  */
 import { formatAge } from './claudeLs.js';
+import { ownStatusTexts } from './sessionsOverview.js';
 
 export const ACTIVE_KINDS = ['sessions', 'slots', 'agents'];
 export const PER_GROUP = 10;
@@ -23,7 +24,20 @@ export function rowKinds(r) {
   return k;
 }
 
-function doing(r) {
+/**
+ * QUOXIDENTITY AS-34: the session's own status leads (its task, `blocked: <text>`, or `no update since <HH:MMZ>` once
+ * expired, never the stale task), the index detail follows in brackets. Status text is untrusted: ownStatusTexts strips
+ * control/bidi characters and bounds it. No status: today's text unchanged.
+ */
+function doing(r, now = Date.now()) {
+  const base = baseDoing(r);
+  const own = ownStatusTexts(r, now).map((x) => x.replace(/^doing: /, ''));
+  if (!own.length) return base;
+  return base === NO_DETAIL ? own.join(', ') : `${own.join(', ')} (${base})`;
+}
+
+const NO_DETAIL = 'no activity detail recorded';
+function baseDoing(r) {
   const bits = [];
   if (r.state_reason) bits.push(String(r.state_reason).replace(/\s+/g, ' ').trim());
   if (r.kind === 'tmux' && r.backend) bits.push(`${r.backend} session`);
@@ -32,7 +46,7 @@ function doing(r) {
   else if (r.kind) bits.push(r.kind);
   if (r.slot && r.kind !== 'slot') bits.push(`slot ${r.slot}`);
   if (r.agent) bits.push(`agent ${r.agent}`);
-  return bits.length ? bits.join(', ') : 'no activity detail recorded';
+  return bits.length ? bits.join(', ') : NO_DETAIL;
 }
 
 function stateWord(r, ageS) {
@@ -54,7 +68,7 @@ export function prepareActive(index, { filter = null, now = Date.now() } = {}) {
       const ageS = Number.isFinite(ts) ? Math.max(0, (now - ts) / 1000) : null;
       const group = r.state === 'working' ? 'working' : r.state === 'waiting' ? 'waiting' : r.state === 'failing' ? 'failing' : 'idle';
       const name = r.kind === 'slot' ? (r.holder_session || r.name || '(unnamed slot)') : (r.name || '(unnamed)');
-      return { name, doing: doing(r), state: stateWord(r, ageS), group, since: ageS == null ? 'no activity recorded' : `${formatAge(ageS)} ago`, ts };
+      return { name, doing: doing(r, now), state: stateWord(r, ageS), group, since: ageS == null ? 'no activity recorded' : `${formatAge(ageS)} ago`, status: r.status ?? null, ts };
     });
   const groups = { working: [], waiting: [], failing: [], idle: [] };
   for (const r of rows) groups[r.group].push(r);

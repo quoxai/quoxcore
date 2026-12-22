@@ -61,7 +61,13 @@ function buildBody(input) {
   const risk = input.risk === undefined || input.risk === null || input.risk === '' ? 'medium' : input.risk;
   if (!DRAFT_RISKS.includes(risk)) throw `risk must be one of ${DRAFT_RISKS.join(', ')}`;
   const action = { [S.HANDOFF_KEY]: { roadmap_id: roadmapId, stream } };
-  try { S.validateHandoffAction(action); } catch (e) { throw (e && e.message) || 'invalid quoxplan_handoff'; }
+  try { S.validateHandoffAction(action); } catch (e) {
+    const msg = (e && e.message) || 'invalid quoxplan_handoff';
+    // quox#1958: a lower case id is still refused, but the refusal names the exact id to resend so one retry lands.
+    const upper = typeof stream.id === 'string' ? stream.id.toUpperCase() : '';
+    if (upper && upper !== stream.id && S.STREAM_ID_RE.test(upper)) throw `${msg}; resend with stream.id ${upper}`;
+    throw msg;
+  }
   const body = { content: { title, summary }, action, risk };
   if (input.sources !== undefined && input.sources !== null) body.sources = input.sources;
   return { body, streamId: stream.id };

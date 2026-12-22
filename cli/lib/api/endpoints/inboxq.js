@@ -90,6 +90,13 @@ export const inboxq = {
     path: () => `/api/v1/inboxq/moves/recent`,
     tags: ['live-safe'],
   },
+  // quox#2215: the mailbox's real folder tree (live IMAP LIST, store union when unreachable).
+  'inboxq.folders.tree': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/api/v1/inboxq/folders/tree`,
+    tags: ['live-safe'],
+  },
   // AQ-9E CLI parity: the route behind the dashboard move and the inbox_move chat tool (owner/reader-gated).
   'inboxq.messages.moveToFolder': {
     method: 'POST',

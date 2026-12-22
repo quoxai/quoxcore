@@ -21,6 +21,7 @@ import { c, mono, gradient, bulletRole } from './theme.js';
 const h = React.createElement;
 
 import { lex, splitSettled } from './markdownSettle.js';
+import { kumaBoardRuns, isKumaBoard } from './kumaBoardTokens.js';
 
 export { lex, splitSettled }; // QUOXON-LATENCY: defined in markdownSettle.js so --print never loads Ink
 
@@ -205,6 +206,15 @@ function codeRule(cols, label) {
   return h(Text, null, h(Text, { color: c('codeRule') }, '── '), h(Text, { color: c('icon') }, label), h(Text, { color: c('codeRule') }, line.slice(3 + label.length)));
 }
 
+// NQ-KUMA-11 polish (owner 2026-12-17: "colourless"): the uptime board arrives as plain text in a code fence (its
+// first line is the board header); colour it from its glyphs (beats green/amber/red, sparkline sky). Same characters, so rows and widths are unchanged.
+const KUMA_ROLE = { ok: 'ok', warn: 'warn', error: 'error', info: 'bullet2', muted: 'text', spark: 'number', label: 'label', brand: 'icon', name: 'value' };
+function kumaLines(text) {
+  return kumaBoardRuns(text).map((runs, j) => h(Text, { key: j, color: c('text') }, ...(runs.length ? runs.map((r, i) => (mono() || !r.role
+    ? r.text
+    : h(Text, { key: i, color: c(KUMA_ROLE[r.role] || 'text'), bold: r.role === 'name' }, r.text))) : [' '])));
+}
+
 function List({ t, cols, depth }) {
   const start = typeof t.start === 'number' ? t.start : 1;
   return h(Box, { flexDirection: 'column' }, ...t.items.map((it, i) => {
@@ -231,9 +241,11 @@ function blocks(tokens = [], cols, depth = 0, key = 'b') {
         return;
       case 'code': {
         const lines = String(t.text).split('\n');
+        const board = isKumaBoard(t.text);
+        const lang = t.lang && !board ? String(t.lang).split(/\s+/)[0] : ''; // the board's own header names it
         out.push(h(Box, { key: k, flexDirection: 'column', width: cols },
-          codeRule(cols, t.lang ? String(t.lang).split(/\s+/)[0] : ''),
-          ...lines.map((ln, j) => h(Text, { key: j, color: c('text') }, ln || ' ')),
+          codeRule(cols, lang),
+          ...(board ? kumaLines(t.text) : lines.map((ln, j) => h(Text, { key: j, color: c('text') }, ln || ' '))),
           h(Text, { color: c('codeRule') }, rule(cols))));
         return;
       }

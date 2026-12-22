@@ -31,6 +31,8 @@ async function authGet(path, deps) {
   } finally { if (timer) clearTimeout(timer); }
 }
 
+const WRITE_ADMIN_ROLES = new Set(['admin', 'superadmin']);
+
 /**
  * 'yes' only for a human session whose user id auth confirms as instance admin; 'no' for every other caller
  * or a definite no from auth; 'unavailable' when auth could not answer (timeout, error, no service key), so a
@@ -40,7 +42,9 @@ async function checkInstanceAdmin(req, deps = {}) {
   if (!deps.isHumanAdmin || !deps.isHumanAdmin(req) || !req || !req.user || !req.user.id) return 'no';
   try {
     const chk = await authGet(`/api/internal/instance-admin/${encodeURIComponent(req.user.id)}`, deps);
-    return chk && chk.isAdmin === true ? 'yes' : 'no';
+    // quox#2261: auth says isAdmin for ANY instance_admins row, incl. role 'readonly'. Only admin/superadmin
+    // pass; a missing or unknown role fails closed.
+    return chk && chk.isAdmin === true && WRITE_ADMIN_ROLES.has(chk.role) ? 'yes' : 'no';
   } catch {
     return 'unavailable';
   }

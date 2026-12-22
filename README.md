@@ -9,7 +9,7 @@
 You don't have to trust it. You can check it.
 
 [![Licence](https://img.shields.io/badge/licence-Quox%20Community%20Source%201.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-4.3.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-4.4.0-blue.svg)](VERSION)
 
 ![QuoxCORE architecture: identity and access, governance, evidence, orchestration, memory and interfaces on one self-hosted core, built on the AEE, AOCL, VOLT and WARD protocols, with store plugins and your own plugins on top](docs/assets/quoxcore-architecture.png)
 
@@ -47,7 +47,7 @@ Setup also installs the `quox` command at `/usr/local/bin/quox` (or `~/.local/bi
 
 ```bash
 quox -p local setup                 # the setup wizard, in the terminal
-quox -p local setup license link    # link this install to your Quox licence
+quox -p local setup license activate --key-file quox-license.json   # activate a plugin you bought (the key file from your licence email)
 ```
 
 Hosts you enrol (`quox fleet enrol <host>`) download the signed QuoxAgent from this install. Setup verifies that release (Ed25519 signature and pinned SHA-256 hashes) before building, and stops if verification fails. Offline, setup stops and names your options: put the release assets in a directory and set `QUOXAGENT_RELEASE_BASE_URL` to it, or set `QUOX_AGENT_RELEASE=skip` to install without host enrolment.

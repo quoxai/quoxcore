@@ -42,6 +42,19 @@ export function pendingInviteForOrg(db, userId, orgId) {
 }
 
 /**
+ * quox#2092: invites carry a partial UNIQUE index on (accepted_by, org_id) WHERE
+ * status = 'accepted'. A member who was removed and re-invited still has the old
+ * accepted row, so marking the new invite accepted failed with a 500. Before an
+ * accept, retire the user's older accepted invites for that org to 'superseded'
+ * (kept for audit, never deleted). Call inside the accepting transaction.
+ */
+export function supersedePriorAcceptedInvites(db, userId, orgId, keepInviteId) {
+    return db.prepare(`UPDATE invites SET status = 'superseded'
+                       WHERE accepted_by = ? AND org_id = ? AND status = 'accepted' AND id != ?`)
+        .run(userId, orgId, keepInviteId).changes;
+}
+
+/**
  * Accept by invite id. Returns { ok, status, error, organization, invite }.
  * Not-yours is reported as not_found so ids of other users' invites are not
  * confirmable.
@@ -65,6 +78,11 @@ export function acceptInviteById(db, { inviteId, userId, newId }) {
         const existing = db.prepare(`SELECT * FROM org_memberships WHERE org_id = ? AND user_id = ?`)
             .get(invite.org_id, userId);
 
+        // GAP-CLOSE: a suspended member cannot re-activate themselves through an invite.
+        if (existing && existing.status === 'suspended') {
+            return { ok: false, status: 403, error: 'membership_suspended' };
+        }
+        supersedePriorAcceptedInvites(db, userId, invite.org_id, invite.id);
         if (existing && existing.status === 'active') {
             db.prepare(`UPDATE invites SET status = 'accepted', accepted_at = datetime('now'), accepted_by = ?
                         WHERE id = ? AND status = 'pending'`).run(userId, invite.id);

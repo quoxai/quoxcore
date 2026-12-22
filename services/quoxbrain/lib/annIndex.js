@@ -12,10 +12,16 @@
 // (/brain/status `dense_backend`).
 
 import { createHash } from 'node:crypto'
+import { openBackfillReader } from './backfillReader.js'
 
 const DEFAULT_TIMEOUT_MS = 2500
 const DEFAULT_WRITE_TIMEOUT_MS = 15000
 const COOLDOWN_MS = 30_000
+// QORTEX-VNEXT 2026-12-06: points per upsert request. Converting a vector to a plain array and serialising it is main
+// thread CPU (~0.35 to 0.6 ms per 768-dim point); one 500-point request was ~300 ms with the loop held. Requests are
+// sent in slices of this size with a yield between them.
+const UPSERT_SLICE = 50
+const yieldToLoop = () => new Promise((r) => setImmediate(r))
 const PAYLOAD_KEYS = ['org_id', 'scope', 'owner_user_id', 'vault_id', 'kind', 'source_type']
 
 export function annEnabled() {
@@ -201,9 +207,13 @@ export async function upsertPoints(rows) {
   }
   for (const [model, group] of byModel) {
     const name = await ensureCollection(model, group[0].vector.length)
-    await getClient().request('PUT', `/collections/${name}/points?wait=true`, {
-      points: group.map((r) => ({ id: pointId(r.chunkId), vector: Array.from(r.vector), payload: { chunk_id: r.chunkId, ...r.payload } }))
-    })
+    for (let i = 0; i < group.length; i += UPSERT_SLICE) {
+      if (i > 0) await yieldToLoop()
+      const slice = group.slice(i, i + UPSERT_SLICE)
+      await getClient().request('PUT', `/collections/${name}/points?wait=true`, {
+        points: slice.map((r) => ({ id: pointId(r.chunkId), vector: Array.from(r.vector), payload: { chunk_id: r.chunkId, ...r.payload } }))
+      })
+    }
     // A chunk re-embedded under another model leaves a stale point in the
     // old model's collection; ids are deterministic so drop it everywhere else.
     const others = [...knownCollections].filter((c) => c.startsWith('quoxbrain_') && c !== name)
@@ -268,24 +278,35 @@ function markOutboxAttempt(db, ids, message) {
   } catch (err) { console.error(`[Brain][ANN] outbox attempt mark failed: ${err.message}`) }
 }
 
-/** Retries queued deletes. Returns { drained, pending, error }. */
-export async function drainDeleteOutbox(db, { batch = OUTBOX_DRAIN_BATCH } = {}) {
+/**
+ * Retries queued deletes. Returns { drained, pending, error }. With a backfill
+ * reader (lib/backfillReader.js) the outbox reads run off the main thread (the
+ * outbox has no queued_at index and a mass delete can queue many rows); a
+ * failed read rejects and the caller counts it.
+ */
+export async function drainDeleteOutbox(db, { batch = OUTBOX_DRAIN_BATCH, reader = null } = {}) {
   const out = { drained: 0, pending: 0, error: null }
   if (!annEnabled()) return out
-  const rows = db.prepare('SELECT chunk_id FROM ann_delete_outbox ORDER BY queued_at LIMIT ?').all(batch)
-  if (rows.length === 0) return out
-  const queuedIds = rows.map((r) => r.chunk_id)
+  let queuedIds, liveIds
+  if (reader) {
+    ({ queuedIds, live: liveIds } = await reader.read('outboxBatch', { batch }))
+  } else {
+    queuedIds = db.prepare('SELECT chunk_id FROM ann_delete_outbox ORDER BY queued_at LIMIT ?').all(batch).map((r) => r.chunk_id)
+    liveIds = []
+    for (let i = 0; i < queuedIds.length; i += 500) {
+      const part = queuedIds.slice(i, i + 500)
+      for (const r of db.prepare(`SELECT id FROM note_chunks WHERE id IN (${part.map(() => '?').join(',')})`).all(...part)) liveIds.push(r.id)
+    }
+  }
+  if (queuedIds.length === 0) return out
+  const pendingCount = async () => (reader ? reader.read('outboxPending', {}) : db.prepare('SELECT COUNT(*) AS c FROM ann_delete_outbox').get().c)
   // Chunk ids are deterministic (note + heading + ordinal): an edit deletes and
   // re-creates the same id. If the chunk exists again, its point is wanted and
   // the re-embed upsert overwrites the stale vector, so just drop the queue row.
-  const live = new Set()
-  for (let i = 0; i < queuedIds.length; i += 500) {
-    const part = queuedIds.slice(i, i + 500)
-    for (const r of db.prepare(`SELECT id FROM note_chunks WHERE id IN (${part.map(() => '?').join(',')})`).all(...part)) live.add(r.id)
-  }
+  const live = new Set(liveIds)
   if (live.size > 0) clearOutbox(db, [...live])
   const ids = queuedIds.filter((id) => !live.has(id))
-  if (ids.length === 0) { out.pending = db.prepare('SELECT COUNT(*) AS c FROM ann_delete_outbox').get().c; return out }
+  if (ids.length === 0) { out.pending = await pendingCount(); return out }
   try {
     await deleteChunks(ids)
     clearOutbox(db, ids)
@@ -295,7 +316,7 @@ export async function drainDeleteOutbox(db, { batch = OUTBOX_DRAIN_BATCH } = {})
     markOutboxAttempt(db, ids, err.message)
     out.error = err.message
   }
-  out.pending = db.prepare('SELECT COUNT(*) AS c FROM ann_delete_outbox').get().c
+  out.pending = await pendingCount()
   return out
 }
 
@@ -363,7 +384,7 @@ export async function search({ model, vector, limit = 30, ...filterOpts }) {
   return (out?.result || []).map((p) => ({ chunkId: p.payload?.chunk_id, score: p.score })).filter((p) => p.chunkId)
 }
 
-const ROW_SQL = `
+export const ROW_SQL = `
   SELECT ce.rowid AS rid, ce.chunk_id AS chunkId, ce.model AS model, ce.vector AS vector,
          nc.org_id AS org_id, nc.scope AS scope, nc.owner_user_id AS owner_user_id, nc.vault_id AS vault_id,
          n.kind AS kind, n.source_type AS source_type,
@@ -385,11 +406,15 @@ function toPoint(r) {
  * Live write hook: syncs just-written chunk_embeddings rows. Never throws; a
  * failure rewinds the backfill cursor so the job re-syncs these rows.
  */
-export async function syncChunks(db, chunkIds) {
+export async function syncChunks(db, chunkIds, { reader = null } = {}) {
   if (!annEnabled() || !chunkIds || chunkIds.length === 0) return { synced: 0, failed: 0 }
   try {
+    // QORTEX-VNEXT 2026-12-06: the embedding backfill passes its reader, so the
+    // vector and note reads of a 200-row batch run off the main thread.
     const ph = chunkIds.map(() => '?').join(',')
-    const rows = db.prepare(`${ROW_SQL} WHERE ce.chunk_id IN (${ph}) AND ce.vector IS NOT NULL`).all(...chunkIds)
+    const rows = reader
+      ? await reader.read('annRows', { chunkIds })
+      : db.prepare(`${ROW_SQL} WHERE ce.chunk_id IN (${ph}) AND ce.vector IS NOT NULL`).all(...chunkIds)
     if (rows.length > 0) await upsertPoints(rows.map(toPoint))
     return { synced: rows.length, failed: 0 }
   } catch (err) {
@@ -416,17 +441,43 @@ export async function syncChunks(db, chunkIds) {
  *     recorded in ann_sync_retired and skipped forever
  *   - done: no rows left past the cursor
  */
-export async function backfillTick(db, { batchSize = 500, maxBatches = 20, yieldFn = () => new Promise((r) => setImmediate(r)) } = {}) {
+//
+// QORTEX-VNEXT 2026-12-06 (live: 'event loop blocked ~208990ms; jobs:
+// ann-backfill'): the outbox and batch reads run on a backfill read worker
+// (lib/backfillReader.js, own read-only connection), the main thread keeps only
+// the small cursor/retire writes. A failed or timed-out read is a failure
+// (error set, cursor not advanced, done=false), never an empty result, so the
+// scheduler backs off.
+export async function backfillTick(db, { batchSize = 500, maxBatches = 20, yieldFn = () => new Promise((r) => setImmediate(r)), reader: givenReader = null } = {}) {
+  const reader = givenReader || openBackfillReader({ db, label: 'ann-backfill' })
+  try {
+    return await backfillTickWith(db, reader, { batchSize, maxBatches, yieldFn })
+  } catch (err) {
+    noteFailure(err, 'backfill')
+    return { synced: 0, failed: 0, retired: 0, done: false, error: `backfill read failed: ${err.message}` }
+  } finally {
+    if (!givenReader) reader.close()
+  }
+}
+
+async function backfillTickWith(db, reader, { batchSize, maxBatches, yieldFn }) {
   const out = { synced: 0, failed: 0, retired: 0, done: false, error: null }
   // Apply queued vector deletes first (087); a failure here is reported but
   // does not block syncing new rows.
-  const drained = await drainDeleteOutbox(db)
+  const drained = await drainDeleteOutbox(db, { reader })
   if (drained.error) out.error = drained.error
   const upd = db.prepare('UPDATE ann_sync_state SET last_rowid = ?, synced = synced + ?, failed = failed + ?, updated_at = ? WHERE id = 1')
   const retire = db.prepare('INSERT OR REPLACE INTO ann_sync_retired (chunk_id, error, retired_at) VALUES (?, ?, ?)')
   for (let b = 0; b < maxBatches; b++) {
     const cursor = db.prepare('SELECT last_rowid FROM ann_sync_state WHERE id = 1').get().last_rowid
-    const rows = db.prepare(`${ROW_SQL} WHERE ce.rowid > ? AND ce.vector IS NOT NULL ORDER BY ce.rowid LIMIT ?`).all(cursor, batchSize)
+    let rows
+    try {
+      rows = await reader.read('annBatch', { cursor, batchSize })
+    } catch (err) {
+      out.error = `backfill read failed: ${err.message}`
+      noteFailure(err, 'backfill')
+      return out
+    }
     if (rows.length === 0) {
       // Rows with NULL vectors (retired sentinels) sit past the cursor forever
       // otherwise; nothing to sync means done.

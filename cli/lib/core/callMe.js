@@ -6,7 +6,7 @@
  * service keys are refused there, and every write is audited (AEE).
  *
  * It NEVER approves or denies anything. on/off flip `enabled` only (plus the
- * optional --after / --quiet / --questions knobs); `set` changes only the knobs
+ * optional --after / --quiet / --questions / --now knobs); `set` changes only the knobs
  * given. Every other stored field is preserved.
  */
 
@@ -39,7 +39,7 @@ export function parseAfter(text) {
  * questions (QUOX-VOICE-OUTBOUND P6): true/false rings (or not) about `quox ask --call` cards from sessions;
  * undefined leaves the stored value alone. `set` changes only the knobs given, never on/off.
  */
-export function buildChange(action, { after, quiet, questions } = {}) {
+export function buildChange(action, { after, quiet, questions, now } = {}) {
   if (action !== 'on' && action !== 'off' && action !== 'set') {
     throw new QuoxUserError(`Unknown action "${action}". Use status, on or off (or set to change a setting only).`, { code: 'bad_action' });
   }
@@ -47,8 +47,9 @@ export function buildChange(action, { after, quiet, questions } = {}) {
   if (after !== undefined && after !== null && after !== '') body.age_threshold_minutes = parseAfter(after);
   if (quiet) body.quiet_hours = parseQuiet(quiet);
   if (typeof questions === 'boolean') body.questions = questions;
+  if (typeof now === 'boolean') body.ring_now = now;
   if (action === 'set' && Object.keys(body).length === 0) {
-    throw new QuoxUserError('set has nothing to change: add --questions, --no-questions, --after or --quiet.', { code: 'bad_args' });
+    throw new QuoxUserError('set has nothing to change: add --now, --no-now, --questions, --no-questions, --after or --quiet.', { code: 'bad_args' });
   }
   return body;
 }
@@ -75,7 +76,7 @@ export function statusLines(data) {
   const q = p.quiet_hours || {};
   const lines = [
     `call me for approvals: ${p.enabled ? 'ON' : 'OFF'}`,
-    `rings after: ${p.age_threshold_minutes} min unanswered`,
+    p.ring_now === true ? 'rings: at once (next check, about a minute)' : `rings after: ${p.age_threshold_minutes} min unanswered`,
     `quiet hours: ${q.start}-${q.end} ${q.timezone || ''}`.trimEnd(),
     `min tier: ${p.min_tier}`,
     `cards from sessions: ${p.questions === true ? 'on' : 'off'}`,
@@ -115,16 +116,18 @@ export function parseSlashArgs(text) {
     if (t === 'on' || t === 'off' || t === 'status' || t === 'set') out.action = t;
     else if (t === '--questions') out.questions = true;
     else if (t === '--no-questions') out.questions = false;
+    else if (t === '--now') out.now = true;
+    else if (t === '--no-now') out.now = false;
     else if (t === '--after') out.after = toks[++i];
     else if (t === '--quiet') out.quiet = toks[++i];
-    else throw new QuoxUserError(`Unknown argument "${t}". Usage: /callmeforapprovals [on|off|set|status] [--after <minutes>] [--quiet HH:MM-HH:MM] [--questions|--no-questions]`, { code: 'bad_args' });
+    else throw new QuoxUserError(`Unknown argument "${t}". Usage: /callmeforapprovals [on|off|set|status] [--after <minutes>] [--quiet HH:MM-HH:MM] [--now|--no-now] [--questions|--no-questions]`, { code: 'bad_args' });
   }
   return out;
 }
 
 /** Run an action end to end -> { data, changed }. status reads; on/off write. */
-export async function runCallMe(client, { action = 'status', after, quiet, questions } = {}) {
+export async function runCallMe(client, { action = 'status', after, quiet, questions, now } = {}) {
   if (action === 'status') return { data: await getCallMe(client), changed: false };
-  const body = buildChange(action, { after, quiet, questions });
+  const body = buildChange(action, { after, quiet, questions, now });
   return { data: await setCallMe(client, body), changed: true };
 }

@@ -399,7 +399,23 @@ async function autoSignBundle(bundle, options = {}) {
   return { signed: true, sigRecord };
 }
 
+/**
+ * The certify NO_SIGNATURE check message, keyed on signature_trust (only a PINNED signature counts as signed).
+ * FND_01M7XVFJN255GFHCKWQ2KX98H4 follow-up: an ephemeral or otherwise unpinned signature is reported as present
+ * but not counted, never as "none verified valid".
+ */
+function signatureCheckMessage(sigEval) {
+  const n = (sigEval && sigEval.signatures && sigEval.signatures.length) || 0;
+  if (n === 0) return 'No bundle signature';
+  if (sigEval.signature_trust === 'pinned') return `${n} signature(s) found, pinned Ed25519 identity-verified valid`;
+  if (sigEval.signature_trust === 'embedded') {
+    return `${n} signature(s) found but self-signed (embedded key); signer identity NOT verified against the pinned collector key, not counted as signed`;
+  }
+  return `${n} signature(s) present, none verified against the pinned collector key (ephemeral or unverifiable); not counted as signed`;
+}
+
 module.exports = {
+  signatureCheckMessage,
   shouldAutoSign,
   autoSignBundle,
   normalizeSignatures,

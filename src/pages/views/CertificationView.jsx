@@ -80,6 +80,9 @@ export default function CertificationView() {
   const [error, setError] = useState(null)
   const [embedTab, setEmbedTab] = useState('html')
   const [copied, setCopied] = useState(false)
+  // quox#489: /volt/runs is the priced Decision Evidence product. A 402 is a
+  // licence state, not an empty run list, so the picker says so.
+  const [runsLicenceRequired, setRunsLicenceRequired] = useState(false)
 
   const fetchData = useCallback(async () => {
     setLoading(true)
@@ -87,8 +90,11 @@ export default function CertificationView() {
       const [certsRes, statsRes, runsRes] = await Promise.all([
         fetch('/collector/volt/certs').then(r => r.json()).catch(() => ({ certs: [] })),
         fetch('/collector/volt/certs/stats').then(r => r.json()).catch(() => ({})),
-        fetch('/collector/volt/runs?limit=20').then(r => r.json()).catch(() => ({ runs: [] }))
+        fetch('/collector/volt/runs?limit=20')
+          .then(r => (r.status === 402 ? { runs: [], licenceRequired: true } : r.json()))
+          .catch(() => ({ runs: [] }))
       ])
+      setRunsLicenceRequired(!!runsRes.licenceRequired)
       setCerts(certsRes.certs || [])
       setStats(statsRes)
       setRuns(runsRes.runs || [])
@@ -278,6 +284,11 @@ export default function CertificationView() {
             {certifying ? 'Certifying...' : 'Certify'}
           </GlassButton>
         </div>
+        {runsLicenceRequired && (
+          <div className="cert-certify-panel__licence" style={{ fontSize: 12, marginTop: 8 }}>
+            Choosing from your VOLT runs needs the Decision Evidence licence.
+          </div>
+        )}
         {error && <div style={{ color: '#ef4444', fontSize: 12, marginTop: 8 }}>{error}</div>}
       </div>
 

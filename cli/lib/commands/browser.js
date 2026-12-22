@@ -2,7 +2,8 @@
  * `quox browser`: one browser surface over two planes (BROWSERQ Phase 1, PHASE1_DESIGN.md).
  *
  *   Inspect = Qlarity through the collector proxy (`qlarity.*` endpoints, the same calls `quox qlarity` makes).
- *   Act     = screencap through the governed `browser_*` tools (POST /api/v1/tools/execute).
+ *   Act     = screencap through the governed `browser_*` tools (the person-only POST /api/v1/browser/act/execute for
+ *             the route's tools, POST /api/v1/tools/execute for the rest).
  *
  * This file (slice S1) owns the group and the meta verbs: `capabilities`, `describe`, `doctor`. The plane verbs are
  * registered by browserInspect.js (S2), browserAct.js (S3) and browserRun.js (S4); each calls browserGroup(program)
@@ -26,7 +27,7 @@ import { browserOrgId } from '../browser/org.js';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveEndpoint } from '../api/endpoints.js';
-import { executeGovernedTool } from './tool.js';
+import { executeActTool } from '../browser/actTool.js';
 import {
   SCHEMA, EXIT, EXIT_CODE_TABLE, envelope, failure, fromError, fromToolResult, emit,
 } from '../browser/contract.js';
@@ -215,7 +216,7 @@ function actSessionsOf(data) {
  * `skip` marks a check that did not run (not signed in, no --url), so a row never claims a pass it did not earn.
  * Never prints a token, cookie or credential: rows name config locations only.
  */
-export async function runBrowserDoctor({ client, auth, program, options = {}, env = process.env, homeDir = os.homedir(), executeTool = executeGovernedTool }) {
+export async function runBrowserDoctor({ client, auth, program, options = {}, env = process.env, homeDir = os.homedir(), executeTool = executeActTool }) {
   const rows = {};
 
   // 1. signed in and org resolved

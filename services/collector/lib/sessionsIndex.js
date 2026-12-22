@@ -26,6 +26,9 @@ const WORKING_MS = 2 * 60 * 1000;
 const CONVERSATION_WINDOW_MS = 24 * 3600 * 1000;
 const FAILED_FRESH_MS = 10 * 60 * 1000;
 const PENDING_FRESH_MS = 24 * 3600 * 1000;
+// QUOXIDENTITY AS-34: a session's own status (quox sessions status set) reads expired after 4 h. Mirrors
+// SELF_EXPIRE_MS in cli/lib/core/sessionsProgress.js (the progress report's rule); keep the two equal.
+const SELF_STATUS_EXPIRE_MS = 4 * 3600 * 1000;
 const LIST_LIMIT = 500;
 const PREFIX = 'quox-';
 const TAGS = ['codex', 'tui'];
@@ -181,11 +184,36 @@ function activityState(lastActiveMs, nowMs) {
   return lastActiveMs != null && nowMs - lastActiveMs <= WORKING_MS ? 'working' : 'resting';
 }
 
+/**
+ * AS-34: the status the session set itself (live_sessions.self_status), or null when it carries no task and no
+ * blocker. -> { status, setAtMs }.
+ */
+function selfStatusOf(raw, nowMs) {
+  const s = typeof raw === 'string' ? require('./liveSessionsStore.js').parseStatus(raw) : raw; // lazy: circular require
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return { status: null, setAtMs: null };
+  const setAtMs = parseTime(s.updated_at);
+  if (!s.task && !s.blocker) return { status: null, setAtMs };
+  return {
+    status: {
+      task: s.task || null,
+      blocker: s.blocker || null,
+      set_at: isoOf(setAtMs),
+      set_by: s.set_by || null,
+      expired: setAtMs == null || nowMs - setAtMs > SELF_STATUS_EXPIRE_MS,
+    },
+    setAtMs,
+  };
+}
+
 function fromLiveRow(r, nowMs) {
   const meta = r.meta || {};
   const prefixed = r.name.startsWith(PREFIX) && r.name.length > PREFIX.length;
   const bare = prefixed ? r.name.slice(PREFIX.length) : r.name;
-  const lastActive = parseTime(meta.last_active);
+  const { status, setAtMs } = selfStatusOf(r.self_status, nowMs);
+  // A status set is the session's own act (a heartbeat is not), so it counts as activity; never pulls it backwards.
+  const reported = parseTime(meta.last_active);
+  const later = (a, b) => (a == null ? b : b == null ? a : Math.max(a, b));
+  const lastActive = later(reported, setAtMs);
   let state = activityState(lastActive, nowMs);
   const seen = parseTime(r.last_seen_at);
   if (isWrapper(meta) && seen != null && nowMs - seen > 1.5 * intervalMs(meta)) state = 'failing';
@@ -196,7 +224,7 @@ function fromLiveRow(r, nowMs) {
     agent: r.agent || null,
     host: r.host,
     state,
-    last_active: isoOf(lastActive ?? seen),
+    last_active: isoOf(later(reported ?? seen, setAtMs)),
     attach_hint: prefixed ? hintFor(bare, (n) => `quox sessions attach ${n}`) : hintFor(r.name, (n) => `tmux attach -t ${n}`),
     backend: backendOf(bare, r.program),
     slot: r.slot || null,
@@ -206,6 +234,7 @@ function fromLiveRow(r, nowMs) {
     source: isWrapper(meta) ? 'heartbeat' : 'report',
     backend_session_id: r.backend_session_id || null,
     state_reason: state === 'failing' ? 'missed heartbeat' : null,
+    status,
   };
 }
 
@@ -373,5 +402,5 @@ function buildIndex({ now = Date.now(), host = null, liveRows = [], conversation
 module.exports = {
   SAFE_SESSION_NAME_RE, isSafeSessionName,
   validateHeartbeatBody, heartbeatSession, backendSessionIdOf, endSession, listLiveRows, isExpired, buildIndex, parseTime,
-  MISSED_BEATS, DEFAULT_INTERVAL_S, WORKING_MS,
+  MISSED_BEATS, DEFAULT_INTERVAL_S, WORKING_MS, SELF_STATUS_EXPIRE_MS,
 };

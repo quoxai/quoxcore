@@ -16,9 +16,21 @@ const securityEngagement = require('./securityEngagement.js');
 
 const STATUSES = ['queued', 'running', 'succeeded', 'failed'];
 
+/** quox#2262: the runner (Bastion) host name is internal; job results are read by customers and repeated by chat. */
+function withoutRunnerHost(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const { host, ...rest } = result; // eslint-disable-line no-unused-vars
+  return rest;
+}
+
 function parseRow(row) {
   if (!row) return null;
-  return { ...row };
+  const out = { ...row };
+  // Rows stored before quox#2262 still carry the runner host: strip it on every read.
+  if (typeof out.result_json === 'string' && out.result_json) {
+    try { out.result_json = JSON.stringify(withoutRunnerHost(JSON.parse(out.result_json))); } catch { /* not JSON: leave as stored */ }
+  }
+  return out;
 }
 
 /**
@@ -67,7 +79,7 @@ function markRunning(id, deps) {
 function markSucceeded(id, result, deps) {
   deps.db.prepare(`
     UPDATE security_scan_jobs SET status = 'succeeded', result_json = ?, finished_at = datetime('now') WHERE id = ?
-  `).run(JSON.stringify(result), id);
+  `).run(JSON.stringify(withoutRunnerHost(result)), id);
   return parseRow(deps.db.prepare('SELECT * FROM security_scan_jobs WHERE id = ?').get(id));
 }
 
@@ -106,6 +118,7 @@ function getPreviousSucceededJobForSchedule(scheduleId, beforeCreatedAt, deps) {
 }
 
 module.exports = {
+  withoutRunnerHost,
   STATUSES,
   createJob,
   getJob,

@@ -54,7 +54,8 @@ let _initPromise = null;
 
 /**
  * Initialise WARD hooks. Call once at collector startup.
- * @param {object} opts - { dbPath, chainId, issuerId, tipInterval, keyPubPath, keyPrivPath, metaChainId }
+ * @param {object} opts - { dbPath, chainId, issuerId, tipInterval, keyPubPath, keyPrivPath, metaChainId,
+ *   backgroundWriters (COLLECTOR-RES P1c: false in the api role, which arms no WARD background writer) }
  */
 async function initWardHooks(opts) {
   if (_initPromise) return _initPromise;
@@ -175,6 +176,8 @@ function wardHooksStatus() {
   let appendQueue = null;
   let signer = null;
   let tipPublishBackfill = null;
+  let tsaSink = null;
+  let backgroundWriters = null;
   if (_hooks) {
     try { active = typeof _hooks.isWardActive === 'function' ? !!_hooks.isWardActive() : true; } catch { active = false; }
     try { signingEnabled = typeof _hooks.isSigningEnabled === 'function' ? !!_hooks.isSigningEnabled() : false; } catch { signingEnabled = false; }
@@ -184,6 +187,10 @@ function wardHooksStatus() {
     try { signer = typeof _hooks.getSignerTipStats === 'function' ? _hooks.getSignerTipStats() : null; } catch { signer = null; }
     // FND_01M85RQW698NNFTKPZFB4V3TRC: the tip publish backfill (running, last tick counts, totals, retired tips).
     try { tipPublishBackfill = typeof _hooks.getTipPublishBackfillStatus === 'function' ? _hooks.getTipPublishBackfillStatus() : null; } catch { tipPublishBackfill = null; }
+    // FND_01M98N2X2H33XYVWVTVG0SDXSK: the tsa sink (active, or disabled because a SET TSA_CA_CERT_PATH is invalid).
+    try { tsaSink = typeof _hooks.getTsaSinkStatus === 'function' ? _hooks.getTsaSinkStatus() : null; } catch { tsaSink = null; }
+    // COLLECTOR-RES P1c: does THIS process arm WARD's background writers (false in the api role, null before load).
+    try { backgroundWriters = typeof _hooks.armsBackgroundWriters === 'function' ? !!_hooks.armsBackgroundWriters() : null; } catch { backgroundWriters = null; }
   }
   return {
     // A module that imported but failed to initialise (initialized:false) is NOT ready — it is a
@@ -198,6 +205,8 @@ function wardHooksStatus() {
     appendQueue,
     signer,
     tipPublishBackfill,
+    tsaSink,
+    backgroundWriters,
   };
 }
 

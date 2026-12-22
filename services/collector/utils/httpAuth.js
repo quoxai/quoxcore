@@ -440,7 +440,15 @@ function requireServiceOrUserAuth(options = {}) {
           // dashboardRole: the admin gates read that, and a qmcp token must not start passing admin-only routes.
           org_role: result.role || null,
         };
-        req.mcpToken = { id: result.token_id, label: result.label };
+        // MCP-BOUND: the binding rides on req.mcpToken so lib/mcpBoundAgent.js can refuse a client agent id that is
+        // not the bound one (403) and scope resources/prompts to it. null for an ordinary user token.
+        req.mcpToken = { id: result.token_id, label: result.label, agent_id: result.agent_id || null };
+        // MCP-BOUND route containment (VULCAN round 2): a bound token reaches only the QuoxMCP surface. Enforced HERE,
+        // not only in the app.use guard, because gate-allowlisted routes (and shadow mode) run this auth after that
+        // guard. Skipped only for a non-HTTP caller with no URL at all; every Express request has one.
+        if (result.agent_id && (typeof req.path === 'string' || typeof req.url === 'string')) {
+          if (require('../lib/mcpBoundAgent.js').refuseBoundRoute(req, res)) return undefined;
+        }
         return next();
       }
       return res.status(401).json({ error: 'invalid_mcp_token', message: result.reason || 'MCP token validation failed' });

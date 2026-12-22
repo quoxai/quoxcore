@@ -321,9 +321,9 @@ function bashDeniedRecord({ turnId, toolUseId, command }) {
 /**
  * @param {{emit:(type:string, fields:object)=>void, dashboardOrigin?:string, trace?:Function, corr?:string, now?:()=>number}} p
  */
-function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now = () => Date.now(), onBashDenied, passthrough = null, envelopeFor = null } = {}) {
+function createCliTurnBridge({ emit, dashboardOrigin = '', trace, corr = '', now = () => Date.now(), onBashDenied, passthrough = null, envelopeFor = null, orgId = null } = {}) {
   const safeEmit = (type, fields) => { try { emit(type, fields); } catch { /* the socket may be gone; keep parsing */ } };
-  const rawToolBridge = createToolEventBridge({ emit: safeEmit, dashboardOrigin, trace, corr, onQuoxEvent: (qe) => safeEmit('quox_event', qe) });
+  const rawToolBridge = createToolEventBridge({ emit: safeEmit, dashboardOrigin, trace, corr, orgId, onQuoxEvent: (qe) => safeEmit('quox_event', qe) });
   // QUOXON lane S: this turn's tool calls, stored with the exchange so the next turn on ANY
   // provider sees them (lib/turnActivityLog.js, the same summary the API loops store).
   const activityLog = require('./turnActivityLog.js').createActivityLog();

@@ -105,11 +105,36 @@ function extractTstInfoFields(tstInfoDer) {
   return { hashOid, imprintHex, genTime };
 }
 
+// RFC 3161 PKIStatus and PKIFailureInfo (bit positions, bit 0 = most significant bit of the first byte).
+const PKI_STATUS_NAMES = ['granted', 'grantedWithMods', 'rejection', 'waiting', 'revocationWarning', 'revocationNotification'];
+const PKI_FAIL_INFO_BITS = { 0: 'badAlg', 2: 'badRequest', 5: 'badDataFormat', 14: 'timeNotAvailable', 15: 'unacceptedPolicy', 16: 'unacceptedExtension', 17: 'addInfoNotAvailable', 25: 'systemFailure' };
+
 /**
- * Verify an RFC 3161 timestamp receipt against an expected hash.
- * See tsrVerifier.cjs for full JSDoc — identical contract.
+ * TRUST-LAYER (FND_01M98N2X2H33XYVWVTVG0SDXSK): the TimeStampResp's PKIStatusInfo, decoded, so a rejection can be
+ * named (status, statusString, failInfo) instead of only "not granted".
+ * @returns {{status:number|null, status_name:string|null, status_string:string[], fail_info:string[]}}
  */
-export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, hashAlgorithm = 'sha256', caCertsPem } = {}) {
+function decodeStatusInfo(statusInfo) {
+  const status = statusInfo && Number.isInteger(statusInfo.status) ? statusInfo.status : null;
+  const strings = Array.isArray(statusInfo && statusInfo.statusStrings) ? statusInfo.statusStrings : [];
+  const status_string = strings.map((s) => (s && s.valueBlock && typeof s.valueBlock.value === 'string' ? s.valueBlock.value : String(s))).filter(Boolean);
+  const fail_info = [];
+  const bits = statusInfo && statusInfo.failInfo && statusInfo.failInfo.valueBlock;
+  if (bits && bits.valueHexView) {
+    const bytes = bits.valueHexView;
+    const total = bytes.length * 8 - (bits.unusedBits || 0);
+    for (let i = 0; i < total; i++) {
+      if (bytes[i >> 3] & (0x80 >> (i & 7))) fail_info.push(PKI_FAIL_INFO_BITS[i] || `bit${i}`);
+    }
+  }
+  return { status, status_name: status === null ? null : (PKI_STATUS_NAMES[status] || `status${status}`), status_string, fail_info };
+}
+
+/**
+ * The parse + PKIStatus + imprint half of verification (checks 1 and 2), synchronous and with no CMS or CA
+ * work. Shared by verifyTimestampReceipt() and inspectTimestampReceipt().
+ */
+function parseAndMatch({ tsrBase64OrDer, expectedHashHex, hashAlgorithm = 'sha256' } = {}) {
   const checks = {
     parses: false,
     imprint_matches: false,
@@ -118,14 +143,15 @@ export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, 
     genTime: null,
   };
   const errors = [];
+  let status = null; // the decoded PKIStatusInfo, once the TimeStampResp parses
 
   if (!tsrBase64OrDer) {
     errors.push('tsrBase64OrDer is required');
-    return { valid: false, checks, errors };
+    return { checks, errors, status, signedData: null };
   }
   if (!expectedHashHex || typeof expectedHashHex !== 'string') {
     errors.push('expectedHashHex is required');
-    return { valid: false, checks, errors };
+    return { checks, errors, status, signedData: null };
   }
 
   let derBuf, asn1, tsResp, signedData, tstInfoBuf, fields;
@@ -136,9 +162,9 @@ export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, 
 
     tsResp = new pkijs.TimeStampResp({ schema: asn1.result });
 
-    const status = tsResp.status && tsResp.status.status;
-    if (status !== 0 && status !== 1) {
-      throw new Error(`TSA response status not granted (status=${status})`);
+    status = decodeStatusInfo(tsResp.status);
+    if (status.status !== 0 && status.status !== 1) {
+      throw new Error(`TSA response status not granted (status=${status.status})`);
     }
     if (!tsResp.timeStampToken) {
       throw new Error('TSA response has no timeStampToken');
@@ -157,7 +183,7 @@ export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, 
     checks.parses = true;
   } catch (err) {
     errors.push(`parses: ${err.message}`);
-    return { valid: false, checks, errors };
+    return { checks, errors, status, signedData: null };
   }
 
   const expectedOid = HASH_ALG_OIDS[hashAlgorithm.toLowerCase()];
@@ -170,6 +196,26 @@ export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, 
   } else {
     checks.imprint_matches = true;
   }
+  return { checks, errors, status, signedData };
+}
+
+/**
+ * FND_01M98N2X2H33XYVWVTVG0SDXSK: the cheap half only (parses as granted with a token, imprint equals the hash),
+ * for scanning many stored receipts. `anchors` is that pair; it says nothing about the CMS signature or CA chain.
+ * @returns {{anchors: boolean, checks: object, errors: string[], status: object|null}}
+ */
+export function inspectTimestampReceipt({ tsrBase64OrDer, expectedHashHex, hashAlgorithm = 'sha256' } = {}) {
+  const { checks, errors, status } = parseAndMatch({ tsrBase64OrDer, expectedHashHex, hashAlgorithm });
+  return { anchors: checks.parses && checks.imprint_matches, checks, errors, status };
+}
+
+/**
+ * Verify an RFC 3161 timestamp receipt against an expected hash.
+ * See tsrVerifier.cjs for full JSDoc — identical contract.
+ */
+export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, hashAlgorithm = 'sha256', caCertsPem } = {}) {
+  const { checks, errors, status, signedData } = parseAndMatch({ tsrBase64OrDer, expectedHashHex, hashAlgorithm });
+  if (!checks.parses) return { valid: false, checks, errors, status };
 
   try {
     const realEContentType = signedData.encapContentInfo.eContentType;
@@ -200,7 +246,7 @@ export async function verifyTimestampReceipt({ tsrBase64OrDer, expectedHashHex, 
   }
 
   const valid = checks.parses && checks.imprint_matches && checks.cms_signature_valid && checks.signer_chains_to_ca;
-  return { valid, checks, errors };
+  return { valid, checks, errors, status };
 }
 
-export { parseCertsFromPem, loadTrustedCerts, DEFAULT_CA_PATH };
+export { parseCertsFromPem, decodeStatusInfo, loadTrustedCerts, DEFAULT_CA_PATH };

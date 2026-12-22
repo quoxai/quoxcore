@@ -309,6 +309,30 @@ export const STRIP_MARKERS = {
             'Transcription and analysis both spend.',
         ],
     },
+    'brandq': {
+        sentinel: 'QX_P1_brandq',
+        // Runtime microcopy exclusive to BrandQView.jsx: the command-strip hint and
+        // the tablist aria-label. Deliberately NOT the marketing lines from the
+        // static manifest src/config/plugins/brandq.json or the premium stub copy
+        // (both stay in the free build), and NOT tab labels or 'BrandQ' (shared
+        // with the stub and the plugin index; false leaks).
+        markers: [
+            'Your brand profile and the rules every draft is checked against.',
+            'Brand profile sections',
+        ],
+    },
+    'contentq': {
+        sentinel: 'QX_P1_contentq',
+        // Runtime microcopy exclusive to ContentQView.jsx (CO-P8): the command-strip
+        // hint and the agent-switch aria-label. Deliberately NOT the marketing lines
+        // from the static manifest src/config/plugins/contentq.json (which stays in
+        // the free build) and NOT any `quox content ...` CLI string (those also live
+        // in the CLI and docs).
+        markers: [
+            'Drafts written on brand, a queue a person approves, nothing published unseen.',
+            'Choose the ContentQ agent',
+        ],
+    },
     'quoxplan': {
         sentinel: 'QX_P1_quoxplan',
         // Runtime microcopy exclusive to the stripped QuoxPlanView.jsx — the empty

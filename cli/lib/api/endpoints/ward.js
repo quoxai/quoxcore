@@ -32,6 +32,13 @@ export const ward = {
     path: () => `/ward/tips`,
     tags: ['live-safe'],
   },
+  // TRUST-LAYER P1: the WARD signing key's public half (key_id + SPKI PEM), for building a key set descriptor.
+  'ward.keypair.get': {
+    method: 'GET',
+    service: 'collector',
+    path: () => `/ward/keypair`,
+    tags: ['live-safe'],
+  },
   'ward.stats.list': {
     method: 'GET',
     service: 'collector',

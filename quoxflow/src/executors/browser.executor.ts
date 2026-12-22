@@ -1,9 +1,12 @@
 /**
  * Browser Executor
  *
- * Handles browser automation nodes by calling the screencap service.
- * Supports single actions (screenshot, extract, fill_form) and full
- * multi-step objectives.
+ * Handles browser automation nodes. Every node runs through the collector tool
+ * gate (/api/internal/tools/execute, agent 'browser-q', the run's org), so the
+ * hat gate, approval gate, licence and receipts apply (BROWSERQ-S9, VULCAN
+ * FND_01M7DFW9GM2NS96SM9685PY449). Single actions call one browser_* tool; a full
+ * objective drives the governed browser_objective_* tools (see executeObjective).
+ * Nothing here calls the screencap service directly.
  *
  * Node types:
  *   browser:navigate    — Navigate to a URL and return page info
@@ -21,6 +24,7 @@ import { Envelope, Intents } from '../core/envelope.js';
 import { processValue } from '../expression/engine.js';
 import { captureToolArgs, captureToolResult } from './lib/tool-envelope.js';
 import { combineAbortSignals } from './lib/abort-utils.js';
+import { collectorFetch, collectorUnreachableFailure, resolveCollectorRetry, type CollectorRetryOptions } from './lib/collector-client.js';
 import type { EvidenceStore } from '../evidence/types.js';
 // SSRF protection: reuse the same guard the `call` executor uses (blocks
 // loopback, link-local/metadata, and RFC1918 unless allowlisted via
@@ -31,8 +35,6 @@ import type { EvidenceStore } from '../evidence/types.js';
 // resolvedConfig.url straight through with no check.
 import { validateUrl } from './call.executor.js';
 
-const SCREENCAP_URL = process.env.SCREENCAP_URL || 'http://screencap:3300';
-const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || '';
 const DEFAULT_TIMEOUT_MS = 120000;
 const OBJECTIVE_POLL_INTERVAL_MS = 3000;
 const OBJECTIVE_MAX_WAIT_MS = 300000;
@@ -53,23 +55,64 @@ interface BrowserConfig {
   timeout_ms?: number;
 }
 
-async function screencapFetch(path: string, opts: RequestInit = {}): Promise<Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'x-service-key': INTERNAL_SERVICE_KEY,
-    ...(opts.headers as Record<string, string> || {}),
-  };
-  return fetch(`${SCREENCAP_URL}${path}`, {
-    ...opts,
-    headers,
-    signal: combineAbortSignals(opts.signal as AbortSignal | undefined, AbortSignal.timeout(DEFAULT_TIMEOUT_MS)),
-  });
+/** A browser node failure carrying its own error code (org missing, governance deny, approval hold). */
+class BrowserNodeError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+const BODY_SNIPPET_MAX = 200;
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** The approval id of a call the collector held for a human, or '' when held without one, or null when not held. */
+function heldApprovalId(status: number, r: unknown): string | null {
+  const o = isObj(r) ? r : {};
+  const approval = isObj(o._approval) ? o._approval : null;
+  const id = o.approvalId ?? o.approval_id ?? approval?.id;
+  if (typeof id === 'string' && id) return id;
+  if (status === 202 || o.status === 'pending_approval' || o.status === 'held' || approval?.status === 'pending') return '';
+  return null;
+}
+
+function resultErrorText(r: Record<string, unknown>): string {
+  const e = r.error;
+  if (typeof e === 'string' && e.trim()) return e.trim().slice(0, BODY_SNIPPET_MAX);
+  if (isObj(e) && typeof e.message === 'string') return e.message.slice(0, BODY_SNIPPET_MAX);
+  if (typeof r.message === 'string' && r.message.trim()) return r.message.trim().slice(0, BODY_SNIPPET_MAX);
+  return 'no error text';
 }
 
 interface BrowserExecutorOptions {
+  collectorUrl?: string;
+  serviceKey?: string;
+  retry?: Partial<CollectorRetryOptions>;
   evidenceStore?: EvidenceStore;
   inlineMaxBytes?: number;
   binaryMaxBytes?: number;
+  /** Poll interval for browser:objective status (default 3000 ms). */
+  objectivePollIntervalMs?: number;
+}
+
+/** The objective a collector browser_objective_* result carries, inside or outside the untrusted page boundary. */
+function objectiveOf(r: unknown): Record<string, any> | null {
+  if (!isObj(r)) return null;
+  if (isObj(r.objective)) return r.objective;
+  const fields = isObj(r.untrusted) && isObj(r.untrusted.fields) ? r.untrusted.fields : null;
+  return fields && isObj(fields.objective) ? fields.objective : null;
+}
+
+/** Sleep that ends early (rejecting) when the run is cancelled. */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error('aborted')); return; }
+    const onAbort = () => { clearTimeout(t); reject(signal!.reason ?? new Error('aborted')); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class BrowserExecutor implements NodeExecutor {
@@ -81,14 +124,23 @@ export class BrowserExecutor implements NodeExecutor {
     'browser:objective',
   ];
   readonly hasExternalEffect = true;
+  private collectorUrl: string;
+  private serviceKey: string;
+  private retryOpts: CollectorRetryOptions;
   private evidenceStore?: EvidenceStore;
   private inlineMaxBytes?: number;
   private binaryMaxBytes?: number;
+  private objectivePollIntervalMs: number;
 
   constructor(options?: BrowserExecutorOptions) {
+    // Same source as ToolCallExecutor: the collector's internal tool endpoint, service key auth.
+    this.collectorUrl = options?.collectorUrl || process.env.COLLECTOR_URL || 'http://collector:9848';
+    this.serviceKey = options?.serviceKey || process.env.INTERNAL_SERVICE_KEY || '';
+    this.retryOpts = resolveCollectorRetry(options?.retry);
     this.evidenceStore = options?.evidenceStore;
     this.inlineMaxBytes = options?.inlineMaxBytes;
     this.binaryMaxBytes = options?.binaryMaxBytes;
+    this.objectivePollIntervalMs = options?.objectivePollIntervalMs ?? OBJECTIVE_POLL_INTERVAL_MS;
   }
 
   /** AEE-FULL-P2: post-construction wiring for the singleton export (server.ts). */
@@ -112,13 +164,9 @@ export class BrowserExecutor implements NodeExecutor {
       }
     }
 
-    // QF-MT #111: the browser-service calls below (:170-305) send this as the
-    // tenant org_id. Prefer an explicit node config org, then the run's real
-    // authenticated org (context.orgId), and only fall back to 'default' when
-    // neither exists — otherwise every un-configured browser node reported as
-    // 'default' even though the real tenant was known. (WP5 already did this for
-    // the capture context at :127; this closes the same gap for the service calls.)
-    const orgId = resolvedConfig.org_id || context.orgId || 'default';
+    // BROWSERQ-S9: every browser node goes through the collector gate for the RUN's org only. A node
+    // config org_id never picks the tenant (a trusted service caller names the org in the body).
+    const runOrgId = context.orgId;
     const sessionId = resolvedConfig.session_id || `wf_${context.correlationId}_${node.id}`;
     const toolName = node.type; // e.g. 'browser:navigate', 'browser:screenshot'
     const startedAt = new Date().toISOString();
@@ -131,7 +179,7 @@ export class BrowserExecutor implements NodeExecutor {
       workflowId: context.workflow.id,
       executionId: context.id,
       nodeId: node.id,
-      orgId: context.orgId, // QF-MT WP5: the run's org (not `orgId` above, which is the browser session's config org_id)
+      orgId: context.orgId, // QF-MT WP5: the run's org
       caps: { inlineMaxBytes: this.inlineMaxBytes, binaryMaxBytes: this.binaryMaxBytes },
     };
 
@@ -174,16 +222,14 @@ export class BrowserExecutor implements NodeExecutor {
           result = await this.executeAction('browser_navigate', {
             url: resolvedConfig.url,
             session_id: sessionId,
-            org_id: orgId,
-          }, context.cancellationSignal);
+          }, runOrgId, context.cancellationSignal);
           break;
 
         case 'browser:screenshot':
           result = await this.executeAction('browser_screenshot', {
             full_page: resolvedConfig.full_page ?? true,
             session_id: sessionId,
-            org_id: orgId,
-          }, context.cancellationSignal);
+          }, runOrgId, context.cancellationSignal);
           break;
 
         case 'browser:extract':
@@ -191,8 +237,7 @@ export class BrowserExecutor implements NodeExecutor {
             format: resolvedConfig.format || 'text',
             selector: resolvedConfig.selector,
             session_id: sessionId,
-            org_id: orgId,
-          }, context.cancellationSignal);
+          }, runOrgId, context.cancellationSignal);
           break;
 
         case 'browser:fill_form':
@@ -200,13 +245,12 @@ export class BrowserExecutor implements NodeExecutor {
             fields: resolvedConfig.fields || {},
             submit: false,
             session_id: sessionId,
-            org_id: orgId,
-          }, context.cancellationSignal);
+          }, runOrgId, context.cancellationSignal);
           break;
 
         case 'browser:objective':
           if (resolvedConfig.url) await validateUrl(resolvedConfig.url);
-          result = await this.executeObjective(resolvedConfig, orgId, sessionId, context.cancellationSignal);
+          result = await this.executeObjective(resolvedConfig, runOrgId, sessionId, context.cancellationSignal);
           break;
 
         default:
@@ -248,6 +292,8 @@ export class BrowserExecutor implements NodeExecutor {
 
       return { success: true, output: result, envelopes };
     } catch (err: any) {
+      const unreachable = collectorUnreachableFailure(err);
+      const errorCode = unreachable ? 'COLLECTOR_UNREACHABLE' : err instanceof BrowserNodeError ? err.code : 'BROWSER_ERROR';
       // Emit tool.failed
       const toolFailedEnv = factory.event(
         'quox.flow.tool.failed',
@@ -257,14 +303,15 @@ export class BrowserExecutor implements NodeExecutor {
           nodeName: node.name ?? node.id,
           nodeType: node.type,
           tool: toolName,
-          error_code: 'BROWSER_ERROR',
+          ...unreachable?.details,
+          error_code: errorCode,
           error_message: err.message,
         }
       );
       envelopes.push(toolFailedEnv);
 
       const errorEnv = factory.error(taskEnv, Intents.NODE.FAILED, {
-        code: 'BROWSER_ERROR',
+        code: errorCode,
         message: err.message,
         details: { nodeType: node.type },
       });
@@ -273,85 +320,120 @@ export class BrowserExecutor implements NodeExecutor {
       return {
         success: false,
         output: null,
-        error: { code: 'BROWSER_ERROR', message: err.message },
+        error: { code: errorCode, message: err.message, ...(unreachable ? { details: unreachable.details } : {}) },
         envelopes,
       };
     }
   }
 
   /**
-   * Execute a single browser action via the screencap tool API.
+   * Execute a single browser action through the collector tool gate, exactly as
+   * ToolCallExecutor does: hat gate, approval gate, licence and receipts all apply.
+   * No run org means no call: an org-less browser run is refused before anything runs.
+   * A governance deny or an approval hold is a failed node, never a success.
    */
-  private async executeAction(toolId: string, input: Record<string, unknown>, cancellationSignal?: AbortSignal): Promise<unknown> {
-    const res = await screencapFetch('/execute', {
-      method: 'POST',
-      body: JSON.stringify({ tool_id: toolId, input }),
-      signal: cancellationSignal,
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Screencap ${toolId} failed (${res.status}): ${text.substring(0, 200)}`);
+  private async executeAction(toolId: string, input: Record<string, unknown>, runOrgId: string | undefined, cancellationSignal?: AbortSignal): Promise<unknown> {
+    if (!runOrgId) {
+      throw new BrowserNodeError('BROWSER_ORG_REQUIRED', `${toolId} refused: the workflow run has no org, and browser actions never run org-less`);
     }
-    return res.json();
+    const res = await collectorFetch(`${this.collectorUrl}/api/internal/tools/execute`, () => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Service-Key': this.serviceKey,
+      },
+      body: JSON.stringify({
+        tool: toolId,
+        input: { ...input, org_id: runOrgId },
+        // browser-q is the agent the collector grants browser_* tools to; quoxflow holds none (agentTools.js), so the hat + RBAC gate judges the browser agent.
+        agent_id: 'browser-q',
+        org_id: runOrgId,
+      }),
+      signal: combineAbortSignals(AbortSignal.timeout(DEFAULT_TIMEOUT_MS), cancellationSignal),
+    }), { retry: this.retryOpts, signal: cancellationSignal });
+
+    const text = await res.text();
+    let body: unknown = undefined;
+    try { body = text ? JSON.parse(text) : undefined; } catch { body = undefined; }
+
+    // Held first: the collector answers a require_approval hold with _governanceDenied + pending + approvalId.
+    const held = heldApprovalId(res.status, body);
+    if (held !== null) {
+      throw new BrowserNodeError('BROWSER_APPROVAL_HELD', `${toolId} is held for approval${held ? ` (approval ${held})` : ''}; nothing ran`);
+    }
+    if (isObj(body) && body._governanceDenied) {
+      throw new BrowserNodeError('BROWSER_GOVERNANCE_DENIED', `${toolId} denied by governance (${res.status}): ${resultErrorText(body)}`);
+    }
+    if (!res.ok) {
+      throw new Error(`Collector ${toolId} failed (${res.status}): ${text.substring(0, BODY_SNIPPET_MAX)}`);
+    }
+    if (body === undefined) {
+      throw new Error(`Collector ${toolId} returned a non-JSON body (${res.status}): ${text.substring(0, BODY_SNIPPET_MAX)}`);
+    }
+    if (isObj(body) && body.success === false) {
+      throw new Error(`${toolId} failed: ${resultErrorText(body)}`);
+    }
+    return body;
   }
 
   /**
-   * Execute a full browser objective (create → plan → execute → poll).
+   * Execute a full browser objective through the collector's governed browser_objective_* tools,
+   * then poll browser_objective_get until it settles, pauses (HITL), or the node timeout passes.
+   * No steps: browser_objective_run (create + LLM plan + start, keeps credential_id / needs_login).
+   * Explicit steps: browser_objective_create, browser_objective_plan, browser_objective_execute.
+   * A run cancellation stops polling and asks the collector to cancel the objective (best effort).
    */
-  private async executeObjective(config: BrowserConfig, orgId: string, sessionId: string, cancellationSignal?: AbortSignal): Promise<unknown> {
-    const orgParam = `org_id=${encodeURIComponent(orgId)}`;
+  private async executeObjective(config: BrowserConfig, runOrgId: string | undefined, sessionId: string, cancellationSignal?: AbortSignal): Promise<unknown> {
+    const intent = config.intent || `Browser automation: ${config.url}`;
+    let objectiveId: unknown;
 
-    // Step 1: Create
-    const createRes = await screencapFetch(`/api/browser-objectives?${orgParam}`, {
-      method: 'POST',
-      body: JSON.stringify({
+    if (config.steps?.length) {
+      const created = await this.executeAction('browser_objective_create', {
         url: config.url,
-        intent: config.intent || `Browser automation: ${config.url}`,
+        intent,
         credential_id: config.credential_id || null,
         needs_login: config.needs_login || false,
-        org_id: orgId,
-      }),
-      signal: cancellationSignal,
-    });
-    if (!createRes.ok) throw new Error(`Create objective failed: ${createRes.status}`);
-    const { objective } = await createRes.json() as any;
+      }, runOrgId, cancellationSignal);
+      objectiveId = objectiveOf(created)?.id ?? (isObj(created) ? created.objective_id : undefined);
+      if (typeof objectiveId !== 'string' || !objectiveId) throw new Error('browser_objective_create returned no objective id');
+      await this.executeAction('browser_objective_plan', { objective_id: objectiveId, steps: config.steps }, runOrgId, cancellationSignal);
+      await this.executeAction('browser_objective_execute', { objective_id: objectiveId, session_id: sessionId }, runOrgId, cancellationSignal);
+    } else {
+      const started = await this.executeAction('browser_objective_run', {
+        url: config.url,
+        intent,
+        credential_id: config.credential_id || null,
+        needs_login: config.needs_login || false,
+      }, runOrgId, cancellationSignal);
+      objectiveId = isObj(started) ? (started.objective_id ?? objectiveOf(started)?.id) : undefined;
+      if (typeof objectiveId !== 'string' || !objectiveId) throw new Error('browser_objective_run returned no objective id');
+    }
+    const id = objectiveId;
 
-    // Step 2: Plan
-    const planBody = config.steps?.length ? { steps: config.steps } : {};
-    const planRes = await screencapFetch(`/api/browser-objectives/${objective.id}/plan?${orgParam}`, {
-      method: 'POST',
-      body: JSON.stringify(planBody),
-      signal: cancellationSignal,
-    });
-    if (!planRes.ok) throw new Error(`Plan objective failed: ${planRes.status}`);
-
-    // Step 3: Execute
-    const execRes = await screencapFetch(`/api/browser-objectives/${objective.id}/execute?${orgParam}`, {
-      method: 'POST',
-      body: JSON.stringify({ session_id: sessionId }),
-      signal: cancellationSignal,
-    });
-    if (!execRes.ok) throw new Error(`Execute objective failed: ${execRes.status}`);
-
-    // Step 4: Poll for completion
+    // Poll for completion
     const deadline = Date.now() + (config.timeout_ms || OBJECTIVE_MAX_WAIT_MS);
     let status = 'running';
     let finalObjective: any = null;
 
-    while (Date.now() < deadline && (status === 'running' || status === 'planned')) {
-      await new Promise(r => setTimeout(r, OBJECTIVE_POLL_INTERVAL_MS));
-
-      const checkRes = await screencapFetch(`/api/browser-objectives/${objective.id}?${orgParam}`, { signal: cancellationSignal });
-      if (checkRes.ok) {
-        const data = await checkRes.json() as any;
-        finalObjective = data.objective || data;
-        status = finalObjective.status || 'unknown';
+    try {
+      while (Date.now() < deadline && (status === 'running' || status === 'planned')) {
+        await abortableSleep(this.objectivePollIntervalMs, cancellationSignal);
+        const got = await this.executeAction('browser_objective_get', { objective_id: id }, runOrgId, cancellationSignal);
+        finalObjective = objectiveOf(got) || finalObjective;
+        status = finalObjective?.status || 'unknown';
         if (status === 'paused') break; // HITL gate
       }
+    } catch (err) {
+      if (cancellationSignal?.aborted) {
+        // The objective runs on in the background; stop it through the same governed gate.
+        await this.executeAction('browser_objective_cancel', { objective_id: id }, runOrgId).catch(() => undefined);
+        throw new Error(`browser:objective ${id} cancelled with the run; a collector cancel was requested`);
+      }
+      throw err;
     }
 
     return {
-      objective_id: objective.id,
+      objective_id: id,
       status,
       completed: status === 'completed',
       paused: status === 'paused',

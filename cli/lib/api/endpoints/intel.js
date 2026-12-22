@@ -14,6 +14,17 @@ export const intel = {
   'intel.targets': { method: 'GET', service: 'collector', path: () => `${I}/targets`, tags: ['live-safe'] },
   'intel.show': { method: 'GET', service: 'collector', path: ({ id }) => `${I}/targets/${enc(id)}`, tags: ['live-safe'] },
   'intel.addTarget': write(() => `${I}/targets`),
+  // QINTEL-INTEL phase 1: the org's typed variable catalogue and the comparison matrix.
+  'intel.variables': { method: 'GET', service: 'collector', path: () => `${I}/variables`, tags: ['live-safe'] },
+  'intel.variableDefine': write(() => `${I}/variables`),
+  'intel.compare': { method: 'GET', service: 'collector', path: () => `${I}/compare`, tags: ['live-safe'] },
+  // QINTEL-INTEL phase 2: watched sources, refresh through the governed web reader, saved copies and change events.
+  'intel.sources': { method: 'GET', service: 'collector', path: () => `${I}/sources`, tags: ['live-safe'] },
+  'intel.sourceAdd': write(({ id }) => `${I}/targets/${enc(id)}/sources`),
+  'intel.sourceRemove': write(({ id }) => `${I}/sources/${enc(id)}/remove`),
+  'intel.refresh': write(({ id }) => `${I}/targets/${enc(id)}/refresh`),
+  'intel.snapshot': { method: 'GET', service: 'collector', path: ({ id }) => `${I}/snapshots/${enc(id)}`, tags: ['live-safe'] },
+  'intel.changes': { method: 'GET', service: 'collector', path: () => `${I}/changes`, tags: ['live-safe'] },
   'intel.observe': write(({ id }) => `${I}/targets/${enc(id)}/observations`),
   'intel.hypothesisAdd': write(({ id }) => `${I}/targets/${enc(id)}/hypotheses`),
   'intel.hypothesisReassess': write(({ id }) => `${I}/hypotheses/${enc(id)}/reassess`),

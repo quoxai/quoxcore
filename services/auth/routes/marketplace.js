@@ -40,7 +40,7 @@ router.post('/orgs/:orgId/marketplace/install/:listingId', authenticate(), async
     try {
         const { orgId, listingId } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.BUILDER)) {
             return res.status(403).json({ error: 'forbidden', message: 'Builder role required' });
         }
@@ -96,7 +96,7 @@ router.delete('/orgs/:orgId/marketplace/install/:listingId', authenticate(), asy
     try {
         const { orgId, listingId } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.BUILDER)) {
             return res.status(403).json({ error: 'forbidden', message: 'Builder role required' });
         }
@@ -126,7 +126,7 @@ router.get('/orgs/:orgId/marketplace/installed', authenticate(), async (req, res
     try {
         const { orgId } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -151,7 +151,7 @@ router.post('/orgs/:orgId/marketplace/reviews/:listingId', authenticate(), async
         const { orgId, listingId } = req.params;
         const { rating, title, body } = req.body;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -203,7 +203,7 @@ router.patch('/orgs/:orgId/marketplace/reviews/:reviewId', authenticate(), async
         const { orgId, reviewId } = req.params;
         const { rating, title, body } = req.body;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -237,7 +237,7 @@ router.delete('/orgs/:orgId/marketplace/reviews/:reviewId', authenticate(), asyn
     try {
         const { orgId, reviewId } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }

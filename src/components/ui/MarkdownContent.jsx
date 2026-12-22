@@ -12,6 +12,7 @@
 import { useState, useCallback } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { kumaBoardRuns, isKumaBoard } from '../../lib/kumaBoardTokens'
 
 /**
  * Copy-to-clipboard button for code blocks
@@ -75,6 +76,26 @@ function CopyCodeButton({ code }) {
 function CodeBlock({ children }) {
   // Extract the raw text from the code element inside <pre>
   const codeText = extractText(children)
+  // NQ-KUMA-11 polish (owner 2026-12-17: "colourless"): the uptime board arrives as plain text in a code fence (its
+  // first line is the board header); colour it from its glyphs. Same characters, so copy gives the plain board back.
+  if (isKumaBoard(codeText)) {
+    const text = codeText.replace(/\n$/, '')
+    return (
+      <div style={{ position: 'relative' }}>
+        <CopyCodeButton code={text} />
+        <pre className="code-block kuma-board" data-testid="kuma-board">
+          <code>
+            {kumaBoardRuns(text).map((runs, i) => (
+              <span key={i} className="kb-line">
+                {runs.map((r, j) => (r.role ? <span key={j} className={`kb-${r.role}`}>{r.text}</span> : r.text))}
+                {'\n'}
+              </span>
+            ))}
+          </code>
+        </pre>
+      </div>
+    )
+  }
 
   return (
     <div style={{ position: 'relative' }}>

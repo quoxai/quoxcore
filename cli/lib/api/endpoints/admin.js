@@ -37,6 +37,26 @@ export const admin = {
     path: ({ hostId }) => `/terminal/webterm/ssh-hosts/${encodeURIComponent(hostId)}`,
     tags: ['admin-write'],
   },
+  // PROTECTED-HOSTS step 5: the one protected-host list (owner devices are watch only). Collector routes in
+  // lib/protectedHostsRoutes.cjs: read = instance owner or operator-org admin; add/remove = instance owner + step-up PIN.
+  'admin.protected_hosts.list': {
+    method: 'GET',
+    service: 'collector',
+    path: () => '/api/v1/protected-hosts',
+    tags: ['live-safe'],
+  },
+  'admin.protected_hosts.add': {
+    method: 'POST',
+    service: 'collector',
+    path: () => '/api/v1/protected-hosts',
+    tags: ['admin-write'],
+  },
+  'admin.protected_hosts.remove': {
+    method: 'DELETE',
+    service: 'collector',
+    path: ({ label }) => `/api/v1/protected-hosts/${encodeURIComponent(label)}`,
+    tags: ['admin-write'],
+  },
   'admin.config.list': {
     method: 'GET',
     service: 'auth',

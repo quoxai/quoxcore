@@ -5,6 +5,8 @@
 // scope parameters (QORTEX-VNEXT). Read-only: nothing here may write.
 import { getDatabase } from './db.js'
 import * as store from './vaultStore.js'
+import { annSyncPending } from './annIndex.js'
+import { getEmbeddingCoverageCached } from './embeddingStatus.js'
 
 /** The notes table's version, the same signal graphTotalsCache keys on. */
 export function notesVersionKey(db = getDatabase()) {
@@ -31,6 +33,21 @@ export function runBrainRead(op, args, { withVersion = false, ifVersion = null }
   if (op === 'searchChunks') {
     const rows = store.searchChunks(args.org_id, args.user_id, args.search)
     return { value: { rows: [...rows], sparsePath: rows.sparsePath || null } }
+  }
+  // The /brain/search snippet pass for the rows that survived the per-note quota (fillChunkSnippets never throws).
+  if (op === 'fillSnippets') return { value: store.fillChunkSnippets(args.query, args.rows) }
+  // QORTEX-VNEXT F2: notes metadata (and, for /brain/search, snippets) for the rows that survived the quota.
+  if (op === 'fillPool') {
+    const rows = store.fillNoteMeta(args.rows, { org_id: args.org_id, user_id: args.user_id })
+    return { value: args.snippets ? store.fillChunkSnippets(args.query, rows) : rows }
+  }
+  // GET /brain/status (QORTEX-VNEXT, 2026-12-08: a 36 s status call blocked the loop 28 s): the scope counts, the
+  // embedding coverage (cached 60 s per key, now per thread) and the ann sync-pending count (cached 30 s).
+  if (op === 'brainStatus') {
+    const status = store.getBrainStatus(args.org_id, { ownerUserId: args.user_id })
+    if (args.embeddings === 'all') return { value: { status, coverage: getEmbeddingCoverageCached('all-orgs', () => store.getEmbeddingCoverageAllOrgs()) } }
+    if (args.embeddings === 'org') return { value: { status, coverage: getEmbeddingCoverageCached(`org:${args.org_id}`, () => store.getEmbeddingCoverage(args.org_id)), annPending: annSyncPending(getDatabase()) } }
+    return { value: { status } }
   }
   if (op === 'firstMentions') return { value: store.firstMentions(args.org_id, args.user_id, args.first) }
   if (op === 'clearCaches') { store.clearGraphTotalsCache(); return { value: true } }

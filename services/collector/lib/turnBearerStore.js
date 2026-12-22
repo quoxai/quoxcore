@@ -65,6 +65,9 @@ const OBO_TOOLS = new Set([
   // CO-P4: content_slots GETs /api/v1/content/slots as the caller; content_queue acts for the person whose turn it is
   // (the slot's created_by, and user-scoped on a delegated hop via lib/delegationIdentity.js).
   'content_queue', 'content_slots',
+  // CONTENT-OPS: content_discard acts for the person whose turn it is (user-scoped on a delegated hop via
+  // lib/delegationIdentity.js, like content_queue); its approved effect runs in-process, never with the turn token.
+  'content_discard',
   // CO-P3b: content_brief POSTs the collector's own /api/v1/content/briefs (requireServiceOrUserAuth() with no
   // audience, contentq) as the caller, the same self-call as content_draft.
   'content_brief',

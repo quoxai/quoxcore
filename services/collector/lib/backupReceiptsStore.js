@@ -145,7 +145,7 @@ function recordBackupReceipt(db, payload, { now = () => Date.now(), host = 'unkn
 // ?result=, ?host= and/or ?archive_id=, newest first, capped by ?limit=
 // (default 50, max 500). ?org_id= scopes reads to "the caller's own org OR the
 // shared system bucket" (see SYSTEM_ORG_ID above).
-function listBackupReceipts(db, { kind, result, host, archive_id, org_id, limit = 50 } = {}) {
+function listBackupReceipts(db, { kind, result, host, archive_id, org_id, limit = 50, includeSystem = false } = {}) {
   if (!db) return [];
   const clauses = [];
   const params = {};
@@ -153,10 +153,13 @@ function listBackupReceipts(db, { kind, result, host, archive_id, org_id, limit 
   if (result) { clauses.push('result = @result'); params.result = result; }
   if (host) { clauses.push('host = @host'); params.host = host; }
   if (archive_id) { clauses.push('archive_id = @archive_id'); params.archive_id = archive_id; }
-  if (org_id) {
+  if (org_id && includeSystem) {
     clauses.push('(org_id = @org_id OR org_id = @systemOrg)');
     params.org_id = org_id;
     params.systemOrg = SYSTEM_ORG_ID;
+  } else if (org_id) {
+    clauses.push('org_id = @org_id');
+    params.org_id = org_id;
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   params.limit = normalizeLimit(limit, 50, 500);
@@ -179,11 +182,11 @@ function listBackupReceipts(db, { kind, result, host, archive_id, org_id, limit 
 // recent COMPLETED receipt, because the engines only post at the END of a run.
 // It does not capture a backup/restore that is in flight right now — for that,
 // GET /api/v1/dev-backup/:hostId/status asks the host itself.
-function latestBackupReceiptPerHostKind(db, { limit = 500, org_id } = {}) {
+function latestBackupReceiptPerHostKind(db, { limit = 500, org_id, includeSystem = false } = {}) {
   if (!db) return [];
-  const where = org_id ? 'WHERE (org_id = @org_id OR org_id = @systemOrg)' : '';
+  const where = !org_id ? '' : (includeSystem ? 'WHERE (org_id = @org_id OR org_id = @systemOrg)' : 'WHERE org_id = @org_id');
   const params = { limit: normalizeLimit(limit, 500, 2000) };
-  if (org_id) { params.org_id = org_id; params.systemOrg = SYSTEM_ORG_ID; }
+  if (org_id) { params.org_id = org_id; if (includeSystem) params.systemOrg = SYSTEM_ORG_ID; }
   const rows = db.prepare(`
     SELECT * FROM backup_receipts ${where} ORDER BY created_at DESC, id DESC LIMIT @limit
   `).all(params);
@@ -259,38 +262,66 @@ function createBackupReceiptCreateHandler(deps = {}) {
   };
 }
 
+// FND_01M9599X842WNR4CC5C4EC5N0W (VULCAN, 2026-12-06): the system bucket holds the instance operator's OWN backup
+// outcomes (hosts, archive ids, results), so a signed-in USER sees it only when instanceOperatorVerdict says
+// 'operator' (the operator org or an instance admin, the predicate every dev-box-only route uses). Every other
+// verdict, and a verdict that throws, fails CLOSED to the caller's own org. A service caller with no user (auth's
+// admin backup pages, the runner poll; both send the service key and no org) keeps reading it, as before. A caller
+// with NEITHER a user NOR a verified service key gets nothing from it: these GETs mount no auth middleware of their
+// own and the collector gate is shadow (log-only) by default, so "no user" must not mean "trusted" (ARBITER).
+// Sync when no verdict is needed (no await), so service callers see the same synchronous response as before.
+// includeSystem defaults to FALSE in the store (VULCAN): a caller that forgets the flag gets its own org only.
+function systemBucketFor(req, deps) {
+  if (!req.user) return req.service === true;
+  const decide = deps.operatorVerdict || ((ctx) => require('./operatorOnlyTools.js').instanceOperatorVerdict(ctx));
+  const ctx = { orgId: req.user.org_id || req.user.orgId, userId: req.user.id };
+  return Promise.resolve()
+    .then(() => decide(ctx))
+    .then((v) => Boolean(v && v.verdict === 'operator'), () => false);
+}
+function withSystemBucket(req, deps, fn) {
+  const inc = systemBucketFor(req, deps);
+  return typeof inc === 'boolean' ? fn(inc) : inc.then(fn);
+}
+
 function createBackupReceiptsListHandler(deps = {}) {
   const { getDb } = deps;
   return function backupReceiptsListHandler(req, res) {
-    try {
-      const db = getDb();
-      const q = req.query || {};
-      const orgId = resolveOrgId(req) || 'default';
-      const receipts = listBackupReceipts(db, {
-        kind: q.kind, result: q.result, host: q.host, archive_id: q.archive_id, limit: q.limit, org_id: orgId,
-      });
-      return res.json({ count: receipts.length, receipts });
-    } catch (err) {
-      return res.status(500).json({ error: 'backup_receipts_list_failed', detail: err.message });
-    }
+    return withSystemBucket(req, deps, (includeSystem) => {
+      try {
+        const db = getDb();
+        const q = req.query || {};
+        const orgId = resolveOrgId(req) || 'default';
+        // a non-operator user whose org resolves to the system bucket itself (no org on the session) reads nothing
+        if (!includeSystem && orgId === SYSTEM_ORG_ID) return res.json({ count: 0, receipts: [] });
+        const receipts = listBackupReceipts(db, {
+          kind: q.kind, result: q.result, host: q.host, archive_id: q.archive_id, limit: q.limit, org_id: orgId, includeSystem,
+        });
+        return res.json({ count: receipts.length, receipts });
+      } catch (err) {
+        return res.status(500).json({ error: 'backup_receipts_list_failed', detail: err.message });
+      }
+    });
   };
 }
 
 function createBackupStatusHandler(deps = {}) {
   const { getDb } = deps;
   return function backupStatusHandler(req, res) {
-    try {
-      const db = getDb();
-      const orgId = resolveOrgId(req) || 'default';
-      const hosts = latestBackupReceiptPerHostKind(db, { org_id: orgId });
-      return res.json({
-        count: hosts.length,
-        hosts,
-        note: 'Reflects the most recent COMPLETED backup and restore receipt per host. Does not capture an in-flight run — ask the host directly via GET /api/v1/dev-backup/:hostId/status.',
-      });
-    } catch (err) {
-      return res.status(500).json({ error: 'backup_status_failed', detail: err.message });
-    }
+    return withSystemBucket(req, deps, (includeSystem) => {
+      try {
+        const db = getDb();
+        const orgId = resolveOrgId(req) || 'default';
+        const hosts = (!includeSystem && orgId === SYSTEM_ORG_ID) ? [] : latestBackupReceiptPerHostKind(db, { org_id: orgId, includeSystem });
+        return res.json({
+          count: hosts.length,
+          hosts,
+          note: 'Reflects the most recent COMPLETED backup and restore receipt per host. Does not capture an in-flight run — ask the host directly via GET /api/v1/dev-backup/:hostId/status.',
+        });
+      } catch (err) {
+        return res.status(500).json({ error: 'backup_status_failed', detail: err.message });
+      }
+    });
   };
 }
 

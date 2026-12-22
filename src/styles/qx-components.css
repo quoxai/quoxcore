@@ -4843,6 +4843,20 @@ tr:hover .qx-row-actions { opacity: 1; }
   .qx-split--master { grid-template-columns: 1fr; }
   .qx-split--master > * + * { border-left: none; padding-left: 0; border-top: 1px solid var(--m-border-default); padding-top: 16px; }
 }
+/* The 860px breakpoint above reads the VIEWPORT, so a view squeezed between the nav and
+   a chat sidebar kept two panes and the list table overflowed under the detail pane
+   (ContentQ Drafts, 2026-12-16). The stack holding the split is a size container and the
+   split stacks under 1200px of THAT width: 820px still left two panes at ~835px on a 1440
+   screen (list track ~310px, drafts table min-content ~434px, 2026-12-17). At 1200px the
+   2fr list track is ~456px, so the table fits. No overflow on the panes: in ContentQ the
+   list pane IS the table (tables ignore overflow), and in the QuoxVoice call detail a
+   scrolling first pane would clip its .qx-tip.
+   CSS only, so views inside signed plugin bundles get it with the core stylesheet. */
+.qx-stack:has(> .qx-split--master) { container: qx-split-host / inline-size; }
+@container qx-split-host (max-width: 1200px) {
+  .qx-split--master { grid-template-columns: 1fr; }
+  .qx-split--master > * + * { border-left: none; padding-left: 0; border-top: 1px solid var(--m-border-default); padding-top: 16px; }
+}
 
 /* Dense table + de-emphasised row (e.g. unreviewed candidates). */
 .qx-table--dense tbody td { padding: 7px 10px; }

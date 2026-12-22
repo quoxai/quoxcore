@@ -100,10 +100,11 @@ export function parsePath(src) {
     }
     if (s[i] === '{') {
       // #1044: {a,b,c} keeps only these fields (of every item when on a list).
+      // QUOX-2172: a field may be a dotted path ({name,eval.lift.f1}): plain key names only, never [], () or code.
       const end = s.indexOf('}', i);
       if (end < 0) return null;
       const fields = s.slice(i + 1, end).split(',').map((f) => f.trim());
-      if (!fields.length || fields.some((f) => !/^[A-Za-z0-9_-]+$/.test(f))) return null;
+      if (!fields.length || fields.some((f) => !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(f))) return null;
       steps.push({ fields });
       i = end + 1;
       continue;
@@ -120,6 +121,31 @@ export function parsePath(src) {
 
 const own = (o, k) => o !== null && typeof o === 'object' && !Array.isArray(o) && !BLOCKED_KEYS.has(k) && Object.hasOwn(o, k);
 
+/**
+ * {a,b.c}: a new object with only these fields of o. A dotted field is copied nested ({b: {c}}); a field that
+ * is missing (or crosses a blocked key or a non-object) is omitted. Pure data: own keys only, nothing is called.
+ */
+export function pickFields(o, fields) {
+  const r = {};
+  const built = new Set(); // containers made here; never a source object
+  for (const f of fields) {
+    const parts = f.split('.');
+    let v = o;
+    let ok = true;
+    for (const p of parts) { if (!own(v, p)) { ok = false; break; } v = v[p]; }
+    if (!ok) continue;
+    let host = r;
+    for (const p of parts.slice(0, -1)) {
+      if (!Object.hasOwn(host, p)) { host[p] = {}; built.add(host[p]); }
+      else if (!built.has(host[p])) { host = null; break; }
+      host = host[p];
+    }
+    // a whole field already picked (m) covers its sub-field (m.a); a later whole field replaces the partial one
+    if (host) host[parts[parts.length - 1]] = v;
+  }
+  return r;
+}
+
 function walk(data, steps) {
   let cur = data;
   for (const st of steps) {
@@ -128,7 +154,7 @@ function walk(data, steps) {
     else if ('index' in st) { if (!Array.isArray(cur)) return undefined; cur = cur[st.index]; }
     else if (st.wildcard) { if (!Array.isArray(cur)) return undefined; }
     else if (st.fields) {
-      const pick = (o) => { const r = {}; for (const f of st.fields) if (own(o, f)) r[f] = o[f]; return r; };
+      const pick = (o) => pickFields(o, st.fields);
       cur = Array.isArray(cur) ? cur.map(pick) : pick(cur);
     }
     else {

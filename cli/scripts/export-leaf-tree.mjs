@@ -34,6 +34,7 @@ const DESC_MAX = 160;
 const clip = (s) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > DESC_MAX ? `${t.slice(0, DESC_MAX - 1)}…` : t; };
 
 function optionShape(o) {
+  const description = clip(o.description);
   return {
     long: o.long || null,
     short: o.short || null,
@@ -41,6 +42,7 @@ function optionShape(o) {
     variadic: !!o.variadic,
     negate: !!o.negate,
     mandatory: !!o.mandatory,
+    ...(description ? { description } : {}),
   };
 }
 

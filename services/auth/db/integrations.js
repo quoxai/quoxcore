@@ -10,6 +10,7 @@ import { getKind } from '../config/credentialKinds.js';
 import { extractCertExpiry } from '../utils/certExpiry.js';
 import { getType as getIntegrationType } from '../config/integrationTypeRegistry.js';
 import { notifyConnectorCredentialsChanged } from '../lib/connectorToolsCacheNotify.js';
+import { applyWatchOnlyDefaults } from '../lib/inferenceHostDefaults.js';
 
 /**
  * LI-OVERHAUL P5: expiry stamp for integration types whose tokens have a
@@ -484,6 +485,8 @@ export function findCredentialsAcrossUserOrgs(userId, integrationType) {
         JOIN orgs o            ON o.id      = ic.org_id
         WHERE ic.integration_type = ?
           AND ic.scope_id IS NULL
+          AND om.status = 'active'
+          AND o.deleted_at IS NULL
         ORDER BY ic.is_default DESC, ic.label
     `).all(userId, integrationType).map(row => ({
         credential_id: row.credential_id,
@@ -541,7 +544,9 @@ export function copyCredential(sourceCredentialId, targetOrgId, createdBy, opts 
         scope_id: null,
         integration_type: source.integration_type,
         label,
-        credentials: source.credentials,
+        // quox#2212: a copied local inference host is a new host in the target org, so it starts
+        // watch-only like every create; lifting it there is the flags route's job (quox#2293).
+        credentials: applyWatchOnlyDefaults(source.integration_type, source.credentials),
         endpoint_url: source.endpoint_url || null,
         auth_type: source.auth_type || 'api_key',
         headers_json: source.headers_json || '{}',

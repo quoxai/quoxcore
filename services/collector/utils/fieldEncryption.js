@@ -145,7 +145,10 @@ function decryptField(ciphertext) {
 }
 
 /**
- * Encrypt envelope fields for storage
+ * Encrypt envelope fields in the LEGACY double-write shape (payload AND raw both carry the body).
+ * Production writes no longer use this: they call encryptEnvelopeForStore (AEE retention plan step 1).
+ * Kept unchanged so test seeds and any tool that wants the old row shape keep working; readers handle
+ * both shapes through envelopePayloadFromRow.
  * @param {object} envelope - The envelope to process
  * @returns {{ payload: string, raw: string }} - Encrypted payload and raw fields
  */
@@ -157,6 +160,41 @@ function encryptEnvelopeFields(envelope) {
     payload: encryptField(payloadJson),
     raw: encryptField(rawJson)
   };
+}
+
+/**
+ * Encrypt an envelope for storage, body stored ONCE (AEE retention plan step 1).
+ * `raw` carries the whole encrypted envelope (payload included); `payload` is '' (the column is NOT NULL).
+ * Read the payload back with envelopePayloadFromRow, never by parsing the payload column directly.
+ * @param {object} envelope - The envelope to process
+ * @returns {{ payload: string, raw: string }}
+ */
+function encryptEnvelopeForStore(envelope) {
+  return {
+    payload: '',
+    raw: encryptField(JSON.stringify(envelope))
+  };
+}
+
+/**
+ * The payload object of a stored envelope row, for either row shape.
+ * - Legacy rows (payload column non-empty): decrypt it (enc:v1) or parse it (legacy plaintext).
+ * - New rows (payload ''): derive from the decrypted raw envelope; a missing payload in raw (the original
+ *   payload was falsy) gives {}, matching the old '{}' write.
+ * Throws when the payload cannot be decrypted or parsed, so callers keep their own unreadable accounting.
+ * The row needs `raw` selected for new rows (and `id` for the log line).
+ * @param {object} row - Database row with payload and raw columns
+ * @returns {object}
+ */
+function envelopePayloadFromRow(row) {
+  if (!row) return {};
+  if (typeof row.payload === 'string' && row.payload !== '') {
+    return JSON.parse(decryptField(row.payload));
+  }
+  if (typeof row.raw !== 'string' || row.raw === '') return {};
+  const env = JSON.parse(decryptField(row.raw));
+  // `|| {}`, not `?? {}`: the old write stored JSON.stringify(envelope.payload || {}), so 0/''/false/null -> {}.
+  return (env && env.payload) || {};
 }
 
 /**
@@ -189,6 +227,8 @@ module.exports = {
   decryptField,
   isEncrypted,
   encryptEnvelopeFields,
+  encryptEnvelopeForStore,
+  envelopePayloadFromRow,
   decryptEnvelopeRow,
   checkEncryptionConfig,
   generateMasterKey,

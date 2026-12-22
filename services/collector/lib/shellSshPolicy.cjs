@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { assertNotProtected } = require('./protectedHosts.js');
 
 const SSH_HOST_ALLOWLIST_KEY = 'webterm.ssh_host_allowlist';
 
@@ -155,6 +156,9 @@ function buildShellSshArgs({ hostInfo, bastionIp, bastionKeyPath, writeKnownHost
   if (!validatePinnedHostKey(hostInfo.pinnedHostKey)) {
     throw new Error('This host has no valid pinned host key on your organisation\'s SSH allowlist, so the web terminal will not connect to it (no trust on first use).');
   }
+  // PROTECTED-HOSTS: ssh connects only to a server holding the pinned key (StrictHostKeyChecking=yes), so a protected
+  // pinned key, or a protected address, is refused here, before any connection. Unreadable list: refused too.
+  assertNotProtected({ hostKey: hostInfo.pinnedHostKey, ip: hostInfo.ip, hostname: hostInfo.id || hostInfo.hostId }, 'ssh');
   const line = pinnedKnownHostsLine(hostInfo, hostInfo.pinnedHostKey);
   const knownHostsPath = writeKnownHosts(line);
   const sshUser = (hostInfo.ssh && hostInfo.ssh.user) || 'control';
@@ -226,6 +230,8 @@ function buildPinnedOperatorSshArgs({ target, jump, connectTimeoutSec, batchMode
       throw new Error(`${h.ip} has no valid pinned host key on the operator org's SSH allowlist, so the collector will not connect to it (no trust on first use).`);
     }
     if (!SAFE_SSH_USER.test(String(h.user || ''))) throw new Error('SSH user is invalid.');
+    // PROTECTED-HOSTS: every hop (target and jump) is checked by pinned key and address, before anything is written.
+    assertNotProtected({ hostKey: h.hostKey, ip: h.ip, hostname: h.hostId }, 'ssh');
   }
   const lines = hops.map((h) => pinnedKnownHostsLine({ ip: h.ip, ssh: { port: h.port || 22 } }, h.hostKey));
   const knownHostsPath = writePinnedKnownHosts(lines.join('\n'), { dir });

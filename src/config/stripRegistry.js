@@ -955,6 +955,49 @@ export const STRIP_REGISTRY = [
         note: 'LL-7 increment 3g. /quoxsignal/* was ungated, so no routeGuards. Dist-scan sentinel and markers live in scripts/strip-markers.mjs, never here.',
     },
     {
+        pluginId: 'brandq',
+        group: 'B',
+        status: STRIP_STATUS.STRIPPED,
+        routes: ['/brand'],
+        // ContentOps P8: BORN as a signed-bundle plugin, so there was never a core
+        // edge to delete. The view lives in src/components/brandq/ and is imported
+        // ONLY by plugins-src/brandq/index.jsx; no route row in routeRegistry.js,
+        // no lazy() import in App.jsx, no navRegistry rail row (the rail entry
+        // comes from the bundle manifest). Listed here so the strip guard, the
+        // ESLint boundary and the dist scan all hold that line, and so /brand
+        // mounts a locked stub in the free build. All dist-scan markers live in
+        // BrandQView.jsx, the sole coreModule. The brand routes
+        // (services/auth/routes/brandCanon.js) are a BACKEND surface, licence-gated
+        // server-side, and are not touched here.
+        coreModules: [
+            'src/components/brandq/BrandQView.jsx',
+        ],
+        entry: 'plugins-src/brandq',
+        bundle: 'services/auth/first-party-plugins/brandq/plugin.esm.js',
+        note: 'CO P8. Born as a plugin (no core edge ever existed). /brand is ungated at the route level; the view gates on the brandq licence and the brand routes refuse 402. Dist-scan sentinel and markers live in scripts/strip-markers.mjs, never here.',
+    },
+    {
+        pluginId: 'contentq',
+        group: 'B',
+        status: STRIP_STATUS.STRIPPED,
+        routes: ['/content/*'],
+        // CO-P8: BORN in the signed bundle, never a core route. The view lives in
+        // src/components/contentq/ and the plugin entry imports it from there
+        // (plugins-src/contentq/index.jsx); there is no /content row in
+        // routeRegistry.js and no lazy() import in App.jsx, so no free-build file
+        // reaches it. The tab views, the SCRIBE / HERALD sidebars and lib/* ship
+        // with the view transitively. Both dist-scan markers live in
+        // ContentQView.jsx, so it is the sole coreModule. The ContentQ collector
+        // routes (/api/v1/content/*) are a BACKEND surface, entitlement-gated in
+        // services/collector/server.js, and are not touched here.
+        coreModules: [
+            'src/components/contentq/ContentQView.jsx',
+        ],
+        entry: 'plugins-src/contentq',
+        bundle: 'services/auth/first-party-plugins/contentq/plugin.esm.js',
+        note: 'CO-P8. Born stripped (never a core route), so no routeGuards. Dist-scan sentinel and markers live in scripts/strip-markers.mjs, never here.',
+    },
+    {
         pluginId: 'quoxlens',
         group: 'B',
         status: STRIP_STATUS.STRIPPED,

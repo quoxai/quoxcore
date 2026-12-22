@@ -31,7 +31,9 @@ const failedOf = (data) => !!((data && data.success === false) || (data && data.
 // (the guard on the model path); identity, org, scope and approval keys are never on either list.
 const TEXT_ARG_KEYS = ['task', 'message', 'note', 'text', 'title', 'query', 'body', 'description', 'markdown', 'content', 'prompt', 'question', 'comment', 'source_quote',
   // QINTEL 2026-11-24 (ev_mwuufbg7_28f1ee): the intel and lens write tools carry the person's words in these keys.
-  'statement', 'reason', 'why', 'falsifier', 'excerpt', 'value', 'name', 'notes'];
+  'statement', 'reason', 'why', 'falsifier', 'excerpt', 'value', 'name', 'notes',
+  // CONTENT-OPS 2026-12-07 (wp-co-content-draft): content_draft and content_brief carry the person's words in these keys.
+  'brief', 'ingredient', 'topic'];
 // QINTEL quox#1949: the person's text may sit one level down (quoxlens_panel's artifact.content), so --text-arg also takes
 // <parent>.<text key> for these parents. Mirrors TEXT_ARG_PARENTS in services/collector/lib/cliToolsBashGuard.js.
 const TEXT_ARG_PARENTS = ['artifact'];

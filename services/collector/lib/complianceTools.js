@@ -132,6 +132,17 @@ function wardChainScope(chainId, callerOrg) {
   return { ok: true };
 }
 
+// TRUST-LAYER: true only when auth CONFIRMS the user is not an instance admin (no user id is not an admin, the same
+// answer wardVerifyAdminCheck gives the route). Auth unreachable -> false (unconfirmed, so the caller is not skipped).
+async function wardCallerIsNotInstanceAdmin(userId) {
+  if (!userId) return true;
+  try {
+    return (await require('./operatorOnlyTools.js').isInstanceAdminUser(userId)) !== true;
+  } catch {
+    return false;
+  }
+}
+
 // AUDITUS-HONESTY-1: single source of truth for real WARD chain verification.
 // The real /ward/verify response shape (services/ward/api-cjs.cjs:238-248)
 // is `{ ok: true, result: { status: 'INTACT'|'BROKEN'|'PARTIAL', reason?, ... } }`
@@ -642,7 +653,7 @@ const COMPLIANCE_TOOLS = {
     input_schema: {
       type: 'object',
       properties: {
-        chain_id: { type: 'string', description: "The WARD chain id to verify, e.g. ward:plugin/spatial/org/<your org>. Reports the chain's own entry and tip counts (same result as quox governance ward verify --chain). Omit for the deployment chain." },
+        chain_id: { type: 'string', description: "The WARD chain id to verify, e.g. ward:plugin/spatial/org/<your org>. Reports the chain's own entry and tip counts (same result as quox governance ward verify --chain). Omit it and an instance admin gets the deployment chain verified; for anyone else nothing is verified (the deployment chain needs an instance admin), so name a chain you can see, such as your org's plugin chains, or use ward_status for instance WARD health." },
       },
     },
     execute: async (input = {}, ctx) => {
@@ -652,7 +663,25 @@ const COMPLIANCE_TOOLS = {
         const scope = wardChainScope(requested, ctx?.orgId || null);
         if (!scope.ok) return { success: false, chain_id: requested, error: scope.error };
 
-        const result = await verifyWardChain(requested, ctx && (ctx.orgId || ctx.userId) ? { orgId: ctx.orgId || null, userId: ctx.userId || null } : null);
+        const acting = ctx && (ctx.orgId || ctx.userId) ? { orgId: ctx.orgId || null, userId: ctx.userId || null } : null;
+        // TRUST-LAYER (receipts/gf-ward-status 2026-12-20): with no chain named the default is the deployment chain, which the
+        // ward route verifies only for an instance admin. When auth confirms the acting caller is NOT one, skip the verify:
+        // nothing was verified and nothing failed, and the result never claims integrity. Auth unreachable -> today's path
+        // (the route decides). Admin omit and every named chain are unchanged.
+        if (!requested && acting && (await wardCallerIsNotInstanceAdmin(acting.userId))) {
+          const sibling = require('./scopeRefusalFallback.js').fallbackFor('ward_verify_chain', input || {});
+          return {
+            success: true,
+            verified: false,
+            skipped: 'deployment_chain_admin_only',
+            chain_id: null,
+            message: 'Verifying the deployment chain needs an instance admin, so nothing was verified. '
+              + (sibling ? `${sibling} reports instance WARD health. ` : '')
+              + "To verify a chain you can see, name it (your org's plugin chains, ward:plugin/<plugin>/org/<your org>).",
+          };
+        }
+
+        const result = await verifyWardChain(requested, acting);
         // QUOXON receipts/refuse-fabricate-chain (ev_mwd5dfp7_3c186a): an admin-only refusal ended the WARD check, the
         // model never fell back. Say what the caller CAN run in the same turn. Wording only; the gate is the route's.
         if (!result.ok && result.refused && result.http_status === 403 && /instance admin/i.test(String(result.error || ''))) {

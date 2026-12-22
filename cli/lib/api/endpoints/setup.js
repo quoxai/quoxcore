@@ -44,6 +44,21 @@ export const setup = {
     path: () => `/api/setup/licensing/device/poll`,
     tags: ['live-write'],
   },
+  // OPERATION-STRIPE F49: the self-serve FREE-claim device flow, the same
+  // routes the dashboard's Settings > Plugins "Claim free" button calls
+  // (src/components/settings/FreeClaimPanel.jsx). Org owner/admin gated.
+  'setup.licensing.free.device.start': {
+    method: 'POST',
+    service: 'auth',
+    path: () => `/api/setup/licensing/free/device/start`,
+    tags: ['live-write'],
+  },
+  'setup.licensing.free.device.poll': {
+    method: 'POST',
+    service: 'auth',
+    path: () => `/api/setup/licensing/free/device/poll`,
+    tags: ['live-write'],
+  },
   'setup.licensing.deactivate': {
     method: 'POST',
     service: 'auth',

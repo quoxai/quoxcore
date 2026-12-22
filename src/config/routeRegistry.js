@@ -160,6 +160,12 @@ export function buildCoreRoutes(views) {
         // was ungated, so no routeGuards in the signed manifest. The quoxsignal
         // service (:3108) + its /api/v1/signal/* collector proxy are a separate
         // BACKEND surface and are not touched here.
+        // CO P8: there is deliberately NO /brand row. BrandQView was born in the
+        // signed brandq bundle (plugins-src/brandq/), which registers /brand on
+        // activation; a core row would put a paid view in the free build. Do not add it.
+        // CO-P8: there is deliberately NO /content row. ContentQView was born in the
+        // signed contentq bundle (plugins-src/contentq/), which registers the root
+        // path on activation. Do not add a core row for it.
         // QUOXLENS-UI: QuoxLensView is a single view with ?tab=/scope=/fp=
         // query-param panes only (no nested sub-routes), unlike QuoxSignal/
         // QuoxPlan — so no trailing /* needed.
@@ -268,7 +274,9 @@ export function buildCoreRoutes(views) {
         // signed manifest's routeGuards) on activation. Unentitled orgs get the
         // locked stub from src/config/premiumRouteStubs.js instead of a 404.
         // Deleting this row is what makes Rollup unable to reach QuoxBoxView.
-        { path: '/volt', element: views.VoltView, minRole: 'admin', auditorAllowed: true },
+        // quox#489: VOLT is the priced Decision Evidence product; its collector
+        // routes 402 without the licence, so the route row names it like /brain2.
+        { path: '/volt', element: views.VoltView, minRole: 'admin', auditorAllowed: true, pluginId: 'decision-evidence' },
         { path: '/ward', element: views.WardView, minRole: 'admin', auditorAllowed: true },
         // AGH-CHAIN honesty ledger: same governance read-only gate as VOLT/WARD.
         { path: '/honesty', element: views.HonestyLedgerView, minRole: 'admin', auditorAllowed: true },

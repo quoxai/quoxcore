@@ -1,6 +1,7 @@
 /**
  * kuma: org-scoped Uptime Kuma monitor management routes (NQ-KUMA P2).
  *
+ *   GET    /api/v1/kuma/board                 (?limit=1..100 beats, default 50; ?fresh=1 org admin only) heartbeat bars, ping and 24h/30d uptime per monitor for `quox kuma board` (NQ-KUMA-11; read)
  *   GET    /api/v1/kuma/monitors              list   (read)
  *   GET    /api/v1/kuma/monitors/:id          one    (read)
  *   GET    /api/v1/kuma/status                (?fresh=1 bypasses the 30s cache) live state from the ORG's vault Kuma (NQ-KUMA-3; falls back to the status page only with no credential; `source` says which). ?down=1 for not-up only
@@ -11,6 +12,7 @@
  *   POST   /api/v1/kuma/monitors/:id/wire-alerts   attach the default Quox alert (write, MEDIUM)
  *   DELETE /api/v1/kuma/monitors/:id          delete (write, HIGH)
  *   POST   /api/v1/kuma/diagnose              why is it down (NQ-KUMA P5; read-only checks, org member)
+ *   POST   /api/v1/kuma/hooks/:hookId/connect   register the hook in Kuma as a default webhook notification (admin, human; MEDIUM, approval-gated)
  *   GET    /api/v1/kuma/incidents/:id         one incident including its diagnosis and (WAZ P7) the Wazuh picture for its host
  *   GET    /api/v1/kuma/coverage              fleet + domains vs monitors (NQ-KUMA P6)
  *   POST   /api/v1/kuma/coverage/propose      file gated add proposals for unwatched items (admin, human)
@@ -46,6 +48,8 @@ const slaReports = require('../lib/uptimeKuma/kumaSlaReports');
 const maintenance = require('../lib/uptimeKuma/kumaMaintenance');
 const statusIncident = require('../lib/uptimeKuma/kumaStatusIncident');
 const { getOrgKumaStatus } = require('../lib/uptimeKuma/kumaLiveStatus');
+const hookConnect = require('../lib/uptimeKuma/kumaHookConnect');
+const { getOrgKumaBoard } = require('../lib/uptimeKuma/kumaBoard');
 
 const STATUS_BY_CODE = {
   invalid_input: 400,
@@ -58,6 +62,7 @@ const STATUS_BY_CODE = {
   unreachable: 502,
   timeout: 504,
   kuma_error: 502,
+  store_unavailable: 503,
 };
 
 function orgOf(req) {
@@ -113,6 +118,19 @@ function createKumaRouter(deps = {}) {
     if (r && r.success === false) {
       const code = r.error_code || 'status_unavailable';
       return res.status(STATUS_BY_CODE[code] || 502).json({ success: false, error: r.error, error_code: code });
+    }
+    return res.json(r);
+  });
+
+  // NQ-KUMA-11: read-only, any org member (same scoping as /status). ?fresh=1 skips the 30s cache and opens a new
+  // Kuma session, so only an org admin may ask for it (VULCAN); for anyone else it is ignored and the cache serves.
+  router.get('/board', requireOrg, async (req, res) => {
+    const role = req.user && req.user.dashboardRole;
+    const fresh = (role === 'admin' || role === 'owner') && /^(1|true)$/i.test(String(req.query.fresh || ''));
+    const r = await getOrgKumaBoard(ctxOf(req), { limit: req.query.limit, fresh, deps });
+    if (!r || r.success === false) {
+      const code = (r && r.error_code) || 'status_unavailable';
+      return res.status(STATUS_BY_CODE[code] || 502).json({ success: false, error: (r && r.error) || 'Could not read Uptime Kuma', error_code: code });
     }
     return res.json(r);
   });
@@ -193,6 +211,14 @@ function createKumaRouter(deps = {}) {
     audit(deps.storeAuditEnvelope, 'quox.kuma.hook.delete', req, { hook_id: req.params.hookId });
     return res.json({ deleted: req.params.hookId });
   }));
+
+  // NQ-KUMA-4 (quox#2217): register this hook in the org's Kuma as a default webhook notification. Held for human
+  // approval (202) like every Kuma write; the hook secret is rotated into Kuma inside the approved effect and is
+  // never in the request, the response or the card. Another org's hook id is a 404 with nothing filed.
+  router.post('/hooks/:hookId/connect', requireOrg, requireAdmin, requireHuman, async (req, res) => {
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    send(res, await hookConnect.hookConnectWrite('connect', { hook_id: req.params.hookId, collector_url: b.collector_url, allow_http: b.allow_http === true }, ctxOf(req), deps));
+  });
 
   router.get('/incidents', requireOrg, guarded(async (req, res) => {
     const open = ['1', 'true', 'yes'].includes(String(req.query.open || '').toLowerCase());

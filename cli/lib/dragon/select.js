@@ -1,5 +1,6 @@
 /**
- * Dragon companions (Lucid, Hyperion, Seer, Sentinel, Drago, Cipher, Vulcan, Quoxperticus, Janus, Archivist, Architect, Roady, Weaver): which one, whether to show it, and where its art lives.
+ * Dragon companions (the runtime catalogue is vendor/dragonlab/integration/companions-v1/characters.mjs CHARACTERS; AGENT_DRAGON below maps
+ * agent ids and display names onto it): which one, whether to show it, and where its art lives.
  * Pure. The art, animation and activity reducer stay in quoxai/dragonlab (integration/companions-v1);
  * Quox only chooses and loads. See docs/dragons/COMPANION-UX.md for the decisions behind each rule.
  */
@@ -11,7 +12,13 @@ import { artColour } from './colour.js';
 export const VENDORED_DRAGONLAB = fileURLToPath(new URL('../../vendor/dragonlab', import.meta.url));
 
 /** Registry agent ids (and display names) to approved dragon. Others, including quox/commanderq, get none. */
-export const AGENT_DRAGON = Object.freeze({ lucid: 'lucid', hyperion: 'hyperion', atlas: 'hyperion', seer: 'seer', sentinel: 'sentinel', warden: 'sentinel', security_lead: 'drago', drago: 'drago', cipher: 'cipher', vulcan: 'vulcan', forge: 'vulcan', quoxperticus: 'quoxperticus', janus: 'janus', archivist: 'archivist', architect: 'architect', roady: 'roady', weaver: 'weaver' });
+export const AGENT_DRAGON = Object.freeze({ lucid: 'lucid', hyperion: 'hyperion', atlas: 'hyperion', seer: 'seer', sentinel: 'sentinel', warden: 'sentinel', security_lead: 'drago', drago: 'drago', cipher: 'cipher', vulcan: 'vulcan', forge: 'vulcan', quoxperticus: 'quoxperticus', janus: 'janus', argus: 'argus', daedalus: 'daedalus', nova: 'daedalus', archivist: 'archivist', architect: 'architect', roady: 'roady', weaver: 'weaver',
+  // DRAGONS-TUI 2026-12-13: the newer lab art, keyed by native registry id (src/config/entities/assistants/<id>.json) plus the
+  // display name where it differs (HERALD is xtwitter, VIGIL is beacon). Dockula is reached by its registry id dockeragent only.
+  dockeragent: 'dockeragent', keeper: 'keeper', horus: 'horus', 'loop-q': 'loop-q', gripe: 'gripe', oculus: 'oculus', praxis: 'praxis',
+  auditus: 'auditus', scout: 'scout', xtwitter: 'herald', herald: 'herald', scribe: 'scribe', brando: 'brando', quartermaster: 'quartermaster',
+  beacon: 'vigil', vigil: 'vigil', concierge: 'concierge', sesha: 'sesha', nucleus: 'nucleus', regula: 'regula', toolsmith: 'toolsmith',
+  meshnet: 'meshnet', scholar: 'scholar', arbiter: 'arbiter', corey: 'corey' });
 export const COMPANION_MODES = ['on', 'greeting', 'off'];
 /** One-line change: the owner decides this after his Mac check (docs/dragons/COMPANION-UX.md section 4). */
 export const DEFAULT_COMPANION_MODE = 'on';

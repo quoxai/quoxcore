@@ -69,6 +69,8 @@ export function formatStatus(rt) {
   const req = rt.requests || {};
   const cu = rt.catchup || {};
   lines.push(`state      ${rt.state}${rt.view ? `  (view: ${rt.view === 'org_admin' ? `org admin, ${rt.org_id}` : rt.view})` : ''}`);
+  // COLLECTOR-RES P1a: which process answered; api arms no background jobs, worker runs them, all is one process.
+  if (rt.role) lines.push(`role       ${rt.role}${rt.role === 'api' ? ' (requests only, background jobs run in the worker)' : rt.role === 'worker' ? ' (background jobs)' : ' (one process: requests and jobs)'}`);
   if (rt.state === 'degraded') {
     const why = Array.isArray(rt.degraded_reasons) ? rt.degraded_reasons.filter(Boolean) : [];
     const noWhy = rt.view === 'org_admin' ? 'the reason is for the instance operator (ask them to run quox collector status)' : 'this server gave no reason (older collector)';
@@ -92,6 +94,14 @@ export function formatStatus(rt) {
   const fs = rt.feed_scheduler;
   if (fs) {
     lines.push(`feed       ${fs.gated_skips ?? 0} gated skip(s)${fs.consecutive_gated_skips ? ` · ${fs.consecutive_gated_skips} in a row` : ''}${fs.last_skip ? ` · last ${fs.last_skip} ${iso(fs.last_skip_at)}` : ''}${fs.forced_runs ? ` · ${fs.forced_runs} forced run(s), last ${iso(fs.last_forced_at)}` : ''}${fs.recheck_pending ? ' · re-check pending' : ''}`);
+  }
+  // COLLECTOR-RES 2026-12-11: where collector-runtime.db's WAL checkpoint runs (operator view only). 'worker' = off the
+  // event loop on the checkpoint thread; 'auto' = SQLite's default inside the main connection's commits (before the
+  // worker's first report, or after it retired, whose reason is shown).
+  const rs = rt.runtime_store;
+  if (rs) {
+    const last = rs.last ? ` · last ${iso(rs.last.at)} ${rs.last.checkpointed ?? 0}/${rs.last.log ?? 0} WAL frames${rs.last.busy ? ' (busy)' : ''}` : ' · no checkpoint reported yet';
+    lines.push(`store      WAL checkpoint ${rs.mode === 'worker' ? 'off-thread (worker)' : `on the main connection (auto)`}${rs.mode === 'worker' || !rs.retired ? last : ''}${rs.failures ? ` · ${rs.failures} failure(s)` : ''}${rs.incomplete ? ` · ${rs.incomplete} incomplete in a row (WAL frames left behind: a reader pinned the WAL)` : ''}${rs.retired ? ` · worker RETIRED: ${rs.retired}` : ''}`);
   }
   return lines;
 }

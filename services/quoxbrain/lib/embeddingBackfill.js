@@ -16,7 +16,8 @@ import { syncChunks } from './annIndex.js'
 import { getDatabase } from './db.js'
 import { embedTextsDetailed } from './embeddingClient.js'
 import { resolveEmbedExclusionsDetailed, excludedVaultIds } from './brainConfig.js'
-import { invalidateDenseCache } from './vaultStore.js'
+import { invalidateDenseCache, getEmbedIdle, setEmbedIdle, clearEmbedIdle } from './vaultStore.js'
+import { openBackfillReader } from './backfillReader.js'
 
 // Matches embeddingClient.js's EMBED_DIM / migrations/001-chunks.sql's
 // chunk_embeddings.dim column. EMBED_MODEL is only the stamp of last resort
@@ -42,6 +43,13 @@ const EMBED_DIM = 768
 // the collector would have accepted whole is never rejected here, and a
 // text that was only ever going to be truncated to noise is never sent.
 const EMBED_TEXT_MAX_BYTES = 24000 * 4 // 96,000 bytes
+
+// QORTEX-VNEXT 2026-12-06 (live: 'event loop blocked ~114538ms; jobs:
+// embed-backfill'): rows per vector-write transaction. A 200-row write of ~3 KB
+// vectors was one synchronous transaction on a ~1 MB/s disk; slices of this
+// size commit with a yield between them. Each row is an independent upsert, so
+// slicing changes no outcome.
+const WRITE_SLICE = 10
 
 // DURABLE RETIREMENT (2026-08-31 poison-batch incident): sentinel `model`
 // stamps used to permanently take a chunk out of BOTH the "missing
@@ -132,15 +140,6 @@ export const MISMATCHED_EMBEDDINGS_SQL = `
   ORDER BY nc.rowid
 `
 
-function getChunksMissingEmbeddings(orgId, limit, excluded = new Set()) {
-  const db = getDatabase()
-  // BRAIN2-V3 B4: chunks in vaults the org excluded from embedding are never
-  // selected, so their text never reaches the embed client. (Vault ids are a
-  // bounded per-org set, well inside SQLite's variable limit.)
-  const rows = db.prepare(missingEmbeddingsSql(excluded.size)).all(orgId, ...excluded, limit)
-  return rows
-}
-
 /** Encodes a plain number[] vector as the Buffer BLOB shape
  * vaultStore.denseSearchChunks' decodeVectorBlob expects back:
  * a Float32Array's raw bytes. */
@@ -193,20 +192,22 @@ function poisonRequeueMs() {
   return process.env.QUOXBRAIN_EMBED_POISON_REQUEUE_MS !== undefined && Number.isFinite(n) && n >= 0 ? n : DEFAULT_POISON_REQUEUE_MS
 }
 
-/** Deletes up to POISON_REQUEUE_MAX_ROWS poison sentinels older than the cooling period so the chunks become "missing" again. */
-function requeueRetiredPoison(db, orgId) {
+/** Deletes up to POISON_REQUEUE_MAX_ROWS poison sentinels older than the cooling period so the chunks become "missing" again.
+ *  QORTEX-VNEXT 2026-12-06: the candidates are chosen on the backfill read worker (the old single DELETE walked and
+ *  sorted every sentinel of the org through (org_id, model) on the main thread); the main thread deletes only those
+ *  ids, by primary key, and only while they are still old poison sentinels. */
+async function requeueRetiredPoison(db, orgId, reader) {
   const cutoff = new Date(Date.now() - poisonRequeueMs()).toISOString()
-  const info = db.prepare(`
-    DELETE FROM chunk_embeddings WHERE chunk_id IN (
-      SELECT chunk_id FROM chunk_embeddings
-      WHERE org_id = ? AND model = ? AND vector IS NULL AND updated_at < ?
-      ORDER BY updated_at LIMIT ?)
-  `).run(orgId, RETIRED_POISON_MODEL, cutoff, POISON_REQUEUE_MAX_ROWS)
-  if (info.changes > 0) console.log(`[EmbedBackfill] org=${orgId} requeued ${info.changes} timeout-retired chunk(s) after the cooling period`)
-  return info.changes
+  const ids = await reader.read('poisonRequeueIds', { orgId, model: RETIRED_POISON_MODEL, cutoff, limit: POISON_REQUEUE_MAX_ROWS })
+  if (!ids || ids.length === 0) return 0
+  const del = db.prepare('DELETE FROM chunk_embeddings WHERE chunk_id = ? AND model = ? AND vector IS NULL AND updated_at < ?')
+  let changes = 0
+  db.transaction((xs) => { for (const id of xs) changes += del.run(id, RETIRED_POISON_MODEL, cutoff).changes })(ids)
+  if (changes > 0) console.log(`[EmbedBackfill] org=${orgId} requeued ${changes} timeout-retired chunk(s) after the cooling period`)
+  return changes
 }
 
-export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } = {}, deps = {}) {
+export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false, currentModel: knownModel = null } = {}, deps = {}) {
   const { embedDetailedFn } = resolveDeps(deps, orgId)
 
   // BRAIN2-V3 B4: per-org "Exclude sources from embedding" (setting >
@@ -217,6 +218,22 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
   // are excluded, so NOTHING is embedded this tick (counted as a failure so
   // the scheduler backs off and the log says why). A resolver throw is the
   // same: never "no exclusions".
+  // QORTEX-VNEXT 2026-12-06: every heavy read of this run (vault list,
+  // missing and mismatched selections, the healing probe, the ANN live sync)
+  // goes to a backfill read worker with its own read-only connection; writes
+  // stay here in WRITE_SLICE transactions. A failed read throws into the
+  // existing catch below and is counted as this org's error.
+  const reader = openBackfillReader({ label: 'embed-backfill' })
+  try {
+    return await backfillEmbeddingsWith(orgId, { limit, dryRun, knownModel }, deps, embedDetailedFn, reader)
+  } finally {
+    reader.close()
+  }
+}
+
+async function backfillEmbeddingsWith(orgId, { limit, dryRun, knownModel }, deps, embedDetailedFn, reader) {
+  const idleKey = `org:${orgId}`
+  let idleSignal = null
   let excluded = new Set()
   try {
     const { tokens, known } = await resolveEmbedExclusionsDetailed(orgId, deps)
@@ -226,7 +243,7 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
       return { embedded: 0, skipped: 0, healed: 0, failed: 1, retiredOversize: 0, retiredPoison: 0, error: msg }
     }
     if (tokens.length > 0) {
-      const vaults = getDatabase().prepare('SELECT id, name FROM vaults WHERE org_id = ?').all(orgId)
+      const vaults = await reader.read('vaultsForOrg', { orgId })
       excluded = excludedVaultIds(tokens, vaults)
     }
   } catch (err) {
@@ -243,7 +260,7 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
   let retiredPoison = 0
   let error = null
 
-  const upsertRows = (db, toWrite) => {
+  const upsertRows = async (db, toWrite) => {
     const upsert = db.prepare(`
       INSERT INTO chunk_embeddings (chunk_id, org_id, model, dim, vector, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -256,7 +273,10 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
         upsert.run(r.chunkId, r.orgId, r.model, EMBED_DIM, encodeVectorBlob(r.vector), now())
       }
     })
-    tx(toWrite)
+    for (let i = 0; i < toWrite.length; i += WRITE_SLICE) {
+      if (i > 0) await new Promise((r) => setImmediate(r))
+      tx(toWrite.slice(i, i + WRITE_SLICE))
+    }
     // 075: new/changed vectors must be visible to dense search now, not after the cache TTL.
     for (const o of new Set(toWrite.map((r) => r.orgId))) invalidateDenseCache(o)
   }
@@ -379,10 +399,10 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
     }
 
     if (!dryRun && rows.length > 0) {
-      upsertRows(db, rows)
+      await upsertRows(db, rows)
       // ANN live sync (no-op unless QUOXBRAIN_ANN=qdrant); never throws, a
       // failure rewinds the ANN backfill cursor so the job re-syncs the rows.
-      await syncChunks(db, rows.map((r) => r.chunkId))
+      await syncChunks(db, rows.map((r) => r.chunkId), { reader })
     }
     return { written: rows.length, skippedHere, failedHere, retiredOversizeHere, retiredPoisonHere, providerDown, currentModel: rows.find((r) => r.model)?.model || null }
   }
@@ -395,9 +415,25 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
     // 085: poison retirement is for chunks that timed out repeatedly, but a
     // provider outage looks identical. Re-open old sentinels so the chunk is
     // attempted again; a truly poisonous text just re-retires and waits again.
-    if (!dryRun) requeueRetiredPoison(db, orgId)
+    if (!dryRun && (await requeueRetiredPoison(db, orgId, reader)) > 0) clearEmbedIdle(idleKey)
 
-    const missing = getChunksMissingEmbeddings(orgId, budget, excluded)
+    // QORTEX-VNEXT 2026-12-06 (live: every tick '1 org(s), 0 embedded ... nothing
+    // was embedded or healed'): discovery counts can say "work" for an org whose
+    // remaining chunks this run can never select (an excluded vault, a chunk
+    // whose note is gone), and each tick then walked the org's whole index and
+    // probed the provider for nothing. When the caller knows the live model, a
+    // run that found nothing records the work signal (plus exclusions and model)
+    // durably; while it is unchanged the org is answered idle without a walk.
+    if (!dryRun && knownModel) {
+      idleSignal = `${await reader.read('workSignal', { orgId })}|${[...excluded].sort().join(',')}|${knownModel}`
+      if (getEmbedIdle(idleKey)?.signal === idleSignal) {
+        return { embedded: 0, skipped: 0, healed: 0, failed: 0, retiredOversize: 0, retiredPoison: 0, error: null, idle: true }
+      }
+    }
+
+    // BRAIN2-V3 B4: chunks in vaults the org excluded from embedding are never
+    // selected, so their text never reaches the embed client.
+    const missing = await reader.read('missingChunks', { orgId, excluded: [...excluded], limit: budget })
     if (missing.length > 0) {
       const r = await embedAndWrite(db, missing)
       embedded = r.written
@@ -422,7 +458,7 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
       // exclusion every tick would waste a probe embed call forever trying
       // to learn a "current model" for space healing that will never find
       // anything to re-embed.
-      const hasEmbeddings = db.prepare(HAS_HEALABLE_EMBEDDINGS_SQL).get(orgId, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL)
+      const hasEmbeddings = await reader.read('hasHealable', { orgId })
       if (!currentModel && hasEmbeddings) {
         // Nothing was missing, so this run never learned which provider
         // resolves right now — probe with one tiny embed. Skipped entirely
@@ -437,7 +473,7 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
         // retired chunk is never re-selected for healing and re-attempted.
         // 083: excluded vaults are filtered IN SQL, before LIMIT, so excluded
         // mismatched rows cannot occupy the whole batch and starve eligible ones.
-        const mismatched = db.prepare(MISMATCHED_EMBEDDINGS_SQL).all(orgId, currentModel, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL, JSON.stringify([...excluded]), budget)
+        const mismatched = await reader.read('mismatchedChunks', { orgId, currentModel, excluded: [...excluded], limit: budget })
         if (mismatched.length > 0) {
           const r = await embedAndWrite(db, mismatched)
           healed = r.written
@@ -452,7 +488,12 @@ export async function backfillEmbeddings(orgId, { limit = 200, dryRun = false } 
     error = err.message
   }
 
-  return { embedded, skipped, healed, failed, retiredOversize, retiredPoison, error }
+  const idle = !error && embedded === 0 && healed === 0 && skipped === 0 && failed === 0 && retiredOversize === 0 && retiredPoison === 0
+  if (idle && idleSignal) {
+    try { setEmbedIdle(idleKey, idleSignal) } catch (err) { console.error(`[EmbedBackfill] org=${orgId} idle record not written: ${err.message}`) }
+  }
+  // `idle` is reported only to callers that passed the live model (the scheduler); others keep the old result shape.
+  return { embedded, skipped, healed, failed, retiredOversize, retiredPoison, error, ...(idle && idleSignal ? { idle: true } : {}) }
 }
 
 export { EMBED_TEXT_MAX_BYTES, RETIRED_OVERSIZE_MODEL, RETIRED_POISON_MODEL }

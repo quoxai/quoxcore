@@ -9,7 +9,7 @@ import { isSessionDead } from './sessionDead.js'; // not signin.js: that loads R
 import { buildStreamQuery } from '../commands/chat.js';
 import { loadBundledAssistantsRoster } from '../core/agentAlias.js';
 import { bundledIdentities } from './objects/fetch.js';
-import { recordHeldSlot } from '../commands/slot.js';
+import { recordHeldSlot, requestSlotControl } from '../commands/slot.js';
 import { askGripe, settleGripe, fileDeterministically } from '../commands/gripe.js';
 import { gripeQueue, fileOrQueue, makeRetryFiler } from './gripeQueue.js';
 import { sendFeedback } from './feedback.js';
@@ -672,6 +672,24 @@ const HUMAN_TUI = { 'X-Quox-Human-Action': 'tui' }; // DND contract: only a huma
       try { const d = await client.get(ep.path, { service: ep.service, retries: 0 }); return d?.plugin || d; }
       catch (e) { if (e?.status === 404) return null; throw e; }
     },
+    /** /budget: the org's budgets (GET budgets.list on quoxflow with org_id, as `quox budget list`). Throws on failure so it never reads as "none". */
+    async budgetList() {
+      const id = orgId();
+      if (!id) throw new Error('no org');
+      const ep = resolveEndpoint('budgets.list');
+      const d = await client.get(ep.path, { service: ep.service, query: { org_id: id }, retries: 0 });
+      const rows = listOf(d?.data, 'budgets') || listOf(d, 'budgets');
+      if (!rows) throw new Error('unexpected response');
+      return rows;
+    },
+    /** /budget <id>: one budget (GET budgets.get with org_id, as `quox budget get`), or null when unknown (404). */
+    async budgetGet(budgetId) {
+      const id = orgId();
+      if (!id) throw new Error('no org');
+      const ep = resolveEndpoint('budgets.get', { id: encodeURIComponent(String(budgetId)) });
+      try { const d = await client.get(ep.path, { service: ep.service, query: { org_id: id }, retries: 0 }); return d?.data?.budget || d?.budget || null; }
+      catch (e) { if (e?.status === 404) return null; throw e; }
+    },
     /** Fleet hosts already connected (tips skip the QuoxAgent tip when > 0). GET agents list; throws on failure so a failure never reads as "no hosts". */
     async hostCount() {
       const ep = resolveEndpoint('v1.agents.list');
@@ -792,6 +810,15 @@ const HUMAN_TUI = { 'X-Quox-Human-Action': 'tui' }; // DND contract: only a huma
       const ep = resolveEndpoint('v1.slots.run.result', { name, id });
       try { const d = await client.post(ep.path, { service: ep.service, retries: 0, body: { ...body, org_id: orgId() } }); return { ok: true, runRequest: d?.run_request || null }; }
       catch (e) { return runRequestFail(e); }
+    },
+    /**
+     * Ask the session holding a slot to run a control command (the same call as `quox slot control <slot> <command> --wait`;
+     * the server allows human org owners and admins only, the keeper acks within 40 s).
+     * -> { ok:true, controlId, row:{ status, result } } | { ok:true, controlId, timedOut:true } | { ok:false, status, code, message }.
+     */
+    async slotControl(name, command, { wait = true } = {}) {
+      try { const r = await requestSlotControl({ client, name, command, orgId: orgId(), wait }); return { ok: true, controlId: r.controlId || null, row: r.row || null, ...(r.timedOut ? { timedOut: true } : {}) }; }
+      catch (e) { return { ok: false, status: e?.status || null, code: e?.code || e?.body?.error || e?.detail?.error || null, message: e?.message || 'failed' }; }
     },
     /** SLOTS-REPLY2: the window registers how to name its checkout session; slotSay then sends it as holder_session. */
     bindHolderSession(fn) { holderSessionFn = typeof fn === 'function' ? fn : null; },
@@ -940,7 +967,9 @@ const HUMAN_TUI = { 'X-Quox-Human-Action': 'tui' }; // DND contract: only a huma
     /** QUOXON 2026-11-13: this org's run-request records (same call as `quox run-request list`), so a restored window re-arms only ones still pending. */
     async runRequests({ slot = null, status = null, limit = 50 } = {}) {
       const ep = resolveEndpoint('v1.runRequests.list');
-      const d = await client.get(ep.path, { service: ep.service, retries: 0, query: { org_id: orgId(), limit, ...(slot ? { slot } : {}), ...(status ? { status } : {}) } });
+      let d;
+      try { d = await client.get(ep.path, { service: ep.service, retries: 0, query: { org_id: orgId(), limit, ...(slot ? { slot } : {}), ...(status ? { status } : {}) } }); }
+      catch (e) { if (slotsUnlicensed(e)) return []; throw e; } // TUI-RUNREQ: no QuoxSlots licence in this org = no slots, so no run requests (a definite none, never "could not check")
       if (!Array.isArray(d?.run_requests)) throw new Error('unexpected response');
       return d.run_requests;
     },
@@ -1166,6 +1195,22 @@ const HUMAN_TUI = { 'X-Quox-Human-Action': 'tui' }; // DND contract: only a huma
         const ep = resolveEndpoint('presence.get', { who: 'me' });
         const d = await client.get(ep.path, { service: ep.service, query: { org_id: orgId() }, retries: 0, timeout: 6000 });
         return { ok: true, presence: d?.presence || null };
+      } catch (e) { return { ok: false, message: e?.message || 'failed', status: e?.status || null }; }
+    },
+    /** TUI SESSION LOG (quox#2310): append chat lines to this user's log for the session key. -> { ok:true, appended, last_seq } | { ok:false, message, status }. Never throws. */
+    async sessionLogAppend(key, lines) {
+      try {
+        const ep = resolveEndpoint('tui.session-log.append', { key });
+        const d = await client.post(ep.path, { service: ep.service, retries: 0, timeout: 8000, body: { lines } });
+        return { ok: true, appended: d?.appended ?? 0, last_seq: d?.last_seq ?? null };
+      } catch (e) { return { ok: false, message: e?.message || 'failed', status: e?.status || null }; }
+    },
+    /** TUI SESSION LOG: one page of lines after seq `after`. -> { ok:true, lines, next } | { ok:false, message, status }. Never throws. */
+    async sessionLogRead(key, after = 0) {
+      try {
+        const ep = resolveEndpoint('tui.session-log.read', { key });
+        const d = await client.get(ep.path, { service: ep.service, query: { after: String(after || 0), limit: '500' }, retries: 0, timeout: 10000 });
+        return { ok: true, lines: Array.isArray(d?.lines) ? d.lines : [], next: d?.next ?? null };
       } catch (e) { return { ok: false, message: e?.message || 'failed', status: e?.status || null }; }
     },
     noteActivity,
@@ -1468,6 +1513,38 @@ const HUMAN_TUI = { 'X-Quox-Human-Action': 'tui' }; // DND contract: only a huma
       const ep = resolveEndpoint('inboxq.messages.get', { id });
       const data = await client.get(ep.path, { service: ep.service, retries: 0 });
       return data?.message || null;
+    },
+    /** SIGNAL /signal: QuoxSignal stats (GET /api/v1/signal/stats, the `quox signal stats` read). Throws on failure. */
+    async signalStats() {
+      const ep = resolveEndpoint('signal.stats');
+      return (await client.get(ep.path, { service: ep.service, retries: 0 })) || {};
+    },
+    /** SIGNAL /signal: followed sources (GET /api/v1/signal/sources, the `quox signal sources list` read). Throws on failure. */
+    async signalSources() {
+      const ep = resolveEndpoint('signal.sources.list');
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return Array.isArray(data?.sources) ? data.sources : [];
+    },
+    /** SIGNAL /signal items: newest items (GET /api/v1/signal/items?limit&stage, the `quox signal items list` read). Throws on failure. */
+    async signalItems({ limit = 10, stage } = {}) {
+      const qs = new URLSearchParams({ limit: String(limit), ...(stage ? { stage } : {}) }).toString();
+      const ep = resolveEndpoint('signal.items.list', { query: `?${qs}` });
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return Array.isArray(data?.items) ? data.items : [];
+    },
+    /** SIGNAL /signal N: one item and its lens scores (the two GETs behind `quox signal items show <id>`). Throws on failure. */
+    async signalItem(id) {
+      const ep = resolveEndpoint('signal.items.get', { id });
+      const lp = resolveEndpoint('signal.items.lenses', { id });
+      const item = await client.get(ep.path, { service: ep.service, retries: 0 });
+      const lensData = await client.get(lp.path, { service: lp.service, retries: 0 });
+      return { item: item || null, lenses: Array.isArray(lensData?.lenses) ? lensData.lenses : [] };
+    },
+    /** SIGNAL /signal ideas: ideas by status (GET /api/v1/signal/proposals?status=, the `quox signal proposals list` read). Throws on failure. */
+    async signalIdeas({ status = 'pending' } = {}) {
+      const ep = resolveEndpoint('signal.proposals.list', { query: `?status=${encodeURIComponent(status)}` });
+      const data = await client.get(ep.path, { service: ep.service, retries: 0 });
+      return Array.isArray(data?.proposals) ? data.proposals : [];
     },
     /** Every inbox item, paged (100 per page, capped at maxPages). Throws on failure, never returns a partial list as the whole. */
     async inboxAllItems({ pageSize = 100, maxPages = 20 } = {}) {

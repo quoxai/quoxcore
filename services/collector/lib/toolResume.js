@@ -400,22 +400,34 @@ function describeResumeFailure(toolName, errorMsg) {
   return raw.slice(0, 300);
 }
 
-function buildResumeFailureBody(toolName, errorMsg, result, approvalId) {
+// Transcript HIGHs 23fcca4f4531 / 862a6a339360 (OCULUS 66896, 2026-12-21): the tail told the APPROVER to "re-run the
+// original action", which they never ran and the card never named; for a refused or vanished target, or a host error
+// that will recur, a re-run fails the same way (live 2026-12-18: one failing clone re-asked seven times). Name who asks
+// again, and say when asking again cannot help.
+function retryAdvice(toolName, errorMsg, who) {
+  const asker = who && who.agentId ? `the agent that asked (${who.agentId})` : 'the session or agent that asked';
+  const raw = String(errorMsg || '');
+  if (staleWorkflowId(raw)) return 'Nothing ran. To go ahead, pick a workflow that still exists (`quox workflow list`) and ask again; that files a fresh approval for it.';
+  if (/\b404\b|NOT_FOUND/i.test(raw)) return `Nothing was published/executed. Asking again would fail the same way: what it targeted is gone. Nothing to do unless that target should still exist.`;
+  if (/\b40[13]\b|forbidden|unauthori[sz]ed|permission/i.test(raw)) return `Nothing was published/executed. A re-run is refused the same way until ${asker} is allowed to use **${toolName}** in this org; approving it again does not help.`;
+  return `Nothing was published/executed. Approving this card again does nothing: to try again, ${asker} has to ask for **${toolName}** again, which files a fresh approval.`;
+}
+
+function buildResumeFailureBody(toolName, errorMsg, result, approvalId, who = {}) {
   const ran = commandRan(result);
+  const asker = who && who.agentId ? `the agent that asked (${who.agentId})` : 'the session or agent that asked';
   const clientTimeout = !!(result && result.client_timeout);
   const kind = clientTimeout ? null : (/ssh|exec/i.test(String(toolName)) && !ran) ? connectFailureKind(result) : null;
   const host = (result && (result.host || result.hostname)) || 'the host';
   const tail = clientTimeout
     ? `The command may still be running on ${host}. Check the host before re-running; do not re-run blindly.`
     : kind
-    ? `Could not connect to ${host} (${kind}); nothing ran on the host. ${kind === 'SSH key refused' ? `The bastion's key needs to be authorised on ${host}.` : `Check ${host} is reachable from the bastion, then re-run the original action.`}`
+    ? `Could not connect to ${host} (${kind}); nothing ran on the host. ${kind === 'SSH key refused' ? `The bastion's key needs to be authorised on ${host}.` : `Check ${host} is reachable from the bastion; then ${asker} can ask for **${toolName}** again.`}`
     : ran
-    ? `The command ran on the host and exited ${result.exit_code}. Check the host state before re-running.`
+    ? `The command ran on the host and exited ${result.exit_code}. Asking again runs the same command and fails the same way until the cause above is cleared on ${host}; check the host state first.`
     : unconfirmedOutcome(result)
     ? 'The tool could not confirm the outcome: it may or may not have been applied. Check before retrying; do not re-run blindly.'
-    : staleWorkflowId(errorMsg)
-    ? 'Nothing ran. To go ahead, pick a workflow that still exists (`quox workflow list`) and ask again; that files a fresh approval for it.'
-    : 'Nothing was published/executed. Re-run the original action to file a fresh approval.';
+    : retryAdvice(toolName, errorMsg, who);
   return `You (or another approver) approved **${toolName}**, but executing it failed.\n\nApproval id: ${approvalId} (\`quox inbox show ${approvalId}\`)\n\n**Why:** ${unconfirmedOutcome(result) ? String(result.output).slice(0, 600) : describeResumeFailure(toolName, errorMsg)}\n\nTechnical detail:\n> ${String(errorMsg || 'unknown error').slice(0, 1800)}\n\n${tail}`;
 }
 
@@ -445,7 +457,7 @@ async function notifyResumeFailure(row, errorMsg, result) {
   const r = await mintInboxItem({
     orgId: row.org_id,
     title: buildResumeFailureTitle(row, result),
-    bodyMd: buildResumeFailureBody(row.tool_name, errorMsg, result, row.approval_id),
+    bodyMd: buildResumeFailureBody(row.tool_name, errorMsg, result, row.approval_id, { agentId: row.agent_id }),
     kind: 'incident',
     priority: 'high',
     payload: { type: 'tool_resume_failure', toolName: row.tool_name, approvalId: row.approval_id },

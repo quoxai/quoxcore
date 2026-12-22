@@ -49,6 +49,10 @@ export function useInstanceAdmin() {
     const serverRole = user?.instance_admin_role;
     const authReady = !authLoading && user !== undefined;
     const confirmedNonAdmin = authReady && serverRole === null;
+    // IA-ROLE: the auth service returns the exact tier on the user object.
+    // No server sets x-instance-admin-role, so when the tier is present it
+    // is authoritative and the probe header is ignored.
+    const hasServerRole = typeof serverRole === 'string' && serverRole.length > 0;
 
     const [state, setState] = useState(() => {
         if (cache.loaded) return { loading: false, role: cache.role };
@@ -60,10 +64,11 @@ export function useInstanceAdmin() {
 
     const refresh = useCallback(async () => {
         setState({ loading: true, role: null });
-        const role = await probeInstanceAdmin();
+        const probed = await probeInstanceAdmin();
+        const role = hasServerRole ? serverRole : probed;
         cache = { loaded: true, role };
         setState({ loading: false, role });
-    }, []);
+    }, [hasServerRole, serverRole]);
 
     useEffect(() => {
         if (cache.loaded) return;
@@ -78,9 +83,9 @@ export function useInstanceAdmin() {
             return;
         }
 
-        // User is either a confirmed instance admin (serverRole non-null)
-        // or auth/me doesn't carry instance_admin_role yet (undefined).
-        // In both cases, run the probe to get the exact tier.
+        // User is either a confirmed instance admin (serverRole non-null,
+        // which refresh() uses as the role) or auth/me doesn't carry
+        // instance_admin_role yet (undefined, probe result is the fallback).
         refresh();
     }, [authReady, confirmedNonAdmin, refresh]);
 

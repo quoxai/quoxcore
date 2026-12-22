@@ -45,6 +45,20 @@ function getRealSshClient() {
   return require('ssh2').Client;
 }
 const crypto = require('crypto');
+const net = require('net');
+const protectedHosts = require('../protectedHosts.js');
+
+// PROTECTED-HOSTS step 7a (VULCAN HIGH; owner card 01M95XY11QS5G18V0F1V14PXCD: an owner device is WATCH ONLY).
+// The refusal carries the check's code but never the entry label (the caller may be an agent).
+function protectedRefusal(e) {
+  const code = e && e.code ? e.code : 'protected_host';
+  const msg = code === 'protected_host'
+    ? 'SSH refused: the target is a protected device (watch only)'
+    : 'SSH refused: the protected-host list could not be checked, so the connection was not opened';
+  const out = new Error(msg);
+  out.code = code;
+  return out;
+}
 
 /**
  * Compute the OpenSSH-style SHA256 fingerprint for a raw host key buffer.
@@ -85,6 +99,15 @@ async function runSshCommand({
   // Lazy: resolve the real ssh2 Client only now (never at module load), unless
   // a test injected its own Client.
   const ConnClient = Client || getRealSshClient();
+  // PROTECTED-HOSTS: ask the list BEFORE connecting. An IP is matched as an IP; a name is matched as a name AND
+  // resolved to its addresses. An unreadable list or an unresolvable name refuses (fail closed).
+  try {
+    const target = typeof host === 'string' ? host.trim().replace(/^\[|\]$/g, '') : '';
+    await protectedHosts.assertNotProtectedResolved(net.isIP(target) ? { ip: target } : { hostname: target }, 'ssh');
+  } catch (e) {
+    privateKey = null; passphrase = null; // eslint-disable-line no-param-reassign
+    throw protectedRefusal(e);
+  }
   // Local references only — nulled in finish() once the attempt settles.
   // Never assigned anywhere else, never logged, never returned.
   let key = privateKey;
@@ -93,6 +116,7 @@ async function runSshCommand({
   return new Promise((resolve, reject) => {
     const conn = new ConnClient();
     let driftDetected = false;
+    let protectedErr = null;
     let settled = false;
 
     const finish = (fn, arg) => {
@@ -109,6 +133,15 @@ async function runSshCommand({
     // accept/reject decision to the caller-supplied verifyHostKey.
     const hostVerifier = (hostKeyBuffer, callback) => {
       const fingerprint = sha256Fingerprint(hostKeyBuffer);
+      // PROTECTED-HOSTS: the key the server PRESENTS is checked before TOFU and before auth, so a protected device
+      // reached under any name or address is still refused (fail closed on an unreadable list).
+      try {
+        protectedHosts.assertNotProtected({ fingerprint }, 'ssh');
+      } catch (e) {
+        protectedErr = protectedRefusal(e);
+        callback(false);
+        return;
+      }
       Promise.resolve()
         .then(() => verifyHostKey(fingerprint))
         .then((result) => {
@@ -170,6 +203,10 @@ async function runSshCommand({
 
     conn.on('error', (err) => {
       try { conn.end(); } catch { /* non-fatal — connection may never have opened */ }
+      if (protectedErr) {
+        finish(reject, protectedErr);
+        return;
+      }
       if (driftDetected) {
         const driftErr = new Error('Host key verification failed — possible drift, connection aborted');
         driftErr.code = 'HOST_KEY_DRIFT';

@@ -141,7 +141,7 @@ async function executeDeployAgent({ hostname, hostIp, wazuhServer, bastionHost, 
   validateWazuhInput(hostname, 'hostname', 'hostname');
   validateWazuhInput(hostIp, 'ip', 'hostIp');
   if (!wazuhServer) {
-    throw new Error('Wazuh server IP is not configured. Open Settings → Plugins → Wazuh → Configure and fill in the Wazuh Server IP.');
+    throw new Error('This organisation has no Wazuh manager address to enroll the agent with. An org admin connects it with `quox wazuh connect --url https://<manager>:55000`; the URL names the manager.');
   }
   validateWazuhInput(wazuhServer, 'ip', 'wazuhServer');
   if (bastionHost) validateWazuhInput(bastionHost, 'ip', 'bastionHost');

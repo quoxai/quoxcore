@@ -55,6 +55,7 @@ import { authenticate } from '../middleware/authenticate.js';
 import { authLimiter, passwordResetLimiter, emailVerifyLimiter, dataExportLimiter } from '../middleware/rateLimit.js';
 import { checkInstanceAdmin } from '../middleware/instanceAdmin.js';
 import { sendEmail } from '../utils/emailService.js';
+import { issuePasswordReset } from '../lib/passwordReset.js';
 
 const router = Router();
 
@@ -172,40 +173,8 @@ async function sendVerificationEmail(email, token, displayName) {
     }
 }
 
-async function sendPasswordResetEmail(email, token) {
-    const base = resolveAppBaseUrl();
-    const link = `${base}/reset-password?token=${encodeURIComponent(token)}`;
-    const plain = [
-        `Hi,`,
-        ``,
-        `We received a request to reset your Quox password. This link expires in 1 hour:`,
-        link,
-        ``,
-        `If you didn't request this, you can ignore this email.`,
-    ].join('\n');
-    const html = `
-        <p>Hi,</p>
-        <p>We received a request to reset your Quox password. This link expires in 1 hour.</p>
-        <p><a href="${link}" style="background:#38bdf8;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;display:inline-block">Reset password</a></p>
-        <p>Or paste this link into your browser:<br/><code>${link}</code></p>
-        <p style="color:#888;font-size:12px">If you didn't request this, you can ignore this email.</p>
-    `;
-    try {
-        const result = await sendEmail({
-            to:      email,
-            subject: 'Reset your Quox password',
-            text:    plain,
-            html,
-        });
-        if (!result.delivered) {
-            console.log(`[EMAIL] password reset email not delivered (${result.reason}) — to=${email} at ${new Date().toISOString()}`);
-        }
-        return true;
-    } catch (err) {
-        console.error('[EMAIL] password reset email send failed:', err.message);
-        return true;
-    }
-}
+// The reset email + token issue live in lib/passwordReset.js, shared with the
+// org-admin member password-reset route (GAP-CLOSE).
 
 // ============================================================================
 // Account Lockout (Security Issue #47)
@@ -346,7 +315,8 @@ router.post('/signup', authLimiter, async (req, res) => {
         const { token: verificationToken, expiresAt: verificationExpires } = generateVerificationToken();
 
         transaction(() => {
-            // Create user - auto-verified for MVP (no SMTP configured)
+            // Create user. The account is usable at once (status 'active');
+            // the EMAIL stays unverified until the emailed link is followed.
             queries.createUser({
                 id: userId,
                 primary_email: email.toLowerCase(),
@@ -354,15 +324,19 @@ router.post('/signup', authLimiter, async (req, res) => {
                 status: 'active'
             });
 
-            // Create email record - pre-verified for MVP
+            // Create email record, UNVERIFIED, holding the token we email
+            // below (AUTH-SIGNUP-VERIFY #2109). It used to be built "pre-verified
+            // for MVP" with a NULL token, but verified_at was never persisted, so
+            // the row landed unverified with no token and the emailed link 400'd
+            // forever. Never pre-verify silently: invites match verified emails.
             queries.createUserEmail({
                 id: emailId,
                 user_id: userId,
                 email: email.toLowerCase(),
                 is_primary: true,
-                verified_at: new Date().toISOString(),
-                verification_token: null,
-                verification_expires_at: null
+                verified_at: null,
+                verification_token: verificationToken,
+                verification_expires_at: verificationExpires
             });
 
             // Create password identity
@@ -1312,9 +1286,16 @@ router.post('/verify-email', async (req, res) => {
         transaction(() => {
             queries.verifyUserEmail(userEmail.id);
 
-            // Activate user if this is their primary email
+            // Activate user if this is their primary email, but ONLY from
+            // 'pending'. Never overwrite 'suspended' (or any other status):
+            // every unverified signup holds a live token and resend mints new
+            // ones, so an unconditional promote would let a suspended user
+            // reactivate themselves by following a link (AUTH-SIGNUP-VERIFY, VULCAN).
             if (userEmail.is_primary) {
-                queries.updateUser(userEmail.user_id, { status: 'active' });
+                const owner = queries.getUserById(userEmail.user_id);
+                if (owner && owner.status === 'pending') {
+                    queries.updateUser(userEmail.user_id, { status: 'active' });
+                }
             }
         });
 
@@ -1362,8 +1343,14 @@ router.post('/resend-verification', emailVerifyLimiter, async (req, res) => {
             });
         }
 
-        // Check if already verified
-        if (user.status === 'active') {
+        // Check if already verified. This is the primary EMAIL's verified_at,
+        // not users.status: signup creates an 'active' user whose email is
+        // still unverified, and gating on status meant such a user could never
+        // get a working link (AUTH-SIGNUP-VERIFY #2109).
+        const primaryEmail = getDb().prepare(`
+            SELECT verified_at FROM user_emails WHERE user_id = ? AND is_primary = 1
+        `).get(user.id);
+        if (!primaryEmail || primaryEmail.verified_at) {
             return res.json({
                 success: true,
                 message: 'If the email exists, a verification link has been sent'
@@ -1424,20 +1411,9 @@ router.post('/forgot-password', passwordResetLimiter, async (req, res) => {
             });
         }
 
-        // Generate reset token
-        const resetToken = generateToken(32);
-        const resetExpires = new Date(Date.now() + 60 * 60 * 1000).toISOString(); // 1 hour
-
-        // Store token (we'll use metadata_json in auth_identities)
+        // Generate + store the reset token (metadata_json in auth_identities) and send the email
         const db = (await import('../db/index.js')).getDb();
-        db.prepare(`
-            UPDATE auth_identities
-            SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.reset_token', ?, '$.reset_expires', ?)
-            WHERE user_id = ? AND provider = 'password'
-        `).run(resetToken, resetExpires, user.id);
-
-        // Send reset email
-        await sendPasswordResetEmail(email, resetToken);
+        await issuePasswordReset(db, { userId: user.id, email });
 
         // Log request
         logAuthEvent(AuditActions.AUTH_PASSWORD_RESET_REQUEST, user.id, req);

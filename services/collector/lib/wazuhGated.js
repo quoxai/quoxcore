@@ -26,6 +26,19 @@ const emit = (ctx, type, intent, payload) => {
   try { ctx.emitEnvelope?.({ type, intent, payload }); } catch { /* evidence only; never fails the action */ }
 };
 
+const NO_MANAGER_ADDRESS = 'This organisation has no Wazuh manager address to enroll the agent with. An org admin connects it with `quox wazuh connect --url https://<manager>:55000`; the URL names the manager.';
+
+/** The manager a new agent enrolls with: the owner org's WAZUH_HOST, else the host of the org's vault Wazuh credential
+ *  (the one every read uses), so an org connected only through the vault can still enroll agents. '' when neither. */
+async function deployManagerHost(orgId, deps) {
+  const fromEnv = await require('./wazuhEnvScope.js').wazuhServerForOrg(orgId, '', deps);
+  if (fromEnv) return fromEnv;
+  const { resolveWazuhConnection } = require('./wazuhCredentials.js');
+  const resolveCred = deps.resolveCredentialForAgent || require('./agentTools.js').resolveCredentialForAgent;
+  const resolved = await resolveCred(orgId, 'argus', 'wazuh', { throwOnUnavailable: true });
+  try { return resolveWazuhConnection(resolved, {}).host || ''; } catch { return ''; }
+}
+
 /** Refuse upfront when the org has no usable Wazuh connection (quox#1004): never file a card for an action that can only fail. */
 async function ensureConfigured(orgId, deps) {
   const { checkWazuhConfigured } = require('./wazuhConfiguredGuard.js');
@@ -67,12 +80,12 @@ async function buildInput(op, args, ctx, deps) {
     const sshPort = String(a.ssh_port ?? a.sshPort ?? 22);
     const cfg = await ensureConfigured(ctx.orgId, deps);
     if (cfg) return { error: cfg };
-    const wazuhServer = await require('./wazuhEnvScope.js').wazuhServerForOrg(ctx.orgId, '', deps);
+    const wazuhServer = await deployManagerHost(ctx.orgId, deps);
     const bastionHost = writes.resolveBastionHost();
     try {
       writes.validateWazuhInput(hostname, 'hostname', 'hostname');
       writes.validateWazuhInput(hostIp, 'ip', 'host_ip');
-      if (!wazuhServer) throw new Error('Wazuh server IP is not configured. Open Settings, Plugins, Wazuh, Configure and fill in the Wazuh Server IP.');
+      if (!wazuhServer) throw new Error(NO_MANAGER_ADDRESS);
       writes.validateWazuhInput(wazuhServer, 'ip', 'wazuhServer');
       if (bastionHost) writes.validateWazuhInput(bastionHost, 'ip', 'bastionHost');
       writes.validateWazuhInput(sshUser, 'sshUser', 'ssh_user');
@@ -223,4 +236,4 @@ const WAZUH_GATED_TOOLS = {
     }, ['command', 'agent_ids', 'reason']),
 };
 
-module.exports = { WAZUH_GATED_TOOLS, wazuhWrite, OPS, _ensureConfigured: ensureConfigured };
+module.exports = { WAZUH_GATED_TOOLS, wazuhWrite, OPS, _ensureConfigured: ensureConfigured, _deployManagerHost: deployManagerHost };

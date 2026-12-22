@@ -78,6 +78,14 @@ export const vault = {
     path: ({ orgId }) => `/api/orgs/${orgId}/vault`,
     tags: ['live-write'],
   },
+  // VAULT-OAUTH: copy a credential from another org the caller belongs to into :orgId (the alias of
+  // /integrations/copy-from). secrets.write is needed in both orgs; the secret is never returned.
+  'vault.copy-from': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, id }) => `/api/orgs/${orgId}/vault/copy-from/${id}`,
+    tags: ['live-write'],
+  },
   'vault.cross-org.list': {
     method: 'GET',
     service: 'auth',
@@ -170,19 +178,25 @@ export const vault = {
     method: 'POST',
     service: 'auth',
     // Rewritten server-side: /orgs/:orgId/vault/leases/... -> /orgs/:orgId/integrations/leases/...
-    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${leaseId}/approve`,
+    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${encodeURIComponent(leaseId)}/approve`,
     tags: ['live-write'],
   },
   'vault.leases.deny': {
     method: 'POST',
     service: 'auth',
-    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${leaseId}/deny`,
+    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${encodeURIComponent(leaseId)}/deny`,
     tags: ['live-write'],
   },
   'vault.leases.list': {
     method: 'GET',
     service: 'auth',
     path: ({ orgId }) => `/api/orgs/${orgId}/vault/leases`,
+    tags: ['live-safe'],
+  },
+  'vault.leases.show': {
+    method: 'GET',
+    service: 'auth',
+    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${encodeURIComponent(leaseId)}`,
     tags: ['live-safe'],
   },
   'vault.leases.request': {
@@ -194,7 +208,7 @@ export const vault = {
   'vault.leases.revoke': {
     method: 'POST',
     service: 'auth',
-    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${leaseId}/revoke`,
+    path: ({ orgId, leaseId }) => `/api/orgs/${orgId}/vault/leases/${encodeURIComponent(leaseId)}/revoke`,
     tags: ['live-write'],
   },
   'vault.list': {

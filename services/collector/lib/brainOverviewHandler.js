@@ -163,6 +163,7 @@ function createGetOverviewHandler({
   fetchFn,
   orgTimeoutMs = ORG_TIMEOUT_MS,
   brainTimeoutMs = BRAIN_TIMEOUT_MS,
+  isOrgLicensedFn,
 } = {}) {
   return async function handleGetOverview(req, res) {
     let orgIds;
@@ -176,6 +177,17 @@ function createGetOverviewHandler({
     if (orgIds === null) {
       return res.status(502).json({ error: 'org resolution failed' });
     }
+    // quox#489 (VULCAN 2026-12-21): the route gate checks a user only on the
+    // token's org, but this sums every org they belong to. Keep only the orgs
+    // licensed for Quox Brain, so a paid current org cannot read the totals of
+    // an unlicensed one. A lookup that throws drops the org (fail closed).
+    if (typeof isOrgLicensedFn === 'function' && orgIds.length > 0) {
+      const verdicts = await Promise.all(orgIds.map(async (id) => {
+        try { return await isOrgLicensedFn(id); } catch (_) { return false; }
+      }));
+      orgIds = orgIds.filter((_, i) => verdicts[i] === true);
+    }
+
     if (orgIds.length === 0) {
       return res.json({ total: 0, orgs: [] });
     }

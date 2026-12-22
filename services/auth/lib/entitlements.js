@@ -196,6 +196,24 @@ const GOVERNED_PLUGIN_IDS = [
     // hold the entitlement before an auth rebuild with these ids, and the SIGNED catalogue (quox.ai) must list
     // them too, or a box running on the signed catalogue leaves them ungoverned (fail-open).
     'brandq', 'contentq', 'contentops',
+    // AQ-1B (AssistantQ plan v6, 3.1.6): the AssistantQ bundle id, governed from day one like dev-suite-bundle. The
+    // quox-website minter expands `assistantq@orgs=N` onto its catalogue grants (assistantq, inboxq, calendar-q,
+    // action-tracker, notesq, contactsq); member plugins keep checking their own id, nothing here reads `grants`.
+    // LOCKOUT ORDER: the signed catalogue that governs assistantq must not be installed before the owner licence
+    // carries it (tests/assistantq-bundle-licence-gate.test.js).
+    'assistantq',
+    // STRIPE-LAUNCH (owner card 01M98P8ANQYW847SF8AHW6YAPV, 2026-12-07): all six social plugins are sold. linkedin,
+    // youtube and x were already here; tiktok, instagram and facebook were priced but ungoverned (free to every org).
+    // Their collector mounts (requirePluginEntitlement), connector bridge map and agent mirror already name these ids.
+    // LOCKOUT WARNING as above: the SIGNED catalogue (quox.ai) must list them too, or a box running on it leaves them
+    // ungoverned; and on a fallback box an org without the entitlement loses the first-party install row at the next
+    // reconciliation (utils/firstPartyProvision.js). No grandfather path exists.
+    'tiktok', 'instagram', 'facebook',
+    // STRIPE-LAUNCH (2026-12-11): governed in the owner-signed 12-10 catalogue (data/signed-catalog.json) but absent
+    // here, so a box with no valid signed catalogue served them free. Bundle ids: member plugins still check their own
+    // ids, nothing here reads `grants`. tests/fallback-governed-matches-signed-catalog.test.js keeps step. (quoxbox is
+    // excused in signedCatalog.js DELIBERATELY_UNGOVERNED_IDS instead: website pluginCatalog.js cannot issue it.)
+    'memory-tier', 'qintel-bundle', 'social-bundle',
 ];
 
 /**

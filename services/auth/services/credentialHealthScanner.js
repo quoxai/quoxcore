@@ -271,7 +271,51 @@ export function runHealthScan(orgId) {
 }
 
 /**
+ * VAULT-OAUTH: (org_id, action, created_at DESC) index on audit_events so getVaultActivity can
+ * SEEK an org's integration.* rows instead of walking the org's whole audit history.
+ *
+ * NOT created by a boot migration: on a large live audit_events table the build reads the whole
+ * table once, which must never sit in front of listen(). server.js schedules it AFTER listen
+ * (scheduleVaultActivityIndex, setImmediate), once, idempotent. Until it exists the range query
+ * still runs correctly on idx_audit_org_ts (the old per-org walk, no faster, no slower).
+ */
+export const VAULT_ACTIVITY_INDEX = 'idx_audit_org_action_ts';
+
+export function ensureVaultActivityIndex(db = getDb()) {
+    db.exec(`CREATE INDEX IF NOT EXISTS ${VAULT_ACTIVITY_INDEX} ON audit_events(org_id, action, created_at DESC)`);
+}
+
+/**
+ * Defers ensureVaultActivityIndex to a later tick so the caller (the HTTP server's listen
+ * callback) answers /health first. Non-fatal: a failure is logged and getVaultActivity keeps
+ * working on idx_audit_org_ts.
+ *
+ * @param {object} [options]
+ * @param {object} [options.logger=console]
+ * @param {(ok: boolean) => void} [options.onComplete] completion hook (tests)
+ */
+export function scheduleVaultActivityIndex(db, options = {}) {
+    const { logger = console, onComplete } = options;
+    setImmediate(() => {
+        const started = Date.now();
+        try {
+            ensureVaultActivityIndex(db);
+            logger.log?.(`[VaultActivity] ${VAULT_ACTIVITY_INDEX} ready (${Date.now() - started} ms)`);
+            onComplete?.(true);
+        } catch (err) {
+            logger.error?.(`[VaultActivity] ${VAULT_ACTIVITY_INDEX} build failed (non-fatal): ${err.message}`);
+            onComplete?.(false);
+        }
+    });
+}
+
+/**
  * Get recent vault activity from audit_events
+ *
+ * Filters integration.* with a range ('/' is the next ASCII char after '.'), not LIKE, so the
+ * query seeks idx_audit_org_action_ts (built post-listen, see scheduleVaultActivityIndex) instead
+ * of walking the org's whole audit history. Every integration audit action is written lowercase
+ * (AuditActions.INTEGRATION_*).
  *
  * @param {string} orgId
  * @param {Object} options
@@ -290,7 +334,7 @@ export function getVaultActivity(orgId, options = {}) {
                    metadata_json, created_at
             FROM audit_events
             WHERE org_id = ?
-              AND action LIKE 'integration.%'
+              AND action >= 'integration.' AND action < 'integration/'
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
         `).all(orgId, limit, offset);

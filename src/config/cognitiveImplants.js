@@ -72,7 +72,7 @@ export const COGNITIVE_IMPLANTS = {
     name: 'RepoBrain',
     type: 'core',
     // Standalone product (see licenseValidator PLUGIN_TIERS 'quox-nucleus':
-    // 'tier_b' and quox-nucleus.json, $50 one-time) — not one of the twelve
+    // 'tier_b' and quox-nucleus.json, $39 one-time) — not one of the twelve
     // QuoxMind faculties, not gated by quoxmind-pro/complete.
     kind: 'product',
     tier: 'free',

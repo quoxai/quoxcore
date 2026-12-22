@@ -13,6 +13,9 @@
  *   brand_create  POST auth /api/orgs/:org/brands                          creates a brand named in the person's own words
  *                                                                          (CONTENT-OPS follow-up: 'set up our brand' on an org with none)
  *
+ * brand_record and brand_create are HELD for a person (VULCAN 2026-12-08): each call files ONE approval card through the
+ * shared gate and writes only on the caller's next turn once a person approved it (see "the hold" below).
+ *
  * Every call carries the caller's own bearer (ctx.token; on a Claude CLI turn the held session bearer, because
  * every name here is in OBO_TOOLS, lib/turnBearerStore.js). So the routes' own gates apply exactly as for
  * `quox brand`: brandq licence, org membership, ORG_MANAGE_SETTINGS on the write. No new service-key write path.
@@ -191,8 +194,10 @@ function buildRecordEntries(input, now = new Date().toISOString()) {
   return { basis, entries, firstQuote: str(raw[0].quote) };
 }
 
+// CONTENT-OPS 2026-12-08 (VULCAN): always the server's own words, never an agent-supplied summary, which would sit
+// outside what the person approved.
 function changeReason(input, basis, firstQuote, n) {
-  const summary = str(input && input.summary) || `${basis === 'stated' ? 'stated' : 'accepted'} ${n === 1 ? '1 entry' : `${n} entries`}: "${firstQuote}"`;
+  const summary = `${basis === 'stated' ? 'stated' : 'accepted'} ${n === 1 ? '1 entry' : `${n} entries`}: "${firstQuote}"`;
   return `chat: ${summary}`.slice(0, 200);
 }
 
@@ -204,6 +209,221 @@ function notInQuote(quote, values) {
 
 const MAX_NAME = 120;
 const MAX_DOMAINS = 10;
+
+/**
+ * The brand_record write itself (validate, GET the brand, merge by the write rule, PUT the definition as the caller).
+ * Exported so the write rule is pinned on its own (test/brandCanonTools.test.js).
+ */
+async function writeBrandRecord(input, ctx) {
+  const refused = needOrgAndUser(ctx, 'brand_record');
+  if (refused) return refused;
+  const built = buildRecordEntries(input);
+  if (built.refused) return built.refused;
+  const p = await pickBrand(input, ctx);
+  if (p.failed) return p.failed;
+  const cur = await call('GET', brandPath(ctx, p.brand), ctx, { brand: p.brand });
+  if (cur.failed) return cur.failed;
+  const merged = mergeFacetEntries(cur.data.definition, built.entries);
+  if (!merged.written) {
+    return {
+      success: false,
+      error: 'nothing_written',
+      refused: merged.refused,
+      message: 'Nothing was written: each of those already has a confirmed answer, and a guess never replaces a confirmed answer. Only a new answer the person states can replace it.',
+    };
+  }
+  const put = await call('PUT', `${brandPath(ctx, p.brand)}/definition`, ctx, {
+    body: { definition: merged.definition, change_reason: changeReason(input, built.basis, built.firstQuote, merged.written) },
+    brand: p.brand,
+  });
+  if (put.failed) return put.failed;
+  return {
+    success: true,
+    brand: p.brand,
+    basis: built.basis,
+    written: merged.written,
+    refused: merged.refused,
+    revision: put.data.revision ?? (put.data.brand && put.data.brand.current_revision),
+    digest: put.data.digest,
+  };
+}
+
+/** brand_create's own-words check. Returns { name, slug, domains, quote } or { refused } (no call made). */
+function validateCreate(input) {
+  const quote = str(input && input.quote);
+  if (!quote) return { refused: { success: false, error: 'quote_required', message: "Nothing was created: give a short quote of the person's own words naming the brand." } };
+  const name = str(input.name);
+  if (!name || name.length > MAX_NAME) return { refused: { success: false, error: 'name_required', message: 'Ask the person what the brand is called; a brand needs a name.' } };
+  const slug = str(input.slug);
+  const domains = Array.isArray(input.domains) ? input.domains.map(str).filter(Boolean).slice(0, MAX_DOMAINS) : [];
+  const missing = notInQuote(quote, [name, ...(slug ? [slug] : []), ...domains]);
+  if (missing.length) {
+    return { refused: { success: false, error: 'not_in_quote', message: `Nothing was created: ${missing.map((m) => `'${m}'`).join(', ')} is not in the person's own words. Use the name (and domains) exactly as they said them, or ask them.` } };
+  }
+  return { name, slug, domains, quote };
+}
+
+/** The brand_create write itself (POST auth brands as the caller). Exported so the own-words rule is pinned on its own. */
+async function writeBrandCreate(input, ctx) {
+  const refused = needOrgAndUser(ctx, 'brand_create');
+  if (refused) return refused;
+  const v = validateCreate(input);
+  if (v.refused) return v.refused;
+  const body = { name: v.name, change_reason: `chat: created "${v.quote}"`.slice(0, 200) };
+  if (v.slug) body.slug = v.slug.slice(0, MAX_REF);
+  if (v.domains.length) body.domains = v.domains;
+  const r = await call('POST', `${orgPath(ctx)}/brands`, ctx, { body, brand: v.slug || v.name });
+  if (r.failed) return r.failed;
+  return { success: true, brand: r.data.brand, revision: r.data.revision, digest: r.data.digest };
+}
+
+// ── the hold (VULCAN 2026-12-08, owner rule "no agent changes the brand; a person decides") ──
+// brand_record and brand_create are in AGENT_ALWAYS_PROPOSE_TOOLS (never DIRECT_REQUEST_OK_TOOLS): every call files ONE
+// approval card through the shared boundary (approvalGate.withApprovalGate), the same one content_queue uses. Nothing in
+// this file decides approval. The brand routes need the caller's own bearer (ORG_MANAGE_SETTINGS on the write), which
+// only their live turn carries, so the tools are CALLER_SESSION_RESUME_TOOLS (toolApprovalStore.js): the inbox resume
+// records the person's yes and the write runs on the caller's next turn, re-invoked with _approvalId, once, bound by
+// the gate to the approved input (fingerprint), the tool, the org and (checked here) the person who asked.
+
+const mdEscape = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#]/g, (c) => `\\${c}`);
+const clipText = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const showValue = (v) => clipText(typeof v === 'string' ? v : JSON.stringify(v), 300);
+
+/** The gate input for brand_record: the fields being written, in a fixed shape (so a re-call fingerprints the same). */
+async function recordGateInput(input, ctx) {
+  const built = buildRecordEntries(input);
+  if (built.refused) return { refused: built.refused };
+  const p = await pickBrand(input, ctx);
+  if (p.failed) return { refused: p.failed };
+  const entries = input.entries.map((e) => {
+    const out = { facet: e.facet, key: e.key.trim(), value: e.value, quote: str(e.quote) };
+    if (built.basis === 'stated') {
+      if (str(e.question_id)) out.question_id = str(e.question_id);
+    } else {
+      const s = e.source;
+      out.source = { kind: s.kind, ref: str(s.ref), ...(str(s.quote) ? { quote: str(s.quote) } : {}) };
+      const c = Number(e.confidence);
+      if (Number.isFinite(c) && c >= 0 && c <= 1) out.confidence = c;
+    }
+    return out;
+  });
+  const gi = { brand: p.brand, basis: built.basis, entries };
+  // CONTENT-OPS 2026-12-08: no agent free text in what the person approves; the revision reason is the server's own
+  // (changeReason), so a resume that re-sends the same entries matches the approval (ev_mxervlhw_c87200).
+  return { gateInput: gi };
+}
+
+/** The gate input for brand_create: name, short name, domains and the quoted words. */
+function createGateInput(input) {
+  const v = validateCreate(input);
+  if (v.refused) return { refused: v.refused };
+  const gi = { name: v.name, quote: v.quote };
+  if (v.slug) gi.slug = v.slug;
+  if (v.domains.length) gi.domains = v.domains;
+  return { gateInput: gi };
+}
+
+/**
+ * An approval id presented on a call must be this person's own card for this tool in this org. Checked before the gate
+ * (so another person's call cannot burn the asker's approval) and again in the effect. null when it is.
+ */
+function approvalNotTheirs(tool, approvalId, ctx) {
+  if (!approvalId) return null;
+  const row = require('./toolApprovalStore.js').getByApprovalId(String(approvalId));
+  if (!row) return null; // an unknown id is answered by the gate itself
+  if (row.tool_name !== tool || String(row.org_id || '') !== String(ctx.orgId)
+    || !row.user_id || String(row.user_id) !== String(ctx.userId || '')) {
+    return { success: false, error: 'approval_user_mismatch', written: false, message: `Nothing was written: that approval was given for another person's ${tool} request; it runs only in their own session.` };
+  }
+  return null;
+}
+
+/** Run one held brand write through the shared gate. */
+async function heldBrandWrite(tool, input, ctx, buildGateInput, write) {
+  const gateInput = {};
+  const approvalId = input && typeof input._approvalId === 'string' && input._approvalId ? input._approvalId : null;
+  // Runs INSIDE withApprovalGate before any card and before any approved run: it can only refuse.
+  const preCardRefusal = async () => {
+    const refused = needOrgAndUser(ctx, tool);
+    if (refused) return refused;
+    if (!ctx.userId) return { success: false, error: 'org_context_required', message: `${tool} needs a signed-in person with organisation context.` };
+    const theirs = approvalNotTheirs(tool, approvalId, ctx);
+    if (theirs) return theirs;
+    const built = await buildGateInput(input || {}, ctx);
+    if (built.refused) return built.refused;
+    Object.assign(gateInput, built.gateInput, approvalId ? { _approvalId: approvalId } : {});
+    return null;
+  };
+  const effect = async () => {
+    const claimed = (ctx && ctx._claimedApproval) || {};
+    const id = gateInput._approvalId || claimed.approval_id || null;
+    if (!id) return { success: false, error: 'no_approval', written: false, message: 'Nothing was written: no approval from a person covers this brand change.' };
+    const theirs = approvalNotTheirs(tool, id, ctx);
+    if (theirs) return theirs;
+    const { _approvalId, ...fields } = gateInput;
+    return write(fields, ctx);
+  };
+  const res = await require('./approvalGate').withApprovalGate(tool, gateInput, effect, ctx || {}, { preCardRefusal });
+  if (res && res.pending) {
+    const verb = tool === 'brand_create' ? 'create it' : 'write it';
+    return {
+      ...res,
+      written: false,
+      message: `${res.message || 'Approval required.'} Nothing has been written to the brand. A person decides: once they approve the card, call ${tool} again with the same input plus _approvalId to ${verb} once, as you.`,
+    };
+  }
+  return res;
+}
+
+/** The approval card for brand_record / brand_create: what would be written, to which brand, in the person's words. */
+function describeBrandProposal(toolName, input = {}, ctx = {}) {
+  const agentLabel = String((ctx && ctx.agentId) || 'agent').toUpperCase();
+  if (toolName === 'brand_create') {
+    const name = str(input.name);
+    if (!name || !str(input.quote)) throw new Error('approval_undescribed: brand_create names no brand or quote (refused before anything was filed)');
+    const lines = [
+      `**${agentLabel}** asks to create a brand in this organisation (it becomes the default if it is the first).`,
+      '',
+      `- Name: ${mdEscape(name)}`,
+      ...(str(input.slug) ? [`- Short name: ${mdEscape(input.slug)}`] : []),
+      ...(Array.isArray(input.domains) && input.domains.length ? [`- Domains: ${input.domains.map(mdEscape).join(', ')}`] : []),
+      '',
+      'In the person\'s own words:',
+      `> ${mdEscape(str(input.quote))}`,
+      '',
+      'Approving this creates exactly this brand once; any other name needs a new approval.',
+    ];
+    return {
+      targetId: `brand:${name}`,
+      reason: '',
+      title: `${agentLabel} proposes: create the brand ${clipText(name, 60)}`,
+      bodyMd: lines.join('\n'),
+      what: { action: 'create a brand', target: `brand ${name}`, summary: clipText(`create the brand ${name}`, 200) },
+    };
+  }
+  const brand = str(input.brand);
+  const entries = Array.isArray(input.entries) ? input.entries : [];
+  if (!brand || !entries.length) throw new Error('approval_undescribed: brand_record names no brand or entries (refused before anything was filed)');
+  const basisText = input.basis === 'stated' ? 'answers the person stated (written as confirmed)' : 'proposals the person accepted (written as guesses, keeping their source)';
+  const lines = [
+    `**${agentLabel}** asks to write ${entries.length === 1 ? '1 entry' : `${entries.length} entries`} to the brand **${mdEscape(brand)}**: ${basisText}.`,
+    '',
+  ];
+  for (const e of entries) {
+    lines.push(`- ${mdEscape(`${e.facet}.${e.key}`)} = ${mdEscape(showValue(e.value))}`);
+    lines.push(`  > ${mdEscape(clipText(String(e.quote || ''), MAX_QUOTE))}`);
+    if (e.source && e.source.ref) lines.push(`  source: ${mdEscape(e.source.kind)} ${mdEscape(clipText(String(e.source.ref), 200))}`);
+  }
+  lines.push('', 'Approving this writes exactly these values once; any other value needs a new approval. A guess never replaces a confirmed answer.');
+  const paths = entries.map((e) => `${e.facet}.${e.key}`).join(', ');
+  return {
+    targetId: `brand:${brand}`,
+    reason: '',
+    title: `${agentLabel} proposes: change the brand ${clipText(brand, 40)} (${clipText(paths, 80)})`,
+    bodyMd: lines.join('\n'),
+    what: { action: 'write brand facet entries', target: `brand ${brand}`, summary: clipText(`write ${paths} to the brand ${brand}`, 200) },
+  };
+}
 
 const BRAND_PARAM = { brand: { type: 'string', description: "The brand's slug or id (from brand_list). Omit for the organisation's default brand." } };
 
@@ -366,7 +586,7 @@ const BRAND_CANON_TOOLS = {
 
   brand_record: {
     name: 'brand_record',
-    description: "Write facet entries to a brand, ONLY for what the person said or explicitly accepted in this conversation. basis 'stated': answers the person typed (written confirmed, source answer). basis 'accepted_proposal': brand_ingest proposals the person explicitly said to keep (written as guesses, keeping the proposal's source). Every entry needs quote: a short quote of the person's own words (their answer, or their words accepting the proposal); without it nothing is written. Never record your own suggestions or inferences. A guess never replaces a confirmed entry; a new stated answer does. Rules cannot be changed here.",
+    description: "Write facet entries to a brand, ONLY for what the person said or explicitly accepted in this conversation. basis 'stated': answers the person typed (written confirmed, source answer). basis 'accepted_proposal': brand_ingest proposals the person explicitly said to keep (written as guesses, keeping the proposal's source). Every entry needs quote: a short quote of the person's own words (their answer, or their words accepting the proposal); without it nothing is written. Never record your own suggestions or inferences. A guess never replaces a confirmed entry; a new stated answer does. Rules cannot be changed here. Every call files ONE approval card a person decides (even when the person asked you): nothing is written until they approve it; then call again with the same input plus _approvalId to write it once. Never say it was written before the result says so.",
     input_schema: {
       type: 'object',
       properties: {
@@ -393,48 +613,16 @@ const BRAND_CANON_TOOLS = {
             required: ['facet', 'key', 'value', 'quote'],
           },
         },
-        summary: { type: 'string', description: 'A few words for the revision history (optional).' },
+        _approvalId: { type: 'string', description: 'After a person approved the card: its approval id, to write the approved entries once.' },
       },
       required: ['basis', 'entries'],
     },
-    execute: async (input, ctx) => {
-      const refused = needOrgAndUser(ctx, 'brand_record');
-      if (refused) return refused;
-      const built = buildRecordEntries(input);
-      if (built.refused) return built.refused;
-      const p = await pickBrand(input, ctx);
-      if (p.failed) return p.failed;
-      const cur = await call('GET', brandPath(ctx, p.brand), ctx, { brand: p.brand });
-      if (cur.failed) return cur.failed;
-      const merged = mergeFacetEntries(cur.data.definition, built.entries);
-      if (!merged.written) {
-        return {
-          success: false,
-          error: 'nothing_written',
-          refused: merged.refused,
-          message: 'Nothing was written: each of those already has a confirmed answer, and a guess never replaces a confirmed answer. Only a new answer the person states can replace it.',
-        };
-      }
-      const put = await call('PUT', `${brandPath(ctx, p.brand)}/definition`, ctx, {
-        body: { definition: merged.definition, change_reason: changeReason(input, built.basis, built.firstQuote, merged.written) },
-        brand: p.brand,
-      });
-      if (put.failed) return put.failed;
-      return {
-        success: true,
-        brand: p.brand,
-        basis: built.basis,
-        written: merged.written,
-        refused: merged.refused,
-        revision: put.data.revision ?? (put.data.brand && put.data.brand.current_revision),
-        digest: put.data.digest,
-      };
-    },
+    execute: async (input, ctx) => heldBrandWrite('brand_record', input, ctx, recordGateInput, writeBrandRecord),
   },
 
   brand_create: {
     name: 'brand_create',
-    description: "Create a brand for this organisation, when it has none yet or the person asks for another. Use only what the person said: the name (and any website domains or short name) must appear in their own words, given as quote; never invent a name. The first brand becomes the default. Starts empty; then ask your first 2 or 3 questions or offer to read their site.",
+    description: "Create a brand for this organisation, when it has none yet or the person asks for another. Use only what the person said: the name (and any website domains or short name) must appear in their own words, given as quote; never invent a name. The first brand becomes the default. Starts empty; then ask your first 2 or 3 questions or offer to read their site. Every call files ONE approval card a person decides (even when the person asked you): nothing is created until they approve it; then call again with the same input plus _approvalId to create it once. Never say it was created before the result says so.",
     input_schema: {
       type: 'object',
       properties: {
@@ -442,30 +630,12 @@ const BRAND_CANON_TOOLS = {
         slug: { type: 'string', description: 'A short name, only if the person gave one (otherwise it is made from the name).' },
         domains: { type: 'array', items: { type: 'string' }, description: "The brand's website domains, only those the person named." },
         quote: { type: 'string', description: "A short quote of the person's own words naming the brand (and any domains or short name)." },
+        _approvalId: { type: 'string', description: 'After a person approved the card: its approval id, to create the approved brand once.' },
       },
       required: ['name', 'quote'],
     },
-    execute: async (input, ctx) => {
-      const refused = needOrgAndUser(ctx, 'brand_create');
-      if (refused) return refused;
-      const quote = str(input && input.quote);
-      if (!quote) return { success: false, error: 'quote_required', message: "Nothing was created: give a short quote of the person's own words naming the brand." };
-      const name = str(input.name);
-      if (!name || name.length > MAX_NAME) return { success: false, error: 'name_required', message: 'Ask the person what the brand is called; a brand needs a name.' };
-      const slug = str(input.slug);
-      const domains = Array.isArray(input.domains) ? input.domains.map(str).filter(Boolean).slice(0, MAX_DOMAINS) : [];
-      const missing = notInQuote(quote, [name, ...(slug ? [slug] : []), ...domains]);
-      if (missing.length) {
-        return { success: false, error: 'not_in_quote', message: `Nothing was created: ${missing.map((m) => `'${m}'`).join(', ')} is not in the person's own words. Use the name (and domains) exactly as they said them, or ask them.` };
-      }
-      const body = { name, change_reason: `chat: created "${quote}"`.slice(0, 200) };
-      if (slug) body.slug = slug.slice(0, MAX_REF);
-      if (domains.length) body.domains = domains;
-      const r = await call('POST', `${orgPath(ctx)}/brands`, ctx, { body, brand: slug || name });
-      if (r.failed) return r.failed;
-      return { success: true, brand: r.data.brand, revision: r.data.revision, digest: r.data.digest };
-    },
+    execute: async (input, ctx) => heldBrandWrite('brand_create', input, ctx, async (i) => createGateInput(i), writeBrandCreate),
   },
 };
 
-module.exports = { BRAND_CANON_TOOLS, BRAND_TOOL_NAMES, mergeFacetEntries, buildRecordEntries };
+module.exports = { BRAND_CANON_TOOLS, BRAND_TOOL_NAMES, mergeFacetEntries, buildRecordEntries, writeBrandRecord, writeBrandCreate, describeBrandProposal };

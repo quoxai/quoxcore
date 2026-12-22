@@ -1169,6 +1169,27 @@ Proposal payload (--propose): {"scope":"sender"|"domain","target":"<address or d
       printSuccess(`Proposal ${proposalId} withdrawn; nothing was approved or denied${extra}.`);
     });
 
+  // ── folders (quox#2215: the names `quox mail move --to` takes) ─────────
+
+  mail
+    .command('folders')
+    .description('List the folders on a mailbox (its real IMAP folders, or Gmail labels), with stored message counts. The paths are what quox mail move --to takes.')
+    .requiredOption('--account <id>', 'account ID')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('inboxq.folders.tree');
+      const data = await client.get(ep.path, { service: ep.service, query: { accountId: options.account } });
+      if (isJsonOutput(program)) return printJson(data);
+      formatOutput({
+        columns: ['path', 'stored', 'watched'],
+        headers: [data.gmail ? 'Label' : 'Folder', 'Stored', 'Synced'],
+        rows: (data.folders || []).map((f) => ({ ...f, watched: f.watched ? 'yes' : 'no' })),
+      }, { format: program.opts().output });
+      if (data.live === false) {
+        printFailure('Could not reach the mail server, so this list is what Quox already knows (synced folders, filing folders and folders holding stored mail), not a live read.');
+      }
+    });
+
   // ── moves (AQ-9E U2: reversible moves) ─────────────────────────────────
 
   mail

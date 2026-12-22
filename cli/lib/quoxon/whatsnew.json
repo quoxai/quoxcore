@@ -1512,5 +1512,21 @@
   "title": "A window left open goes still",
   "text": "After a minute with no typing, or when you switch away from the terminal, Quox CLI stops animating the running list and checks it once a minute instead of every few seconds, so a window left open overnight no longer keeps a CPU core busy. Any key brings it straight back.",
   "since": "0.4.0"
+ },
+ {
+  "id": "quoxon-2026-12-18-dragons-full-and-screensaver",
+  "date": "2026-12-18T23:28:05Z",
+  "title": "Full-size hand-off dragons, and /screensaver",
+  "text": "When work is handed to another agent, its dragon now draws full size and animated, scaling down to fit a smaller window. /screensaver shows the whole dragon pantheon full screen; any key returns you to where you were.",
+  "since": "0.4.0",
+  "try": "/screensaver"
+ },
+ {
+  "id": "quoxon-2026-12-18-compact-slot",
+  "date": "2026-12-18T23:45:00Z",
+  "title": "Compact another session from here",
+  "text": "/compact <slot> (or /slot compact <slot>) asks the session holding that slot to compact, the same as quox slot control <slot> compact --wait. Only a human org owner or admin may. Its keeper acks within 40 seconds and you see its answer, or that no ack came. /compact on its own still compacts this conversation.",
+  "since": "0.4.0",
+  "try": "/compact <slot>"
  }
 ]

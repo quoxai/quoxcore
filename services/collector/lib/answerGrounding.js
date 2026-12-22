@@ -36,6 +36,9 @@ function loadCommandTree() {
 // Global flags that take a value (`quox -p moo inbox ...`).
 const VALUE_FLAGS = new Set(['-p', '--profile', '-o', '--output', '--agent', '--org', '--model', '--provider']);
 const WORD = /^[a-z][a-z0-9-]*$/;
+// English joining words: in running prose "quox" before one of these is the agent account's name ("coo, quox and
+// sentinel"), not a command (identity-member-total ev_mxwssudt_978e10). Only for prose: `quox and` as code still flags.
+const PROSE_JOINERS = new Set(['and', 'or', 'nor', 'but', 'is', 'are', 'was', 'were', 'has', 'have', 'had', 'with', 'to', 'of', 'in', 'on', 'at', 'for', 'as', 'by', 'from', 'then', 'also', 'itself', 'too']);
 
 /** -> [{ mention, reason }] for every `quox ...` mention not in the tree. */
 function findInventedCommands(answer, tree = loadCommandTree(), evidence = '') {
@@ -53,6 +56,7 @@ function findInventedCommands(answer, tree = loadCommandTree(), evidence = '') {
     while (i < toks.length && toks[i].startsWith('-')) { i += VALUE_FLAGS.has(toks[i]) ? 2 : 1; }
     const verb = toks[i];
     if (!verb || !WORD.test(verb)) continue;
+    if (m[0][0] !== '`' && PROSE_JOINERS.has(verb) && !Object.prototype.hasOwnProperty.call(tree, verb)) continue;
     let mention = `quox ${verb}`;
     let reason = null;
     if (!Object.prototype.hasOwnProperty.call(tree, verb)) reason = 'not a quox command';

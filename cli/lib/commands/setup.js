@@ -7,6 +7,7 @@ import { formatDetail, printSuccess, printInfo } from '../core/output.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxApiError, QuoxValidationError } from '../core/errors.js';
 import { confirmDestructive } from '../core/confirm.js';
+import { isFreePlugin, claimFreeCommand } from '../core/freePlugins.js';
 import { passwordProblem } from '../quoxon/onboarding/finish.js';
 import {
   renderLinkCard, renderLinkedCard, linkedDetails, startWaiting, colorFor, animateFor,
@@ -143,16 +144,32 @@ function enrichLicenseError(err) {
       + '(or release it in the quox.ai admin), then retry.');
   } else if (code === 'LICENSE_REQUIRED') {
     const plugin = body.plugin || body.requiredPlugin;
-    lines.push(plugin
-      ? `A licence entitlement is required for \`${plugin}\`.`
-      : 'A licence entitlement is required for this capability.');
-    lines.push('Activate a licence that covers it with `quox setup license activate --key-file <path>`, '
-      + 'then confirm with `quox setup license status`.');
+    if (isFreePlugin(plugin, body)) {
+      // OPERATION-STRIPE F49: a free plugin is claimed, never bought with a key file.
+      lines.push(`\`${plugin}\` is free, but this install has not claimed it yet.`);
+      lines.push(`Claim it with \`${claimFreeCommand(plugin)}\`, then confirm with \`quox setup license status\`.`);
+    } else {
+      lines.push(plugin
+        ? `A licence entitlement is required for \`${plugin}\`.`
+        : 'A licence entitlement is required for this capability.');
+      lines.push('Activate a licence that covers it with `quox setup license activate --key-file <path>`, '
+        + 'then confirm with `quox setup license status`.');
+    }
   } else {
     return err;
   }
 
   return new QuoxApiError(err.status, err.code || code, lines.join('\n'), err.detail, err.body);
+}
+
+/**
+ * OPERATION-STRIPE F49: say why the free start route refused an id
+ * (services/auth/routes/setup.js: 'not_free' or 'unknown_plugin').
+ */
+function refusalReason(reason) {
+  if (reason === 'not_free') return 'not part of the free tier';
+  if (reason === 'unknown_plugin') return 'not a known plugin';
+  return reason ? String(reason) : 'refused';
 }
 
 /** Pull whatever bound-server identity the activate response carries. */
@@ -486,6 +503,197 @@ export function registerSetupCommands(program, ctx) {
 
         throw new QuoxApiError(410, 'expired_token',
           'The code expired before it was approved. Run `quox setup license link` again for a fresh one.');
+      }
+    });
+
+  // OPERATION-STRIPE F49: claim FREE plugins from the terminal, the CLI twin of
+  // the dashboard's Settings > Plugins "Claim free" button (FreeClaimPanel.jsx).
+  // Same device-code shape as `link`, on the free routes
+  // (services/auth/routes/setup.js /licensing/free/device/start|poll): the
+  // server splits the ids into accepted and refused, and refuses with 403
+  // free_only only when none is free. The box's free-only guard can end a poll
+  // in a terminal contract violation, in which case nothing was stored.
+  license
+    .command('claim-free')
+    .description('Claim free plugins by approving a short code on quox.ai (org owner or admin)')
+    .argument('[pluginIds...]', 'free plugin ids to claim, 1 to 12 (for example: files noc)')
+    .action(async (pluginIdsArg) => {
+      const pluginIds = [...new Set((pluginIdsArg || []).map((id) => String(id).trim()).filter(Boolean))];
+      if (pluginIds.length === 0) {
+        throw new QuoxValidationError('Name at least one free plugin id to claim, for example `quox setup license claim-free files`.');
+      }
+      if (pluginIds.length > 12) {
+        throw new QuoxValidationError(`A claim takes 1 to 12 plugin ids at a time; ${pluginIds.length} were given. Split them into smaller claims.`);
+      }
+      auth.requireAuth();
+      const json = program.opts().output === 'json';
+      const emit = (event) => { if (json) console.log(JSON.stringify(event)); };
+      const again = `Run \`quox setup license claim-free ${pluginIds.join(' ')}\` again for a fresh one.`;
+
+      const startEp = resolveEndpoint('setup.licensing.free.device.start');
+      let started;
+      try {
+        started = await client.post(startEp.path, { service: startEp.service, body: { plugin_ids: pluginIds } });
+      } catch (err) {
+        if (err instanceof QuoxApiError && err.status === 403 && (err.code === 'free_only' || err.body?.error === 'free_only')) {
+          const refused = Array.isArray(err.body?.refused) ? err.body.refused : [];
+          const lines = ['None of those plugins can be claimed free, so nothing was started.'];
+          for (const r of refused) lines.push(`  - ${r.plugin_id}: ${refusalReason(r.reason)}`);
+          lines.push('A paid plugin is activated once it is bought, with the key file from its licence email: `quox setup license activate --key-file quox-license.json`.');
+          throw new QuoxApiError(403, 'free_only', lines.join('\n'), err.detail, err.body);
+        }
+        throw enrichLicenseError(err);
+      }
+
+      const deviceCode = started.device_code;
+      if (!deviceCode || !started.user_code) {
+        throw new QuoxApiError(502, 'malformed_device_start',
+          'The instance did not return a claim code pair. Check that it can reach the licence server.');
+      }
+      const accepted = Array.isArray(started.accepted) ? started.accepted : pluginIds;
+      const refused = Array.isArray(started.refused) ? started.refused : [];
+
+      let interval = Number(started.interval) > 0 ? Number(started.interval) : DEFAULT_LINK_INTERVAL_SECONDS;
+      const expiresIn = Number(started.expires_in) > 0 ? Number(started.expires_in) : 900;
+      const deadline = Date.now() + expiresIn * 1000;
+
+      // The device_code is this box's bearer secret: never emitted or printed.
+      emit({
+        state: 'started',
+        user_code: started.user_code,
+        verification_url: started.verification_url || null,
+        expires_in: expiresIn,
+        interval,
+        accepted,
+        refused,
+      });
+
+      const term = ctx.term || process.stdout;
+      const format = program.opts().output;
+      const pretty = !json && (format === undefined || format === 'table');
+      const color = pretty && colorFor(term);
+      const verificationUrl = started.verification_url || 'https://quox.ai/link';
+      let waiting = null;
+      if (!json) {
+        console.log(`Claiming: ${accepted.join(', ')}`);
+        for (const r of refused) {
+          const line = `Not claimable: ${r.plugin_id} (${refusalReason(r.reason)})`;
+          console.log(color ? chalk.yellow(line) : line);
+        }
+        if (pretty) {
+          console.log(renderLinkCard({
+            userCode: started.user_code, url: verificationUrl, remainingMs: expiresIn * 1000, color, cols: term.columns || 80,
+          }));
+          if (term.isTTY) {
+            waiting = startWaiting({ term, deadline, totalMs: expiresIn * 1000, color, animate: animateFor(term) });
+          }
+        } else {
+          printInfo(`Open ${verificationUrl} and enter this code:`);
+          console.log('');
+          console.log(chalk.bold.cyan(`    ${started.user_code}`));
+          console.log('');
+          printInfo(`The code is good for ${Math.round(expiresIn / 60)} minutes. Waiting for approval...`);
+        }
+      }
+      try {
+        await pollUntilDone();
+      } finally {
+        if (waiting) waiting.stop();
+      }
+      return;
+
+      async function pollUntilDone() {
+        const pollEp = resolveEndpoint('setup.licensing.free.device.poll');
+        let lastState = 'started';
+
+        while (Date.now() < deadline) {
+          await sleepFn(interval * 1000);
+
+          let result;
+          try {
+            result = await client.post(pollEp.path, {
+              service: pollEp.service,
+              body: { device_code: deviceCode, interval },
+            });
+          } catch (err) {
+            // 503: quox.ai blipped; the code is still live upstream.
+            if (err instanceof QuoxApiError && err.status === 503) {
+              if (lastState !== 'unreachable') {
+                emit({ state: 'unreachable', message: err.message });
+                if (waiting) waiting.note('licence server unreachable, still waiting');
+                else if (!json) printInfo('The licence server is unreachable right now. Still waiting...');
+                lastState = 'unreachable';
+              }
+              continue;
+            }
+            // The box's free-only guard refused what quox.ai approved: terminal, nothing stored.
+            if (err instanceof QuoxApiError && (err.body?.state === 'contract_violation' || err.code === 'free_claim_paid_entitlement')) {
+              emit({ state: 'contract_violation', error: err.body?.error || err.code });
+              throw new QuoxApiError(err.status || 502, err.body?.error || 'free_claim_paid_entitlement',
+                'quox.ai approved a key that carries a paid entitlement, and a free claim must never store one, '
+                + 'so this instance refused it. Nothing was claimed. Please report this to Quox support.',
+                err.detail, err.body);
+            }
+            throw enrichLicenseError(err);
+          }
+
+          const state = result.state || 'pending';
+
+          if (state === 'slow_down') {
+            interval = Number(result.interval) > 0 ? Number(result.interval) : interval + 5;
+          } else if (Number(result.interval) > 0) {
+            interval = Number(result.interval);
+          }
+
+          if (state !== lastState) {
+            if (state !== 'approved') emit({ state, interval, ...(result.error ? { error: result.error } : {}) });
+            lastState = state;
+          }
+
+          if (state === 'approved') {
+            const results = Array.isArray(result.results) ? result.results : [];
+            emit({ state: 'approved', results });
+            if (waiting) { waiting.stop(); waiting = null; }
+            const stored = results.filter((r) => r && r.ok);
+            const notStored = results.filter((r) => !r || !r.ok);
+            if (!json) {
+              for (const r of stored) {
+                const ents = (r.lease?.entitlements || []).join(', ') || 'no entitlements listed';
+                const line = `Claimed ${r.license_id}: ${ents}`;
+                console.log(color ? chalk.green(line) : line);
+              }
+              for (const r of notStored) {
+                console.log(`Not stored: ${r?.license_id || 'unnamed licence'} (${r?.error || 'unknown error'})`);
+              }
+            }
+            if (stored.length === 0) {
+              const why = notStored.map((r) => r?.error || 'unknown error').join(', ') || 'no licence came back';
+              throw new QuoxApiError(502, 'free_claim_not_stored',
+                `The claim was approved, but no licence could be stored on this instance (${why}). ${again}`);
+            }
+            if (!json) printSuccess('Free plugins claimed. Confirm with `quox setup license status`.');
+            return;
+          }
+
+          if (state === 'denied') {
+            throw new QuoxApiError(403, 'access_denied', 'The claim was denied on quox.ai. Nothing was claimed.');
+          }
+          if (state === 'expired') {
+            throw new QuoxApiError(410, 'expired_token', `The code expired before it was approved. ${again}`);
+          }
+          if (state === 'consumed') {
+            throw new QuoxApiError(409, 'consumed', `That code was already used. ${again}`);
+          }
+          if (state === 'activation_failed') {
+            throw new QuoxApiError(502, result.error || 'activation_failed',
+              `The approval landed but the licence could not be stored on this instance: ${result.message || result.error || 'unknown error'}. ${again}`);
+          }
+          if (state === 'error') {
+            throw new QuoxApiError(502, result.error || 'device_poll_failed', result.message || 'The free claim failed.');
+          }
+        }
+
+        throw new QuoxApiError(410, 'expired_token', `The code expired before it was approved. ${again}`);
       }
     });
 

@@ -32,6 +32,8 @@
 
 // Lazy: heavy package, loaded on first use so importing agentTools.js stays cheap.
 const realClient = () => require('pg').Client;
+const net = require('net');
+const protectedHosts = require('../protectedHosts.js');
 
 const MAX_ROWS = 1000;
 
@@ -160,6 +162,13 @@ async function runQuery({
     }
   }
 
+  // PROTECTED-HOSTS step 8a (owner card 01M95XY11QS5G18V0F1V14PXCD: an owner device is WATCH ONLY): a WRITE to a
+  // protected device is refused before any connect. A read-only query is a read and stays allowed.
+  if (!readonly) {
+    const refused = await protectedWriteRefusal(connectionConfig);
+    if (refused) return { success: false, ...refused };
+  }
+
   const client = new Client({
     ...connectionConfig,
     statement_timeout: statementTimeoutMs,
@@ -186,6 +195,33 @@ async function runQuery({
     return shapeResult(res);
   } finally {
     try { await client.end(); } catch { /* non-fatal — connection may never have opened */ }
+  }
+}
+
+/** The db host of a connection config: { host } or a postgres:// URL. A unix socket path is local (''). null if unknown. */
+function targetHostOf(cfg) {
+  if (cfg && typeof cfg.host === 'string' && cfg.host.trim()) return cfg.host.trim().startsWith('/') ? '' : cfg.host.trim();
+  if (cfg && typeof cfg.connectionString === 'string') {
+    try {
+      const u = new URL(cfg.connectionString);
+      const h = decodeURIComponent(u.hostname || '').replace(/^\[|\]$/g, '');
+      if (h) return h.startsWith('/') ? '' : h;
+      const q = u.searchParams.get('host');
+      return q ? (q.startsWith('/') ? '' : q) : null;
+    } catch { return null; }
+  }
+  return null;
+}
+async function protectedWriteRefusal(cfg) {
+  const host = targetHostOf(cfg);
+  if (host === '') return null;
+  if (host === null) return { error: 'protected_hosts_unavailable', detail: 'the database host could not be determined, so a write was not allowed (protected-host check)' };
+  try {
+    await protectedHosts.assertNotProtectedResolved(net.isIP(host) ? { ip: host } : { hostname: host }, 'write');
+    return null;
+  } catch (e) {
+    if (e && e.code === 'protected_host') return { error: 'protected_host', detail: 'the database host is a protected device (watch only); nothing was written' };
+    return { error: 'protected_hosts_unavailable', detail: 'the protected-host list could not be checked, so nothing was written' };
   }
 }
 

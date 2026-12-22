@@ -561,12 +561,13 @@ ${notableSec}
  * (QUOXSEO_URL, default http://quoxseo:3110, X-Quoxseo-Org header).
  * A non-2xx is an error, never an empty PDF.
  */
-async function renderSecurityReportPdf(html, { orgId, quoxseoUrl, fetchImpl } = {}) {
+async function renderSecurityReportPdf(html, { orgId, quoxseoUrl, fetchImpl, footerLabel } = {}) {
   const base = quoxseoUrl || process.env.QUOXSEO_URL || 'http://quoxseo:3110';
   const doFetch = fetchImpl || fetch;
   const resp = await doFetch(`${base}/api/v1/render/pdf`, {
     method: 'POST',
-    headers: { 'Content-Type': 'text/html', 'X-Quoxseo-Org': orgId || 'quoxsecurity' },
+    // footerLabel (optional): the caller's own PDF footer, so a sibling's PDF does not carry QuoxSEO's.
+    headers: { 'Content-Type': 'text/html', 'X-Quoxseo-Org': orgId || 'quoxsecurity', ...(footerLabel ? { 'X-Report-Footer': footerLabel } : {}) },
     body: html,
     signal: AbortSignal.timeout(60000),
   });
@@ -646,4 +647,6 @@ module.exports = {
   verifyEngagementWitness,
   verifyEngagementForOrg,
   sealBox,
+  // QINTEL-R5: the shared light print theme, reused by QuoxReports (lib/reports/render.js).
+  REPORT_CSS,
 };

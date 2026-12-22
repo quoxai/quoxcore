@@ -83,6 +83,11 @@ function execDeps(ctx) {
  */
 function isDelegatedHop(ctx = {}) {
   if (Number(ctx._delegationDepth) > 0) return true;
+  // REGRESSIONS 2026-12-08 (journey-approve-from-brief ev_mxe4ijf2_3debf7): the CLI tool route (POST
+  // /api/v1/tools/execute) sets the server-minted delegation invocation but never _delegationDepth, and its
+  // registry lookup can miss, so a delegated inbox_move ran directly. An invocation is minted only for a
+  // delegated hop (delegate_to_agent), never for the human's own sidebar turn, so its presence alone is a hop.
+  if (ctx.delegationInvocation && typeof ctx.delegationInvocation === 'object') return true;
   const conv = ctx.conversationId || ctx.session_id;
   if (!conv || !ctx.orgId) return false;
   const driver = require('./directRequestRegistry.js').driverFor(conv, ctx.orgId);
@@ -309,7 +314,7 @@ const INBOXQ_TOOLS = {
   // AQ-9E (SEER proof fail mail-sync-status): the chat twin of `quox mail sync-status`.
   inbox_sync_status: {
     name: 'inbox_sync_status',
-    description: "Sync health and stored-message count for one connected mailbox, the same read as `quox mail sync-status <accountId>`. Read-only, free, no approval, no IMAP call. `stored` is ALL stored messages across every synced folder (Sent included), unlike inbox_zones which counts triaged incoming mail only: quote `stored` (and perFolder for the breakdown) when asked how many messages are stored or whether the mailbox is up to date, never a sum of zone counts. `syncing` says a run is in flight, `folders` says how many folders have finished backfilling; report lastError and folderErrors plainly as sync problems, never as an empty mailbox. Omit accountId when the person can read exactly one mailbox.",
+    description: "Sync health and stored-message count for one connected mailbox, the same read as `quox mail sync-status <accountId>`. Read-only, free, no approval, no IMAP call. `stored` is ALL stored messages across every synced folder (Sent included), unlike inbox_zones which counts triaged incoming mail only: quote `stored` (and perFolder for the breakdown) when asked how many messages are stored in total or whether the mailbox is up to date, never a sum of zone counts. `syncing` says a run is in flight, `folders` says how many folders have finished backfilling; report lastError and folderErrors plainly as sync problems, never as an empty mailbox. Omit accountId when the person can read exactly one mailbox.",
     input_schema: {
       type: 'object',
       properties: { accountId: { type: 'string', description: 'The connected mailbox id. Optional when you can read exactly one mailbox.' } },
@@ -363,7 +368,7 @@ const INBOXQ_TOOLS = {
 
   inbox_folders: {
     name: 'inbox_folders',
-    description: "List an account's durable custom filing folders (the destinations inbox_propose_move can file into). Read-only, free.",
+    description: "List an account's durable custom filing folders (the destinations inbox_propose_move can file into). Read-only, free. This is NOT the mailbox's folder list: for what folders a mailbox has and how many messages each holds, use inbox_folder_tree.",
     input_schema: {
       type: 'object',
       properties: { accountId: { type: 'string', description: 'The connected mailbox id.' } },
@@ -373,6 +378,38 @@ const INBOXQ_TOOLS = {
       const { accountId } = input || {};
       if (!accountId) return { success: false, error: 'accountId is required' };
       return toToolResult(await _handlers.hListFolders(baseCtx(ctx, { query: { accountId } })));
+    },
+  },
+
+  inbox_folder_tree: {
+    name: 'inbox_folder_tree',
+    description: "List the folders on one connected mailbox (its real IMAP folders, or Gmail labels) with the stored message count in each, the same read as `quox mail folders --account <id>`. Read-only, free, no approval. Use it whenever someone asks what folders a mailbox has or how many messages are in each folder; quote each folder's path and `stored` count. `live:false` means the mail server could not be reached and the list is what Quox already knows: say so plainly. The paths are what inbox_move / inbox_propose_move take. Omit accountId when the person can read exactly one mailbox.",
+    input_schema: {
+      type: 'object',
+      properties: { accountId: { type: 'string', description: 'The connected mailbox id. Optional when you can read exactly one mailbox.' } },
+      required: [],
+    },
+    execute: async (input, ctx) => {
+      let { accountId } = input || {};
+      let resolved = false;
+      if (!accountId) {
+        const bctx = baseCtx(ctx);
+        // AQ-1C: only mailboxes this person owns or reads, never the whole org.
+        const readable = new Set(readableAccountIdsFor(ctx));
+        const accounts = store.listAccounts(bctx.orgId).filter((a) => readable.has(a.id));
+        if (accounts.length === 0) return { success: false, error: 'no mailbox you can read is connected' };
+        if (accounts.length > 1) {
+          return {
+            success: false,
+            error: 'more than one mailbox you can read is connected; pass accountId to pick one',
+            accounts: accounts.map((a) => ({ accountId: a.id, emailAddress: a.emailAddress || null })),
+          };
+        }
+        accountId = accounts[0].id;
+        resolved = true;
+      }
+      const out = toToolResult(await _handlers.hFolderTree(baseCtx(ctx, { query: { accountId } }), execDeps(ctx)));
+      return out.success ? { ...out, accountId, ...(resolved ? { resolvedSoleMailbox: true } : {}) } : out;
     },
   },
 

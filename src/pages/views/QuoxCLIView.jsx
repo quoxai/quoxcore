@@ -14,7 +14,7 @@
  * other sessions running. Each opened app keeps its own terminal, hidden while
  * another is shown, up to the per-person cap (MAX_KEPT_TABS); opening one more
  * ends the least recently shown session first, so a switch never trips the cap.
- * Host tool tabs (btop, qllama), one per tool and host, ride the web terminal
+ * Host tool tabs (btop; qllama became the qllama-deck app in phase 17), one per tool and host, ride the web terminal
  * SSH session (org allowlist, pinned keys); the host chooser lists only hosts
  * that session would accept.
  */

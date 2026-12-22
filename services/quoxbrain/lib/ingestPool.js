@@ -26,7 +26,7 @@ let consecutiveFailures = 0
 let retryAt = 0
 let disabledForProcess = false
 
-const stats = { workerRequests: 0, fallbacks: 0, failures: 0, restarts: 0, starts: 0 }
+const stats = { workerRequests: 0, fallbacks: 0, failures: 0, restarts: 0, starts: 0, requeued: 0 }
 
 function enabled() {
   return String(process.env.QUOXBRAIN_INGEST_WORKER ?? 'true').toLowerCase() !== 'false'
@@ -122,7 +122,9 @@ export async function runIngest(vault, documents, opts = {}) {
         if (!pending.has(id)) return
         pending.delete(id)
         console.error(`[Brain ingest worker] request ${id} did not answer in ${requestTimeoutMs()}ms: terminating the worker`)
-        if (worker === w) { worker = null; noteFailure(); failAll(new Error('ingest worker hung')); w.terminate().catch(() => {}) }
+        // The others were only queued on the hung worker: mark them so they retry on a fresh worker instead of all
+        // falling back in-process at once (2026-12-07 22:15Z: 12 batches did, and the event loop blocked 68 s).
+        if (worker === w) { worker = null; noteFailure(); failAll(Object.assign(new Error('ingest worker hung'), { collateral: true })); w.terminate().catch(() => {}) }
         reject(new Error('ingest worker timed out'))
       }, opts._timeoutMs || requestTimeoutMs())
       if (typeof timer.unref === 'function') timer.unref()
@@ -134,6 +136,13 @@ export async function runIngest(vault, documents, opts = {}) {
     return result
   } catch (err) {
     if (err && err.ingestError) throw err // real ingest error (validation etc): same as in-process, do not retry
+    if (err && err.collateral && !opts._requeued) {
+      // Retry once on a fresh worker after the backoff; runIngest goes in-process only if no worker can start.
+      stats.requeued += 1
+      const wait = Math.min(BACKOFF_CAP_MS, Math.max(0, retryAt - Date.now()))
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+      return runIngest(vault, documents, { ...opts, _requeued: true })
+    }
     stats.fallbacks += 1
     console.error(`[Brain ingest worker] failed (${err.message}), falling back in-process`)
     return ingestDocuments(vault, documents, opts)

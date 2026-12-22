@@ -26,7 +26,7 @@ function parseMistake(cmd) {
     const fixedInner = inner.split("'").join('\\u0027');
     let args;
     try { args = JSON.parse(fixedInner); } catch { return null; }
-    return { head: m[1], fixedInner, tail, args };
+    return { head: m[1], inner, fixedInner, tail, args };
   }
   return null;
 }
@@ -35,6 +35,18 @@ function suggestApostropheFix(cmd) {
   const p = parseMistake(cmd);
   if (!p) return null;
   const fixed = `${p.head}${p.fixedInner}'${p.tail}`;
+  return isAllowedToolExec(fixed) ? fixed : null;
+}
+
+// CONTENT-OPS 2026-12-08 (ev_mxeq63q0_242797): Claude Code decodes a \u0027 escape in the Bash tool input back to a bare
+// apostrophe before this hook sees the command, so the \u0027 one-liner is refused again as the same mistake (BRANDO's
+// brand_record quote, one level down in entries[], reached by no --text-arg form). The shell's own quote form ('"'"',
+// close, a double-quoted apostrophe, reopen) is not an escape, survives that decoding, and the guard already allows it.
+// Same JSON, same person's words. Suggests only.
+function suggestShellQuoteFix(cmd) {
+  const p = parseMistake(cmd);
+  if (!p) return null;
+  const fixed = `${p.head}${p.inner.split("'").join(`'"'"'`)}'${p.tail}`;
   return isAllowedToolExec(fixed) ? fixed : null;
 }
 
@@ -79,4 +91,4 @@ function suggestTextArgFix(cmd, delim) {
   return isAllowedToolExec(fixed) ? fixed : null;
 }
 
-module.exports = { suggestApostropheFix, suggestTextArgFix };
+module.exports = { suggestApostropheFix, suggestShellQuoteFix, suggestTextArgFix };

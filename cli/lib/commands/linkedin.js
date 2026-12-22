@@ -48,7 +48,7 @@ async function executeLinkedInTool({ client, auth, program }, toolName, input) {
 
 function printAwaitingApproval(action, data) {
   const itemRef = data.inbox_item_id || data.approvalId || 'unknown';
-  printSuccess(`${action} filed for owner approval — inbox item ${itemRef} (awaiting approval). Nothing publishes until an approver says yes.`);
+  printSuccess(`${action} filed for owner approval, inbox item ${itemRef} (awaiting approval). Nothing publishes until an approver says yes.`);
   if (data.inbox_item_id) {
     printInfo(`Review and approve: quox inbox get ${data.inbox_item_id}  (or: quox inbox respond ${data.inbox_item_id} --action approve)`);
   }
@@ -91,7 +91,7 @@ export function registerLinkedInCommands(program, ctx) {
         if (!urn) {
           throw new Error(`Image upload did not return an image URN: ${JSON.stringify(media).slice(0, 200)}`);
         }
-        printInfo(`Image uploaded (${media.result.bytes} bytes) — ${urn}`);
+        printInfo(`Image uploaded (${media.result.bytes} bytes): ${urn}`);
         input.media_id = urn;
       }
 

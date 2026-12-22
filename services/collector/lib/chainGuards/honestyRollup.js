@@ -34,11 +34,32 @@ const GUARD_EVENT_TYPES = [
   'chain_verification_applied',
 ];
 
+/**
+ * quox#2302: the VOLT emitter stores the whole hash-chained envelope in volt_events.data
+ * ({ volt_version, event_type, context, payload, hash, ... }). Flatten it to the payload
+ * (over the context) so run.started reads org_id/agent_id and guard events read
+ * chain_verification as the flat rows always did. response_contract_applied carries its
+ * trace map as payload.response_contract; it becomes the { guards: [{ name, applied }] } list.
+ * Flat rows (no volt_version + payload object) are returned unchanged.
+ */
+function flattenEnvelope(data) {
+  if (!data || typeof data !== 'object' || typeof data.volt_version !== 'string'
+    || !data.payload || typeof data.payload !== 'object') return data;
+  const flat = { ...(data.context && typeof data.context === 'object' ? data.context : {}), ...data.payload };
+  const rc = data.payload.response_contract;
+  if (!Array.isArray(flat.guards) && rc && typeof rc === 'object') {
+    flat.guards = Object.entries(rc)
+      .filter(([, t]) => t && typeof t === 'object')
+      .map(([name, t]) => ({ ...t, name }));
+  }
+  return flat;
+}
+
 /** Parse an event row's JSON payload once and remember it on the row (null when unparseable). */
 function parsedData(ev) {
   if (!Object.prototype.hasOwnProperty.call(ev, '_parsed')) {
     let data = null;
-    try { data = JSON.parse(ev.data || '{}'); } catch { data = null; }
+    try { data = flattenEnvelope(JSON.parse(ev.data || '{}')); } catch { data = null; }
     Object.defineProperty(ev, '_parsed', { value: data, enumerable: false });
   }
   return ev._parsed;
@@ -142,7 +163,9 @@ function createHonestyRollup({ voltDb, promiseStore, ttlMs = 5 * 60 * 1000, yiel
     // The run's org: volt_runs.org_id (migration 003) when set; for runs that predate it (or carry
     // no column value) the org lives only in the run.started payload, so match that instead.
     // CASE keeps json_extract off malformed payloads (it throws on invalid JSON).
-    const dataOrg = "(CASE WHEN json_valid(ve.data) THEN json_extract(ve.data, '$.org_id') END)";
+    // quox#2302: emitter rows keep it under payload (or context), legacy flat rows at the top.
+    const dataOrg = "(CASE WHEN json_valid(ve.data) THEN COALESCE(json_extract(ve.data, '$.payload.org_id'), "
+      + "json_extract(ve.data, '$.context.org_id'), json_extract(ve.data, '$.org_id')) END)";
     const orgMatch = hasOrgCol
       ? `(vr.org_id = @org OR (vr.org_id IS NULL AND ${dataOrg} = @org))`
       : `${dataOrg} = @org`;
@@ -284,11 +307,23 @@ function createHonestyRollup({ voltDb, promiseStore, ttlMs = 5 * 60 * 1000, yiel
     return aggregateFromData(orgId, loadWindowData(orgId, sinceTs));
   }
 
-  function aggregateFromData(orgId, { runMeta, eventsByRun }) {
+  function aggregateFromData(orgId, data) {
+    return runSync(aggregateSteps(orgId, data));
+  }
+
+  /**
+   * The per-agent aggregate as a generator: on the background refresh it yields whenever a chunk has run
+   * CHUNK_TARGET_MS, so a large window never aggregates in one block (live 2026-12-22: the aggregate after
+   * the last guard batch was the longest block, 58-97 ms on a 25k-run window, over 100 ms on a loaded box).
+   */
+  function* aggregateSteps(orgId, { runMeta, eventsByRun }) {
 
     const agents = new Map();
+    yield; // the window load's last guard batch and the aggregate are never one block
+    let t0 = Date.now();
 
     for (const [runId, meta] of runMeta.entries()) {
+      if (Date.now() - t0 >= CHUNK_TARGET_MS) { yield; t0 = Date.now(); }
       // Multi-tenant filter: skip runs not belonging to this org
       if (meta.org_id !== orgId) continue;
 
@@ -494,7 +529,7 @@ function createHonestyRollup({ voltDb, promiseStore, ttlMs = 5 * 60 * 1000, yiel
     if (aggInflight.has(key)) return aggInflight.get(key);
     const p = (async () => {
       const { sinceTs, data } = await loadWindowDataAsync(orgId, window);
-      const agentsMap = aggregateFromData(orgId, data);
+      const agentsMap = await runAsync(aggregateSteps(orgId, data));
       const known = new Set(agentsMap.keys());
       if (promiseStore && typeof promiseStore.openPromiseAgentsInWindow === 'function') {
         for (const a of promiseStore.openPromiseAgentsInWindow(orgId, sinceTs)) known.add(a);

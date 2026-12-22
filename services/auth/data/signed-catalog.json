@@ -1,7 +1,7 @@
 {
   "catalog": {
     "version": 1,
-    "generated_at": "2026-11-24T11:02:52.911Z",
+    "generated_at": "2026-12-10T22:32:37.186Z",
     "classification": {
       "status": "ratified",
       "ratified_on": "2026-08-30",
@@ -11,11 +11,11 @@
     "sources": [
       {
         "path": "api/data/product-catalog.json",
-        "sha256": "65e48c82d4f3e8ec3414afb1268df1c38f310a1b929f8e8f1018120c0bc1fdde"
+        "sha256": "7d77f20a11541fe9e0be652164fd2ef101ba715226a69a264a6bc9bf2b683e57"
       },
       {
         "path": "api/config/pluginCatalog.js",
-        "sha256": "6ca38ea4137688d515e7511bb9705b321690d10a11b0630bdcdfb7ed4be25f84"
+        "sha256": "7ed9974d57e383713d2601d10e4ab88457b8aab1d0e56dbef1ee6d1f43ee266d"
       }
     ],
     "products": [
@@ -145,6 +145,36 @@
         }
       },
       {
+        "id": "assistantq",
+        "slug": "assistantq",
+        "name": "AssistantQ Bundle",
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 55,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "assistantq",
+          "inboxq",
+          "calendar-q",
+          "action-tracker",
+          "notesq",
+          "contactsq"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#assistantq",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
         "id": "backup-restore",
         "slug": "backup-restore",
         "name": "Backup and Restore",
@@ -196,12 +226,12 @@
       },
       {
         "id": "brandq",
-        "slug": null,
+        "slug": "brandq",
         "name": "BrandQ",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 49,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -210,7 +240,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#brandq",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "browser-q",
@@ -218,13 +255,14 @@
         "name": "Browser-Q",
         "tier": "basic",
         "tier_source": "product-catalog",
-        "price": 10,
-        "price_model": "subscription",
+        "price": 29,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
         "grants": [
-          "browser-q"
+          "browser-q",
+          "qlarity"
         ],
         "artefacts": [],
         "backend_image": null,
@@ -364,12 +402,12 @@
       },
       {
         "id": "cogcore3d",
-        "slug": null,
+        "slug": "cogcore3d",
         "name": "Cognitive Core 3D",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "professional",
+        "tier_source": "product-catalog",
+        "price": 18,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -378,7 +416,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#cogcore3d",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "cognitive-topology",
@@ -406,31 +451,65 @@
         }
       },
       {
+        "id": "contactsq",
+        "slug": "contactsq",
+        "name": "ContactsQ",
+        "tier": "free",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": false,
+        "grants": [
+          "contactsq"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#contactsq",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
         "id": "contentops",
-        "slug": null,
+        "slug": "contentops",
         "name": "ContentOps",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 99,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
         "grants": [
-          "contentops"
+          "contentops",
+          "brandq",
+          "contentq"
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#contentops",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "contentq",
-        "slug": null,
+        "slug": "contentq",
         "name": "ContentQ",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 69,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -439,7 +518,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#contentq",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "core-comms",
@@ -493,12 +579,12 @@
       },
       {
         "id": "dev-servers",
-        "slug": null,
+        "slug": "dev-servers",
         "name": "Quox Dev Servers",
         "tier": "standard",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 39,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -507,34 +593,54 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#dev-servers",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "dev-suite-bundle",
-        "slug": null,
+        "slug": "dev-suite-bundle",
         "name": "Quox Dev Suite Bundle",
         "tier": "pro",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 109,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
         "grants": [
-          "dev-suite-bundle"
+          "dev-suite-bundle",
+          "quox-nucleus",
+          "dev-servers",
+          "quoxslots",
+          "quoxbuild",
+          "proofloop",
+          "fixloop"
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#dev-suite-bundle",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "developer-tools",
-        "slug": null,
+        "slug": "developer-tools",
         "name": "Developer Tools",
-        "tier": "tier_a",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "free",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "free",
         "category": "promote-core",
         "enforcement_point": "core-free",
         "sellable": false,
@@ -543,7 +649,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#developer-tools",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "discord-pro",
@@ -572,12 +685,12 @@
       },
       {
         "id": "docker-fleet",
-        "slug": null,
+        "slug": "docker-fleet",
         "name": "Docker Fleet",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "standard",
+        "tier_source": "product-catalog",
+        "price": 25,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -586,16 +699,23 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#docker-fleet",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "doneengine",
-        "slug": null,
+        "slug": "doneengine",
         "name": "DoneEngine",
         "tier": "basic",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 19,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -604,7 +724,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#doneengine",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "enterprise-bundle",
@@ -618,12 +745,40 @@
         "enforcement_point": "bundle-delivery",
         "sellable": true,
         "grants": [
-          "enterprise-bundle"
+          "enterprise-bundle",
+          "decision-evidence",
+          "aocl-compliance-suite",
+          "aocl-developer-kit"
         ],
         "artefacts": [],
         "backend_image": null,
         "stripe": {
           "source": "api/data/product-catalog.json#enterprise-bundle",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
+        "id": "facebook",
+        "slug": "facebook",
+        "name": "Facebook",
+        "tier": "basic",
+        "tier_source": "product-catalog",
+        "price": 10,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "facebook"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#facebook",
           "price_id_field": "stripe_price_id",
           "price_id_configured": false,
           "additional_org_price_id_field": null,
@@ -658,21 +813,28 @@
       },
       {
         "id": "fixloop",
-        "slug": null,
+        "slug": "fixloop",
         "name": "FixLoop",
-        "tier": "basic",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "free",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
-        "sellable": true,
+        "sellable": false,
         "grants": [
           "fixloop"
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#fixloop",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "github",
@@ -768,12 +930,37 @@
         }
       },
       {
+        "id": "instagram",
+        "slug": "instagram",
+        "name": "Instagram",
+        "tier": "basic",
+        "tier_source": "product-catalog",
+        "price": 10,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "instagram"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#instagram",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
         "id": "linkedin",
         "slug": "linkedin",
         "name": "LinkedIn",
         "tier": "basic",
         "tier_source": "product-catalog",
-        "price": 2,
+        "price": 10,
         "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
@@ -810,6 +997,33 @@
         "backend_image": null,
         "stripe": {
           "source": "api/data/product-catalog.json#local-inference",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
+        "id": "memory-tier",
+        "slug": "memory-tier",
+        "name": "Memory (Brain2 + NotesQ)",
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 39,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "memory-tier",
+          "quox-brain2",
+          "notesq"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#memory-tier",
           "price_id_field": "stripe_price_id",
           "price_id_configured": false,
           "additional_org_price_id_field": null,
@@ -879,7 +1093,11 @@
         "enforcement_point": "bundle-delivery",
         "sellable": true,
         "grants": [
-          "noc-suite-bundle"
+          "noc-suite-bundle",
+          "uptime-kuma",
+          "prometheus",
+          "proxmox",
+          "grafana"
         ],
         "artefacts": [],
         "backend_image": null,
@@ -994,21 +1212,28 @@
       },
       {
         "id": "proofloop",
-        "slug": null,
+        "slug": "proofloop",
         "name": "ProofLoop",
-        "tier": "standard",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "free",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
-        "sellable": true,
+        "sellable": false,
         "grants": [
           "proofloop"
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#proofloop",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "proxmox",
@@ -1028,6 +1253,33 @@
         "backend_image": null,
         "stripe": {
           "source": "api/data/product-catalog.json#proxmox",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
+        "id": "qintel-bundle",
+        "slug": "qintel-bundle",
+        "name": "QuoxIntelligence",
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 59,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "qintel-bundle",
+          "quoxsignal",
+          "quoxlens"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#qintel-bundle",
           "price_id_field": "stripe_price_id",
           "price_id_configured": false,
           "additional_org_price_id_field": null,
@@ -1130,12 +1382,12 @@
       },
       {
         "id": "quox-security",
-        "slug": null,
-        "name": "QuoxSecurity",
+        "slug": "quox-security",
+        "name": "QUOX-SECURITY",
         "tier": "standard",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 99,
+        "price_model": "one-time",
         "category": "core-gated",
         "enforcement_point": "server-gate",
         "sellable": true,
@@ -1144,7 +1396,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quox-security",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxagent-fleet",
@@ -1172,31 +1431,63 @@
         }
       },
       {
-        "id": "quoxbox-macmini",
-        "slug": null,
-        "name": "QuoxBox — Mac mini",
-        "tier": "tier_c",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "id": "quoxbox",
+        "slug": "quoxbox",
+        "name": "QuoxBox",
+        "tier": "enterprise",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "contact",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
-        "sellable": true,
+        "sellable": false,
+        "grants": [
+          "quoxbox"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxbox",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
+        "id": "quoxbox-macmini",
+        "slug": "quoxbox-macmini",
+        "name": "QuoxBox Mac mini",
+        "tier": "enterprise",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "contact",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": false,
         "grants": [
           "quoxbox-macmini"
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxbox-macmini",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxbuild",
-        "slug": null,
+        "slug": "quoxbuild",
         "name": "QuoxBuild",
         "tier": "standard",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 19,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1205,7 +1496,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxbuild",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxchat",
@@ -1310,12 +1608,12 @@
       },
       {
         "id": "quoxlens",
-        "slug": null,
+        "slug": "quoxlens",
         "name": "QuoxLens",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "standard",
+        "tier_source": "product-catalog",
+        "price": 29,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1324,7 +1622,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxlens",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxmind-complete",
@@ -1338,7 +1643,8 @@
         "enforcement_point": "server-gate",
         "sellable": true,
         "grants": [
-          "quoxmind-complete"
+          "quoxmind-complete",
+          "advanced-memory"
         ],
         "artefacts": [],
         "backend_image": null,
@@ -1363,7 +1669,8 @@
         "enforcement_point": "server-gate",
         "sellable": true,
         "grants": [
-          "quoxmind-pro"
+          "quoxmind-pro",
+          "advanced-memory"
         ],
         "artefacts": [],
         "backend_image": null,
@@ -1382,7 +1689,7 @@
         "name": "QuoxPlan",
         "tier": "premium",
         "tier_source": "product-catalog",
-        "price": 50,
+        "price": 49,
         "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
@@ -1403,12 +1710,12 @@
       },
       {
         "id": "quoxseo",
-        "slug": null,
+        "slug": "quoxseo",
         "name": "QuoxSEO",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "standard",
+        "tier_source": "product-catalog",
+        "price": 199,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1417,16 +1724,23 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxseo",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxsignal",
-        "slug": null,
+        "slug": "quoxsignal",
         "name": "QuoxSignal",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "standard",
+        "tier_source": "product-catalog",
+        "price": 39,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1435,16 +1749,23 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxsignal",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxslots",
-        "slug": null,
+        "slug": "quoxslots",
         "name": "QuoxSlots",
         "tier": "standard",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 39,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1453,25 +1774,39 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxslots",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "quoxtrade",
-        "slug": null,
+        "slug": "quoxtrade",
         "name": "QuoxTrade",
-        "tier": "tier_c",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "enterprise",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "enterprise",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
-        "sellable": true,
+        "sellable": false,
         "grants": [
           "quoxtrade"
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#quoxtrade",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "soc",
@@ -1491,6 +1826,37 @@
         "backend_image": null,
         "stripe": {
           "source": "api/data/product-catalog.json#soc",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
+        "id": "social-bundle",
+        "slug": "social-bundle",
+        "name": "Social bundle",
+        "tier": "basic",
+        "tier_source": "product-catalog",
+        "price": 39,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "social-bundle",
+          "x",
+          "linkedin",
+          "youtube",
+          "tiktok",
+          "instagram",
+          "facebook"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#social-bundle",
           "price_id_field": "stripe_price_id",
           "price_id_configured": false,
           "additional_org_price_id_field": null,
@@ -1525,12 +1891,12 @@
       },
       {
         "id": "tailscale",
-        "slug": null,
-        "name": "TailMesh",
+        "slug": "tailscale",
+        "name": "Tailscale Mesh",
         "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 55,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1539,16 +1905,23 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#tailscale",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "telegram-pro",
-        "slug": null,
+        "slug": "telegram-pro",
         "name": "Quox Telegram Pro",
-        "tier": "tier_b",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier": "pro",
+        "tier_source": "product-catalog",
+        "price": 29,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1557,16 +1930,48 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#telegram-pro",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
+        "id": "tiktok",
+        "slug": "tiktok",
+        "name": "TikTok",
+        "tier": "basic",
+        "tier_source": "product-catalog",
+        "price": 10,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": true,
+        "grants": [
+          "tiktok"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#tiktok",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "triage",
-        "slug": null,
+        "slug": "triage",
         "name": "Triage",
         "tier": "standard",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 19,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1575,7 +1980,14 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#triage",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       },
       {
         "id": "uptime-kuma",
@@ -1653,6 +2065,31 @@
         }
       },
       {
+        "id": "web-terminal",
+        "slug": "web-terminal",
+        "name": "Web Terminal",
+        "tier": "free",
+        "tier_source": "product-catalog",
+        "price": 0,
+        "price_model": "one-time",
+        "category": "strip",
+        "enforcement_point": "bundle-delivery",
+        "sellable": false,
+        "grants": [
+          "web-terminal"
+        ],
+        "artefacts": [],
+        "backend_image": null,
+        "stripe": {
+          "source": "api/data/product-catalog.json#web-terminal",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
+      },
+      {
         "id": "workflow-library",
         "slug": "workflow-library",
         "name": "Workflow Library",
@@ -1704,12 +2141,12 @@
       },
       {
         "id": "youtube",
-        "slug": null,
+        "slug": "youtube",
         "name": "YouTube",
         "tier": "tier_a",
-        "tier_source": "plugin-catalog",
-        "price": null,
-        "price_model": null,
+        "tier_source": "product-catalog",
+        "price": 10,
+        "price_model": "one-time",
         "category": "strip",
         "enforcement_point": "bundle-delivery",
         "sellable": true,
@@ -1718,9 +2155,16 @@
         ],
         "artefacts": [],
         "backend_image": null,
-        "stripe": null
+        "stripe": {
+          "source": "api/data/product-catalog.json#youtube",
+          "price_id_field": "stripe_price_id",
+          "price_id_configured": false,
+          "additional_org_price_id_field": null,
+          "additional_org_price_id_configured": false,
+          "per_org_pricing": false
+        }
       }
     ]
   },
-  "sig": "ED25519:KR6dWOrDrSTWkLnOmCtSCz/gXP7cMeM0nLaeZBEKV0F4+NKGjKiozK+jhCmSbBLnjlDlRHt4sAHWzVAOn3K/Cg=="
+  "sig": "ED25519:DP4jbHu9FVyg/LgbNcP8bRFwQqf92TdEdJPuPn+/AgTw/eENy5hLtuiDA+iJ6wTQfZ5WcwkpXMmLIy29xBRlBw=="
 }

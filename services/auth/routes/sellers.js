@@ -36,7 +36,7 @@ router.post('/orgs/:orgId/sellers', authenticate(), async (req, res) => {
         const { display_name, github_username, bio, website } = req.body;
 
         // Check admin permissions
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({ error: 'forbidden', message: 'Admin role required' });
         }
@@ -95,7 +95,7 @@ router.get('/orgs/:orgId/sellers/me', authenticate(), async (req, res) => {
     try {
         const { orgId } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership) {
             return res.status(403).json({ error: 'forbidden', message: 'Not a member of this organisation' });
         }
@@ -119,7 +119,7 @@ router.patch('/orgs/:orgId/sellers/me', authenticate(), async (req, res) => {
     try {
         const { orgId } = req.params;
 
-        const membership = queries.getOrgMembership(orgId, req.user.id);
+        const membership = queries.getActiveOrgMembership(orgId, req.user.id);
         if (!membership || !hasRoleLevel(membership.role, OrgRoles.ADMIN)) {
             return res.status(403).json({ error: 'forbidden', message: 'Admin role required' });
         }

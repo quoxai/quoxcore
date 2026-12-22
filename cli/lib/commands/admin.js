@@ -221,6 +221,83 @@ export function registerAdminCommands(program, ctx) {
     else console.log('Read-only: an operator sets this in the env. Grant one organisation one host:port with `quox admin egress exceptions add`.');
   });
 
+  // PROTECTED-HOSTS step 5 (owner card 01M95XY11QS5G18V0F1V14PXCD: an owner device is WATCH ONLY): the one list every
+  // write, route, register and SSH path asks before touching a host. Server: list = instance owner or operator-org
+  // admin; add/remove = the instance owner, human, with the step-up PIN; audited with labels and counts only.
+  const ph = admin.command('protected-hosts').description('Owner devices Quox may only watch, never write to, route to, register or SSH into: list, add, remove. Instance owner only');
+  const collect = (v, prev) => [...(prev || []), v];
+  ph.command('list').description('List the protected hosts: label, policy and how many identifiers each one matches on').action(async () => {
+    auth.requireAuth();
+    const ep = resolveEndpoint('admin.protected_hosts.list');
+    const data = await client.get(ep.path, { service: ep.service });
+    if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+    const rows = (data.entries || []).map((e) => {
+      const c = e.counts || {};
+      return { label: e.label, policy: e.policy, fingerprints: c.fingerprints || 0, tailscale: c.tailscale_node_ids || 0, hostnames: c.hostnames || 0, ips: c.ips || 0 };
+    });
+    if (!rows.length) { console.log('No host is protected: nothing is on the protected-host list.'); return; }
+    formatOutput({
+      columns: ['label', 'policy', 'fingerprints', 'tailscale', 'hostnames', 'ips'],
+      headers: ['Label', 'Policy', 'Fingerprints', 'Tailscale nodes', 'Hostnames', 'IPs'],
+      rows,
+    }, { format: program.opts().output });
+  });
+  ph.command('add').requiredOption('--label <name>', 'a name for the device (letters, digits, ., _ or -)')
+    .option('--policy <policy>', 'what Quox may do with it', 'watch_only')
+    .option('--fingerprint <sha256>', 'SSH host-key fingerprint "SHA256:<base64>" (repeatable)', collect, [])
+    .option('--host-key <line>', 'OpenSSH public host key line "<type> <base64>", stored as its fingerprint (repeatable)', collect, [])
+    .option('--tailscale-node <id>', 'Tailscale node id (repeatable)', collect, [])
+    .option('--hostname <name>', 'hostname or DNS name (repeatable)', collect, [])
+    .option('--ip <address>', 'IPv4 or IPv6 address (repeatable)', collect, [])
+    .description('Protect a device: Quox may only watch it (instance owner; asks for your step-up PIN; audited)')
+    .action(async (opts) => {
+      const body = {
+        label: String(opts.label || '').trim(), policy: opts.policy,
+        ips: opts.ip, hostnames: opts.hostname, tailscale_node_ids: opts.tailscaleNode, fingerprints: opts.fingerprint, host_keys: opts.hostKey,
+      };
+      if (!body.label) throw new Error('--label must not be empty');
+      if (!['ips', 'hostnames', 'tailscale_node_ids', 'fingerprints', 'host_keys'].some((k) => body[k].length)) {
+        throw new Error('Give at least one identifier: --ip, --hostname, --tailscale-node, --fingerprint or --host-key');
+      }
+      auth.requireAuth();
+      const callerOrg = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('admin.protected_hosts.add');
+      let data;
+      try {
+        data = await withStepUp(
+          (headers) => client.post(ep.path, { service: ep.service, headers, body }),
+          { client, orgId: callerOrg, scope: 'override', io: ctx.stepUpIO, what: 'Protecting a host' },
+        );
+      } catch (err) {
+        announceFailure('quox', `admin protected-hosts add ${body.label}`, err);
+        throw err;
+      }
+      const e = data.entry || {};
+      const c = e.counts || {};
+      const n = (c.fingerprints || 0) + (c.tailscale_node_ids || 0) + (c.hostnames || 0) + (c.ips || 0);
+      announce('quox', `admin protected-hosts add ${e.label || body.label}`, { result: 'protected' });
+      printSuccess(`${e.label || body.label} is protected (${e.policy || body.policy}), matched on ${n} identifier${n === 1 ? '' : 's'}. Quox may only watch it.`);
+    });
+  ph.command('remove').argument('<label>', 'the label from `quox admin protected-hosts list`')
+    .description('Take a device off the protected-host list (instance owner; asks for your step-up PIN; audited)')
+    .action(async (label) => {
+      auth.requireAuth();
+      const callerOrg = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('admin.protected_hosts.remove', { label });
+      let data;
+      try {
+        data = await withStepUp(
+          (headers) => client.delete(ep.path, { service: ep.service, headers }),
+          { client, orgId: callerOrg, scope: 'override', io: ctx.stepUpIO, what: 'Removing a protected host' },
+        );
+      } catch (err) {
+        announceFailure('quox', `admin protected-hosts remove ${label}`, err);
+        throw err;
+      }
+      announce('quox', `admin protected-hosts remove ${label}`, { result: 'removed' });
+      printSuccess(`${label} is no longer protected.${data.remaining === 0 ? ' The protected-host list is now empty.' : ''}`);
+    });
+
   // Config
   const cfg = admin
     .command('config')

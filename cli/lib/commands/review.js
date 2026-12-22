@@ -308,6 +308,11 @@ export function registerReviewCommands(program, { client, auth }) {
         if (!parent.ok) continue; // a root commit has no patch to review
         commits.push({ sha, subject: git(root, ['log', '-1', '--format=%s', sha]).out, patch_digest: digestOf(root, parent.out, sha) });
       }
+      // quox#2197: nothing in range means nothing was checked. "0 of 0 short" read as every commit reviewed.
+      if (!commits.length) {
+        throw new QuoxUserError(`UNKNOWN: no first-parent commits on ${opts.branch} after ${since.slice(0, 12)}, so nothing was checked. This is not a pass.`,
+          { next: `pass --since a commit that is an ancestor of ${opts.branch}, for example --since ${opts.branch}~5.`, exitCode: 2, code: 'unknown' });
+      }
       const orgId = resolveOrgId(auth, program);
       const ep = resolveEndpoint('reviews.missing', { orgId });
       const bySha = new Map();

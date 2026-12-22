@@ -44,6 +44,11 @@ export const AuditActions = {
     ORG_MEMBER_SUSPEND: 'org.member.suspend',
     ORG_MEMBER_REMOVE: 'org.member.remove',
     ORG_MEMBER_LEAVE: 'org.member.leave',
+    // GAP-CLOSE: org admins manage people and the invites their org sent.
+    ORG_MEMBER_UNSUSPEND: 'org.member.unsuspend',
+    ORG_MEMBER_PASSWORD_RESET: 'org.member.password_reset',
+    ORG_INVITE_RESEND: 'org.invite.resend',
+    ORG_INVITE_REVOKE: 'org.invite.revoke',
 
     // Teams
     TEAM_CREATE: 'team.create',
@@ -114,6 +119,7 @@ export const AuditActions = {
     INTEGRATION_PRIVATE_ORIGIN: 'integration.private_origin',
     // FND_01M7TZYBYHEN2H8SFWHDV18VD1: a person (with step-up) relaxed a credential's lease policy
     VAULT_LEASE_POLICY_DOWNGRADED: 'vault.lease_policy_downgraded',
+    VAULT_WATCH_ONLY_LIFT: 'vault.watch_only_lift',
     // FND_01M7TZYBYHEN2H8SFWHDV18VD1: the org lease enforcement switch was set (not weakened)
     VAULT_LEASE_ENFORCEMENT_UPDATED: 'vault.lease_enforcement.updated',
 

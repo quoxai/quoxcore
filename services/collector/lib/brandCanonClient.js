@@ -182,6 +182,22 @@ function emDashScrubOpts(effective) {
   return { enabled: isRuleActive(effective, 'default.no-em-dash') };
 }
 
+/**
+ * Call-site helper for prompt builders (attach kit, /chat/stream, POST /chat):
+ * the effective brand for an ALREADY-VERIFIED org id, or null. No org = null
+ * without a resolve; a resolver that returns nothing or throws = null, so the
+ * caller keeps today's fixed house voice byte for byte.
+ */
+async function resolveBrandForPrompt(orgId, { getEffectiveBrand: get = getEffectiveBrand, log = console } = {}) {
+  if (!orgId || typeof orgId !== 'string') return null;
+  try {
+    return (await get(orgId)) || null;
+  } catch (err) {
+    if (log && typeof log.warn === 'function') log.warn(`[BRANDCANON] brand resolve threw for org=${orgId}: ${err && err.message}; house voice unchanged`);
+    return null;
+  }
+}
+
 function getBrandCanonStats() {
   return { ..._stats };
 }
@@ -198,6 +214,7 @@ module.exports = {
   resolveBrandState,
   isRuleActive,
   emDashScrubOpts,
+  resolveBrandForPrompt,
   getBrandCanonStats,
   _resetBrandCanonClient,
   RESOLVE_TTL_MS,

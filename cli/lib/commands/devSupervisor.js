@@ -19,7 +19,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, unlinkSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import { homedir, userInfo, hostname as osHostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -980,26 +980,16 @@ export function registerDevSupervisorCommands(dev, ctx) {
         // Best-effort; the rest of `status` still reports.
       }
 
-      const logPath = expandHome(options.log);
-      const statePath = expandHome(options.state);
-      const state = loadState(statePath);
-      const lastActivity = lastLogActivity(logPath);
-      const staleAfterMs = Math.max(settings.poll_seconds * 3, 120) * 1000;
-      const live = lastActivity != null && (Date.now() - lastActivity) < staleAfterMs;
-
-      // Option A persistence: whether the systemd --user unit itself is
-      // installed/enabled/active/lingering. Read-only, same as everything
-      // else in this command; installing/removing is `install`/`uninstall`.
-      let service = { installed: false, enabled: false, active: false, linger: false };
-      try {
-        const execFn = ctx.execFn || realExecFn;
-        const existsFn = ctx.existsFn || existsSync;
-        const unitPath = ctx.unitPath || defaultUnitPath();
-        const user = ctx.osUser || userInfo().username;
-        service = await getServiceInstallStatus({ execFn, existsFn, unitPath, user });
-      } catch (err) {
-        service = { installed: false, enabled: false, active: false, linger: false, error: err.message };
-      }
+      // quox#2277: the log, state file and systemd --user unit read below
+      // belong to the machine RUNNING this command, not necessarily to
+      // <hostId>. In chat the CLI runs in the collector container, so
+      // mixing them in unlabelled reported a third machine's runner as the
+      // host's. The CLI knows its own host id from this machine's resident
+      // bootstrap profile (the same source resolveHostId defaults from), so
+      // local state is probed and shown only when --host is omitted (it was
+      // resolved from that profile) or equals that profile's host_id.
+      const localProfile = loadResidentProfileSafely(options.residentProfile);
+      const isThisMachine = !options.host || (localProfile?.host_id != null && localProfile.host_id === hostId);
 
       const report = {
         host_id: hostId,
@@ -1010,41 +1000,95 @@ export function registerDevSupervisorCommands(dev, ctx) {
         max_turns_per_hour: settings.max_turns_per_hour,
         updated_at: settings.updated_at,
         updated_by: settings.updated_by,
-        runner_live: live,
-        last_log_activity: lastActivity ? new Date(lastActivity).toISOString() : null,
-        state_bootstrapped: state.bootstrapped,
-        state_decisions_recorded: (state.decisions || []).length,
-        state_updated_at: state.updated_at,
-        // Defect 2 fix: the last error-shaped turn (never posted to the
-        // channel), so an operator can see WHY nothing came through without
-        // reading the log file.
-        last_turn_error: state.last_turn_error
-          ? `${state.last_turn_error.category} (${state.last_turn_error.type}) at ${state.last_turn_error.at}`
-          : null,
-        service_installed: service.installed,
-        service_enabled: service.enabled,
-        service_active: service.active,
-        service_linger: service.linger,
         slot_held_by_self: heldBySelf,
         slot_held_by_other: foreignHolder,
       };
 
-      formatDetail(report, { format: program.opts().output, title: `Supervisor status: ${hostId}` });
-      if (!settings.enabled) {
-        printWarning(`Supervisor is disabled for ${hostId} (server-side switch). \`quox dev supervisor run\` will exit immediately.`);
-      } else if (!live) {
-        printWarning(`No recent runner activity in ${logPath}. Is \`quox dev supervisor run\` actually running?`);
-      } else {
-        printSuccess(`Runner appears live (last activity ${report.last_log_activity}).`);
-      }
+      const format = program.opts().output;
+      const title = `Supervisor status: ${hostId}`;
 
-      if (service.installed) {
-        printInfo(`  service: installed, ${service.enabled ? 'enabled' : 'NOT enabled'}, ${service.active ? 'active' : 'not active'}, linger ${service.linger ? 'ON' : 'OFF'}.`);
-        if (!service.linger) {
-          printWarning('  linger is OFF: this unit will not survive a reboot until an admin runs `loginctl enable-linger <user>` (or re-run `quox dev supervisor install`).');
+      if (!isThisMachine) {
+        report.local_state = null;
+        report.local_state_note = `not shown: ${hostId} is not the machine running this command; run status on ${hostId} itself to see its runner`;
+        if (format === 'json') {
+          formatDetail(report, { format, title });
+        } else {
+          const { local_state: _ls, local_state_note: note, ...serverFields } = report;
+          formatDetail(serverFields, { format, title });
+          printInfo(`  runner: ${note}.`);
+        }
+        if (!settings.enabled) {
+          printWarning(`Supervisor is disabled for ${hostId} (server-side switch). \`quox dev supervisor run\` will exit immediately.`);
         }
       } else {
-        printInfo(`  service: not installed. Run \`quox dev supervisor install\` for Option A persistence (survives reboot with no session open).`);
+        const logPath = expandHome(options.log);
+        const statePath = expandHome(options.state);
+        const state = loadState(statePath);
+        const lastActivity = lastLogActivity(logPath);
+        const staleAfterMs = Math.max(settings.poll_seconds * 3, 120) * 1000;
+        const live = lastActivity != null && (Date.now() - lastActivity) < staleAfterMs;
+
+        // Option A persistence: whether the systemd --user unit itself is
+        // installed/enabled/active/lingering. Read-only, same as everything
+        // else in this command; installing/removing is `install`/`uninstall`.
+        let service = { installed: false, enabled: false, active: false, linger: false };
+        try {
+          const execFn = ctx.execFn || realExecFn;
+          const existsFn = ctx.existsFn || existsSync;
+          const unitPath = ctx.unitPath || defaultUnitPath();
+          const user = ctx.osUser || userInfo().username;
+          service = await getServiceInstallStatus({ execFn, existsFn, unitPath, user });
+        } catch (err) {
+          service = { installed: false, enabled: false, active: false, linger: false, error: err.message };
+        }
+
+        const machine = osHostname();
+        report.local = {
+          machine,
+          runner_live: live,
+          last_log_activity: lastActivity ? new Date(lastActivity).toISOString() : null,
+          state_bootstrapped: state.bootstrapped,
+          state_decisions_recorded: (state.decisions || []).length,
+          state_updated_at: state.updated_at,
+          // Defect 2 fix: the last error-shaped turn (never posted to the
+          // channel), so an operator can see WHY nothing came through without
+          // reading the log file.
+          last_turn_error: state.last_turn_error
+            ? `${state.last_turn_error.category} (${state.last_turn_error.type}) at ${state.last_turn_error.at}`
+            : null,
+          service_installed: service.installed,
+          service_enabled: service.enabled,
+          service_active: service.active,
+          service_linger: service.linger,
+        };
+
+        if (format === 'json') {
+          formatDetail(report, { format, title });
+        } else {
+          const { local, ...serverFields } = report;
+          formatDetail(serverFields, { format, title });
+          formatDetail(local, { format, title: `This machine (${machine})` });
+        }
+        if (!settings.enabled) {
+          printWarning(`Supervisor is disabled for ${hostId} (server-side switch). \`quox dev supervisor run\` will exit immediately.`);
+        } else if (!live) {
+          printWarning(`No recent runner activity in ${logPath}. Is \`quox dev supervisor run\` actually running?`);
+        } else {
+          printSuccess(`Runner appears live (last activity ${report.local.last_log_activity}).`);
+        }
+
+        if (service.installed) {
+          printInfo(`  service: installed, ${service.enabled ? 'enabled' : 'NOT enabled'}, ${service.active ? 'active' : 'not active'}, linger ${service.linger ? 'ON' : 'OFF'}.`);
+          if (!service.linger) {
+            printWarning('  linger is OFF: this unit will not survive a reboot until an admin runs `loginctl enable-linger <user>` (or re-run `quox dev supervisor install`).');
+          }
+        } else {
+          printInfo(`  service: not installed. Run \`quox dev supervisor install\` for Option A persistence (survives reboot with no session open).`);
+        }
+
+        if (report.local.last_turn_error) {
+          printWarning(`  last turn failed: ${report.local.last_turn_error}`);
+        }
       }
 
       if (heldBySelf) {
@@ -1053,10 +1097,6 @@ export function registerDevSupervisorCommands(dev, ctx) {
         printWarning(`  slot ${slotName} is held by ${foreignHolder}: this supervisor is present but not holding it (it never seizes a hold another session owns).`);
       } else {
         printWarning(`  slot ${slotName}: not held by this resident and not held by anyone else either (free). It should claim it on its next poll pass.`);
-      }
-
-      if (report.last_turn_error) {
-        printWarning(`  last turn failed: ${report.last_turn_error}`);
       }
     });
 }

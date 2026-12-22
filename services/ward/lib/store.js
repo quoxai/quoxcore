@@ -202,10 +202,46 @@ export function initWardStore(dbPath, { autoBackfill = true } = {}) {
     `);
   }
 
+  // FND_01M8Q0PCFS3WCRQWM2W0BCR06A: every stuck in-flight tip publish released by lib/tipPublish.js is a durable
+  // row here, so "zero releases for 7 days" survives a restart (the per-process counter does not). The one-row
+  // since table records when the event log first existed, so a reader knows how long the window really is.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ward_tip_publish_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tip_id TEXT, chain_id TEXT, tip_seq INTEGER,
+      event TEXT NOT NULL, reason TEXT, at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ward_tip_publish_events_at ON ward_tip_publish_events(event, at);
+    CREATE TABLE IF NOT EXISTS ward_tip_publish_events_since (id INTEGER PRIMARY KEY CHECK (id = 1), since TEXT NOT NULL);
+  `);
+  db.prepare('INSERT OR IGNORE INTO ward_tip_publish_events_since (id, since) VALUES (1, ?)').run(new Date().toISOString());
+
   initSourceCounts(db);
   if (autoBackfill) startSourceCountsBackfill();
 
   return db;
+}
+
+/** FND_01M8Q0PCFS3WCRQWM2W0BCR06A: append one tip publish event (e.g. 'stuck_released'). Throws on failure. */
+export function recordTipPublishEvent({ tip_id = null, chain_id = null, tip_seq = null, event, reason = null, at }) {
+  prep('INSERT INTO ward_tip_publish_events (tip_id, chain_id, tip_seq, event, reason, at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(tip_id, chain_id, Number.isInteger(tip_seq) ? tip_seq : null, event, reason, at);
+}
+
+/**
+ * Durable stuck-release numbers for /health: total, last time, count in the last 7 days, and since (when the event
+ * log first existed). Throws when the table cannot be read.
+ */
+export function getTipPublishEventStats({ now = Date.now(), event = 'stuck_released' } = {}) {
+  const cutoff = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const agg = prep('SELECT COUNT(*) AS total, MAX(at) AS last_at, SUM(at >= ?) AS d7 FROM ward_tip_publish_events WHERE event = ?').get(cutoff, event);
+  const since = prep('SELECT since FROM ward_tip_publish_events_since WHERE id = 1').get();
+  return {
+    stuck_released_total: agg.total,
+    stuck_released_last_at: agg.last_at || null,
+    stuck_released_7d: agg.d7 || 0,
+    stuck_released_since: since ? since.since : null,
+  };
 }
 
 /**

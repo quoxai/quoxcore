@@ -5,12 +5,16 @@
  * the same live set VIGIL sees; the header line shows the source. A slug or --all asks for that public status page.
  * quox kuma status [slug]    every monitor, grouped, with state/ping/uptime
  * quox kuma down [slug]      only monitors that are not up (exit 3 when any)
+ *   status|down|uptime exit 2 when the collector served STALE data (its last refresh of Kuma failed, #2091):
+ *   the header says STALE with the age and the refresh error, and never shows ✔.
  * quox kuma uptime [slug]    24h/30d uptime table, worst first
+ * quox kuma board [slug]     a picture like Kuma's own page: heartbeat bars, ping sparklines, 24h/30d uptime (NQ-KUMA-11;
+ *                            GET /api/v1/kuma/board; a slug reads that public status page, which has no beat history)
  * quox kuma refresh [slug]   ask the collector to re-scrape the status page(s)
  * quox kuma monitors list|get|add|edit|pause|resume|wire-alerts|remove   manage monitors (writes need org admin + human approval)
  * quox kuma incidents [--open]          Kuma alerts that became Quox incidents (NQ-KUMA-4)
  * quox kuma incidents show <id>         one incident, its diagnosis and the Wazuh picture for its host (WAZ P7)
- * quox kuma hooks list|create|delete    per-org signed alert hook Kuma posts to (org admin)
+ * quox kuma hooks list|create|delete|connect    per-org signed alert hook Kuma posts to (org admin; connect registers it in Kuma, human approved)
  * quox kuma diagnose <incidentId>|--monitor <id>   why is it down: outside-in + governed host checks (NQ-KUMA-5)
  * quox kuma sla [--month|--from --to] | list | verify <id|file>   signed, verifiable uptime reports (NQ-KUMA-7)
  * quox kuma maintenance list|open|end    planned work does not page people (NQ-KUMA-8; open/end are approval-gated)
@@ -31,6 +35,18 @@ import { resolveActing } from '../core/actingAs.js';
 import { resolveOrgId } from './helpers.js';
 import { execResultFailed, execResultPending, pendingBodyOfError } from './agentAttach.js';
 import { registerKumaSla } from './kumaSla.js';
+import { createRequire } from 'node:module';
+
+const requireCjs = createRequire(import.meta.url);
+// NQ-KUMA-11: byte-identical copy of the collector's renderer (VIGIL's kuma_board tool draws the same picture).
+const { renderBoard, header: boardHeader } = requireCjs('../monitoring/kumaBoardRender.cjs');
+
+/** Colour for the board: same rule as quoxglyph (QUOX_COLOR=0 off, 1|2 on, else a TTY without NO_COLOR). */
+export function boardColorOn(env = process.env, stdout = process.stdout) {
+  if (env.QUOX_COLOR === '0') return false;
+  if (env.QUOX_COLOR === '1' || env.QUOX_COLOR === '2') return true;
+  return Boolean(stdout && stdout.isTTY) && !env.NO_COLOR;
+}
 
 const STATE = { 1: 'up', 0: 'down', 2: 'pending', 3: 'maintenance' };
 export const stateOf = (m) => (m && typeof m.state === 'string' ? m.state : m && Object.prototype.hasOwnProperty.call(STATE, m.status) ? STATE[m.status] : 'unknown');
@@ -38,9 +54,8 @@ export const stateOf = (m) => (m && typeof m.state === 'string' ? m.state : m &&
 const SETUP_HINT =
   'Uptime Kuma is not configured on this collector.\n'
   + '  Check:  quox mon config get\n'
-  + '  Fix:    set the Kuma URL and a status page slug in the dashboard monitoring settings\n'
-  + '          (PUT /api/v1/monitoring/config/uptime-kuma with url and statusPageSlug; instance admin).\n'
-  + '          There is no `quox mon config set` verb yet.';
+  + '  Fix:    quox mon config set uptime-kuma --url <url> --status-page <slug>\n'
+  + '          (PUT /api/v1/monitoring/config/uptime-kuma; instance admin; or the dashboard monitoring settings).';
 
 class KumaFail extends Error {
   constructor(message, exitCode = 1) { super(message); this.exitCode = exitCode; }
@@ -115,8 +130,8 @@ export function registerKumaCommands(program, ctx) {
 
   const kuma = program
     .command('kuma')
-    .description('Uptime Kuma. Bare `quox kuma` runs status. Verbs: status, down, uptime, refresh, monitors, incidents, diagnose, coverage, sla, maintenance, status-incident, hooks')
-    .addHelpText('after', '\nExample:  quox kuma\nExit codes: 0 ok, 1 error or Kuma not configured, 3 `quox kuma down` found monitors not up.');
+    .description('Uptime Kuma. Bare `quox kuma` runs status. Verbs: status, down, uptime, board, refresh, monitors, incidents, diagnose, coverage, sla, maintenance, status-incident, hooks')
+    .addHelpText('after', '\nExample:  quox kuma\nExit codes: 0 ok, 1 error or Kuma not configured, 2 data is stale (Kuma could not be read, showing the last cached read), 3 `quox kuma down` found monitors not up.');
   const exampled = new Set([kuma]);
   const example = (cmd, line) => { exampled.add(cmd); return cmd.addHelpText('after', `\nExample:  ${line}`); };
 
@@ -222,6 +237,33 @@ export function registerKumaCommands(program, ctx) {
     return `${p.source ? `source ${p.source}${p.fallbackReason ? ' (org has no Kuma credential in the vault)' : ''}, ` : ''}${p.cached ? 'cached' : 'fresh'} ${p.scannedAt}${old || p.stale ? ` ⚠ STALE: ${old ? `${ageText(ms)} old` : 'refresh failed'}${why}; this is not current state, run \`quox kuma refresh\`` : ''}`;
   };
 
+  // #2091: the header line says whether the data is cached or stale, and how old. ✔ only for fresh data.
+  const EXIT_STALE = 2;
+  const pageAgeMs = (p) => (p.scannedAt ? Date.now() - Date.parse(p.scannedAt) : NaN);
+  const isFresh = (p) => {
+    if (p.stale) return false;
+    const ms = pageAgeMs(p);
+    if (!Number.isFinite(ms)) return !p.cached;
+    return ms <= STALE_AFTER_MS;
+  };
+  const freshText = (p) => {
+    const ms = pageAgeMs(p);
+    const read = Number.isFinite(ms) ? `${relDuration(ms)} ago` : 'at an unknown time';
+    if (p.stale) return `STALE, last read ${read}`;
+    if (p.cached) return `cached, read ${read}`;
+    return '';
+  };
+  const freshTag = (pages) => {
+    const parts = [...new Set(pages.map(freshText).filter(Boolean))];
+    return parts.length ? ` · ${parts.join('; ')}` : '';
+  };
+  /** Glyph status: never ok on stale or old data. */
+  const headStatus = (pages, failing) => (pages.some((p) => p.stale) ? 'warn' : failing ? 'fail' : pages.every(isFresh) ? 'ok' : 'warn');
+  const staleLines = (pages) => pages.filter((p) => p.stale).map((p) => `⚠ ${p.slug}: STALE, Kuma could not be read (refresh failed: ${p.error || 'no reason given'}); showing the read from ${p.scannedAt || 'an unknown time'}. This is not current state, run \`quox kuma refresh\`.`);
+  const markStale = (pages) => { if (pages.some((p) => p.stale)) process.exitCode = EXIT_STALE; };
+  const snap = (p) => ({ cached: p.cached, stale: p.stale, scannedAt: p.scannedAt, error: p.error });
+  const HEAD_MAX = 160;
+
   function printMonitors(page, monitors) {
     const anyGroup = monitors.some((m) => m.group);
     const has30d = monitors.some((m) => pct(m.uptime30d) !== null);
@@ -242,10 +284,12 @@ export function registerKumaCommands(program, ctx) {
 
   const statusAction = guard('status', async (slugArg, options) => {
       const pages = await loadPages('status', slugArg, options.all);
+      markStale(pages);
       if (jsonOut()) { console.log(JSON.stringify(options.all || pages.length > 1 ? pages : pages[0], null, 2)); return; }
       for (const p of pages) {
-        const st = summaryOf(p.monitors).down ? 'fail' : 'ok';
-        console.log(glyphLine('kuma', `status ${p.slug}`, { result: `${summaryText(p.monitors)}${p.kumaVersion ? ` · Kuma ${p.kumaVersion}` : ''}`, status: st }));
+        const st = headStatus([p], summaryOf(p.monitors).down);
+        console.log(glyphLine('kuma', `status ${p.slug}`, { result: `${summaryText(p.monitors)}${p.kumaVersion ? ` · Kuma ${p.kumaVersion}` : ''}${freshTag([p])}`, status: st, max: HEAD_MAX }));
+        for (const l of staleLines([p])) console.log(l);
         if (age(p)) console.log(age(p));
         if (!p.monitors.length) console.log('Status page has no monitors.');
         else printMonitors(p, p.monitors);
@@ -262,18 +306,19 @@ export function registerKumaCommands(program, ctx) {
 
   example(kuma
     .command('down')
-    .description('Only monitors that are not up. Exit code 0 when all up, 3 when any is not up')
+    .description('Only monitors that are not up. Exit code 0 when all up, 3 when any is not up, 2 when the data is stale (Kuma could not be read)')
     .argument('[slug]', 'status page slug (default: first configured)')
     .option('--all', 'check every configured status page')
     .action(guard('down', async (slugArg, options) => {
       const pages = await loadPages('down', slugArg, options.all);
       const notUp = pages.flatMap((p) => p.monitors.filter((m) => stateOf(m) !== 'up').map((m) => ({ ...m, page: p.slug })));
-      if (jsonOut()) console.log(JSON.stringify({ down: notUp, checked: pages.map((p) => p.slug) }, null, 2));
+      if (jsonOut()) console.log(JSON.stringify({ down: notUp, checked: pages.map((p) => p.slug), ...(pages.length === 1 ? snap(pages[0]) : {}), pages: pages.map((p) => ({ slug: p.slug, ...snap(p) })) }, null, 2));
       else {
         const total = pages.reduce((n, p) => n + p.monitors.length, 0);
         console.log(glyphLine('kuma', `down ${pages.map((p) => p.slug).join(',')}`, {
-          result: notUp.length ? `${notUp.length} of ${total} not up` : `all ${total} up`, status: notUp.length ? 'fail' : 'ok',
+          result: `${notUp.length ? `${notUp.length} of ${total} not up` : `all ${total} up`}${freshTag(pages)}`, status: headStatus(pages, notUp.length), max: HEAD_MAX,
         }));
+        for (const l of staleLines(pages)) console.log(l);
         if (notUp.length) {
           const anyGroup = notUp.some((m) => m.group);
           const rows = [['STATE', 'MONITOR', ...(anyGroup ? ['GROUP'] : []), 'MESSAGE']];
@@ -282,6 +327,7 @@ export function registerKumaCommands(program, ctx) {
         }
       }
       if (notUp.length) process.exitCode = 3;
+      markStale(pages); // stale wins: the current state is unknown
     })), 'quox kuma down');
 
   example(kuma
@@ -297,21 +343,64 @@ export function registerKumaCommands(program, ctx) {
         if (!Number.isFinite(below)) throw new KumaFail(`quox kuma uptime: --below needs a number, got "${options.below}"`);
       }
       const pages = await loadPages('uptime', slugArg, options.all);
-      let list = pages.flatMap((p) => p.monitors.map((m) => ({ ...m, page: p.slug })));
+      markStale(pages);
+      let list = pages.flatMap((p) => p.monitors.map((m) => ({ ...m, page: p.slug, ...snap(p) })));
       const worst = (m) => Math.min(pct(m.uptime24h) ?? 101, pct(m.uptime30d) ?? 101);
       if (below !== null) list = list.filter((m) => worst(m) < below);
       list.sort((a, b) => worst(a) - worst(b) || nameOf(a).localeCompare(nameOf(b)));
       if (jsonOut()) { console.log(JSON.stringify(list, null, 2)); return; }
       console.log(glyphLine('kuma', `uptime ${pages.map((p) => p.slug).join(',')}`, {
-        result: below !== null ? `${list.length} below ${below}%` : plural(list.length, 'monitor'),
-        status: list.length && below !== null ? 'warn' : 'ok',
+        result: `${below !== null ? `${list.length} below ${below}%` : plural(list.length, 'monitor')}${freshTag(pages)}`,
+        status: list.length && below !== null ? 'warn' : headStatus(pages, false), max: HEAD_MAX,
       }));
+      for (const l of staleLines(pages)) console.log(l);
       if (!list.length) { console.log(below !== null ? `No monitors below ${below}%.` : 'Status page has no monitors.'); return; }
       const has30d = list.some((m) => pct(m.uptime30d) !== null);
       const rows = [['24H', ...(has30d ? ['30D'] : []), 'STATE', 'MONITOR']];
       for (const m of list) rows.push([fmtPct(m.uptime24h), ...(has30d ? [fmtPct(m.uptime30d)] : []), stateOf(m), nameOf(m)]);
       console.log(pad(rows).join('\n'));
     })), 'quox kuma uptime --below 99.9');
+
+  example(kuma
+    .command('board')
+    .description("A picture of every monitor, like Kuma's own page: heartbeat bars (last 50 beats), a response-time sparkline, ping and 24h/30d uptime, worst first. Plain glyphs under NO_COLOR or a pipe")
+    .argument('[slug]', "public status page slug (default: the org's own Kuma, with heartbeat history)")
+    .option('--beats <n>', 'beats per bar, 1..100 (default 50; narrowed to fit the terminal)')
+    .action(guard('board', async (slugArg, options) => {
+      let beats;
+      if (options.beats !== undefined) {
+        beats = Number(options.beats);
+        if (!Number.isInteger(beats) || beats < 1 || beats > 100) throw new KumaFail(`quox kuma board: --beats needs a whole number 1..100, got "${options.beats}"`);
+      }
+      auth.requireAuth();
+      let data;
+      if (slugArg) {
+        const p = await fetchPage('board', slugArg);
+        data = { ...p, label: slugArg, source: 'status_page', beatsAvailable: false, monitors: p.monitors.map((m) => ({ ...m, beats: [] })) };
+      } else {
+        const ep = resolveEndpoint('mon.kuma.board.get', { limit: beats });
+        let body;
+        try {
+          body = await client.get(ep.path, { service: ep.service });
+        } catch (err) {
+          if ((err && (err.status ?? err.statusCode)) === 404) {
+            throw new KumaFail(`quox kuma board: ${ep.method} ${ep.path} returned HTTP 404: this collector has no board route yet (it needs a collector update). \`quox kuma status\` works meanwhile.`);
+          }
+          throw failFrom('board', ep, err);
+        }
+        if (!body || body.success === false || !Array.isArray(body.monitors)) {
+          const why = body && body.error ? body.error : 'response had no monitors array';
+          if (/not configured/i.test(why)) throw new KumaFail(SETUP_HINT);
+          throw new KumaFail(`quox kuma board: ${ep.method} ${ep.path} returned an error body: ${why}`);
+        }
+        data = { ...body, label: body.source === 'vault' ? 'vault' : `status_page${body.slug ? ` ${body.slug}` : ''}` };
+      }
+      if (data.stale) process.exitCode = EXIT_STALE;
+      if (jsonOut()) { console.log(JSON.stringify(data, null, 2)); return; }
+      const h = boardHeader(data);
+      console.log(glyphLine('kuma', h.verb, { result: h.result, status: h.status, max: HEAD_MAX }));
+      console.log(renderBoard(data, { header: false, color: boardColorOn(), columns: (process.stdout && process.stdout.columns) || 80, beats: beats || data.limit }));
+    })), 'quox kuma board');
 
   example(kuma
     .command('refresh')
@@ -1013,7 +1102,7 @@ export function registerKumaCommands(program, ctx) {
 
   const hooks = kuma
     .command('hooks')
-    .description('The per-org signed hook Uptime Kuma posts alerts to (list, create, delete; org admin)');
+    .description('The per-org signed hook Uptime Kuma posts alerts to (list, create, delete, connect; org admin)');
 
   hooks
     .command('list')
@@ -1082,6 +1171,45 @@ export function registerKumaCommands(program, ctx) {
       } catch (err) { fail(err); }
     });
 
+  // NQ-KUMA-4 (quox#2217): register a hook inside Kuma as a default webhook notification. The collector rotates the
+  // hook secret straight into Kuma after a human approves; no secret passes through this verb.
+  hooks
+    .command('connect')
+    .description('Register an alert hook inside Uptime Kuma as a default webhook notification, so wire-alerts has something to attach (org admin; held for human approval). The hook secret is rotated into Kuma and never shown')
+    .argument('<hookId>', 'hook id from `quox kuma hooks list`')
+    .option('--collector-url <url>', 'base URL Uptime Kuma reaches Quox on, e.g. https://quox.example:9848 (default: the collector configured URL)')
+    .option('--allow-http', 'allow plain http to a private LAN IP address (the secret then travels unencrypted on the LAN)')
+    .action(async (hookId, options) => {
+      try {
+        auth.requireAuth();
+        if (!/^kh_[0-9a-f]{16}$/.test(String(hookId))) throw new KumaFail(`quox kuma hooks connect: "${hookId}" is not a hook id (kh_ and 16 hex characters). List them with \`quox kuma hooks list\`.`);
+        const body = { ...(options.collectorUrl ? { collector_url: options.collectorUrl } : {}), ...(options.allowHttp ? { allow_http: true } : {}) };
+        const ep = resolveEndpoint('mon.kuma.hooks.connect', { id: hookId });
+        let data;
+        try { data = await client.post(ep.path, { service: ep.service, body }); } catch (err) {
+          const status = err && (err.status ?? err.statusCode);
+          if (status === 400 || status === 422 || status === 502 || status === 503 || status === 504) throw p8Fail('hooks connect', ep, err);
+          throw hookFail('hooks connect', ep, err, hookId);
+        }
+        if (jsonOut()) { console.log(JSON.stringify(data, null, 2)); if (!data || data.success === false || data.error) process.exitCode = 1; return; }
+        if (data && data.status === 'awaiting_approval') {
+          const id = data.approval_id || 'unknown';
+          console.log(`◐ awaiting approval ${id}: approve in the inbox${data.inbox_item_id ? ` (item ${data.inbox_item_id})` : ''}, then check with \`quox approvals result ${id}\``);
+          return;
+        }
+        const n = data && data.notification;
+        if (!n || data.success === false || data.error) throw new KumaFail(`quox kuma hooks connect: ${ep.method} ${ep.path} returned an error body: ${(data && data.error) || 'response had no notification'}`);
+        if (n.created) {
+          console.log(glyphLine('kuma', 'hooks connect', { result: `notification ${n.notification_id ?? '?'} added to Kuma (default on)`, status: 'ok' }));
+          console.log(`Kuma posts alerts to ${n.hook_url || 'the hook'}. The hook secret was rotated into Kuma; the one shown at create no longer works.`);
+        } else {
+          console.log(glyphLine('kuma', 'hooks connect', { result: `already connected: notification ${n.notification_id ?? '?'}`, status: n.is_default ? 'ok' : 'warn' }));
+          if (!n.is_default) console.log('That notification is not default enabled in Kuma, so wire-alerts will not attach it until it is.');
+        }
+        console.log('Existing monitors are not changed. Attach it: quox kuma monitors wire-alerts <id...>   (each waits for a human approval)');
+      } catch (err) { fail(err); }
+    });
+
   // Every verb's --help carries one example line (the ones above were added inline).
   const EXAMPLES = {
     monitors: 'quox kuma monitors list',
@@ -1111,6 +1239,7 @@ export function registerKumaCommands(program, ctx) {
     'hooks list': 'quox kuma hooks list',
     'hooks create': 'quox kuma hooks create --label alerts',
     'hooks delete': 'quox kuma hooks delete <hook-id>',
+    'hooks connect': 'quox kuma hooks connect <hook-id> --collector-url https://quox.example:9848',
   };
   (function addExamples(cmd, path) {
     for (const c of cmd.commands) {

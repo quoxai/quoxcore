@@ -1,6 +1,6 @@
 'use strict';
 
-const { decryptField } = require('../../utils/fieldEncryption.js');
+const { envelopePayloadFromRow } = require('../../utils/fieldEncryption.js');
 
 /**
  * AQ-9H LADON Phase 7 slice 1 (Rhythm): count AEE receipts for ONE person, ONE intent, ONE half-open window
@@ -15,10 +15,11 @@ const { decryptField } = require('../../utils/fieldEncryption.js');
 // The audit writer stores payloads ENCRYPTED at rest (encryptEnvelopeFields: 'enc:v1:...'), so the person cannot be
 // matched in SQL (json_extract on ciphertext throws). The index bounds the org + intent + window range, the rows are
 // decrypted here, and the scan stops at CAP rows: past it the count is incomplete and capped says so (VULCAN review of
-// 97d90ef4f). CAP bounds the synchronous decrypt work per intent.
+// 97d90ef4f). CAP bounds the synchronous decrypt work per intent. New rows store the body once, in raw (AEE retention
+// plan step 1: payload ''), so the scan reads raw too and envelopePayloadFromRow handles both row shapes.
 const CAP = 2000;
 
-const SCAN_SQL = `SELECT payload FROM envelopes INDEXED BY idx_envelopes_org_intent_ts
+const SCAN_SQL = `SELECT id, payload, raw FROM envelopes INDEXED BY idx_envelopes_org_intent_ts
   WHERE org_id = ? AND intent = ? AND ts >= ? AND ts < ?
   LIMIT ?`;
 
@@ -48,7 +49,7 @@ function countReceipts(db, { orgId, principalUserId, intent, fromIso, toIso } = 
   let unattributed = 0; // receipts that name no person (hand-offs before Phase 7): the count may be low, never matched
   for (const row of capped ? rows.slice(0, CAP) : rows) {
     let payload = null;
-    try { payload = JSON.parse(decryptField(row.payload)); } catch { payload = null; }
+    try { payload = envelopePayloadFromRow(row); } catch { payload = null; }
     if (!payload || typeof payload !== 'object') { unreadable += 1; continue; }
     if (payload.principal_user_id == null || payload.principal_user_id === '') unattributed += 1;
     else if (payload.principal_user_id === principalUserId) count += 1;

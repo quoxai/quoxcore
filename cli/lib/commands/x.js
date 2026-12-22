@@ -116,7 +116,7 @@ async function executeXTool({ client, auth, program }, toolName, input) {
 }
 
 function printAwaitingApproval(action, data) {
-  printSuccess(`${action} queued for owner approval — inbox item ${data.inbox_item_id} (awaiting approval).`);
+  printSuccess(`${action} queued for owner approval, inbox item ${data.inbox_item_id} (awaiting approval).`);
   printInfo(`Review and approve: quox inbox get ${data.inbox_item_id}  (or: quox inbox respond ${data.inbox_item_id} --action approve)`);
 }
 
@@ -385,7 +385,7 @@ export function registerXCommands(program, ctx) {
       if (credError) {
         printWarning(`X credential check failed (twitter_verify_credentials via POST ${ep.path}): ${credError}`);
       } else if (credResult) {
-        printSuccess(`X credential OK — authenticated as @${credResult.username} (${credResult.name || credResult.id})`);
+        printSuccess(`X credential OK: authenticated as @${credResult.username} (${credResult.name || credResult.id})`);
       }
     });
 
@@ -450,7 +450,7 @@ export function registerXCommands(program, ctx) {
         return;
       }
       console.log(DEFAULT_MEDIA_ROOT);
-      printInfo(`Place image files under ${DEFAULT_MEDIA_ROOT}/<your-org-id>/... — the server rejects any path that doesn't resolve inside your org's own subdirectory.`);
+      printInfo(`Place image files under ${DEFAULT_MEDIA_ROOT}/<your-org-id>/... The server rejects any path that doesn't resolve inside your org's own subdirectory.`);
     });
 
   // ── x media upload ────────────────────────────────────────────────────────

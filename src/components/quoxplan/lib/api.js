@@ -79,8 +79,10 @@ export class ApiError extends Error {
  * `useAsync` retry sees fresh data. Every mutation call site is responsible
  * for stamping `actor: 'owner'` in its body per house rule.
  */
-async function mutate(path, { method = 'POST', body } = {}) {
-  const res = await fetch(path, {
+// fetchImpl: an owner-confirmed write passes the step-up fetch from
+// useOwnerConfirm (QUOXPLAN-TERMINAL P15); everything else uses plain fetch.
+async function mutate(path, { method = 'POST', body, fetchImpl } = {}) {
+  const res = await (fetchImpl || fetch)(path, {
     method,
     credentials: 'include',
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
@@ -172,10 +174,11 @@ export const api = {
    * status: 'COMPLETE' is sent without confirm_owner: true; 422 with
    * { error, cycle } on a dependency cycle.
    */
-  async patchStream(id, patch) {
+  async patchStream(id, patch, { fetchImpl } = {}) {
     const data = await mutate(`${API_BASE}/streams/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      body: { actor: 'owner', ...patch }
+      body: { actor: 'owner', ...patch },
+      fetchImpl
     });
     invalidateCache(`stream:${id}`);
     const roadmapId = data?.stream?.roadmap_id;

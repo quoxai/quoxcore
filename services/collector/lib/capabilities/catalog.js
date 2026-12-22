@@ -322,6 +322,26 @@ const BASE_CATALOG = [
       { service: 'quoxbrain' },
     ],
   },
+  // ContentOps (docs/STATUS_AND_LIMITS_CONTENTOPS.md): the reads were proven live by chat and CLI on
+  // 2026-12-01; every write (new brand, rule changes, ingest, drafting, queueing) is still Experimental,
+  // so the intent names the reads and the limit says writes are not proven. No dashboard yet (CO P8).
+  // `contentops` is the bundle plugin of the two; it does not yet grant brandq or contentq on its own.
+  {
+    id: 'brand', name: 'Brand profile (BrandQ)', interfaces: ['conversation', 'cli'], cli: ['brand'],
+    plugins: ['contentops'],
+    intent: 'Read your brand profile and its writing rules, see its history and gaps, and check text against it. Creating brands and changing rules is not yet proven live.',
+    evidence: 'Brand changes are designed as append-only revisions with a digest (not yet proven live); a check lists each rule that passed or failed.',
+    requires: [{ licence: 'brandq', name: 'BrandQ' }],
+    setup: 'quox licence status', setupNeeds: 'admin',
+  },
+  {
+    id: 'content', name: 'Content drafts (ContentQ)', interfaces: ['conversation', 'cli'], cli: ['content'],
+    plugins: ['contentops'],
+    intent: 'See your content drafts, their brand check receipts, publishing slots and standing grants. Drafting, queueing and publishing are not yet proven live.',
+    evidence: 'Designed so each draft carries a brand check receipt and publishing goes through an approval; not yet proven live.',
+    requires: [{ licence: 'contentq', name: 'ContentQ' }],
+    setup: 'quox licence status', setupNeeds: 'admin',
+  },
   {
     id: 'actions', name: 'Action tracker', interfaces: ['cli', 'dashboard'], // cli: `quox actions list|get` (read-only), driven 2026-10-15
     intent: 'Track actions and follow-ups that came out of your work.',
@@ -475,7 +495,7 @@ const BASE_CATALOG = [
   },
   {
     id: 'identity', name: 'Identity and access', interfaces: ['conversation', 'cli', 'dashboard'],
-    cli: ['org', 'invites', 'team', 'department', 'scope', 'sso', 'role', 'domain', 'security', 'scim', 'mfa', 'account', 'admin', 'settings', 'consent', 'notification', 'tag', 'webhook'],
+    cli: ['org', 'invites', 'team', 'department', 'scope', 'sso', 'role', 'domain', 'security', 'scim', 'mfa', 'account', 'admin', 'settings', 'consent', 'notification', 'tag', 'webhook', 'users', 'verify-email', 'resend-verification'], // users: org admins list, suspend, unsuspend and reset members; verify-email, resend-verification: confirm a CLI-only signup's email
     intent: 'Orgs, teams, roles, single sign-on, directory sync, MFA and org settings.',
     evidence: 'Membership, role and policy changes are audited with who changed them.',
     requires: [{ service: 'auth' }],
@@ -533,10 +553,10 @@ const CLAIMS = {
   chat: { cli: ['chat', 'chat-status', 'conversation', 'llm', 'llm-policy', 'peek', 'aside', 'provider', 'llama'] }, // peek, aside: id lookup and the no-tools side question; provider: connect/list/test/install the AI chat runs on; llama: read-only status of the org's local model servers (QLLAMA)
   memory: { cli: ['memory', 'entity'], plugins: ['advanced-memory'] },
   qortex: { cli: ['brain'], plugins: ['quox-brain2'] },
-  approvals: { cli: ['approvals', 'inbox', 'ask', 'presence', 'proposals', 'run-request', 'away', 'outcomes'] }, // ask: a session puts a decision in the Approvals inbox (quox ask); presence: is the human away (approvals queue); proposals: proposals waiting on a person (list, show, decide, receipts); run-request: ask the human to run one command and read back its exit code and output; outcomes: success fixed up front for an approved action, readings, and the verdict a person gives
+  approvals: { cli: ['approvals', 'inbox', 'ask', 'presence', 'proposals', 'run-request', 'away', 'outcomes', 'waiting', 'runbook'] }, // runbook: check, then run on the owner's own terminal, a sha-pinned owner runbook an approved card names, and verify its results; waiting: everything waiting for you to answer as one numbered list; ask: a session puts a decision in the Approvals inbox (quox ask); presence: is the human away (approvals queue); proposals: proposals waiting on a person (list, show, decide, receipts); run-request: ask the human to run one command and read back its exit code and output; outcomes: success fixed up front for an approved action, readings, and the verdict a person gives
   actions: { cli: ['actions'] },
   mind: { cli: ['mind'] },
-  receipts: { cli: ['aee', 'volt', 'trace', 'done', 'evidence', 'compliance', 'trust'], plugins: ['decision-evidence'] }, // compliance: scheduled compliance report jobs over the evidence store (`quox compliance jobs list`); trust: `quox trust audit` scores every trust-layer check over the receipts (WARD chain, TSA anchors, facts receipt), `quox trust keys list` / `quox trust ward-format show` cover the signed key set and the WARD chain hash format
+  receipts: { cli: ['aee', 'volt', 'trace', 'done', 'evidence', 'compliance', 'trust', 'fairness', 'review'], plugins: ['decision-evidence'] }, // fairness: read-only Fair Testing ledger for a second reviewer, a thin wrapper over scripts/matrix/fairness.mjs like `done`; review: signed Ed25519 review receipts for a patch digest (attest, show, missing); compliance: scheduled compliance report jobs over the evidence store (`quox compliance jobs list`); trust: `quox trust audit` scores every trust-layer check over the receipts (WARD chain, TSA anchors, facts receipt), `quox trust keys list` / `quox trust ward-format show` cover the signed key set and the WARD chain hash format
   vault: { cli: ['vault', 'integration'] },
   agents: { cli: ['agent', 'assistant', 'tool', 'powers', 'prompt'], plugins: ['prompts-library'] },
   workflows: { cli: ['workflow', 'run', 'trigger'], plugins: ['workflow-library'] },
@@ -547,7 +567,7 @@ const CLAIMS = {
   mail: { cli: ['mail'] },
   calendar: { cli: ['calendar'] },
   commitments: { cli: ['commitments', 'ladon'] }, // ladon: the office assistant's brief over what you promised, what needs you and its feed state (status, brief)
-  investigate: { cli: ['lens', 'investigate', 'intel', 'reports'] }, // intel: watched targets, hypotheses with evidence for and against, predictions; reports: investigation briefings and opportunity portfolios, each line citing the record revision
+  investigate: { cli: ['lens', 'investigate', 'intel', 'rivals', 'reports'] }, // rivals: alias of intel (QuoxRivals); intel: watched targets, hypotheses with evidence for and against, predictions; reports: investigation briefings and opportunity portfolios, each line citing the record revision
   seo: { cli: ['seo'] },
   plan: { cli: ['plan'] },
   qlarity: { cli: ['qlarity', 'browser'], plugins: ['browser-q'] }, // browser: BrowserQ's verbs over the same plugin (capabilities, origins, inspect/read/console/network/screenshot, saved sequences and videos)
@@ -584,6 +604,7 @@ const CAPABILITY_EXEMPT_CLI = {
   motion: 'the brand motion gallery; cosmetic',
   tips: 'terminal tips registry; cosmetic',
   capabilities: 'this very report',
+  capability: 'alias of `quox capabilities` (this report and its `find`)',
   dashboard: 'opens the web dashboard signed in; a launcher, not a domain',
   config: 'local CLI profile and config, not an org capability',
   welcome: 'shows the welcome screen again; a convenience, not a domain',

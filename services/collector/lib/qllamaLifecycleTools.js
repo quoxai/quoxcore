@@ -151,6 +151,8 @@ function emitEnvelope(action, orgId, ctx, gi, c, r) {
         fit: r.fit ? { fits: r.fit.fits, needed_bytes: r.fit.needed_bytes, free_bytes: r.fit.free_bytes, would_evict: r.fit.would_evict } : null,
         outcome: r.success ? 'executed' : 'failed',
         error: r.success ? null : (r.error || null),
+        // Ollama's own reason (e.g. no space left on device), address hidden: the error code alone cannot say why.
+        message: r.success || !r.message ? null : hideAddresses(String(r.message)).slice(0, 300),
         http_status: r.http_status ?? null,
         approval_id: gi._approvalId || null,
         approved_by: c.approver || null,

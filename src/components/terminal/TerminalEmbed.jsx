@@ -269,6 +269,15 @@ export default function TerminalEmbed({
       }
     };
 
+    // The server may only start listening after async setup (SSH host resolution), so the
+    // size sent on open can be dropped and the PTY keeps its 80x24 spawn size. Send it again
+    // once the session exists.
+    const sendSize = () => {
+      if (isObserver || ws.readyState !== WebSocket.OPEN) return;
+      const { cols, rows } = term;
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    };
+
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
@@ -279,6 +288,7 @@ export default function TerminalEmbed({
               sessionIdRef.current = msg.sessionId;
               if (onSessionIdRef.current) onSessionIdRef.current(msg.sessionId);
             }
+            sendSize();
             break;
           case 'reconnected':
             // Session reattached — store sessionId + replay buffer
@@ -286,6 +296,7 @@ export default function TerminalEmbed({
               sessionIdRef.current = msg.sessionId;
               if (onSessionIdRef.current) onSessionIdRef.current(msg.sessionId);
             }
+            sendSize();
             if (msg.bufferedOutput) {
               term.write(msg.bufferedOutput);
             }

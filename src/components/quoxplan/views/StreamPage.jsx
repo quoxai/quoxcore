@@ -16,6 +16,7 @@ import NoteComposer from '../components/NoteComposer.jsx';
 import DependencyEditor from '../components/DependencyEditor.jsx';
 import PlanSection from '../components/PlanSection.jsx';
 import ConfirmCompleteDialog from '../components/ConfirmCompleteDialog.jsx';
+import { useOwnerConfirm } from '../lib/useOwnerConfirm.jsx';
 import ActionItemsCard from '../components/ActionItemsCard.jsx';
 
 function PhaseChecklist({ phases }) {
@@ -131,6 +132,7 @@ export default function StreamPage() {
 function StreamDetail({ detail, editMode, scopeOptions, onRefetch, noteComposerRef }) {
   const { stream, phases, plan, notes, events, depends_on: dependsOn, dependents } = detail;
   const [confirmingComplete, setConfirmingComplete] = useState(false);
+  const { ownerFetch, stepUpModal } = useOwnerConfirm();
   const [completeBusy, setCompleteBusy] = useState(false);
   const [noteBusy, setNoteBusy] = useState(false);
 
@@ -146,7 +148,7 @@ function StreamDetail({ detail, editMode, scopeOptions, onRefetch, noteComposerR
   async function handleConfirmComplete() {
     setCompleteBusy(true);
     try {
-      await api.patchStream(stream.id, { status: 'COMPLETE', confirm_owner: true });
+      await api.patchStream(stream.id, { status: 'COMPLETE', confirm_owner: true }, { fetchImpl: ownerFetch });
       setConfirmingComplete(false);
       await onRefetch();
     } catch (err) {
@@ -349,6 +351,7 @@ function StreamDetail({ detail, editMode, scopeOptions, onRefetch, noteComposerR
         </div>
       </div>
 
+      {stepUpModal}
       {confirmingComplete && (
         <ConfirmCompleteDialog
           streamName={stream.name}

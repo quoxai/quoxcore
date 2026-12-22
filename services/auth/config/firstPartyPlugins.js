@@ -161,14 +161,11 @@ export const FIRST_PARTY_PLUGINS = [
     },
     // FB-3 — same shape as linkedin above (built from
     // quox-dashboard/plugins-src/facebook/ via scripts/build-first-party-plugin.mjs).
-    // NOT yet added to entitlements.js LICENSE_GOVERNED_PLUGINS: that fallback
-    // list is drift-checked against the signed catalogue and the sibling
-    // quox-website pluginCatalog.js (tests/signed-catalog.test.js), and
-    // registering a governed id with no catalogue entry permanently locks it
-    // for every customer. Adding facebook to the catalogue is an owner-gated,
-    // cross-repo step, not done here; until then requirePluginEntitlement
-    // treats it as ungoverned (LE-3c: hasPlugin() returns true for everyone),
-    // same interim posture x had before its catalogue entry landed.
+    // STRIPE-LAUNCH (owner card 01M98P8ANQYW847SF8AHW6YAPV, 2026-12-07): now in the
+    // FALLBACK governed list (entitlements.js GOVERNED_PLUGIN_IDS). The owner-signed
+    // 12-10 catalogue (services/auth/data/signed-catalog.json, f41e20dd3) carries
+    // facebook, instagram and tiktok rows, so a box on the signed catalogue governs
+    // them too.
     {
         pluginId: 'facebook',
         dir: 'facebook',
@@ -177,14 +174,9 @@ export const FIRST_PARTY_PLUGINS = [
     // IG-3 — same shape as facebook above (built from
     // quox-dashboard/plugins-src/instagram/ via scripts/build-first-party-plugin.mjs).
     // Instagram runs on the SAME shared 'meta' vault credential as facebook; there is
-    // no separate credential type or OAuth surface to provision here. NOT yet added
-    // to entitlements.js LICENSE_GOVERNED_PLUGINS, same known constraint as facebook
-    // (drift-checked against the signed catalogue and quox-website pluginCatalog.js;
-    // registering a governed id with no catalogue entry permanently locks it for
-    // every customer). Until that owner-gated, cross-repo step lands,
-    // requirePluginEntitlement treats it as ungoverned (LE-3c: hasPlugin() returns
-    // true for everyone), same interim posture facebook and x had before their
-    // catalogue entries landed.
+    // no separate credential type or OAuth surface to provision here. Governance
+    // state is the same as facebook above (STRIPE-LAUNCH: governed on the fallback list
+    // and the 12-10 signed catalogue).
     {
         pluginId: 'instagram',
         dir: 'instagram',
@@ -193,13 +185,9 @@ export const FIRST_PARTY_PLUGINS = [
     // TT-4 — same shape as instagram above (built from
     // quox-dashboard/plugins-src/tiktok/ via scripts/build-first-party-plugin.mjs).
     // TikTok has its OWN dedicated 'tiktok' vault credential type, not shared with
-    // any other plugin. NOT yet added to entitlements.js LICENSE_GOVERNED_PLUGINS,
-    // same known constraint as facebook/instagram (drift-checked against the signed
-    // catalogue and quox-website pluginCatalog.js; registering a governed id with no
-    // catalogue entry permanently locks it for every customer). Until that
-    // owner-gated, cross-repo step lands, requirePluginEntitlement treats it as
-    // ungoverned (LE-3c: hasPlugin() returns true for everyone), same interim
-    // posture facebook and instagram had before their catalogue entries landed.
+    // any other plugin. Governance state is the same as facebook above
+    // (STRIPE-LAUNCH: governed on the fallback list
+    // and the 12-10 signed catalogue).
     {
         pluginId: 'tiktok',
         dir: 'tiktok',
@@ -299,6 +287,16 @@ export const FIRST_PARTY_PLUGINS = [
         dir: 'quoxsignal',
         entitlementGated: true,
     },
+    // CO-P8 (ContentOps) — the ContentQ page (/content), BORN in the signed bundle
+    // (quox-dashboard/plugins-src/contentq/ via scripts/build-first-party-plugin.mjs),
+    // never a core route. contentq is in LICENSE_GOVERNED_PLUGINS, so the org gets an
+    // install row only while it holds the licence. The ContentQ collector routes
+    // (/api/v1/content/*) are a separate BACKEND surface, entitlement-gated there.
+    {
+        pluginId: 'contentq',
+        dir: 'contentq',
+        entitlementGated: true,
+    },
     // QUOXSEO S2 (2026-09-04) — the witnessed SEO warehouse view, built from
     // quox-dashboard/plugins-src/quoxseo/. Entitlement-gated from day one
     // (in LICENSE_GOVERNED_PLUGINS): the org gets an install row only while
@@ -307,6 +305,16 @@ export const FIRST_PARTY_PLUGINS = [
     {
         pluginId: 'quoxseo',
         dir: 'quoxseo',
+        entitlementGated: true,
+    },
+    // ContentOps P8 (2026-12) — the BrandQ /brand page, built from
+    // quox-dashboard/plugins-src/brandq/ via scripts/build-first-party-plugin.mjs.
+    // brandq is in LICENSE_GOVERNED_PLUGINS (lib/entitlements.js), so the org gets
+    // an install row only while it holds the licence. The brand routes
+    // (routes/brandCanon.js) are a separate BACKEND surface, gated by hasPlugin.
+    {
+        pluginId: 'brandq',
+        dir: 'brandq',
         entitlementGated: true,
     },
     // LICENSE-LAUNCH LL-7 increment 4a — a PAID Group-B strip. QuoxPlanView (only

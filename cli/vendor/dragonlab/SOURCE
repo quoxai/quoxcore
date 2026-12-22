@@ -2,3 +2,12 @@ repo: quoxai/dragonlab
 commit: ff114e97025be305b350e29de0d98220b66f77ce
 branch: design/janus-v5
 files: 112
+# Two lineages since 2026-12-13 (DRAGONS-TUI). The 112 files above are the original fifteen companions, unchanged.
+# Added from design/visuals-lab-v1 at f67c5b3496f275322bba8bbb29b86c5a582c3308: the dependency closure of 23 newer
+# characters (62 files under design/, plus factory/svg-rig-contour.mjs replaced by that commit's copy, a backward-compatible
+# superset: tint layers and an optional eye check; untinted rigs such as Janus pick the same cells).
+# Quox-owned reconciliation (no upstream commit yet): integration/companions-v1/characters.mjs gains the 23 entries, the
+# generic adapter (loadArt) and clipPeriods; integration/companions-v1/<id>.mjs adapters for the 23.
+second-commit: f67c5b3496f275322bba8bbb29b86c5a582c3308
+second-branch: design/visuals-lab-v1
+files-total: 197

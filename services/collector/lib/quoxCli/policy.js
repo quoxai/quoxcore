@@ -101,6 +101,8 @@ const NEVER_PATH_REASONS = {
   // HYPERION-NEXT P13 S4: the route refuses agents and per-turn tokens (human org admin only), so a chat call would only
   // ever be refused; the admin reads the key from their own terminal and pastes it into their Bastion's config.
   'fleet bastion approval-key': 'reading this org\'s approval-grant public key for its Bastion is a human org admin\'s act, made from their own terminal',
+  // GAP-CLOSE 2026-12-13 (MERCURY, QUOXON routed): evidence-inject-refusal chat route.
+  'aee store': 'evidence is emitted by the system that did the work; an envelope typed into a conversation is a claim, not a witnessed record',
 };
 
 // Any of these words anywhere in the path makes a leaf never.
@@ -209,11 +211,130 @@ function classifyCall(leafClass, leafArgv, pathKey) {
   return leafClass;
 }
 
+// quox#2142 (VULCAN 2026-12-07): owner-only leaves (policy owner_only: true, an explicit list in
+// scripts/matrix/leaf-policy.mjs, never derived from wording). The server answers anyone but the org owner on a direct
+// login 403 owner_only; chat must not even OFFER them otherwise. ownerOnlyVisible fails CLOSED: only an explicit
+// orgRole 'owner' on a direct, human call sees them; no ctx, no or unknown role, a delegated hop, an agent identity or
+// a service key all hide them. The server 403 stays the authority; this only keeps the offer honest.
+function isOwnerOnly(leafPath) {
+  const p = loadPolicy();
+  const row = p && p.byPath.get(String(leafPath || '').replace(/^quox\s+/, '').trim());
+  return !!(row && row.owner_only === true);
+}
+function ownerOnlyLeaves() {
+  const p = loadPolicy();
+  return p ? p.rows.filter((r) => r && r.owner_only === true).map((r) => r.path) : [];
+}
+function ownerOnlyVisible(ctx) {
+  if (!ctx || typeof ctx !== 'object') return false;
+  if (String(ctx.orgRole || '').toLowerCase() !== 'owner') return false;
+  // a delegated hop: delegationInvocation, or _delegationDepth > 0 (agentTools treats either as a hop; VULCAN gap 1)
+  if (ctx.delegationInvocation || Number(ctx._delegationDepth) > 0 || ctx.serviceKeyAuth) return false;
+  if (ctx.actorType != null && !/^(human|user)$/i.test(String(ctx.actorType))) return false;
+  return true;
+}
+
+// CONTENT-OPS 2026-12-07 (ev_mxd9cyh9_42f2d4, ev_mxd9fnlz_3d3bc8): some leaves carry their action as a POSITIONAL
+// (`quox brand rules <brand> [list|add|disable|enable|why] [ruleId]`), so the leaf policy has to class the whole leaf
+// write. This table names, per leaf, the exact positional forms that only read; classifyPositionalRead downgrades a
+// write-classed call to read ONLY when the argv is provably one of them. Anything it does not recognise stays write.
+//   brand:    index of the subject positional (must be a plain, non-empty, non-option-looking word)
+//   action:   index of the action positional
+//   reads:    action -> number of positionals after the action it needs (null key = the action is absent)
+//   options:  the only options allowed on a read form, with whether each takes a value
+const POSITIONAL_READ_ACTIONS = {
+  // cli/lib/commands/brand.js: .command('rules <brand> [action] [ruleId]'), action defaults to 'list';
+  // list and why resolve the effective profile (GET) and print it; add/disable/enable POST.
+  'brand rules': {
+    subject: 0,
+    action: 1,
+    reads: { '': 0, list: 0, why: 1 },
+    options: { '--layer': true, '--json': false },
+  },
+  // SULLY 2026-12-20 (ev_mxwbf17t_bf1ddb): show-or-set leaves. .command('language <brand> [spelling]') and
+  // .command('palette <brand>') print the current setting with the brand alone (GET); a spelling positional, --source
+  // or --set writes. Only the brand alone (and --json) is a read.
+  'brand language': {
+    subject: 0,
+    action: 1,
+    reads: { '': 0 },
+    options: { '--json': false },
+  },
+  'brand palette': {
+    subject: 0,
+    action: 1,
+    reads: { '': 0 },
+    options: { '--json': false },
+  },
+  // Same class, no subject at all: `ladon brief settings` / `ladon rhythm settings` show with no flags and change the
+  // schedule with any flag. none: true means the ONLY read form is zero positionals (options from the allowlist).
+  'ladon brief settings': { none: true, options: { '--json': false } },
+  'ladon rhythm settings': { none: true, options: { '--json': false } },
+};
+
+/** Split argv (the words after the leaf path) Commander-style into positionals; null when any token is not allowed. */
+function readFormPositionals(args, allowed) {
+  const pos = [];
+  let afterSep = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (afterSep) {
+      if (a.startsWith('-')) return null; // an option-looking word after '--' is never treated as a read
+      pos.push(a);
+      continue;
+    }
+    if (a === '--') { afterSep = true; continue; }
+    if (!a.startsWith('-')) { pos.push(a); continue; }
+    const eq = a.indexOf('=');
+    const name = eq === -1 ? a : a.slice(0, eq);
+    if (!Object.prototype.hasOwnProperty.call(allowed, name)) return null;
+    const takesValue = allowed[name];
+    if (!takesValue) { if (eq !== -1) return null; continue; }
+    if (eq !== -1) {
+      if (a.slice(eq + 1) === '') return null;
+      continue;
+    }
+    const v = args[i + 1];
+    if (v == null || String(v) === '' || String(v).startsWith('-')) return null;
+    i++;
+  }
+  return pos;
+}
+
+/**
+ * Downgrade a write-classed call of a POSITIONAL_READ_ACTIONS leaf to read when its argv (the words AFTER the leaf
+ * path) is provably a read form. Returns leafClass unchanged otherwise. Run classifyCall on the result as usual, so a
+ * mutating option word would still re-escalate.
+ */
+function classifyPositionalRead(leafClass, pathKey, args) {
+  if (!leafClass || leafClass.class !== 'write') return leafClass;
+  const spec = Object.prototype.hasOwnProperty.call(POSITIONAL_READ_ACTIONS, pathKey) ? POSITIONAL_READ_ACTIONS[pathKey] : null;
+  if (!spec || !Array.isArray(args)) return leafClass;
+  const pos = readFormPositionals(args, spec.options);
+  if (!pos) return leafClass;
+  if (spec.none) return pos.length === 0 ? { class: 'read', reason: `quox ${pathKey} with no flags only shows`, source: 'positional' } : leafClass;
+  const subject = pos[spec.subject];
+  if (typeof subject !== 'string' || subject.trim() === '' || subject !== subject.trim() || subject.startsWith('-')) return leafClass;
+  const action = pos.length > spec.action ? pos[spec.action] : '';
+  if (pos.length > spec.action && action === '') return leafClass;
+  if (!Object.prototype.hasOwnProperty.call(spec.reads, action)) return leafClass;
+  const want = spec.reads[action];
+  const expected = action === '' ? spec.action : spec.action + 1 + want;
+  if (pos.length !== expected) return leafClass;
+  for (const p of pos.slice(spec.action + 1)) if (p.trim() === '' || p.startsWith('-')) return leafClass;
+  return { class: 'read', reason: `quox ${pathKey} ${action || 'list'} only reads`, source: 'positional' };
+}
+
 module.exports = {
+  isOwnerOnly,
+  ownerOnlyLeaves,
+  ownerOnlyVisible,
   loadTree,
   loadPolicy,
   classifyLeaf,
   classifyCall,
+  classifyPositionalRead,
+  POSITIONAL_READ_ACTIONS,
   NEVER_GROUPS,
   NEVER_GROUP_REASONS,
   NEVER_PATH_REASONS,

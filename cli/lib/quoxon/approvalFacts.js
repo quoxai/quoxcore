@@ -43,9 +43,14 @@ function decDeep(v, depth = 0) {
 /** The exact command or tool input, verbatim: method.command, else the reach request, else args. */
 export function commandOf(it) {
   const p = it?.payload || {}; const c = p.approval_context || {}; const m = c.method || {};
-  if (typeof m.command === 'string' && m.command) return { text: dec(m.command), kind: 'command' };
+  // quox#2263 follow-up: method.command is the whole stored command (newlines kept); past the collector's storage cap it says
+  // command_truncated + command_length, carried here so the card never presents a capped text as the whole command.
+  if (typeof m.command === 'string' && m.command) return { text: dec(m.command), kind: 'command', ...(m.command_truncated === true ? { truncated: true, length: Number(m.command_length) || null } : {}) };
   const rq = (p.reach?.requests || []).find(r => r && r.kind === 'command' && typeof r.id === 'string' && r.id);
   if (rq) return { text: dec(rq.id), kind: 'command' };
+  // quox#2263: a command carried beside the method (where describeInboxItem also reads it) is shown whole too, never only as the clipped target
+  const other = [c.command, p.command].find(v => typeof v === 'string' && v) || [m.argv, c.argv, p.argv].find(v => Array.isArray(v) && v.length);
+  if (other) return { text: dec(Array.isArray(other) ? other.join(' ') : other), kind: 'command' };
   const a = m.args ?? c.args ?? p.args ?? null;
   // QUOXON-RENDER: an object input also rides as `fields` (strings HTML-decoded) so the card can draw labelled fields
   if (a != null && a !== '') return { text: dec(inputText(a)), kind: 'input', ...(a && typeof a === 'object' ? { fields: decDeep(a) } : {}) };
@@ -151,6 +156,12 @@ export function askedFor(it, budget = ASKED_BUDGET) {
   return { text: `${open} … "${cl[bi]}" (the part that asks for this)`, none: false };
 }
 
+/**
+ * quox#2263 follow-up: a command text that is itself cut (the collector clips method.command at its budget and ends it with
+ * an ellipsis; the transcript and other clippers end with a [truncated] marker). Such a text is never the whole command.
+ */
+export const isCutText = (s) => typeof s === 'string' && /(?:\u2026|\[truncated(?: \d+ chars)?\])\s*$/.test(s);
+
 /** One bag of the facts, for the card. */
 export function approvalFacts(it, { n = null } = {}) {
   const cmd = commandOf(it);
@@ -158,7 +169,8 @@ export function approvalFacts(it, { n = null } = {}) {
   const when = it?.payload?.approval_context?.created_at || it?.created_at || it?.createdAt || null;
   return {
     // Only a command the server classed read-only may be clipped; anything else (write, or unclassified) is shown whole, so no part of it is hidden from the approver.
-    command: cmd ? { ...cmd, shown: accessOf(it) === 'read-only' ? clipVisible(cmd.text, CMD_CARD_MAX, n) : cmd.text, ...(cmd.fields && accessOf(it) === 'read-only' ? { clipFields: true } : {}) } : null,
+    // truncated: the text itself is a cut summary, so the card must never present it as the full command
+    command: cmd ? { ...cmd, ...(isCutText(cmd.text) ? { truncated: true } : {}), shown: accessOf(it) === 'read-only' ? clipVisible(cmd.text, CMD_CARD_MAX, n) : cmd.text, ...(cmd.fields && accessOf(it) === 'read-only' ? { clipFields: true } : {}) } : null,
     background: Boolean(cmd && cmd.kind === 'command' && startsBackgroundWork(cmd.text)),
     where: whereText(it, { n }),
     hostList: hostsOf(it).list,

@@ -8,7 +8,7 @@
 
 import chalk from 'chalk';
 import { readFile, writeFile } from 'fs/promises';
-import { printSuccess, printWarning, printInfo, formatDetail } from '../core/output.js';
+import { printSuccess, printWarning, printInfo, formatDetail, getOutputFormat } from '../core/output.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 
 /**
@@ -43,6 +43,13 @@ export function looksLikeBundle(raw) {
 }
 
 const ndjsonEvents = (raw) => raw.trim().split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+
+// GAP-CLOSE 2026-12-13: inspect, verify and summary ignored --json (verify
+// printed its banner before a JSON line), so scripts and the proof engine,
+// which JSON.parse stdout, could not read them. With --json each prints
+// exactly one JSON document on stdout; the text view is unchanged.
+const wantsJson = () => getOutputFormat() === 'json';
+const printJson = (doc) => console.log(JSON.stringify(doc, null, 2));
 
 export function registerVoltCommands(program, ctx = {}) {
   const { client, auth } = ctx;
@@ -84,6 +91,18 @@ export function registerVoltCommands(program, ctx = {}) {
         }
 
         if (manifestOnly) {
+          if (wantsJson()) {
+            printJson({
+              result: 'FAIL',
+              reason: 'manifest_only',
+              bundle_id: manifestOnly.bundle_id || null,
+              run_id: manifestOnly.run_id || null,
+              bundle_mode: manifestOnly.bundle_mode || null,
+              remedy: manifestOnly.run_id ? `quox volt fetch ${manifestOnly.run_id}` : 'quox volt fetch <run_id>',
+            });
+            process.exitCode = 1;
+            return;
+          }
           console.log('');
           console.log(chalk.bold('VOLT Evidence Bundle Verification'));
           console.log(chalk.gray('─'.repeat(40)));
@@ -116,6 +135,11 @@ export function registerVoltCommands(program, ctx = {}) {
             (Array.isArray(list) ? list : list.keys || []).forEach(addKey);
           }
         } catch (err) {
+          if (wantsJson()) {
+            printJson({ result: 'FAIL', reason: 'trusted_keys', error: `Could not load trusted keys: ${err.message}` });
+            process.exitCode = 1;
+            return;
+          }
           console.log(chalk.red(`Could not load trusted keys: ${err.message}`));
           process.exitCode = 1;
           return;
@@ -124,6 +148,28 @@ export function registerVoltCommands(program, ctx = {}) {
           strict: !!options.strict,
           ...(trustedKeys.length ? { keys: trustedKeys } : {})
         });
+
+        if (wantsJson()) {
+          const sigs = result.summary.signatures || [];
+          const pass = result.valid && (!options.strict || result.warnings.length === 0);
+          printJson({
+            result: pass ? 'PASS' : 'FAIL',
+            valid: !!result.valid,
+            strict: !!options.strict,
+            bundle_id: result.summary.bundle_id || null,
+            run_id: result.summary.run_id || null,
+            volt_version: result.summary.volt_version || null,
+            event_count: result.summary.event_count,
+            chain: result.summary.chain_valid ? 'PASS' : 'FAIL',
+            signature: sigs.length === 0 ? 'NONE' : (sigs.every((sg) => sg.valid) ? 'VALID' : 'INVALID'),
+            signatures: sigs.map((sg) => ({ key_id: sg.key_id || null, valid: !!sg.valid, trust: sg.trust || null })),
+            timestamps_checked: result.summary.timestamps_checked || 0,
+            errors: result.errors.map((e) => ({ code: e.code, message: e.message, ...(e.detail ? { detail: e.detail } : {}) })),
+            warnings: result.warnings.map((w) => ({ code: w.code, message: w.message })),
+          });
+          if (!pass) process.exitCode = 1;
+          return;
+        }
 
         console.log('');
         console.log(chalk.bold('VOLT Evidence Bundle Verification'));
@@ -183,6 +229,11 @@ export function registerVoltCommands(program, ctx = {}) {
         // Raw NDJSON chain
         const { verifyNDJSON, formatReport } = await import('../../../src/lib/volt/volt-verifier.js');
         const result = await verifyNDJSON(raw);
+        if (wantsJson()) {
+          printJson({ ...result, result: result.result === 'PASS' ? 'PASS' : 'FAIL' });
+          if (result.result !== 'PASS') process.exitCode = 1;
+          return;
+        }
         console.log('');
         console.log(formatReport(result));
         console.log('');
@@ -231,7 +282,7 @@ export function registerVoltCommands(program, ctx = {}) {
           return;
         }
         formatDetail(manifest, {
-          format: program.opts().output,
+          format: wantsJson() ? 'json' : program.opts().output,
           title: `Bundle Manifest: ${manifest.bundle_id || 'unknown'}`,
           fields: [
             'bundle_id', 'run_id', 'volt_version', 'event_count', 'hash_alg',
@@ -256,6 +307,20 @@ export function registerVoltCommands(program, ctx = {}) {
       }
 
       // --events or default: list events summary
+      if (wantsJson()) {
+        printJson({
+          bundle_id: manifest ? (manifest.bundle_id || null) : null,
+          run_id: manifest ? (manifest.run_id || null) : (events[0]?.run_id || null),
+          event_count: events.length,
+          events: events.map((ev) => ({
+            seq: ev.seq,
+            event_type: ev.event_type || null,
+            actor_id: ev.actor?.actor_id || null,
+            hash: ev.hash || null,
+          })),
+        });
+        return;
+      }
       console.log('');
       if (manifest) {
         console.log(chalk.bold(`Bundle: ${manifest.bundle_id || 'N/A'}`));
@@ -462,6 +527,10 @@ export function registerVoltCommands(program, ctx = {}) {
         }
         const counts = {};
         for (const ev of evs) counts[ev.event_type] = (counts[ev.event_type] || 0) + 1;
+        if (wantsJson()) {
+          printJson({ kind: 'ndjson', run_id: evs[0]?.run_id || null, event_count: evs.length, event_types: counts });
+          return;
+        }
         console.log('');
         console.log(chalk.bold(`VOLT NDJSON Chain Summary (${evs.length} events)`));
         console.log(chalk.gray('─'.repeat(40)));
@@ -500,6 +569,35 @@ export function registerVoltCommands(program, ctx = {}) {
         } catch { /* skip */ }
       }
 
+      // Signatures live beside the manifest (fetched bundles: `signatures[]`;
+      // stored rows: `signature`); collector manifests never set m.signed.
+      const sigCount = Array.isArray(parsed.signatures) && parsed.signatures.length > 0
+        ? parsed.signatures.length
+        : (parsed.signature ? 1 : (m.signed ? 1 : 0));
+
+      if (wantsJson()) {
+        printJson({
+          kind: 'bundle',
+          bundle_id: m.bundle_id || null,
+          run_id: m.run_id || null,
+          volt_version: m.volt_version || null,
+          run_status: m.run_status || null,
+          event_count: m.event_count || events.length,
+          agents: m.agents_involved || [],
+          policies_evaluated: (m.policy_ids_evaluated || []).length,
+          hitl_decisions: m.hitl_decisions || 0,
+          signed: sigCount > 0,
+          signature_count: sigCount,
+          signatures_checked: false,
+          redacted: !!m.redactions_present,
+          created_ts: m.created_ts || null,
+          started_at: m.started_at || null,
+          completed_at: m.completed_at || null,
+          event_types: typeCounts,
+        });
+        return;
+      }
+
       console.log('');
       console.log(chalk.bold('VOLT Bundle Summary'));
       console.log(chalk.gray('─'.repeat(40)));
@@ -511,11 +609,6 @@ export function registerVoltCommands(program, ctx = {}) {
       console.log(`  Agents:     ${(m.agents_involved || []).join(', ') || 'none'}`);
       console.log(`  Policies:   ${(m.policy_ids_evaluated || []).length} evaluated`);
       console.log(`  HITL:       ${m.hitl_decisions || 0} decisions`);
-      // Signatures live beside the manifest (fetched bundles: `signatures[]`;
-      // stored rows: `signature`); collector manifests never set m.signed.
-      const sigCount = Array.isArray(parsed.signatures) && parsed.signatures.length > 0
-        ? parsed.signatures.length
-        : (parsed.signature ? 1 : (m.signed ? 1 : 0));
       console.log(`  Signed:     ${sigCount > 0 ? `yes (${sigCount} signature${sigCount === 1 ? '' : 's'}, not checked here; run quox volt verify)` : 'no'}`);
       console.log(`  Redacted:   ${m.redactions_present ? 'yes' : 'no'}`);
       console.log(`  Created:    ${m.created_ts || 'N/A'}`);

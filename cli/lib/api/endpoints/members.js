@@ -23,6 +23,25 @@ export const members = {
     path: ({ orgId }) => `/api/orgs/${orgId}/members`,
     tags: ['live-safe'],
   },
+  // GAP-CLOSE: org-scoped admin actions on a member (quox users disable|enable|reset-password).
+  'members.suspend': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, userId }) => `/api/orgs/${orgId}/members/${encodeURIComponent(userId)}/suspend`,
+    tags: ['live-write'],
+  },
+  'members.unsuspend': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, userId }) => `/api/orgs/${orgId}/members/${encodeURIComponent(userId)}/unsuspend`,
+    tags: ['live-write'],
+  },
+  'members.password-reset': {
+    method: 'POST',
+    service: 'auth',
+    path: ({ orgId, userId }) => `/api/orgs/${orgId}/members/${encodeURIComponent(userId)}/password-reset`,
+    tags: ['live-write'],
+  },
   'members.update': {
     method: 'PATCH',
     service: 'auth',

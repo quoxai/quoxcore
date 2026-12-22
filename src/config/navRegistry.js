@@ -34,6 +34,23 @@ const CORE_NAV_SECTIONS = [
         ]
     },
     {
+        // QINTEL (owner 2026-12-14): "there should be an inteligence side bar
+        // section in dash, with signal, proposals, quoxreports, quoxplans. its
+        // all scattered." One home for the Signal > Proposals > Plan pipeline
+        // plus QuoxLens (its verdicts are evidence for the same pipeline).
+        // Proposals is the only core row; QuoxSignal, QuoxPlan and QuoxLens come
+        // from their signed bundles via OFFICIAL_PLUGIN_SECTION, ordered by
+        // SECTION_ITEM_ORDER below. QuoxReports has no dashboard page yet, so no
+        // row until one ships.
+        id: 'intelligence',
+        label: 'Intelligence',
+        items: [
+            // QUOXPROPOSALS P3: proposals waiting for a person's decision (core, ungated).
+            // Moved from Communications (QINTEL 2026-12-14).
+            { path: '/proposals', label: 'Proposals', icon: 'fileCheck', badge: 'NEW' },
+        ]
+    },
+    {
         // Communications (owner 2026-09-21): a dedicated home for the message/notify
         // surfaces that used to clutter Home. Inbox (HITL approvals + notifications),
         // Matrix Rooms and Live Support live here, and the signed comms plugins
@@ -43,8 +60,6 @@ const CORE_NAV_SECTIONS = [
         label: 'Communications',
         items: [
             { path: '/inbox', label: 'Inbox', icon: 'inbox', shortcut: '2' },
-            // QUOXPROPOSALS P3: proposals waiting for a person's decision (core, ungated).
-            { path: '/proposals', label: 'Proposals', icon: 'fileCheck', badge: 'NEW' },
             // MATRIX-P4a: Matrix rooms pilot — ungated, no pluginId (like /soc, /noc)
             { path: '/matrix-comms', label: 'Matrix Rooms', icon: 'messageSquare', badge: 'PILOT' },
             // QUOXCHAT-PRO: Live Support desk, works with or without Matrix
@@ -340,6 +355,9 @@ const CORE_NAV_SECTIONS = [
             // LICENSE-LAUNCH LL-7 increment 3b: /qlarity's rail entry now comes from
             // the signed qlarity bundle's own manifest.sidebar (registered into the
             // Official section on activation), so the static row here is removed.
+            // QINTEL 2026-12-14: QuoxPlan, QuoxSignal and QuoxLens now map to the
+            // Intelligence section (OFFICIAL_PLUGIN_SECTION). The placement notes
+            // below are history, kept for the reasoning.
             // SIGNAL-EMBED: placed here deliberately, not by proximity.
             // Considered and ruled out: Social (LinkedIn/YouTube) — that
             // section is OUTBOUND, publishing/monitoring Quox's own channels;
@@ -447,6 +465,9 @@ export function getPluginNavItems() {
 const OFFICIAL_PLUGIN_SECTION = {
     // Communications — messaging bridges (moved from Home 2026-09-21)
     'core-comms': 'communications', 'telegram-pro': 'communications', 'discord-pro': 'communications',
+    // QINTEL 2026-12-14: Quox Voice was unmapped, so it fell to the bottom
+    // leftover bucket next to Community. It sits with QuoxVoice Console.
+    'quox-voice': 'communications',
     // Work — fleet ops, browser
     'bastion-fleet': 'work', 'browser-q': 'work',
     // Office — the AssistantQ bundle (owner 2026-10-03: "move files, actions to
@@ -460,19 +481,30 @@ const OFFICIAL_PLUGIN_SECTION = {
     'github': 'organisation',
     // AI Studio
     'prompts-library': 'ai-studio', 'quoxchat': 'ai-studio',
-    // Social — QuoxSignal is inbound social listening (owner 2026-09-21: it is a
-    // social tool, not a dev tool), so it lives with the other social surfaces.
+    // QINTEL 2026-12-14: QLLAMA (local models) was unmapped; an AI Studio resource.
+    'local-inference': 'ai-studio',
+    // Social: outbound channels. (QuoxSignal sat here from 2026-09-21; it moved
+    // to Intelligence on 2026-12-14, see below.)
     'linkedin': 'social', 'facebook': 'social', 'instagram': 'social', 'tiktok': 'social', 'youtube': 'social', 'x': 'social',
-    'quoxsignal': 'social',
+    // ContentOps P8: BrandQ's /brand page (rail entry from the signed bundle
+    // manifest). Brand profile + writing rules for outbound content, so it sits
+    // with the other social/marketing surfaces (BRANDO is family 'marketing').
+    'brandq': 'social',
+    // CO-P8: ContentQ (/content) is outbound content with HERALD, so it sits with social.
+    'contentq': 'social',
     // Governance
     'quoxbox-macmini': 'governance',
-    // Platform
-    'system-maintenance': 'platform',
+    // Platform. cogcore3d was unmapped (QINTEL 2026-12-14); its bundle row
+    // replaces the static locked Core 3D row in place (see getNavSections).
+    'system-maintenance': 'platform', 'cogcore3d': 'platform',
+    // Intelligence (QINTEL, owner 2026-12-14): the Signal > Proposals > Plan
+    // pipeline plus QuoxLens.
+    'quoxsignal': 'intelligence', 'quoxplan': 'intelligence', 'quoxlens': 'intelligence',
     // Developers (incl. the merged Dev Suite members). codebase-mirror + quoxbuild
     // were unmapped and fell into the "Official" leftovers bucket; they are dev
     // tools, mapped here 2026-09-21.
-    'quox-nucleus': 'developers', 'quoxplan': 'developers', 'qlarity': 'developers',
-    'quoxseo': 'developers', 'quoxlens': 'developers',
+    'quox-nucleus': 'developers', 'qlarity': 'developers',
+    'quoxseo': 'developers',
     'dev-servers': 'developers', 'quoxslots': 'developers',
     'codebase-mirror': 'developers', 'quoxbuild': 'developers',
 };
@@ -489,6 +521,29 @@ const NAV_PRESENTATION = {
 function presentNavItem(item) {
     const p = NAV_PRESENTATION[item.path];
     return p ? { ...item, ...p } : item;
+}
+
+// Fixed order for rows that come from different sources (a static core row and
+// bundle rows that register whenever their bundle activates). Listed paths are
+// gathered into one contiguous run, in this order, at the position of the first
+// one present; every other row keeps its place. QINTEL 2026-12-14.
+const SECTION_ITEM_ORDER = {
+    intelligence: ['/quoxsignal', '/proposals', '/quoxplan', '/quoxlens'],
+    // Both voice rows together: the bundle's Quox Voice right before the
+    // static QuoxVoice Console row.
+    communications: ['/quox-voice', '/quox-voice-console'],
+};
+
+function applySectionOrder(section) {
+    const order = SECTION_ITEM_ORDER[section.id];
+    if (!order) return section;
+    const listed = new Set(order);
+    const firstIdx = section.items.findIndex(i => listed.has(i.path));
+    if (firstIdx === -1) return section;
+    const run = order.map(p => section.items.find(i => i.path === p)).filter(Boolean);
+    const before = section.items.slice(0, firstIdx).filter(i => !listed.has(i.path));
+    const after = section.items.slice(firstIdx).filter(i => !listed.has(i.path));
+    return { ...section, items: [...before, ...run, ...after] };
 }
 
 /**
@@ -512,7 +567,17 @@ export function getNavSections() {
         if (entry.sectionId === 'official') {
             const targetId = OFFICIAL_PLUGIN_SECTION[pluginId];
             const target = targetId && sections.find(s => s.id === targetId);
-            if (target) { target.items.push(...entry.items.map(presentNavItem)); continue; }
+            if (target) {
+                for (const item of entry.items.map(presentNavItem)) {
+                    // A static core row for the same path (e.g. the locked Core 3D
+                    // row an unlicensed org sees) is REPLACED in place by the
+                    // bundle row, so a licensed org never gets the icon twice.
+                    const idx = target.items.findIndex(i => !i._thirdParty && i.path === item.path);
+                    if (idx !== -1) target.items[idx] = item;
+                    else target.items.push(item);
+                }
+                continue;
+            }
             officialFallback.push(...entry.items); // unmapped official — never vanish
             continue;
         }
@@ -533,7 +598,7 @@ export function getNavSections() {
     if (devSuite && developers) {
         developers.items.unshift(...devSuite.items);
     }
-    const out = sections.filter(s => s.id !== 'dev-suite');
+    const out = sections.filter(s => s.id !== 'dev-suite').map(applySectionOrder);
 
     // Fallback "Official" section ONLY for official plugins we could not place.
     if (officialFallback.length > 0) {

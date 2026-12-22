@@ -71,6 +71,18 @@ export const brand = {
     service: 'auth',
     path: (p) => `${one(p)}/default`,
   },
+  // Rename: display name only (the slug stays). 409 name_taken / name_is_slug / brand_archived.
+  'brand.rename': {
+    method: 'POST',
+    service: 'auth',
+    path: (p) => `${one(p)}/rename`,
+  },
+  // PERMANENT delete of an ARCHIVED brand, its revisions and rules. Person only, one-shot step-up token (scope override).
+  'brand.delete': {
+    method: 'DELETE',
+    service: 'auth',
+    path: one,
+  },
   'brand.history': {
     method: 'GET',
     service: 'auth',

@@ -25,6 +25,8 @@
  *                       [--notes <s>] [--produces ideas|findings|digest|opportunities]   (default ideas)
  *   quox lens library                                the org's lenses: name, produces, version, question on one line
  *   quox lens edit <name> [--name ..] [--question ..] [--notes ..] [--produces ..]   every edit is a new version
+ *   quox lens remove <name>                          soft remove: hidden from the library, every version kept;
+ *                                                    a person only, the lens's creator or an org owner or admin
  *
  * All honour --json / -o json. An error body is not data: a non-2xx (400 unknown lens,
  * 402 LICENSE_REQUIRED, 404, 409, 422) is reported with its status and exits 1.
@@ -154,15 +156,27 @@ export function registerLensCommands(program, ctx) {
       try {
         data = await client.get(ep.path, { service: ep.service });
       } catch (err) {
-        if (!(err && (err.status || err.statusCode) === 404)) {
-          if (err && (err.status || err.statusCode)) { console.error(`QuoxLens request failed: ${describeError(err)}`); process.exitCode = 1; return; }
+        const status = err && (err.status || err.statusCode);
+        if (status !== 404 && status !== 402) {
+          if (status) { console.error(`QuoxLens request failed: ${describeError(err)}`); process.exitCode = 1; return; }
           throw err;
         }
         // QINTEL 2026-11-21: not a house lens, so it may be one of the org's own (quox lens add); a house lens id
         // always wins and never reaches here. Neither found = the 404 error, as before.
+        // QINTEL 2026-12-21: without the QuoxLens plugin the house lookup answers 402, and the org library needs no
+        // QuoxLens licence, so a 402 falls back too. If the library has no such lens, the 402 is what is reported.
         const lep = resolveEndpoint('lens.library.get', { idOrName: id });
-        const lib = await guarded(() => client.get(lep.path, { service: lep.service }));
-        if (lib === null) return;
+        let lib;
+        try {
+          lib = await client.get(lep.path, { service: lep.service });
+        } catch (libErr) {
+          const libStatus = libErr && (libErr.status || libErr.statusCode);
+          if (!libStatus) throw libErr;
+          const shown = status === 402 && libStatus === 404 ? err : libErr;
+          console.error(`QuoxLens request failed: ${describeError(shown)}`);
+          process.exitCode = 1;
+          return;
+        }
         const l = lib.lens || {};
         if (isJson(program)) { printJson(l); return; }
         console.log(`${safe(l.name)} (${safe(l.id)})  library lens`);
@@ -529,5 +543,17 @@ export function registerLensCommands(program, ctx) {
       if (data === null) return;
       if (isJson(program)) { printJson(data.lens); return; }
       printLibraryLens(data.lens || {}, 'Edited');
+    });
+
+  lens
+    .command('remove <name>')
+    .description("Remove a lens from your org's library; it is hidden, never deleted, and every version is kept")
+    .action(async (idOrName) => {
+      const ep = resolveEndpoint('lens.library.remove', { idOrName });
+      const data = await guarded(() => client.delete(ep.path, { service: ep.service }));
+      if (data === null) return;
+      if (isJson(program)) { printJson(data.lens); return; }
+      const l = data.lens || {};
+      console.log(`Removed lens "${safe(l.name)}" v${l.version} (${safe(l.id)}); it no longer shows in your library, and its history is kept.`);
     });
 }

@@ -127,6 +127,10 @@ function createEvidenceReconciler({
   ward = null,
   getEnvelopeById = null,
   getRetentionFloorTs = null,
+  // AEE retention plan step 3a: () => { floor_ts, source, manifest_ref, set_at } | null, the durable boundary
+  // behind getRetentionFloorTs (lib/aeeRetentionBoundary.js). Reported on getStatus() so an operator can see
+  // which floor the out-of-retention classification uses and where it came from.
+  getRetentionBoundary = null,
   createIncident = null,
   orgId = 'default',
   config = {},
@@ -533,6 +537,21 @@ function createEvidenceReconciler({
     _statusCache = { at: Date.now(), value };
     return value;
   }
+  function retentionBoundaryStatus() {
+    const out = { floor_ts: null, source: null, manifest_ref: null, set_at: null };
+    try {
+      const b = typeof getRetentionBoundary === 'function' ? getRetentionBoundary() : null;
+      if (b) {
+        out.floor_ts = b.floor_ts ?? null;
+        out.source = b.source ?? null;
+        out.manifest_ref = b.manifest_ref ?? null;
+        out.set_at = b.set_at ?? null;
+      }
+    } catch (e) {
+      out.error = e.message;
+    }
+    return out;
+  }
   function computeStatus() {
     if (!enabled) return { state: 'disabled' };
     const comp = stateRow('completeness');
@@ -578,6 +597,7 @@ function createEvidenceReconciler({
       completeness: { watermark: comp.watermark, checked_total: comp.checked_total, incident_total: comp.incident_total },
       integrity: { watermark: integ.watermark, checked_total: integ.checked_total, incident_total: integ.incident_total, source_checked_total: integ.source_checked_total },
       known_pre_fix_loss_since_boot: knownPreFixLossSinceBoot,
+      retention_boundary: retentionBoundaryStatus(),
     };
   }
 

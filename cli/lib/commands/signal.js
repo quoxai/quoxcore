@@ -2,9 +2,9 @@
  * `quox signal`: QuoxSignal from the terminal (QINTEL-SIGNAL-CLI).
  *
  * Rung 1 of the ladder for QuoxSignal: sources, items (with lens scores), ideas, stats and settings.
- * The one write is `sources add` (follow a source, quox#2043): it POSTs /api/v1/signal/sources and is
- * classed `write` in the quox_cli leaf policy, so chat reaches it only through an approval. Deciding or
- * handing off an idea is not a CLI verb yet.
+ * The writes are `sources add` (follow a source, quox#2043: POST /api/v1/signal/sources) and `sources remove`
+ * (stop following one: DELETE /api/v1/signal/sources/:id). Both are classed `write` in the quox_cli leaf
+ * policy, so chat reaches them only through an approval. Deciding or handing off an idea is not a CLI verb yet.
  *
  * Every call goes through the collector proxy /api/v1/signal/* (services/collector/server.js), the
  * governed boundary that resolves the caller's org, forces it onto the upstream request and enforces
@@ -19,6 +19,7 @@
 
 import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxApiError, QuoxError, QuoxUserError } from '../core/errors.js';
+import { confirmInteractive } from '../core/confirm.js';
 
 // The filters GET /api/v1/items actually honours (quox-signal server/src/api/items.js). It has no
 // `status`; an item's progress is its `stage`.
@@ -29,6 +30,9 @@ const IDEA_STATUSES = ['pending', 'approved', 'rejected'];
 // accepts kind 'json', but a json source needs a field map (json_map) this verb does not take, so it is refused here.
 const SOURCE_KINDS = ['account', 'feed', 'file'];
 const AUTONOMY_LEVELS = ['manual', 'auto-transcribe', 'auto-extract', 'auto-lens', 'auto-propose'];
+// DELETE /api/v1/sources/:id?purge= (quox-signal server/src/api/sources.js): 'discovered' deletes the source's items
+// still at stage discovered, 'all' deletes every item of it. Items with an idea (proposal) are never deleted.
+const PURGE_SCOPES = ['discovered', 'all'];
 
 const isJson = (program) => program.opts().output === 'json' || program.opts().json === true;
 const printJson = (data) => console.log(JSON.stringify(data, null, 2));
@@ -60,6 +64,15 @@ async function get(client, name, params) {
   const ep = resolveEndpoint(name, params);
   try {
     return await client.get(ep.path, { service: ep.service });
+  } catch (err) {
+    return licenceAware(err);
+  }
+}
+
+async function del(client, name, params) {
+  const ep = resolveEndpoint(name, params);
+  try {
+    return await client.delete(ep.path, { service: ep.service });
   } catch (err) {
     return licenceAware(err);
   }
@@ -97,7 +110,7 @@ export function registerSignalCommands(program, ctx) {
 
   const signal = program
     .command('signal')
-    .description('QuoxSignal: followed sources (and following a new one), incoming items with lens scores, the ideas drawn from them, stats and settings');
+    .description('QuoxSignal: followed sources (follow or unfollow one), incoming items with lens scores, the ideas drawn from them, stats and settings');
 
   // ---- sources ----
   const sources = signal.command('sources').description('The sources QuoxSignal follows for this org');
@@ -154,6 +167,51 @@ export function registerSignalCommands(program, ctx) {
       if (isJson(program)) return printJson(data);
       const s = data || {};
       console.log(`QuoxSignal now follows ${s.label || s.url || url} (${s.platform || options.on}, ${s.kind || options.kind}, autonomy ${s.autonomy_level || options.autonomy})${s.id ? `, id ${s.id}` : ''}`);
+      return undefined;
+    });
+
+  // Stop following a source. Upstream deletes the source row and its credibility score in one transaction;
+  // without --purge every item it found is KEPT, only detached from the source (its source_id cleared). The
+  // collector proxy emits the AEE intent 'signal.source.unfollowed'.
+  sources
+    .command('remove')
+    .description('Stop following a source: QuoxSignal stops polling it. Its items are kept (detached) unless --purge; items with an idea are never deleted (a write, so chat needs an approval)')
+    .argument('<id>', 'source id (quox signal sources list shows them)')
+    .option('--purge <scope>', `also delete the source's items: discovered (only those not yet transcribed or analysed) or all. Items with an idea are always kept`)
+    .option('--yes', 'skip the y/N confirmation (needed in a non-interactive shell)')
+    // Not wrapped in read(): the handler body stays visible to cli/scripts/export-leaf-methods.mjs, so the
+    // leaf's DELETE is recorded as evidence, not only inferred from the verb name.
+    .action(async (id, options) => {
+      auth?.requireAuth?.();
+      if (options.purge !== undefined && !PURGE_SCOPES.includes(options.purge)) {
+        throw new QuoxError(`--purge must be one of ${PURGE_SCOPES.join(', ')} (got "${options.purge}")`);
+      }
+      if (!(options.yes || (program.opts && program.opts().yes))) {
+        const what = options.purge
+          ? `and delete its ${options.purge === 'all' ? '' : 'discovered '}items (items with an idea are kept)`
+          : '(its items are kept, detached from the source)';
+        const ok = await confirmInteractive(`Stop following QuoxSignal source ${id} ${what}?`, { flag: '--yes', purpose: 'confirm' });
+        if (!ok) { console.log('Cancelled. Nothing was removed.'); return undefined; }
+      }
+      let data;
+      try {
+        data = await del(client, 'signal.sources.remove', { id, purge: options.purge });
+      } catch (err) {
+        if (err instanceof QuoxApiError && err.status === 404) {
+          throw new QuoxError(`QuoxSignal source ${id} is not followed by this org (HTTP 404); nothing changed. quox signal sources list shows the followed ones.`, err.exitCode || 1);
+        }
+        throw err;
+      }
+      if (isJson(program)) return printJson(data);
+      const n = (k) => (data && typeof data[k] === 'number' ? data[k] : null);
+      const items = (c) => `${c} item${c === 1 ? '' : 's'}`;
+      console.log(`QuoxSignal no longer follows source ${id}.`);
+      if (options.purge && n('items_purged') !== null) {
+        const kept = n('items_detached');
+        console.log(`${items(n('items_purged'))} purged (--purge ${options.purge}); ${kept === null ? 'the rest' : items(kept)} kept, detached from the source. Items with an idea are never purged.`);
+      } else {
+        console.log('Its items were kept, detached from the source. Re-run with --purge discovered or --purge all to delete them.');
+      }
       return undefined;
     });
 

@@ -60,6 +60,27 @@ export const quoxplan = {
     path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/reprioritise`,
     tags: ['live-write'],
   },
+  // QUOXPLAN-TERMINAL P14: bulk park/unpark. The plan is a GET (a dry run
+  // that can never mutate); the POST applies it.
+  'quoxplan.roadmap.park.plan': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/park-plan`,
+    tags: ['live-safe'],
+  },
+  'quoxplan.roadmap.park': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/park`,
+    tags: ['live-write'],
+  },
+  // QUOXPLAN-TERMINAL P16: the Monday x/y report.
+  'quoxplan.roadmap.report.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ roadmapId }) => `/api/v1/quoxplan/roadmaps/${roadmapId}/report`,
+    tags: ['live-safe'],
+  },
   'quoxplan.roadmap.streams.create': {
     method: 'POST',
     service: 'collector',

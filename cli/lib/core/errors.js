@@ -3,6 +3,7 @@
  */
 
 import chalk from 'chalk';
+import { isFreePlugin, claimFreeCommand } from './freePlugins.js';
 
 export class QuoxError extends Error {
   constructor(message, exitCode = 1) {
@@ -259,6 +260,13 @@ export function explainError(err, ctx = null) {
       return { headline: 'This command needs an org, and none is selected for this profile.', next: 'pick one with `quox org switch <org>`; `quox org list` shows them.' };
     }
     const plugin = body.plugin || body.requiredPlugin;
+    // OPERATION-STRIPE F49: a free plugin is claimed, not bought, so the next step is claim-free, not a key file.
+    if (isFreePlugin(plugin, body)) {
+      return {
+        headline: `\`${plugin}\` is free, but this install has not claimed it yet.`,
+        next: `claim it with \`${claimFreeCommand(plugin)}\` (an org owner or admin approves a short code on quox.ai); see what you have with \`quox setup license status\`.`,
+      };
+    }
     return {
       headline: `${plugin ? `This needs a licence that includes \`${plugin}\`` : 'This needs a licence entitlement'}, and this install does not have it.`,
       next: 'activate one with `quox setup license activate --key-file <path>`; see what you have with `quox setup license status`.',

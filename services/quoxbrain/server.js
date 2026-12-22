@@ -20,9 +20,9 @@ import * as notesq from './lib/notesq.js'
 import * as notesqInsights from './lib/notesqInsights.js'
 import * as notesqSchedules from './lib/notesqSchedules.js'
 import { resolveSafeVaultPath } from './lib/vaultRoot.js'
-import { ensureLegHeads, LEG_HEAD_N, buildNoteExcerpt, prefetchQueryEmbedding, assembleContext, tryHybridFusion, isHybridEnabled, dedupeByNote, resolveOrgRetrievalConfig, searchChunksWithQuota, applySparseKindPriors, formatSlowContext } from './lib/contextAssembler.js'
+import { ensureLegHeads, LEG_HEAD_N, buildNoteExcerpt, prefetchQueryEmbedding, assembleContext, tryHybridFusion, isHybridEnabled, dedupeByNote, resolveOrgRetrievalConfig, searchChunksWithQuotaOffThread, searchSparseDeadlineFor, searchDenseWaitFor, applySparseKindPriors, formatSlowContext } from './lib/contextAssembler.js'
 import { computeRelevance, rerankVetoHolds } from './lib/relevance.js'
-import { getEmbeddingProviderCached, composeEmbeddingsStatus, getEmbeddingCoverageCached, getEmbeddingPause } from './lib/embeddingStatus.js'
+import { getEmbeddingProviderCached, composeEmbeddingsStatus, getEmbeddingPause } from './lib/embeddingStatus.js'
 import { describeEffectiveConfig } from './lib/effectiveConfig.js'
 import { resolveDreamLlmAllowed, resolveEmbedExclusions, describeEgress, resolveRelevanceThresholds, resolveQueryEmbedTimeout, resolveRerankEnabledDetailed, resolveExpandEnabledDetailed } from './lib/brainConfig.js'
 import { groundingForTop, modeEntities, normalizeGroundingMode, DEFAULT_GROUNDING_MODE, rankByEntityMention, aliasExpandQuery, questionEntities } from './lib/entityGrounding.js'
@@ -41,7 +41,7 @@ import { startDreamScheduler, orgIdsForStatus } from './lib/dreamScheduler.js'
 import { startAnnBackfillScheduler } from './lib/annBackfillScheduler.js'
 import { startRetractionScheduler } from './lib/retractionOutbox.js'
 import { orgBudgetMiddleware } from './lib/tenantBudget.js'
-import { denseBackendStatus, annSyncPending } from './lib/annIndex.js'
+import { denseBackendStatus } from './lib/annIndex.js'
 import { startEmbeddingBackfillScheduler } from './lib/embeddingBackfillScheduler.js'
 import { runEdgeJobForOrg, requestEdgeRebuild, getEdgeJobState, startNoteEdgesScheduler } from './lib/noteEdgesJob.js'
 import { orgScopeKey } from './lib/noteEdges.js'
@@ -863,6 +863,14 @@ app.post('/brain/search', authenticate, orgBudgetMiddleware, async (req, res) =>
     mark('config')
     let retrieval = 'fts'
     const degradedSink = {}
+    // QORTEX-VNEXT: the keyword leg runs on the read pool; a stalled read degrades the answer, said on any retrieval.
+    const sparseDegraded = {}
+    // QORTEX-VNEXT (ev_mxdferao_394554): a caller's body.deadlineMs (its remaining budget) shrinks the keyword
+    // deadline so the honest partial answer lands before the caller gives up; nothing sent keeps the default.
+    // Computed where the keyword leg starts, so the time already spent comes out of the budget.
+    const sparseTimeoutMs = () => searchSparseDeadlineFor(req.body?.deadlineMs, Date.now() - start)
+    // The dense leg's query-embed wait fits what is left of the same budget (no budget: unchanged).
+    const denseWait = () => searchDenseWaitFor(req.body?.deadlineMs, Date.now() - start, embedTimeoutOf(req), orgCfg.orgQueryEmbedTimeoutMs)
     // BRAIN2-W13 C: opt-in query expansion (own BRAIN_EXPAND_ENABLED switch, default off; eval override body.expand, service key only).
     const expandOverride = isInstanceAuthority(req) && typeof req.body?.expand === 'boolean' ? req.body.expand : undefined
     const expandStarter = (arm === 'fts' || (!arm && !hybridWanted)) ? null : await resolveExpansion({ orgId: req.org_id, query, override: expandOverride })
@@ -878,7 +886,7 @@ app.post('/brain/search', authenticate, orgBudgetMiddleware, async (req, res) =>
       // Dense leg only (empty sparse pool). No embeddings or no query vector:
       // insufficient, labelled dense. Never a silent FTS fallback.
       const poolSize = Math.min(Math.max((clampedLimit + safeOffset) * 3, 30), 200)
-      const fused = await tryHybridFusion(req.org_id, req.user_id, query, [], poolSize, { degradedSink, queryEmbedTimeoutMs: embedTimeoutOf(req), orgQueryEmbedTimeoutMs: orgCfg.orgQueryEmbedTimeoutMs, excludedVaultIdSet: orgCfg.excludedVaultIdSet, filters: facetFilters, denseWeight, kindPriors, recency, ...(explainSink ? { explainSink } : {}), ...(expandStarter ? { expand: expandStarter, expandSink } : {}) })
+      const fused = await tryHybridFusion(req.org_id, req.user_id, query, [], poolSize, { degradedSink, queryEmbedTimeoutMs: embedTimeoutOf(req), orgQueryEmbedTimeoutMs: orgCfg.orgQueryEmbedTimeoutMs, ...denseWait(), excludedVaultIdSet: orgCfg.excludedVaultIdSet, filters: facetFilters, denseWeight, kindPriors, recency, ...(explainSink ? { explainSink } : {}), ...(expandStarter ? { expand: expandStarter, expandSink } : {}) })
       if (!fused) {
         return res.json({ results: [], retrieval: 'dense', ...(degradedSink.degraded ? { degraded: degradedSink.degraded } : {}), relevance: { coverage: 0, dense: null, bm25: null, insufficient: true }, insufficient: true, reason: 'dense retrieval unavailable: no embeddings or query vector for this org', tookMs: Date.now() - start })
       }
@@ -893,9 +901,9 @@ app.post('/brain/search', authenticate, orgBudgetMiddleware, async (req, res) =>
       // Wider sparse pool than one page so fusion has something to re-rank,
       // then paginate the fused ranking.
       const poolSize = Math.min(Math.max((clampedLimit + safeOffset) * 3, 30), 200)
-      const sparsePool = searchChunksWithQuota(store.searchChunks, req.org_id, req.user_id, { query: aliasExpandQuery(query), ...facetFilters }, poolSize)
+      const sparsePool = await searchChunksWithQuotaOffThread(req.org_id, req.user_id, { query: aliasExpandQuery(query), ...facetFilters }, poolSize, { degradedSink: sparseDegraded, timeoutMs: sparseTimeoutMs() })
       mark('sparse')
-      const fused = await tryHybridFusion(req.org_id, req.user_id, query, sparsePool, poolSize, { degradedSink, queryEmbedTimeoutMs: embedTimeoutOf(req), orgQueryEmbedTimeoutMs: orgCfg.orgQueryEmbedTimeoutMs, excludedVaultIdSet: orgCfg.excludedVaultIdSet, filters: facetFilters, denseWeight, kindPriors, recency, ...(explainSink ? { explainSink } : {}), ...(expandStarter ? { expand: expandStarter, expandSink } : {}) })
+      const fused = await tryHybridFusion(req.org_id, req.user_id, query, sparsePool, poolSize, { degradedSink, queryEmbedTimeoutMs: embedTimeoutOf(req), orgQueryEmbedTimeoutMs: orgCfg.orgQueryEmbedTimeoutMs, ...denseWait(), excludedVaultIdSet: orgCfg.excludedVaultIdSet, filters: facetFilters, denseWeight, kindPriors, recency, ...(explainSink ? { explainSink } : {}), ...(expandStarter ? { expand: expandStarter, expandSink } : {}) })
       if (fused) {
         retrieval = 'hybrid'
         denseTop = fused.denseTop ?? null
@@ -919,7 +927,7 @@ app.post('/brain/search', authenticate, orgBudgetMiddleware, async (req, res) =>
       // One hit per note (BRAIN2-AUDIT): overfetch chunks, collapse to the best
       // chunk per note, then paginate the collapsed ranking.
       const facetPool = Math.min(Math.max((clampedLimit + safeOffset) * 3, 30), 200)
-      chunkPool = applySparseKindPriors(searchChunksWithQuota(store.searchChunks, req.org_id, req.user_id, { query: aliasExpandQuery(query), vaultIds, kinds, sources, scopes, languages, ...dateWindow.filters }, facetPool), kindPriors)
+      chunkPool = applySparseKindPriors(await searchChunksWithQuotaOffThread(req.org_id, req.user_id, { query: aliasExpandQuery(query), vaultIds, kinds, sources, scopes, languages, ...dateWindow.filters }, facetPool, { degradedSink: sparseDegraded, timeoutMs: sparseTimeoutMs() }), kindPriors)
       ranked = dedupeByNote(chunkPool)
       rawResults = ranked.slice(safeOffset, safeOffset + clampedLimit)
     }
@@ -1057,7 +1065,7 @@ app.post('/brain/search', authenticate, orgBudgetMiddleware, async (req, res) =>
     // Pin the retrieved revision so citation records attest to THIS version.
     const pinHashes = store.getNoteContentHashes(req.org_id, results.map((r) => r.noteId))
     for (const r of results) if (r && pinHashes[r.noteId]) r.noteHash = pinHashes[r.noteId]
-    res.json({ stageMs, results, retrieval, ...(expandSink.status ? { expand: expandSink.status } : {}), ...(rerank ? { rerank } : {}), ...(rr.rerankVerdict ? { rerankVerdict: rr.rerankVerdict } : {}), ...(degradedSink.degraded && retrieval === 'fts' ? { degraded: degradedSink.degraded } : {}), relevance: relevanceOut, insufficient: relevanceOut.insufficient, ...(retrieval !== 'fts' && store.denseWindowTruncated(req.org_id) ? { denseWindowTruncated: true } : {}), ...(denseCoverage?.status === 'partial' ? { denseCoverage } : {}), tookMs: Date.now() - start, ...(explain ? { explain } : {}) })
+    res.json({ stageMs, results, retrieval, ...(expandSink.status ? { expand: expandSink.status } : {}), ...(rerank ? { rerank } : {}), ...(rr.rerankVerdict ? { rerankVerdict: rr.rerankVerdict } : {}), ...(sparseDegraded.degraded ? { degraded: sparseDegraded.degraded } : degradedSink.degraded && retrieval === 'fts' ? { degraded: degradedSink.degraded } : {}), relevance: relevanceOut, insufficient: relevanceOut.insufficient, ...(retrieval !== 'fts' && store.denseWindowTruncated(req.org_id) ? { denseWindowTruncated: true } : {}), ...(denseCoverage?.status === 'partial' ? { denseCoverage } : {}), tookMs: Date.now() - start, ...(explain ? { explain } : {}) })
   } catch (error) {
     console.error('[Brain] Search error:', error)
     res.status(500).json({ error: error.message })
@@ -1483,7 +1491,11 @@ app.get('/brain/sources', authenticate, async (req, res) => {
 // with visibility beyond its own org.
 app.get('/brain/status', authenticate, async (req, res) => {
   try {
-    const status = store.getBrainStatus(req.org_id, { ownerUserId: req.user_id })
+    // QORTEX-VNEXT: the counts, coverage and sync-pending reads run on the read pool (a 36 s status call blocked the
+    // loop 28 s on 2026-12-08). The provider probe stays here: it is a cached HTTP call, not a DB read.
+    const wantEmbeddings = req.query.embeddings !== 'none'
+    const read = await readBrain('brainStatus', { org_id: req.org_id, user_id: req.user_id, embeddings: wantEmbeddings ? (req.service ? 'all' : 'org') : 'none' })
+    const status = read.status
     Object.assign(status, denseBackendStatus())
     status.ingestWorker = ingestWorkerStats()
     // ?embeddings=none — BRAIN2 P2a: the collector's /api/brain/overview fans
@@ -1492,7 +1504,7 @@ app.get('/brain/status', authenticate, async (req, res) => {
     // ms each, serialized on this single-threaded process) and blew the
     // overview's per-call timeout for many-org users, zeroing the whole
     // header. Callers that only need counts can skip it.
-    if (req.query.embeddings !== 'none') {
+    if (wantEmbeddings) {
       // BRAIN2-SEMANTIC: coverage is composed with the collector's zero-spend
       // provider probe into an honest state (ready | indexing | no_provider |
       // unknown) — see lib/embeddingStatus.js. Probe cached 60s in-process.
@@ -1500,13 +1512,13 @@ app.get('/brain/status', authenticate, async (req, res) => {
       // quox#557: coverage cached 60s per key — the all-orgs scan was 5-6s
       // of every poll while only moving at backfill speed.
       status.embeddings = req.service
-        ? { byOrg: getEmbeddingCoverageCached('all-orgs', () => store.getEmbeddingCoverageAllOrgs()), provider: providerInfo?.provider ?? null, model: providerInfo?.model ?? null }
-        : composeEmbeddingsStatus(getEmbeddingCoverageCached(`org:${req.org_id}`, () => store.getEmbeddingCoverage(req.org_id)), providerInfo, annSyncPending(getDatabase()), getEmbeddingPause(req.org_id))
+        ? { byOrg: read.coverage, provider: providerInfo?.provider ?? null, model: providerInfo?.model ?? null }
+        : composeEmbeddingsStatus(read.coverage, providerInfo, read.annPending, getEmbeddingPause(req.org_id))
     }
     res.json(status)
   } catch (error) {
     console.error('[Brain] Get brain status error:', error)
-    res.status(500).json({ error: error.message })
+    res.status(error.readTimeout || error.readBusy || error.readShutdown ? 503 : 500).json({ error: error.message })
   }
 })
 

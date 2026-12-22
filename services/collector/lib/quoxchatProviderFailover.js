@@ -36,29 +36,46 @@ function failoverOrder({ primary, keys = {}, enabled = true, order: configured =
  * not data); the evidence of every fallback is in the AEE trail.
  */
 function createProviderCooldowns({ ms = 60000, now = () => Date.now() } = {}) {
-  const until = new Map(); // `${widget}|${provider}` -> ts
+  const until = new Map(); // `${widget}|${provider}` -> { t, kind, err }
   const key = (w, p) => `${w}|${p}`;
-  function mark(widgetId, provider, forMs = ms) { until.set(key(widgetId, provider), now() + forMs); }
-  function isCooling(widgetId, provider) {
-    const t = until.get(key(widgetId, provider));
-    if (!t) return false;
-    if (t <= now()) { until.delete(key(widgetId, provider)); return false; }
-    return true;
+  function mark(widgetId, provider, forMs = ms, kind = 'outage', err = null) { until.set(key(widgetId, provider), { t: now() + forMs, kind, err }); }
+  function live(widgetId, provider) {
+    const e = until.get(key(widgetId, provider));
+    if (!e) return null;
+    if (e.t <= now()) { until.delete(key(widgetId, provider)); return null; }
+    return e;
   }
+  function isCooling(widgetId, provider) { return !!live(widgetId, provider); }
+  // The provider ACCOUNT failed (dead key, no credit): calling it again inside the window cannot answer.
+  function isAccountDead(widgetId, provider) { const e = live(widgetId, provider); return !!(e && e.kind === 'account'); }
+  // Not cooling first; then one cooling for an outage (it may have healed); a dead account last.
   function pickPrimary(widgetId, chain) {
     const list = Array.isArray(chain) ? chain : [];
-    return list.find((p) => !isCooling(widgetId, p)) || list[0] || null;
+    return list.find((p) => !isCooling(widgetId, p)) || list.find((p) => !isAccountDead(widgetId, p)) || list[0] || null;
+  }
+  // OCULUS 2026-12-22: every account in the chain is dead, so the turn fails at once with no provider call. Returns a
+  // copy of the primary's error marked providerSkipped (never re-marked, so the window still ends and a fixed key is
+  // picked up), or null when any provider may still answer.
+  function deadChainError(widgetId, chain) {
+    const list = Array.isArray(chain) ? chain : [];
+    if (!list.length) return null;
+    // Read each entry once: a second read on a later now() can find the primary just expired (VULCAN 07:07Z).
+    const entries = list.map((p) => live(widgetId, p));
+    if (!entries.every((e) => e && e.kind === 'account')) return null;
+    const src = entries[0].err || {};
+    return Object.assign(new Error(String(src.message || `${list[0]} account unavailable`)), { status: src.status, code: src.code, provider: list[0], providerSkipped: true });
   }
   function snapshot() {
     const cooling = {};
-    for (const [k, t] of until) {
-      if (t <= now()) continue;
+    for (const [k, e] of until) {
+      if (e.t <= now()) continue;
       const p = k.split('|')[1];
       cooling[p] = (cooling[p] || 0) + 1;
     }
     return { degraded: Object.keys(cooling).length > 0, cooling };
   }
-  return { mark, isCooling, pickPrimary, snapshot };
+  function reset() { until.clear(); }
+  return { mark, isCooling, isAccountDead, pickPrimary, deadChainError, snapshot, reset };
 }
 
 function isRetryableProviderError(err) {
@@ -121,8 +138,9 @@ const ACCOUNT_ERROR_COOLDOWN_MS = 10 * 60 * 1000;
  */
 function markProviderFailure(cooldowns, widgetId, provider, err) {
   if (!cooldowns || !provider) return false;
-  if (isRetryableProviderError(err)) { cooldowns.mark(widgetId, provider); return true; }
-  if (isProviderAccountError(err)) { cooldowns.mark(widgetId, provider, ACCOUNT_ERROR_COOLDOWN_MS); return true; }
+  if (err && err.providerSkipped) return false; // no call was made, so nothing new was learned
+  if (isRetryableProviderError(err)) { cooldowns.mark(widgetId, provider, undefined, 'outage', err); return true; }
+  if (isProviderAccountError(err)) { cooldowns.mark(widgetId, provider, ACCOUNT_ERROR_COOLDOWN_MS, 'account', err); return true; }
   return false;
 }
 

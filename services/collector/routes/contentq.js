@@ -22,7 +22,7 @@
  *   POST /api/v1/content/slots/:id/approve    a PERSON only (deriveActorType human): their own direct approval,
  *                                             receipt approved_by <user>, basis direct; no card is filed
  *   POST /api/v1/content/slots/:id/schedule   { at }  a person only
- *   POST /api/v1/content/slots/:id/cancel
+ *   POST /api/v1/content/slots/:id/cancel     a person only
  *   GET  /api/v1/content/grants?all=
  *   POST /api/v1/content/grants               { brand, channel, pillar }  a human admin/owner only (ORG_MANAGE_SETTINGS)
  *   POST /api/v1/content/grants/:id/revoke    a human admin/owner only
@@ -141,7 +141,12 @@ router.post('/slots/:id/schedule', handle(async (req, ctx) => {
   if (deriveActorType(req) !== 'human') return personOnly('Only a person schedules an approved content slot.');
   return qsvc().schedule(req.params.id, req.body || {}, ctx);
 }));
-router.post('/slots/:id/cancel', handle((req, ctx) => qsvc().cancel(req.params.id, ctx)));
+// VULCAN FND_01M98S726K92YG9AHXF0BT3NWN: cancel is person-only like approve and schedule, so an agent or a
+// service key can never cancel a person's approved post.
+router.post('/slots/:id/cancel', handle(async (req, ctx) => {
+  if (deriveActorType(req) !== 'human') return personOnly('Only a person cancels a content slot.');
+  return qsvc().cancel(req.params.id, ctx);
+}));
 
 router.get('/grants', handle((req, ctx) => qsvc().listGrants(req.query || {}, ctx)));
 router.post('/grants', handle(async (req, ctx) => {
@@ -165,4 +170,14 @@ router.post('/drafts/:id/discard', handle((req, ctx) => svc().discard(req.params
 
 function contentStats() { return svc().stats(); }
 
-module.exports = { router, setAuditFn, setContentDeps, setQueueDeps, contentStats, callerToken };
+/**
+ * CONTENT-OPS: the discard route's own handler, in-process, for the content_discard chat tool's approved effect
+ * (lib/contentqDiscardTool.js). The approved resume runs with no bearer, so it cannot call POST /drafts/:id/discard
+ * over HTTP; this is the same svc().discard that route runs, with the same audit envelope (quox.content.discard).
+ */
+function discardDraft(id, { orgId, actor, requestedBy, approvedBy, approvalId } = {}) {
+  if (!orgId) return Promise.resolve({ status: 400, body: { error: 'org_required', message: 'No organisation context.' } });
+  return svc().discard(id, { orgId, actor, requestedBy, approvedBy, approvalId });
+}
+
+module.exports = { router, setAuditFn, setContentDeps, setQueueDeps, contentStats, callerToken, discardDraft };

@@ -138,7 +138,7 @@ import { startBackupAdoption } from './services/backupAdoption.js';
 import { finalizeBackupRun } from './routes/backups.js';
 // Service Health Scheduler (TRUST-GATE-AUDIT follow-up — periodic health checks)
 import { startServiceHealthScheduler, stopServiceHealthScheduler } from './services/serviceHealthScheduler.js';
-import { startPeriodicScan, stopPeriodicScan } from './services/credentialHealthScanner.js';
+import { startPeriodicScan, stopPeriodicScan, scheduleVaultActivityIndex } from './services/credentialHealthScanner.js';
 import { migrateInstanceConfigToVault, migrateInstanceSmtpToVault } from './migrations/instance-config-to-vault.js';
 import { backfillDefaultToolPolicies, backfillEmailTranscriptSchema, backfillLeadCaptureSchema } from './lib/widgetDefaultTools.js';
 import { seedCoreAgentsIfEmpty } from './migrations/seed-core-agents-on-boot.js';
@@ -1353,6 +1353,10 @@ Endpoints:
 
   GET    /health                     Health check
 `);
+
+    // VAULT-OAUTH: the vault activity index is built AFTER listen (deferred, once, idempotent),
+    // never in a boot migration, so a large audit_events table cannot hold /health hostage.
+    scheduleVaultActivityIndex(getDb());
 
     // LL-7: first-party provisioning runs in the BACKGROUND, only after the
     // server is listening and /health is answerable. scheduleFirstPartyProvisioning

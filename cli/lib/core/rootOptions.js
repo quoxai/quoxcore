@@ -4,7 +4,16 @@
  * build the SAME root. A test that re-typed this list would pass against a
  * root the binary does not have.
  */
+import { Help, Option } from 'commander';
 import { mergeShadowedGlobals, assertDryRunHonoured } from './global-flags.js';
+
+// quox#772: `--as <agent>` is folded into QUOX_AS and stripped from argv by
+// bin/quox.js (extractActingAs) BEFORE commander parses. It is listed in the
+// root help only, never declared with .option(): commander binds a root
+// option wherever it appears, so a declared root --as would steal the value
+// from commands that own their own (linkedin's requiredOption --as, the
+// claude/sessions --as, lucid goals add --as <kind>).
+const ACTING_AS_HELP = new Option('--as <agent>', 'act as a registry agent (same as QUOX_AS)');
 
 export function applyRootOptions(program) {
   return program
@@ -18,7 +27,16 @@ export function applyRootOptions(program) {
     .option('--debug', 'show HTTP request/response details')
     .option('--dry-run', 'show what would happen without executing')
     .option('-y, --yes', 'skip confirmation prompts')
-    .option('--insecure', 'allow self-signed SSL certificates');
+    .option('--insecure', 'allow self-signed SSL certificates')
+    .configureHelp({
+      visibleOptions(cmd) {
+        const opts = Help.prototype.visibleOptions.call(this, cmd);
+        if (cmd !== program) return opts;
+        const helpAt = opts.findIndex((o) => o.long === '--help');
+        opts.splice(helpAt < 0 ? opts.length : helpAt, 0, ACTING_AS_HELP);
+        return opts;
+      },
+    });
 }
 
 /**

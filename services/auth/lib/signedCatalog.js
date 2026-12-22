@@ -79,6 +79,18 @@ const SIG_PREFIX = 'ED25519:';
 export const DELIBERATELY_UNGOVERNED_IDS = new Set([
     'noc-suite-bundle',
     'quoxgpu',
+    // AQ-1B (AssistantQ plan v6, 3.1.6): ContactsQ is FREE. It is in the catalogue only so the assistantq bundle
+    // can grant it; governing it would lock every org without a contactsq entitlement out of a free plugin.
+    // Keep in step with quox-website catalogSigning.js DELIBERATELY_UNGOVERNED_IDS.
+    'contactsq',
+    // web-terminal: core since DEVSUITE-TERMINAL P9b (no plugin, no entitlement; nothing calls hasPlugin('web-terminal'),
+    // see config/firstPartyPlugins.js RETIRED_FIRST_PARTY_PLUGIN_IDS). The owner-signed 12-10 catalogue still lists it,
+    // so it is excused here rather than re-added to the entitlements.js fallback list.
+    'web-terminal',
+    // quoxbox: the QuoxBox hardware SKU (contact sale, not a plugin). The 12-10 catalogue lists it, but quox-website
+    // api/config/pluginCatalog.js has no quoxbox entry, so no key could ever grant it (license-catalog-drift.test.js);
+    // the QuoxBox surface is gated on 'quoxbox-macmini' (collector /api/quoxbox mount), which stays governed.
+    'quoxbox',
 ]);
 
 /** Recursively sort object keys. Arrays keep their order; scalars pass through. */

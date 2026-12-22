@@ -5,6 +5,27 @@
 import { formatOutput, printSuccess } from '../core/output.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 
+// The history API sends consent_type, old_value, new_value, reason, created_at
+// (quox#2187: the table used to read provider/action/timestamp and printed '-').
+export function consentHistoryTable(data) {
+  const raw = Array.isArray(data) ? data : (data?.history || []);
+  const show = (v) => {
+    if (v === null || v === undefined || v === '') return '-';
+    if (typeof v !== 'object') return String(v);
+    // A whole consent state: { ai_data_sharing_consent, provider_consent: { <provider>: bool } }.
+    const providers = Object.keys(v.provider_consent || {}).filter((k) => v.provider_consent[k] === true).sort();
+    const sharing = 'ai_data_sharing_consent' in v ? `sharing ${v.ai_data_sharing_consent ? 'on' : 'off'}` : '';
+    const text = [sharing, providers.length ? `(${providers.join(', ')})` : ''].filter(Boolean).join(' ');
+    return text || JSON.stringify(v);
+  };
+  return {
+    columns: ['consent_type', 'change', 'reason', 'created_at'],
+    headers: ['Consent', 'Change', 'Reason', 'Time'],
+    rows: raw.map((r) => ({ ...r, change: `${show(r.old_value)} -> ${show(r.new_value)}` })),
+    raw,
+  };
+}
+
 export function registerConsentCommands(program, ctx) {
   const { client, auth } = ctx;
 
@@ -75,10 +96,7 @@ export function registerConsentCommands(program, ctx) {
     .action(async () => {
       auth.requireAuth();
       const data = await client.get(resolveEndpoint('consent.history.list').path, { service: resolveEndpoint('consent.history.list').service });
-      formatOutput({
-        columns: ['provider', 'action', 'timestamp'],
-        headers: ['Provider', 'Action', 'Time'],
-        rows: data.history || data,
-      }, { format: program.opts().output });
+      const table = consentHistoryTable(data);
+      formatOutput(table, { format: program.opts().output, raw: table.raw });
     });
 }

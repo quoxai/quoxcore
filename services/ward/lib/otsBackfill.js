@@ -18,6 +18,20 @@ const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const LATEST = 'SELECT tip_id, chain_id, tip_seq, tip_chain_hash, created_at, ots IS NOT NULL AS has_ots FROM ward_tips WHERE chain_id = ? ORDER BY tip_seq DESC LIMIT 1';
 
+// quox#2106: a tip's sinks run fire-and-forget right after it is created, so for a few seconds the newest tip has
+// no OTS proof yet. Within this window it reads as 'publishing', never 'unanchored'. Calendars time out at 10 s
+// each, so two minutes is generous; past it a missing proof is a real gap (backfill or a calendar outage).
+export const OTS_PUBLISHING_WINDOW_S = 120;
+const LATEST_ANCHORED = 'SELECT tip_id, tip_seq, created_at FROM ward_tips WHERE chain_id = ? AND ots IS NOT NULL ORDER BY tip_seq DESC LIMIT 1';
+
+function anchorState(tip, nowMs) {
+  if (!tip) return 'unanchored';
+  if (tip.has_ots) return 'anchored';
+  const t = Date.parse(tip.created_at);
+  if (Number.isFinite(t) && nowMs - t >= 0 && nowMs - t <= OTS_PUBLISHING_WINDOW_S * 1000) return 'publishing';
+  return 'unanchored';
+}
+
 function latestTips(chainFilter) {
   const db = getDb();
   const chains = db.prepare('SELECT chain_id FROM ward_chains ORDER BY chain_id').all()
@@ -29,22 +43,29 @@ function latestTips(chainFilter) {
 
 /**
  * @param {{ chainFilter?: (chainId: string) => boolean }} [opts]
- * @returns {{ chains: Array<{chain_id, tip_id, tip_seq, tip_chain_hash, created_at, has_ots}>, totals: {chains, with_ots, without_ots, no_tip} }}
+ * @returns {{ chains: Array<{chain_id, tip_id, tip_seq, tip_chain_hash, created_at, has_ots, state, latest_anchored}>, totals: {chains, with_ots, without_ots, no_tip, publishing} }}
+ *   has_ots: the NEWEST tip holds a proof. state: 'anchored' | 'publishing' (newest tip under OTS_PUBLISHING_WINDOW_S
+ *   old, its sinks still running) | 'unanchored'. latest_anchored: the newest tip that holds a proof, or null.
  */
-export function listOtsAnchors({ chainFilter } = {}) {
+export function listOtsAnchors({ chainFilter, now = Date.now() } = {}) {
   const rows = [];
-  let withOts = 0; let withoutOts = 0; let noTip = 0;
+  let withOts = 0; let withoutOts = 0; let noTip = 0; let publishing = 0;
+  const anchoredStmt = getDb().prepare(LATEST_ANCHORED);
   for (const { chain_id, tip } of latestTips(chainFilter)) {
     if (!tip) {
       noTip++;
-      rows.push({ chain_id, tip_id: null, tip_seq: null, tip_chain_hash: null, created_at: null, has_ots: false });
+      rows.push({ chain_id, tip_id: null, tip_seq: null, tip_chain_hash: null, created_at: null, has_ots: false, state: 'unanchored', latest_anchored: null });
       continue;
     }
     const has = !!tip.has_ots;
     if (has) withOts++; else withoutOts++;
-    rows.push({ chain_id, tip_id: tip.tip_id, tip_seq: tip.tip_seq, tip_chain_hash: tip.tip_chain_hash, created_at: tip.created_at, has_ots: has });
+    const state = anchorState(tip, now);
+    if (state === 'publishing') publishing++;
+    const a = anchoredStmt.get(chain_id);
+    const latest_anchored = a ? { tip_id: a.tip_id, tip_seq: a.tip_seq, created_at: a.created_at } : null;
+    rows.push({ chain_id, tip_id: tip.tip_id, tip_seq: tip.tip_seq, tip_chain_hash: tip.tip_chain_hash, created_at: tip.created_at, has_ots: has, state, latest_anchored });
   }
-  return { chains: rows, totals: { chains: rows.length, with_ots: withOts, without_ots: withoutOts + noTip, no_tip: noTip } };
+  return { chains: rows, totals: { chains: rows.length, with_ots: withOts, without_ots: withoutOts + noTip, no_tip: noTip, publishing } };
 }
 
 /**

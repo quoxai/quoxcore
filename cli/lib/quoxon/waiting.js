@@ -13,7 +13,24 @@ import { raisedByMe } from './events.js';
 export function approvalsForMe(items, { userId = null, selfIds = null } = {}) {
   if (!Array.isArray(items)) return null;
   const self = selfIds instanceof Set ? selfIds : new Set(Array.isArray(selfIds) ? selfIds : []);
-  return items.filter((it) => it && !raisedByMe(it, userId) && !self.has(it.id)); // the same test the poll always used (an id of 0 is still an item)
+  return items.filter((it) => it && !raisedByMe(it, userId) && !self.has(it.id) && !notYoursToDecide(it, userId)); // the same test the poll always used (an id of 0 is still an item)
+}
+
+// NOT-YOURS-TO-DECIDE (quox#2225, HIGH 2026-12-14): the auth server lets ONLY a promise's principal decide its transition
+// card (services/auth/lib/principalOnlyDecide.js); anyone else's y is refused. The same test here, so such a card is never
+// offered, counted or auto-opened for someone who cannot decide it. The server's own can_decide:false wins when present.
+const PRINCIPAL_ONLY_TOOLS = new Set(['commitments_request_transition']);
+export const NOT_YOURS_PROMISE = 'Not yours to decide: only the person who made this promise can close it; it is theirs to approve or deny.';
+
+/** Pure: a reason string when `userId` cannot decide this card, else null. Never guesses without a user id. */
+export function notYoursToDecide(it, userId) {
+  if (!it) return null;
+  if (it.can_decide === false) return `Not yours to decide${it.cannot_decide_reason ? `: ${it.cannot_decide_reason}` : '.'}`;
+  const p = it.payload || {};
+  const type = it.__payloadType || p.type;
+  const principal = typeof p.principal_user_id === 'string' ? p.principal_user_id : '';
+  if (type === 'native_tool_approval' && PRINCIPAL_ONLY_TOOLS.has(p.toolName) && principal && userId && principal !== userId) return NOT_YOURS_PROMISE;
+  return null;
 }
 
 /**

@@ -347,6 +347,15 @@ function createVaultClient({ authBaseUrl, fetchImpl = fetch, timeoutMs = 10000 }
 
 async function saveCredential({ orgId, token, actor, input, allowWrite }, deps) {
   const c = parseCredentialInput(input);
+  // PROTECTED-HOSTS step 8d (owner card 01M95XY11QS5G18V0F1V14PXCD: an owner device is WATCH ONLY): saving REGISTERS
+  // the host, so a protected device is refused before the test call and any vault write (fail closed).
+  try {
+    const h = new URL(c.baseUrl).hostname.replace(/^\[|\]$/g, '');
+    await require('./protectedHosts.js').assertNotProtectedResolved(net.isIP(h) ? { ip: h } : { hostname: h }, 'register');
+  } catch (e) {
+    if (e && e.code === 'protected_host') throw new OnboardError('protected_host', 'That host is a protected device (watch only): it cannot be connected as a Proxmox host.', 403);
+    throw new OnboardError('protected_check_failed', 'The protected-host list could not be checked, so nothing was saved.', 503);
+  }
   const result = await runTest(input, { ...deps, orgId });
   if (!result.read_only && !allowWrite) {
     throw new OnboardError('write_privileges', 'This token can change things in Proxmox. Tick "use anyway" to save it, or create the read-only token from step 1.', 409, { write_privileges: result.privileges.write });

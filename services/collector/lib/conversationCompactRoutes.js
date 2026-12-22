@@ -72,6 +72,7 @@ function registerConversationCompactRoutes(app, { store, auth, summarise, storeO
         return res.status(403).json({ error: 'ai_consent_required', reason: err.reason || 'no_consent', retryable: !!err.retryable });
       }
       if (err && err.code === 'no_provider') return res.status(503).json({ error: 'no_provider', message: 'No AI provider is configured for this org.' });
+      if (err && err.code === 'policy_plan_failed') return res.status(503).json({ error: 'policy_plan_failed', message: 'Your organisation\'s model policy could not be checked, so the summary did not run. Please try again.' });
       return res.status(502).json({ error: 'compaction_failed', message: 'The model call failed; nothing was changed.' });
     } finally {
       inFlight.delete(key);

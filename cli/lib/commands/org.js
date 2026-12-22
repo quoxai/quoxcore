@@ -170,6 +170,24 @@ export function registerOrgCommands(program, ctx) {
     });
 
   members
+    .command('invites')
+    .description('List pending invitations sent from this organization (admins)')
+    .action(async () => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('members.list', { orgId });
+      const data = await client.get(ep.path, { service: ep.service });
+      if (data && data.invites_visible === false) {
+        throw new QuoxError('Listing pending invitations needs an org admin; your role cannot see them, so none are shown.', 1);
+      }
+      formatOutput({
+        columns: ['email', 'role', 'status', 'created_at', 'expires_at'],
+        headers: ['Email', 'Role', 'Status', 'Sent', 'Expires'],
+        rows: data.invites || [],
+      }, { format: program.opts().output, emptyMessage: 'No pending invitations (only admins can see them).' });
+    });
+
+  members
     .command('add')
     .description('Invite a member to the organization')
     .requiredOption('--email <email>', 'email to invite')

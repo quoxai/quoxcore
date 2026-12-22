@@ -308,4 +308,57 @@ KUMA_TOOLS.kuma_status_incident_resolve = gatedTool(kumaStatusIncident.statusInc
   'Take the pinned incident notice down from a PUBLIC Uptime Kuma status page (unpin). HIGH risk.',
   { slug: { type: 'string', description: 'Status page slug' } }, ['slug']);
 
+// NQ-KUMA-4 (quox#2217): register an existing Quox alert hook in Uptime Kuma as a default webhook notification. In
+// AGENT_ALWAYS_PROPOSE_TOOLS; registered here so the approved resume can re-invoke it by name. The hook secret is
+// rotated into Kuma inside the approved effect and never appears in the input, the card or the result.
+const kumaHookConnect = require('./uptimeKuma/kumaHookConnect');
+KUMA_TOOLS.kuma_hook_connect = gatedTool(kumaHookConnect.hookConnectWrite, 'connect', 'kuma_hook_connect',
+  "Register one of this org's Quox Kuma alert hooks inside Uptime Kuma as a webhook notification (default on for new monitors, existing monitors untouched; attach those with kuma_monitor_wire_alerts). If Kuma already posts to the hook, nothing changes. Otherwise the hook secret is rotated straight into Kuma and the secret shown at hook create stops working. The secret is never shown.",
+  {
+    hook_id: { type: 'string', description: 'Kuma alert hook id (kh_...) from kuma hooks list' },
+    collector_url: { type: 'string', description: 'Optional: base URL Uptime Kuma reaches Quox on, for example https://quox.example:9848 (no path). Defaults to the collector configured URL.' },
+    allow_http: { type: 'boolean', description: 'Allow plain http to a private LAN IP address (the secret then travels unencrypted on the LAN).' },
+  }, ['hook_id']);
+
+// NQ-KUMA-11: the board snapshot, the same picture `quox kuma board` prints (one shared renderer,
+// lib/uptimeKuma/kumaBoardRender.js). Plain text, no ANSI: chat shows it in a code block. The
+// per-beat arrays stay out of the model's context; it gets the picture plus a slim per-monitor list.
+const kumaBoard = require('./uptimeKuma/kumaBoard');
+const { renderBoard } = require('./uptimeKuma/kumaBoardRender');
+
+const BOARD_COLUMNS = 72;
+
+async function boardRead(input, ctx) {
+  if (!ctx || !ctx.orgId) return { success: false, error: 'org_required', message: 'an organisation is required' };
+  try {
+    const r = await kumaBoard.getOrgKumaBoard(ctx, {
+      limit: input && input.beats,
+      deps: { legacyProvider: _statusProvider ? (c) => _statusProvider(c) : null, ...(ctx._kumaDeps || {}) },
+    });
+    if (!r || r.success === false) {
+      return { success: false, error: (r && r.error_code) || 'status_unavailable', message: (r && r.error) || 'Could not read Uptime Kuma' };
+    }
+    const label = r.source === 'vault' ? 'vault' : `status_page${r.slug ? ` ${r.slug}` : ''}`;
+    const board = renderBoard({ ...r, label }, { color: false, columns: BOARD_COLUMNS, beats: r.limit });
+    return {
+      success: true,
+      source: r.source, kumaVersion: r.kumaVersion || null, scannedAt: r.scannedAt, stale: r.stale === true,
+      beatsAvailable: r.beatsAvailable !== false, summary: r.summary, total: r.total,
+      board,
+      // NQ-KUMA-11: the chat turn shows this verbatim, fenced, at the top of the reply (lib/delegatePassthrough.js).
+      display_block: board,
+      monitors: (r.monitors || []).map(({ beats, ...m }) => ({ ...m, beats_shown: Array.isArray(beats) ? beats.length : 0 })),
+    };
+  } catch (err) {
+    return { success: false, error: 'status_unavailable', message: String((err && err.message) || err).slice(0, 200) };
+  }
+}
+
+KUMA_TOOLS.kuma_board = {
+  name: 'kuma_board',
+  description: "The Uptime Kuma BOARD: a plain-text picture of every monitor on the organisation's own Kuma, the same one `quox kuma board` prints. Worst state first; per monitor a heartbeat bar (last ~50 beats, oldest left: █ up, x down, ~ pending, m maintenance, · no beat), a response-time sparkline, current/avg ping and 24h/30d uptime, plus a header with N/M up and a freshness line. Use this FIRST for any 'status / uptime / how are my sites / what is down' ask. When the result says display_shown, the board is already at the top of the reply: do not copy it and do not restate its numbers. Otherwise put the `board` text in a code block, unchanged. Then add only what it shows, in a few short lines (patterns: flapping, a slow ping trend, a monitor that keeps going down). `monitors` carries the same numbers without the beats. Report stale data as stale. Read-only.",
+  input_schema: { type: 'object', properties: { beats: { type: 'integer', description: 'Beats per bar (1..100, default 50)' } }, required: [] },
+  execute: async (input, ctx = {}) => boardRead(input || {}, ctx),
+};
+
 module.exports = { KUMA_TOOLS, setStatusProvider };

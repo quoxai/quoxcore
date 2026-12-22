@@ -23,6 +23,10 @@ import { safeCompare } from '../utils/crypto.js';
 import { getDb } from '../db/index.js';
 import { generateId } from '../utils/crypto.js';
 import { notifyMcpTokenRevoked } from '../lib/mcpTokenCacheNotify.js';
+import { normalizeAgentId } from '../lib/agentIdentity.js';
+import { checkAgentGrantWithCollector } from '../lib/agentGrantCheck.js';
+import { logAudit } from '../utils/audit.js';
+import { ROLE_RANK } from '../utils/samlGroupMapping.js';
 
 // ============================================================================
 // Internal auth middleware (mirrors identity.js:26-35 exactly)
@@ -70,9 +74,12 @@ router.use(requireAuth);
  */
 // MCP-07 expiry (owner decision 3a, 2026-11-09): a user-minted token lives 90 days unless the minter asks for less.
 export const MCP_TOKEN_MAX_DAYS = 90;
+// MCP-BOUND (owner card 01M9ZKQYRPTJE1CW6C588T7KYN): a token BOUND to an agent always expires; 30 days unless asked.
+export const MCP_BOUND_TOKEN_DEFAULT_DAYS = 30;
 
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
     const { label, expires_in_days: expiresInDays } = req.body || {};
+    const agentRequested = req.body && req.body.agent_id !== undefined && req.body.agent_id !== null;
 
     // Validate org context.
     // authenticate() sets req.org when payload.org_id is present and the membership
@@ -98,7 +105,7 @@ router.post('/', (req, res) => {
         return res.status(400).json({ error: 'label_too_long', message: 'label must be 128 characters or fewer' });
     }
 
-    let days = MCP_TOKEN_MAX_DAYS;
+    let days = agentRequested ? MCP_BOUND_TOKEN_DEFAULT_DAYS : MCP_TOKEN_MAX_DAYS;
     if (expiresInDays !== undefined && expiresInDays !== null) {
         if (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > MCP_TOKEN_MAX_DAYS) {
             return res.status(400).json({ error: 'bad_expiry', message: `expires_in_days must be a whole number from 1 to ${MCP_TOKEN_MAX_DAYS}` });
@@ -106,24 +113,84 @@ router.post('/', (req, res) => {
         days = expiresInDays;
     }
 
+    const db = req.db || getDb();
+
+    // MCP-BOUND: bind the token to one agent. The minter must already hold every tool in that agent's grant (asked of
+    // the collector, which owns the registry and the role cap); otherwise, or when the check cannot be made, nothing
+    // is minted. Each bound mint and each refusal is audited (audit_events + AEE through logAudit).
+    let agentId = null;
+    if (agentRequested) {
+        const raw = req.body.agent_id;
+        try {
+            if (typeof raw !== 'string' || raw.trim() === '') throw new Error('agent_id must be a non-empty string');
+            agentId = normalizeAgentId(raw);
+        } catch (err) {
+            return res.status(400).json({ error: 'bad_agent_id', message: err.message });
+        }
+        // VULCAN (MCP-BOUND): the role comes from the membership row, the same source validate uses, never from a
+        // request field. null reads as uncapped in the collector's roleMayHold, so an unresolved role fails closed.
+        const role = resolveMintRole(db, orgId, req.user.id);
+        const refuse = (status, error, message, extra = {}) => {
+            logAudit({
+                action: 'mcp_token.mint_bound',
+                actor: { type: 'user', id: req.user.id },
+                orgId,
+                target: { type: 'agent', id: agentId },
+                status: 'denied',
+                request: req,
+                metadata: { agent_id: agentId, refused: error, http_status: status, role, ...extra },
+            });
+            return res.status(status).json({ error, message, ...extra });
+        };
+        if (!role) {
+            return refuse(403, 'org_role_unresolved', `Your role in this organisation could not be confirmed, so no token bound to ${agentId} was minted. Ask an org admin to check your membership.`);
+        }
+        let verdict;
+        try {
+            verdict = await (req.agentGrantCheck || checkAgentGrantWithCollector)({ agentId, orgId, userId: req.user.id, role });
+        } catch (err) {
+            console.warn(`[mcp-tokens] agent grant check failed for ${agentId}: ${err.message}`);
+            return refuse(503, 'agent_grant_check_unavailable', `Could not confirm the tools of agent ${agentId} right now, so no token was minted. Try again shortly.`);
+        }
+        if (!verdict || verdict.known !== true) {
+            return refuse(400, 'unknown_agent', `${agentId} is not an agent a token can be bound to (core registry agents only).`);
+        }
+        const missing = (Array.isArray(verdict.missing) ? verdict.missing : []).map((m) => (m && typeof m === 'object' ? String(m.tool) : String(m)));
+        if (missing.length > 0) {
+            return refuse(403, 'agent_grant_exceeds_caller', `Agent ${agentId} holds tools you do not (${missing.join(', ')}), so a token bound to it would act beyond your own rights. No token was minted.`, { missing });
+        }
+    }
+
     const id = generateId();
     const rawToken = generateMcpToken();
     const token_hash = sha256hex(rawToken);
 
-    const db = req.db || getDb();
     db.prepare(`
-        INSERT INTO mcp_tokens (id, user_id, org_id, token_hash, label, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now', ?))
-    `).run(id, req.user.id, orgId, token_hash, trimmedLabel, `+${days} days`);
+        INSERT INTO mcp_tokens (id, user_id, org_id, token_hash, label, agent_id, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now', ?))
+    `).run(id, req.user.id, orgId, token_hash, trimmedLabel, agentId, `+${days} days`);
 
     // Fetch created_at from DB so the value is consistent
     const row = db.prepare(`SELECT created_at, expires_at FROM mcp_tokens WHERE id = ?`).get(id);
+
+    if (agentId) {
+        logAudit({
+            action: 'mcp_token.mint_bound',
+            actor: { type: 'user', id: req.user.id },
+            orgId,
+            target: { type: 'mcp_token', id },
+            status: 'success',
+            request: req,
+            metadata: { token_id: id, agent_id: agentId, label: trimmedLabel, expires_at: row ? row.expires_at : null },
+        });
+    }
 
     // Return the raw token exactly once — never stored, never retrievable again
     return res.status(201).json({
         id,
         token: rawToken,
         label: trimmedLabel,
+        ...(agentId ? { agent_id: agentId } : {}),
         created_at: row ? row.created_at : null,
         expires_at: row ? row.expires_at : null
     });
@@ -136,7 +203,7 @@ router.post('/', (req, res) => {
 router.get('/', (req, res) => {
     const db = req.db || getDb();
     const tokens = db.prepare(`
-        SELECT id, label, created_at, last_used_at, revoked_at, expires_at
+        SELECT id, label, agent_id, created_at, last_used_at, revoked_at, expires_at
         FROM mcp_tokens
         WHERE user_id = ?
         ORDER BY created_at DESC
@@ -187,6 +254,17 @@ router.delete('/:id', (req, res) => {
 function isOrgOwner(db, orgId, userId) {
     const org = db.prepare(`SELECT owner_user_id FROM orgs WHERE id = ?`).get(orgId);
     return Boolean(org && org.owner_user_id && org.owner_user_id === userId);
+}
+
+// MCP-BOUND: the minter's org role for a bound mint. An active membership row with a known org role wins; the recorded
+// owner with no row is 'owner' (as in validate); anything else (no row, inactive row, empty or unknown role) is null,
+// and the caller refuses the mint.
+function resolveMintRole(db, orgId, userId) {
+    const member = db.prepare(`SELECT status, role FROM org_memberships WHERE org_id = ? AND user_id = ?`).get(orgId, userId);
+    if (!member) return isOrgOwner(db, orgId, userId) ? 'owner' : null;
+    if (member.status !== 'active') return null;
+    const role = String(member.role || '').trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(ROLE_RANK, role) ? role : null;
 }
 
 export const internalRouter = Router();

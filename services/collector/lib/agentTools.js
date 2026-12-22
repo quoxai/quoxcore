@@ -315,7 +315,7 @@ const { brainView } = require('./toolExecutors/brainView');
 const { brainGardenApply, validateGardenInput } = require('./toolExecutors/brainGarden');
 const { brainTagsApply, validateTagsInput } = require('./toolExecutors/brainTags');
 const { emitNotes: emitGardenNotes } = require('./notesq/evidence');
-const { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainFirst, UNAVAILABLE_MSG: QUOXBRAIN_UNAVAILABLE_MSG } = require('./toolExecutors/quoxbrain');
+const { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainFirst, UNAVAILABLE_MSG: QUOXBRAIN_UNAVAILABLE_MSG, KEYWORD_DEGRADED_CODES: QUOXBRAIN_KEYWORD_DEGRADED, KEYWORD_PARTIAL_RULE: QUOXBRAIN_KEYWORD_PARTIAL_RULE } = require('./toolExecutors/quoxbrain');
 
 // ONE-BRAIN Phase A2 (QuoxPlan #493): unified recall — runs memory_search,
 // quoxbrain_search and execution_intelligence search_wisdom concurrently and
@@ -452,6 +452,13 @@ const AGENT_REQUIRES_PLUGIN = {
   // Mirrors requiresPlugin: 'linkedin' in src/config/agentRegistry.js (consistency;
   // the linkedin capabilities are already bridge-gated).
   linkedin: 'linkedin',
+  // STRIPE-LAUNCH (owner card 01M98P8ANQYW847SF8AHW6YAPV, 2026-12-07): the
+  // facebook, instagram and tiktok plugins are sold; mirrors requiresPlugin in
+  // src/config/agentRegistry.js, same posture as linkedin above (their
+  // connector capabilities are already bridge-gated).
+  facebook: 'facebook',
+  instagram: 'instagram',
+  tiktok: 'tiktok',
   // INBOXQ-AGENT (P2b, INBOXQ_AGENT_DESIGN.md honest-gap 1): the client-side
   // agentRegistry.js already declares requiresPlugin:'inboxq' for INBOXQ, but
   // that is display-only gating with no server teeth — this is the mirror
@@ -496,6 +503,7 @@ const TOOL_REQUIRES_PLUGIN = {
   inbox_sync_status: 'inboxq',
   inbox_waiting: 'inboxq',
   inbox_folders: 'inboxq',
+  inbox_folder_tree: 'inboxq',
   inbox_search: 'inboxq',
   inbox_sync: 'inboxq',
   inbox_get: 'inboxq',
@@ -597,6 +605,8 @@ const TOOL_REQUIRES_PLUGIN = {
   content_draft: 'contentq', content_drafts: 'contentq', content_show: 'contentq', content_edit: 'contentq',
   // CO-P4: the queue tools (lib/contentqQueueTools.js) are contentq whoever runs them.
   content_queue: 'contentq', content_slots: 'contentq',
+  // CONTENT-OPS: content_discard (lib/contentqDiscardTool.js) is contentq whoever runs it.
+  content_discard: 'contentq',
   // CO-P3b: content_brief stores a brief through /api/v1/content/briefs (contentq), whoever runs it (lib/contentqBriefTools.js).
   content_brief: 'contentq',
 };
@@ -993,7 +1003,8 @@ async function callBastion(hostId, command, grant, timeoutMs = 30000, bastionTim
     // Bastion returns { count, results: [...] } — extract the single host result
     if (data.results && data.results.length > 0) {
       const r = data.results[0];
-      return {
+      // OCULUS fp 9d7093f0b919: a wrapped `qm guest exec` exits 0 even when the guest command failed; its JSON decides.
+      return require('./guestExecOutcome').applyGuestExecOutcome(command, {
         success: r.exit_code === 0,
         exit_code: r.exit_code,
         stdout: r.stdout,
@@ -1003,7 +1014,7 @@ async function callBastion(hostId, command, grant, timeoutMs = 30000, bastionTim
         duration_ms: r.duration_ms,
         // quoxbastion#40: Bastion says plainly when it cut the command off; stdout/stderr are then the partial output.
         ...(r.timed_out ? { timed_out: true } : {})
-      };
+      });
     }
     return data;
   } catch (err) {
@@ -4358,7 +4369,7 @@ Actions:
   // key gated, returns {items}).
   inbox_pending: {
     name: 'inbox_pending',
-    description: 'Read the HITL inbox queue — items awaiting a human decision (approvals, questions, incidents), newest first. A pending decision (quox ask) carries a decision block with every option\'s label: when you recommend one, say it in words with the key in brackets and name the question by its title; never a bare letter. Unlabelled options are flagged: do not invent what they mean. With several pending decisions, take them ONE AT A TIME: one plain sentence of what it does, your recommendation in words, and ask for a yes/no. This is the READ side of triage: see what needs attention, its kind, priority, and age, then recommend in words and point the human to their own card (y in the TUI card, /approvals, or the inbox). Never offer to approve or deny it for them. Filter by kind (e.g. "approval" for the approval queue) and status (default "open").',
+    description: 'Read the HITL inbox queue — items awaiting a human decision (approvals, questions, incidents), newest first. A pending decision (quox ask) carries a decision block with every option\'s label: when you recommend one, say it in words with the key in brackets and name the question by its title; never a bare letter. Unlabelled options are flagged: do not invent what they mean. With several pending decisions, take them ONE AT A TIME: one plain sentence of what it does, your recommendation in words, and ask for a yes/no. This is the READ side of triage: see what needs attention, its kind, priority, and age, then recommend in words and point the human to their own card (y in the TUI card, /approvals, or the inbox). Never offer to approve or deny it for them. When the person asks to be walked through their approvals, name `quox approvals walkthrough` (it takes each waiting card one at a time in their own terminal, and they make the choice), whether or not anything is waiting at the moment. Filter by kind (e.g. "approval" for the approval queue) and status (default "open").',
     input_schema: {
       type: 'object',
       properties: {
@@ -5357,13 +5368,17 @@ Actions:
 
   org_directory: {
     name: 'org_directory',
-    description: 'Who am I, and my orgs: returns `you` (the calling user: user_id, name, email, active org and their role in it; answer who-am-I from this, never from team rosters) plus the ENTIRE scope tree the CURRENT authenticated user can see: organizations they belong to, each with its divisions, departments, teams, and team member rosters (name + role only, capped per team with a truncated flag; use the accompanying counts to answer numerically without needing the full roster). Read-only. Every organization the user belongs to is expanded, not just one. Never returns an organization the calling user is not an active member of, or another org\'s data via org_id — scoping is enforced server-side by the user\'s own bearer token on every underlying fetch. Name people by name, and give an email address only when the user asks for one.',
+    description: 'Who am I, and my orgs: returns `you` (the calling user: user_id, name, email, active org and their role in it; answer who-am-I from this, never from team rosters) plus the scope tree of the caller\'s ACTIVE org (the org they are signed in to, which is what "our org" means): its divisions, departments, teams, and team member rosters (name + role only, capped per team with a truncated flag; use the accompanying counts to answer numerically without needing the full roster). Other orgs the user belongs to are only counted (other_org_count), never named; pass all_orgs: true when the user asks about all their orgs or which orgs they belong to, or org_id for one they name. Read-only. Never returns an organization the calling user is not an active member of, or another org\'s data via org_id — scoping is enforced server-side by the user\'s own bearer token on every underlying fetch. Name people by name, and give an email address only when the user asks for one.',
     input_schema: {
       type: 'object',
       properties: {
         org_id: {
           type: 'string',
           description: 'Optional. Restrict the result to a single organization by ID. Must be an org the calling user already belongs to — an org_id the user has no membership in returns an error, never another org\'s data.'
+        },
+        all_orgs: {
+          type: 'boolean',
+          description: 'Optional. Expand every org the calling user belongs to instead of only the active org. Use only when the user asks about all their orgs.'
         }
       },
       required: []
@@ -5397,6 +5412,27 @@ Actions:
           if (organizations.length === 0) {
             return { success: false, error: `Organization ${input.org_id} not found or not accessible to the current user` };
           }
+        }
+
+        // QUOXON-PROOF (quox#821): say who the CALLER is. Without this the model
+        // guessed from team rosters and named the org owner for a resident.
+        // The caller's own /auth/me (same bearer); context ids if it fails.
+        let me = null;
+        try {
+          const meRes = await fetch(`${AUTH_BASE_URL}/auth/me`, { headers, signal: AbortSignal.timeout(8000) });
+          if (meRes.ok) me = (await meRes.json())?.user || null;
+        } catch { /* fall back to context below */ }
+        const activeOrgId = me?.org?.id || me?.org_id || ctx?.orgId || null;
+        const activeOrg = organizations.find(o => o.id === activeOrgId) || null;
+
+        // "Our org" is the org the caller is signed in to: expand that one and
+        // only count the rest, so a second membership is never described by
+        // name unless the user asks for all orgs or names one. Active org
+        // unknown: every membership, as before.
+        let otherOrgCount = 0;
+        if (!input?.org_id && input?.all_orgs !== true && activeOrg) {
+          otherOrgCount = organizations.length - 1;
+          organizations = [activeOrg];
         }
 
         const buildTeamNode = (t, membersByTeamId) => {
@@ -5538,16 +5574,6 @@ Actions:
           }
         }));
 
-        // QUOXON-PROOF (quox#821): say who the CALLER is. Without this the model
-        // guessed from team rosters and named the org owner for a resident.
-        // The caller's own /auth/me (same bearer); context ids if it fails.
-        let me = null;
-        try {
-          const meRes = await fetch(`${AUTH_BASE_URL}/auth/me`, { headers, signal: AbortSignal.timeout(8000) });
-          if (meRes.ok) me = (await meRes.json())?.user || null;
-        } catch { /* fall back to context below */ }
-        const activeOrgId = me?.org?.id || me?.org_id || ctx?.orgId || null;
-        const activeOrg = organizations.find(o => o.id === activeOrgId) || null;
         const you = {
           user_id: me?.id || ctx?.userId || null,
           name: me?.display_name || null,
@@ -5557,7 +5583,7 @@ Actions:
           active_org_role: me?.org?.role || activeOrg?.role || null,
         };
 
-        return { success: true, you, organizations: orgTrees };
+        return { success: true, you, organizations: orgTrees, other_org_count: otherOrgCount };
       } catch (err) {
         return { success: false, error: `Failed to fetch org directory: ${err.message}` };
       }
@@ -5843,13 +5869,17 @@ Actions:
 
   list_executions: {
     name: 'list_executions',
-    description: 'List workflow execution history. Filter by workflow ID, status, or date range.',
+    description: 'List workflow execution history, newest first. Filter by workflow ID, status, or date range (started_after / started_before), and page back with offset.',
     input_schema: {
       type: 'object',
       properties: {
         workflow_id: { type: 'string', description: 'Filter by workflow ID' },
         status: { type: 'string', enum: ['pending', 'running', 'completed', 'failed', 'paused'], description: 'Filter by status' },
-        limit: { type: 'number', description: 'Max results (default: 20)' }
+        // QUOXCHAT-BRUTALOOP 2026-12-21: QuoxFlow GET /api/executions takes since / until (started_at bounds) and offset.
+        started_after: { type: 'string', description: 'Only runs started at or after this ISO time, e.g. 2026-11-03T12:00:00Z' },
+        started_before: { type: 'string', description: 'Only runs started at or before this ISO time, e.g. 2026-11-03T23:59:59Z' },
+        limit: { type: 'number', description: 'Max results (default: 20)' },
+        offset: { type: 'number', description: 'Skip this many of the newest matching runs (to page back)' }
       },
       required: []
     },
@@ -5858,7 +5888,10 @@ Actions:
         const params = new URLSearchParams();
         if (input.workflow_id) params.set('workflowId', input.workflow_id);
         if (input.status) params.set('status', input.status);
+        if (input.started_after) params.set('since', String(input.started_after));
+        if (input.started_before) params.set('until', String(input.started_before));
         if (input.limit) params.set('limit', String(input.limit));
+        if (input.offset) params.set('offset', String(input.offset));
         const qs = params.toString() ? `?${params.toString()}` : '';
         const serviceKey = process.env.INTERNAL_SERVICE_KEY || '';
         const res = await fetch(`${QUOXFLOW_URL}/api/executions${qs}`, {
@@ -9955,6 +9988,10 @@ Actions:
           if (err?.code === 'HOST_KEY_DRIFT') {
             return { success: false, error: 'host_key_drift' };
           }
+          // PROTECTED-HOSTS step 7a: a protected device (or an unreadable list) is refused, never connected to.
+          if (err?.code === 'protected_host' || err?.code === 'protected_hosts_unavailable' || err?.code === 'protected_host_unresolvable') {
+            return { success: false, error: err.code === 'protected_host' ? 'protected_host' : 'protected_hosts_unavailable', detail: String(err.message).slice(0, 300) };
+          }
           // Never surface the private key/passphrase in the error detail.
           const safeDetail = err?.message ? String(err.message).slice(0, 300) : 'SSH command failed';
           return { success: false, error: 'ssh_error', detail: safeDetail };
@@ -10748,13 +10785,13 @@ Actions:
       type: 'object',
       properties: {
         question: { type: 'string', description: 'Natural language question about the codebase' },
-        target: { type: 'string', description: 'Exact repo name to search. Default: quox-dashboard. Options: quox-dashboard, quoxflow, quoxbastion, quoxagent, quoxmcp, quoxterminal, quox-website, aee, aocl, volt, ward, quox-plugin-sdk' },
+        target: { type: 'string', description: 'Exact RepoBrain target id to search. Omit it to search the instance default repo. Which targets exist depends on the org, so none are listed here: an unknown or unavailable id answers with the targets this org can see, and the closest match is tried automatically.' },
         max_snippets: { type: 'number', description: 'Max results to return (default: 4)' }
       },
       required: ['question']
     },
-    execute: async (input) => {
-      return await codebaseQuery(input);
+    execute: async (input, ctx = {}) => {
+      return await codebaseQuery(input, ctx);
     }
   },
 
@@ -10814,13 +10851,16 @@ Actions:
       if (!input || typeof input.query !== 'string' || !input.query.trim()) {
         return { success: false, error: 'query is required and must be a non-empty string', output: 'Missing required parameter: query' };
       }
-      const output = await quoxbrainSearch(input, ctx);
+      const meta = {};
+      const output = await quoxbrainSearch(input, ctx, meta);
       if (output === QUOXBRAIN_UNAVAILABLE_MSG) {
         return { success: false, error: 'knowledge_brain_unavailable', output };
       }
+      // QORTEX-VNEXT: a degraded search says so; a keyword-leg degrade means partial results, never "nothing found".
+      const degraded = meta.degraded ? { degraded: meta.degraded, ...(QUOXBRAIN_KEYWORD_DEGRADED.has(meta.degraded) ? { answer_rule: QUOXBRAIN_KEYWORD_PARTIAL_RULE } : {}) } : {};
       // Empty results (a successful search with no hits) stays success:true —
       // that is an honest "nothing found", distinct from the brain being down.
-      return { success: true, output };
+      return { success: true, output, ...degraded };
     }
   },
 
@@ -13520,6 +13560,8 @@ const AGENT_TOOLS = {
     'lucid_situation', 'lucid_item', 'lucid_goals',
     // lucid_insights (2026-11-14, proof lucid/chatgen-lucid-insight-service-key-risk): how sure LUCID is, and why.
     'lucid_insights',
+    // lucid_told (quox#2165, proof lucid/chatgen-lucid-told): what LUCID told the person, the `quox lucid told` read.
+    'lucid_told',
     // lucid_brief (2026-11-18, live scratch ask "What does LUCID reckon needs me today?"): the office brief is quox's own
     // read, so the turn gate no longer refuses it and sends the person's day through a delegation to lucid.
     'lucid_brief',
@@ -13660,6 +13702,9 @@ const AGENT_TOOLS = {
     // removed (archive readers over the retired roadmap-cli, 2026-07-25
     // cutover). quoxplan_* below is the live source of truth.
     'quoxplan_roadmaps', 'quoxplan_streams', 'quoxplan_stream_brief', 'quoxplan_notes',
+    // QUOXPLAN-TERMINAL P18: the server schedule and critical path (`quox plan timeline`), granted wherever
+    // quoxplan_stream_brief is. A read, org-gated like the rest.
+    'quoxplan_timeline',
     // QUOXPLAN-TERMINAL (2026-11-08): the whole-roadmap brief (first reach for priorities / blocked / what next)
     // and free-text search, granted wherever quoxplan_stream_brief is. Reads, org-gated like the rest.
     'quoxplan_brief', 'quoxplan_search',
@@ -13777,7 +13822,8 @@ const AGENT_TOOLS = {
   // CO-P3b: SCRIBE, the contentq plugin's writer (every format, in the brand voice). Writes drafts and briefs and
   // reads the brand, the person's notes, SEO keywords and a cited page. Never content_queue, never x_*, never an
   // approve, grant or rule tool: scheduling, approval and publishing stay HERALD's and a person's.
-  scribe: ['content_brief', 'content_draft', 'content_edit', 'content_show', 'content_drafts', 'brand_show', 'brand_check', 'brand_gaps',
+  // CONTENT-OPS: + content_discard (SCRIBE owns drafts; one approval card through the shared gate, soft discard).
+  scribe: ['content_brief', 'content_draft', 'content_edit', 'content_show', 'content_drafts', 'content_discard', 'brand_show', 'brand_check', 'brand_gaps',
     'notesq_search', 'notesq_read', 'quoxseo_opportunities', 'quoxseo_queries', 'web_read', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
   // CO-P3: BRANDO may read a ContentQ draft and its brand receipt (content_show); drafting stays HERALD's.
   brando: ['brand_list', 'brand_show', 'brand_gaps', 'brand_check', 'brand_ingest', 'brand_record', 'brand_create', 'brand_history', 'content_show', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
@@ -13827,7 +13873,7 @@ const AGENT_TOOLS = {
   metrics: ['ssh_exec', 'metrics_query', 'alerts_manage', 'grafana_dashboards', 'fleet_status', 'execution_intelligence', 'create_inbox_item', 'send_notification', 'browser_navigate', 'browser_screenshot', 'browser_extract', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Uptime/availability — browser tools for health screenshots (W2-6)
-  beacon: ['ssh_exec', 'fleet_status', 'fleet_hw_read', 'fleet_hw_parts', 'network_check', 'execution_intelligence', 'create_inbox_item', 'send_notification', 'browser_navigate', 'browser_screenshot', 'kuma_status', 'kuma_down', 'kuma_incidents', 'kuma_diagnose', 'kuma_coverage', 'kuma_coverage_propose', 'kuma_list_monitors', 'kuma_get_monitor', 'kuma_monitor_add', 'kuma_monitor_edit', 'kuma_monitor_pause', 'kuma_monitor_resume', 'kuma_monitor_wire_alerts', 'kuma_monitor_delete', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS, 'kuma_sla_report', 'kuma_sla_verify', 'kuma_sla_list', 'kuma_maintenance_list', 'kuma_maintenance_open', 'kuma_maintenance_end', 'kuma_status_incident_draft', 'kuma_status_incident_publish', 'kuma_status_incident_resolve'],
+  beacon: ['ssh_exec', 'fleet_status', 'fleet_hw_read', 'fleet_hw_parts', 'network_check', 'execution_intelligence', 'create_inbox_item', 'send_notification', 'browser_navigate', 'browser_screenshot', 'kuma_status', 'kuma_board', 'kuma_down', 'kuma_incidents', 'kuma_diagnose', 'kuma_coverage', 'kuma_coverage_propose', 'kuma_list_monitors', 'kuma_get_monitor', 'kuma_monitor_add', 'kuma_monitor_edit', 'kuma_monitor_pause', 'kuma_monitor_resume', 'kuma_monitor_wire_alerts', 'kuma_monitor_delete', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS, 'kuma_sla_report', 'kuma_sla_verify', 'kuma_sla_list', 'kuma_maintenance_list', 'kuma_maintenance_open', 'kuma_maintenance_end', 'kuma_status_incident_draft', 'kuma_status_incident_publish', 'kuma_status_incident_resolve', 'kuma_hook_connect'],
 
   // Research (limited tools).
   // QINTEL-3: SCHOLAR researches through the governed web tools (provenance gate + quox.research.* envelopes), not native search.
@@ -13876,7 +13922,7 @@ const AGENT_TOOLS = {
   // reach onto the host itself.
   // LUCID: situational awareness. Two read-only tools; any measure that changes
   // something goes through an approval, never through this agent.
-  lucid: ['lucid_situation', 'lucid_item', 'box_health', 'lucid_goals', 'lucid_propose_goal', 'lucid_brief', 'lucid_insights', 'lucid_insight_feedback_request', 'lucid_settings', 'create_inbox_item', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  lucid: ['lucid_situation', 'lucid_item', 'box_health', 'lucid_goals', 'lucid_propose_goal', 'lucid_brief', 'lucid_insights', 'lucid_told', 'lucid_insight_feedback_request', 'lucid_settings', 'create_inbox_item', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // QUOXIDENTITY AS-12 (docs/OCULUS_AGENT_CONTRACT.md, QUOXON + VULCAN reviewed): OCULUS observes a person's sessions
   // and raises what needs them. This list is the AUTHORIZATION ceiling, exactly the contract's granted tools that
@@ -13898,6 +13944,15 @@ const AGENT_TOOLS = {
     'create_inbox_item', 'slot_say',
   ],
 
+  // MCP-BOUND: read-only agents for external MCP clients over QuoxMCP (Claude Desktop, Codex). Each list is the
+  // AUTHORIZATION ceiling, named one by one: fleet, metrics, evidence, memory, brain, skills-catalogue and approvals
+  // READS only. No MEMORY_TOOLS / SKILL_TOOLS / KNOWLEDGE_TOOLS spread, no exec, no write, no approve or deny, no
+  // workflow run, no delegation. Not chat-delegable (no agentDelegator route, not in quox.canDelegateTo). The universal
+  // floor caveat applies unchanged: the resolver unions GOVERNANCE_TOOLS and TIER0_READ_TOOLS into every grant (quox#2184). MCP resources and prompts: none
+  // (lib/mcpBoundAgent.js BOUND_AGENT_MCP_SCOPE). Pinned by test/mcpReaderAgentsGrant.test.js.
+  'claude-desktop-reader': ['fleet_status', 'docker_status', 'proxmox_vms', 'metrics_query', 'query_envelopes', 'get_envelope_chain', 'list_evidence', 'memory_search', 'quoxbrain_search', 'skills_list', 'list_approvals'],
+  'codex-reader': ['fleet_status', 'docker_status', 'proxmox_vms', 'metrics_query', 'query_envelopes', 'get_envelope_chain', 'list_evidence', 'memory_search', 'quoxbrain_search', 'skills_list', 'list_approvals'],
+
   'loop-q': ['loop_sessions', 'loop_turns', 'loop_halt', 'loop_suggest', 'objective_get', 'objective_checkpoints_pending', 'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // INBOXQ: the inbox chief of staff (INBOXQ_AGENT_DESIGN.md). Read tools are
@@ -13910,7 +13965,7 @@ const AGENT_TOOLS = {
   // in the loop. No send/reply/delete/read-flag tool exists here by design
   // (control panel, not a mail client).
   inboxq: [
-    'inbox_accounts', 'inbox_zones', 'inbox_sync_status', 'inbox_waiting', 'inbox_folders', 'inbox_search', 'inbox_sync', 'inbox_get',
+    'inbox_accounts', 'inbox_zones', 'inbox_sync_status', 'inbox_waiting', 'inbox_folders', 'inbox_folder_tree', 'inbox_search', 'inbox_sync', 'inbox_get',
     'inbox_proposals', 'inbox_blocked', 'inbox_report_latest',
     'inbox_move', 'inbox_rezone', 'inbox_block', 'inbox_create_folder',
     'inbox_watch_create', 'inbox_watch_list', 'inbox_watch_set_active', 'inbox_watch_delete',
@@ -14040,7 +14095,7 @@ const AGENT_TOOLS = {
   // QINTEL Phase 3 item 4 (2026-11-12): PRISM is the Analyst. It weighs what the Researcher returned against the plan or
   // stream it bears on, and checks claims about Quox against the code. No web tools: reads stay with the research agents.
   prism: ['fleet_status', 'system_admin', 'execution_intelligence', 'save_as_workflow', 'create_inbox_item', 'send_notification',
-    'quoxplan_read_plan', 'quoxplan_stream_brief', 'quoxplan_brief', 'quoxplan_search', 'quoxplan_followups', 'codebase_query',
+    'quoxplan_read_plan', 'quoxplan_stream_brief', 'quoxplan_brief', 'quoxplan_search', 'quoxplan_followups', 'quoxplan_timeline', 'codebase_query',
     // QINTEL Q2 item 4 (2026-11-17): Analyst reads. Check a finding against what the brain holds and against an
     // objective's evidence. All four are classed reads; pinned in test/prismAnalystGrant.test.js.
     'brain_check', 'brain_context', 'brain_why', 'objective_evidence',
@@ -14119,7 +14174,7 @@ const AGENT_TOOLS = {
   // owner's rename lands with the next bundle re-sign.
   gemini: ['quoxlens_apply', 'quoxlens_panel', 'quoxlens_read', 'quoxplan_read_plan', 'quoxplan_stream_brief', 'codebase_query',
     // reads granted wherever quoxplan_stream_brief is (quoxplanBriefGrants)
-    'quoxplan_brief', 'quoxplan_search', 'quoxplan_followups',
+    'quoxplan_brief', 'quoxplan_search', 'quoxplan_followups', 'quoxplan_timeline',
     'create_inbox_item', 'send_notification', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // Web research & verification specialist (model-neutral)
@@ -14248,6 +14303,9 @@ const AGENT_TOOLS = {
     // QUOXPLAN-P4 — ROADY's rail lives inside QuoxPlan; give it read tools over
     // the QuoxPlan product roadmaps (separate dummy-data corpus)
     'quoxplan_roadmaps', 'quoxplan_streams', 'quoxplan_stream_brief', 'quoxplan_notes',
+    // QUOXPLAN-TERMINAL P18: the server schedule and critical path (`quox plan timeline`), granted wherever
+    // quoxplan_stream_brief is. A read, org-gated like the rest.
+    'quoxplan_timeline',
     // QUOXPLAN-TERMINAL (2026-11-08): the whole-roadmap brief (first reach for priorities / blocked / what next)
     // and free-text search, granted wherever quoxplan_stream_brief is. Reads, org-gated like the rest.
     'quoxplan_brief', 'quoxplan_search',
@@ -14291,7 +14349,7 @@ const AGENT_TOOLS = {
     'proposals_list', 'proposals_show', 'proposals_receipts',
     'quoxplan_read_plan', 'quoxplan_search', 'quoxplan_roadmaps', 'quoxplan_stream_brief',
     // Reads granted wherever quoxplan_stream_brief is (quoxplanBriefGrants / quoxplanFollowupsGrants pins).
-    'quoxplan_brief', 'quoxplan_followups',
+    'quoxplan_brief', 'quoxplan_followups', 'quoxplan_timeline',
     'brain_context', 'brain_why', 'recall', 'notesq_search', 'notesq_read',
     'quoxseo_issues', 'spend_status', 'web_read',
     'quoxlens_apply', 'quoxlens_panel',
@@ -14352,6 +14410,9 @@ const AGENT_TOOLS = {
   architect: [
     'codebase_query',
     'quoxplan_roadmaps', 'quoxplan_streams', 'quoxplan_stream_brief', 'quoxplan_notes',
+    // QUOXPLAN-TERMINAL P18: the server schedule and critical path (`quox plan timeline`), granted wherever
+    // quoxplan_stream_brief is. A read, org-gated like the rest.
+    'quoxplan_timeline',
     // QUOXPLAN-TERMINAL (2026-11-08): the whole-roadmap brief (first reach for priorities / blocked / what next)
     // and free-text search, granted wherever quoxplan_stream_brief is. Reads, org-gated like the rest.
     'quoxplan_brief', 'quoxplan_search',
@@ -14417,7 +14478,8 @@ const AGENT_TOOLS = {
   // them here never publishes anything directly.
   // CO-P3: + the ContentQ drafting tools (lib/contentqTools.js; drafts and reads only, no publish/edit/discard in P3).
   // CO-P4: + content_queue (one approval card through the shared gate) and content_slots (read); no grant/approve tool.
-  xtwitter: ['x_post', 'x_thread', 'x_delete', 'x_like', 'x_repost', 'x_budget_status', 'create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
+  // CONTENT-OPS: + content_discard (HERALD runs the queue; one approval card, soft discard).
+  xtwitter: ['x_post', 'x_thread', 'x_delete', 'x_like', 'x_repost', 'x_budget_status', 'create_inbox_item', 'send_notification', 'content_draft', 'content_drafts', 'content_show', 'content_edit', 'content_queue', 'content_slots', 'content_discard', ...MEMORY_TOOLS, ...SKILL_TOOLS, ...KNOWLEDGE_TOOLS],
 
   // QUOXCODE — terminal AI assistant (QuoxTerminal). Shell/fleet visibility
   // plus codebase_query for code-fluent answers.
@@ -15756,7 +15818,11 @@ async function executeToolUnguarded(toolName, input, ctx = {}) {
   const memo = require('./delegationReadMemo.js');
   const remembered = memo.shortCircuit(ctx, toolName, input);
   if (remembered) return remembered;
-  const result = guard.noteResult(ctx, toolName, await executeToolInner(toolName, input, ctx));
+  let raw = await executeToolInner(toolName, input, ctx);
+  // NQ-KUMA-11: a tool's display_block (the kuma_board picture) is shown by the live turn that owns this
+  // conversation, so it reaches the user even through a delegation; the model sees display_shown instead.
+  try { raw = require('./delegatePassthrough.js').forwardDisplayBlock(toolName, ctx, raw); } catch { /* display only */ }
+  const result = guard.noteResult(ctx, toolName, raw);
   repeat.noteResult(ctx, toolName, input, result);
   memo.noteResult(ctx, toolName, input, result);
   try { require('./delegatePassthrough.js').forwardDelegateProgress(toolName, input, ctx, result); } catch { /* progress only */ }
@@ -15783,6 +15849,10 @@ async function executeToolInner(toolName, input, ctx = {}) {
   {
     const operatorRefusal = await require('./operatorOnlyTools').operatorOnlyRefusal(toolName, ctx);
     if (operatorRefusal) return { success: false, error: operatorRefusal, operator_only: true };
+    // quox#2174: the instance Prometheus tools run only for the operator ORG (defence in depth; the executor's own
+    // resolvePrometheusTarget refusal stays the authority, this just stops before the executor is reached).
+    const promRefusal = await require('./operatorOnlyTools').operatorOnlyPrometheusRefusal(toolName, ctx);
+    if (promRefusal) return promRefusal;
   }
   // VULCAN MCP-02 (owner decision 2a): a viewer's or runner's agent runs read tools only (lib/roleToolCap.js).
   {
@@ -16672,6 +16742,12 @@ Object.assign(TOOL_DEFS, CONTENTQ_TOOLS);
 // content_slots reads /api/v1/content/slots as the caller (OBO). Gated on 'contentq'. =====
 const { CONTENTQ_QUEUE_TOOLS } = require('./contentqQueueTools');
 Object.assign(TOOL_DEFS, CONTENTQ_QUEUE_TOOLS);
+
+// ===== CONTENT-OPS: content_discard (lib/contentqDiscardTool.js). Files ONE approval card through the shared gate
+// (withApprovalGate; AGENT_ALWAYS_PROPOSE_TOOLS, no standing grant); the approved effect is the discard route's own
+// handler in-process (a soft status change). Gated on 'contentq'. =====
+const { CONTENTQ_DISCARD_TOOLS } = require('./contentqDiscardTool');
+Object.assign(TOOL_DEFS, CONTENTQ_DISCARD_TOOLS);
 
 // ===== CO-P3b: content_brief (lib/contentqBriefTools.js), SCRIBE's structured brief. POSTs /api/v1/content/briefs as
 // the caller (OBO); gated on 'contentq'. No model call; content_draft { brief_id } drafts from it. =====

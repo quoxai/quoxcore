@@ -232,7 +232,11 @@ function createContentQueue(deps = {}) {
       ...(next === 'approved' ? { due_at: null } : {}),
     });
     if (!moved) return { status: 409, body: { error: 'not_queued', message: 'That slot moved while it was being approved; nothing changed.' } };
-    await emit(orgId, actor, 'quox.content.approve', { ...slotEvidence(moved), payload_sha256: current, approved_by: approvedBy, basis, approval_id: receipt.approval_id, grant_id: grantId, always_ask: cov.always_ask }, moved.id);
+    await emit(orgId, actor, 'quox.content.approve', {
+      ...slotEvidence(moved), payload_sha256: current, approved_by: approvedBy, basis, approval_id: receipt.approval_id, grant_id: grantId, always_ask: cov.always_ask,
+      // The person who asked (content_queue's requester), beside the approver, when the caller knows it.
+      ...(str(a.requestedBy) ? { requested_by: str(a.requestedBy) } : {}),
+    }, moved.id);
     if (next === 'scheduled') await emit(orgId, actor, 'quox.content.schedule', { ...slotEvidence(moved), due_at: moved.due_at, payload_sha256: current }, moved.id);
     return { status: 200, body: { slot: moved } };
   }
@@ -381,7 +385,39 @@ function describeQueueProposal(input, ctx = {}) {
   };
 }
 
+/**
+ * CONTENT-OPS: the content_discard approval card (lib/contentqDiscardTool.js): the draft id, brand, format and the title
+ * or first line, so no one approves blind. Refuses (before anything is filed) a draft this org does not hold.
+ */
+function describeDiscardProposal(input, ctx = {}) {
+  const refuse = (why) => { throw new Error(`approval_undescribed: ${why} (refused before anything was filed)`); };
+  const orgId = ctx && ctx.orgId;
+  const draftId = input && typeof input.draft_id === 'string' ? input.draft_id.trim() : '';
+  const draft = draftId ? defaultStore.getDraft(orgId, draftId) : null;
+  if (!draft) refuse('no draft of this organisation named');
+  const agentLabel = String((ctx && ctx.agentId) || 'agent').toUpperCase();
+  const brand = (draft.receipt && draft.receipt.brand && draft.receipt.brand.slug) || draft.brand_id;
+  const firstLine = String(draft.body || '').split('\n').map((l) => l.trim()).find(Boolean) || '';
+  const headline = draft.title || firstLine;
+  const live = defaultStore.listSlots(orgId, { draftId: draft.id, limit: 100 }).filter((s) => ['queued', 'approved', 'scheduled'].includes(s.status));
+  const bodyMd = [
+    `**${agentLabel}** asks to discard this ContentQ draft.`,
+    `Draft \`${draft.id}\` (revision ${draft.revision}), brand ${mdEscape(brand)}, format ${mdEscape(draft.format)}.`,
+    draft.title ? `**${mdEscape(draft.title)}**` : '',
+    firstLine ? `> ${mdEscape(firstLine.slice(0, 280))}` : '',
+    'Discard is soft: the draft is marked discarded and stays on record, and it can no longer be queued or published.',
+    live.length ? `${live.length} queued slot(s) of it will not publish: ${live.map((s) => `\`${s.id}\``).join(', ')}.` : '',
+    'Deny it if you still want this draft.',
+  ].filter(Boolean).join('\n\n');
+  return {
+    targetId: draft.id,
+    reason: '',
+    title: `${agentLabel} proposes: discard the ${mdEscape(draft.format)} draft (${mdEscape(String(headline).replace(/\s+/g, ' ').slice(0, 60))})`,
+    bodyMd,
+  };
+}
+
 module.exports = {
   createContentQueue, payloadOf, payloadHash, claimOrPriceHits, defaultResolveFacts,
-  setQueueDeps, getDefaultQueue, describeQueueProposal, ALWAYS_ASK_TEXT, PILLAR_RE,
+  setQueueDeps, getDefaultQueue, describeQueueProposal, describeDiscardProposal, ALWAYS_ASK_TEXT, PILLAR_RE,
 };

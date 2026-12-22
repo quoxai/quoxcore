@@ -59,6 +59,7 @@
  * host is shown as such, never as a host with no models.
  */
 
+import { InvalidArgumentError } from 'commander';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { ICONS, line as glyphLine } from '../core/quoxglyph.js';
 
@@ -235,8 +236,11 @@ const TOKEN_ID_RE = /^lpt_[0-9a-f]{16}$/;
 
 function fitLines(fit) {
   if (!fit) return ['fit: not checked'];
+  // quox#2161: a model that is not installed is sized from the Ollama registry manifest.
+  const fromRegistry = fit.source === 'registry_manifest';
+  if (fromRegistry && fit.checked === false) return [`fit: not checked, ${fit.reason || 'registry size unavailable'}`];
   const head = fit.fits === true ? (fit.needed_bytes === 0 ? 'fits (already loaded)' : 'fits') : (fit.fits === false ? 'does NOT fit' : 'fit unknown');
-  const lines = [`${head}: needs ${bytes(fit.needed_bytes)}, ${bytes(fit.free_bytes)} free of ${bytes(fit.total_bytes)} (telemetry ${fit.telemetry || 'none'})`];
+  const lines = [`${head}${fromRegistry ? ' (size from registry)' : ''}: needs ${bytes(fit.needed_bytes)}, ${bytes(fit.free_bytes)} free of ${bytes(fit.total_bytes)} (telemetry ${fit.telemetry || 'none'})`];
   if (Array.isArray(fit.would_evict) && fit.would_evict.length) lines.push(`Ollama would unload: ${fit.would_evict.join(', ')}`);
   if (fit.fits_with_swap === true) lines.push(`fits only with swap: about ${bytes(fit.swap_bytes)} of other apps' memory would go to swap`);
   if (fit.reason) lines.push(fit.reason);
@@ -351,6 +355,121 @@ export function llamaRowLine(statusData, hwData, hwError) {
     tail = `${slots}${parts.length ? ` · ${parts.join(' · ')}` : ''}`;
   }
   return { text: `🦙 ${name} ${model}${tail}${more}`, tone };
+}
+
+// DEVSUITE-TERMINAL-17: the `quox llama deck` screen lines (pure, so the formats are pinned in tests).
+// A host is shown by its label, else its id; its address (origin / base_url) is NEVER on screen, and any URL inside an
+// error message is replaced too, because the deck runs in shared browser terminals.
+const DECK_HIDDEN = '<address hidden>';
+
+/** Every spelling of a host's address to hide: the origin / base_url as stored, and its host:port and hostname. */
+function deckAddresses(h) {
+  const out = [];
+  for (const a of [h && h.origin, h && h.base_url]) {
+    if (!a) continue;
+    out.push(String(a));
+    try { const u = new URL(String(a)); out.push(u.host, u.hostname); } catch { /* not a URL: the raw string is enough */ }
+  }
+  return [...new Set(out.filter(Boolean))].sort((x, y) => y.length - x.length);
+}
+
+// Address shapes the deck never shows: URLs, IPv4, IPv6 (a hex letter, '::' or eight groups, so clock times survive),
+// tailnet DNS names and host:port tokens (a 2 to 5 digit port, so model tags like llama3.1:8b or :latest survive).
+const IPV6_RE = /\[?\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b\]?(?::\d{1,5})?/gi;
+function looksIpv6(m) {
+  const core = m.replace(/^\[|\](?::\d+)?$/g, '');
+  return core.includes('::') || /[a-f]/i.test(core) || core.split(':').length === 8;
+}
+export function deckScrub(text, h) {
+  let t = String(text === null || text === undefined ? '' : text);
+  for (const a of deckAddresses(h)) t = t.split(a).join(DECK_HIDDEN);
+  return t.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s,;)]+/gi, DECK_HIDDEN)
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, DECK_HIDDEN)
+    .replace(IPV6_RE, (m) => (looksIpv6(m) ? DECK_HIDDEN : m))
+    .replace(/\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b(?::\d{1,5})?/gi, DECK_HIDDEN)
+    .replace(/\b[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*:\d{2,5}\b/gi, DECK_HIDDEN);
+}
+
+/**
+ * Error text only: deckScrub plus any dotted host name ending in a letters-only domain (gpu-mac.local, my-mac.lan,
+ * box.example.org). Model names never pass through here, so tags like llama3.1:8b are untouched.
+ */
+export function deckErrScrub(text, h) {
+  return deckScrub(text, h).replace(/\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z][a-z0-9-]*[a-z]\b/gi, DECK_HIDDEN);
+}
+
+/** A host's on-screen name: its label with any address taken out (plus the id, to tell hosts apart), else its id. */
+function deckLabel(h) {
+  const id = (h && h.id) || '(unnamed)';
+  const raw = h && h.name ? String(h.name) : '';
+  if (!raw) return id;
+  const clean = deckScrub(raw, h);
+  if (clean === raw) return raw;
+  const left = clean.split(DECK_HIDDEN).join(' ').replace(/[\s·:|,()\-]+$/u, '').replace(/^[\s·:|,()\-]+/u, '').replace(/\s{2,}/g, ' ');
+  return left ? `${left} (${id})` : id;
+}
+
+function deckErrStatus(e) {
+  const s = e && (e.status ?? e.statusCode);
+  return s ? `HTTP ${s}` : deckErrScrub((e && e.message) || 'no answer', null);
+}
+
+function deckHwLine(p) {
+  if (!p) return { text: '  hw     no hw push', role: 'muted' };
+  const s = p.summary || {};
+  const parts = [watts(s.package_w), tempC(s.max_temp_c), `mem ${pct(s.mem_pressure_pct)}`, tps(s.decode_tps)];
+  if (s.busy_slots !== null && s.busy_slots !== undefined) parts.push(`${s.busy_slots} busy`);
+  const age = `${rowAge(p.age_s)} ago${p.fresh ? '' : ' STALE'}`;
+  const flags = [s.on_battery ? 'ON BATTERY' : '', s.throttled ? 'THROTTLED' : ''].filter(Boolean).join(' ');
+  return { text: `  hw     ${parts.join('  ')}  · ${age}${flags ? `  ${flags}` : ''}`, role: p.fresh && !flags ? 'value' : 'warn' };
+}
+
+function deckQueueLine(pools) {
+  const parts = pools.map((q) => {
+    const w = q.waiting && typeof q.waiting === 'object' ? Object.values(q.waiting).reduce((n, v) => n + (Number(v) || 0), 0) : 0;
+    return `${q.pool || 'pool'} ${num(q.in_use)}/${num(q.slots)} busy, ${w} waiting`;
+  });
+  const hot = pools.some((q) => Number(q.slots) > 0 && Number(q.in_use) >= Number(q.slots));
+  return { text: `  queue  ${parts.join(' · ')}`, role: hot ? 'warn' : 'value' };
+}
+
+/**
+ * view: { status (GET /api/v1/llama/status body), hw (GET .../hw body or null), hwErr, queue (GET .../queue body or
+ * null), queueErr }. Returns [{ text, role }] for the deck body; the caller handles the header, a failed status read
+ * and truncation. Read-only: nothing here acts on a host.
+ */
+export function llamaDeckLines(view) {
+  const v = view || {};
+  const hosts = v.status && Array.isArray(v.status.hosts) ? v.status.hosts : [];
+  const out = [];
+  if (!hosts.length) {
+    out.push({ text: 'No local model servers yet.', role: 'warn' });
+    out.push({ text: 'Add one with: quox provider connect ollama http://<lan-ip>:11434', role: 'value' });
+    out.push({ text: 'Then this deck shows it here within one refresh.', role: 'muted' });
+    return out;
+  }
+  if (v.hwErr) out.push({ text: `hw read failed (${deckErrStatus(v.hwErr)})`, role: 'error' });
+  if (v.queueErr) out.push({ text: `queue read failed (${deckErrStatus(v.queueErr)})`, role: 'error' });
+  const pushes = new Map(((v.hw && Array.isArray(v.hw.hosts)) ? v.hw.hosts : []).map((x) => [x.host_id, x]));
+  const pools = (v.queue && Array.isArray(v.queue.hosts)) ? v.queue.hosts : [];
+  for (const h of hosts) {
+    const state = hostState(h);
+    const label = deckLabel(h);
+    const engine = `${h.engine || '?'}${h.ollama_version ? ` ${h.ollama_version}` : ''}`;
+    const installed = Array.isArray(h.installed) ? `  · ${h.installed.length} installed` : '';
+    out.push({ text: `${label}  ${engine}  ${state}${installed}`, role: state === 'up' ? 'sky' : (state === 'not probed' ? 'warn' : 'error') });
+    if (state !== 'up') out.push({ text: `  ${deckErrScrub(h.error && h.error.message ? h.error.message : 'no answer', h)}`, role: state === 'not probed' ? 'muted' : 'error' });
+    if (Array.isArray(h.loaded)) {
+      if (!h.loaded.length) out.push({ text: '  loaded nothing loaded', role: 'muted' });
+      for (const m of h.loaded) {
+        out.push({ text: `  loaded ${deckScrub(m.name, h)}  ${bytes(m.size_vram)} VRAM  ${m.ctx ? `ctx ${m.ctx}` : 'ctx -'}  ${left(m.keep_alive_left_s)}`, role: 'value' });
+      }
+    }
+    if (v.hw) out.push(deckHwLine(pushes.get(h.id)));
+    const mine = pools.filter((q) => q.host_id === h.id);
+    if (mine.length) out.push(deckQueueLine(mine));
+  }
+  return out;
 }
 
 // QLLAMA P3: the flight recorder tables.
@@ -882,5 +1001,28 @@ export function registerLlamaCommands(program, ctx) {
         return;
       }
       console.log(glyphLine('qllama', `token revoke ${tokenId}`, { result: 'revoked', status: 'ok', max: 60 }));
+    });
+
+  // DEVSUITE-TERMINAL-17: the live read-only deck (the /cli browser terminal runs it as an app). Only the status, hw
+  // and queue reads; no key acts on a host.
+  llama
+    .command('deck')
+    .description('Live full-screen read-only deck of your local model servers: per host state, loaded models (VRAM, context, keep-alive), installed count, latest pushed hardware readings and queue (refreshes every 5s; r refreshes, q quits)')
+    .option('--host <id>', 'only this host (an id from quox llama hosts)')
+    .option('--every <seconds>', 'refresh interval in seconds (default 5)', (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) throw new InvalidArgumentError('--every takes a positive number of seconds, e.g. --every 5');
+      return n;
+    })
+    .option('--no-intro', 'skip any startup animation (the deck opens straight away; accepted so app launchers can pass it to every deck)')
+    .action(async (opts) => {
+      auth.requireAuth();
+      const q = hostQuery(opts);
+      const { launchLlamaDeck } = await import('../llama/deck.js');
+      await launchLlamaDeck({
+        status: () => read('status', 'llama.status', q),
+        hw: () => read('hw', 'llama.hw', q),
+        queue: () => read('queue', 'llama.queue', q),
+      }, { intervalMs: Math.max(1000, Math.round((opts.every || 5) * 1000)) });
     });
 }

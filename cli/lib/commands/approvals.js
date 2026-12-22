@@ -17,6 +17,7 @@ import { formatOutput, printSuccess, wantsHumanView, ageText, clipWords } from '
 import { needsPin } from '../quoxon/approvalsView.js';
 import { describeInboxItem, approvalSourceLabel } from '../quoxon/events.js';
 import { runCallMe, statusLines } from '../core/callMe.js';
+import { runRunTtl, runTtlLines } from '../core/runTtl.js';
 import { isDestructive, destructiveObject } from '../quoxon/destructive.js';
 import { otherOrgsWaiting, crossOrgLines, clientForTarget } from '../core/crossOrgApprovals.js';
 
@@ -80,17 +81,34 @@ export function registerApprovalsCommands(program, ctx) {
     .option('--quiet <HH:MM-HH:MM>', 'quiet hours, no calls in this window (e.g. 22:00-08:00)')
     .option('--questions', 'also ring about cards from sessions (quox ask --call) left unanswered')
     .option('--no-questions', 'do not ring about cards from sessions')
+    .option('--now', 'ring at once (next check, about a minute) instead of waiting --after minutes')
+    .option('--no-now', 'wait --after minutes before ringing')
     .action(announceOnFail('quox', 'approvals call-me', async (action, options) => {
       auth.requireAuth();
       const act = action || 'status';
-      if (act === 'status' && (options.after || options.quiet || typeof options.questions === 'boolean')) {
-        throw new QuoxUserError('--after, --quiet and --questions change the policy: use `quox approvals call-me on --after 10` (or off, or set).', { code: 'bad_args' });
+      if (act === 'status' && (options.after || options.quiet || typeof options.questions === 'boolean' || typeof options.now === 'boolean')) {
+        throw new QuoxUserError('--after, --quiet, --now and --questions change the policy: use `quox approvals call-me on --after 10` (or off, or set).', { code: 'bad_args' });
       }
-      const { data, changed } = await runCallMe(client, { action: act, after: options.after, quiet: options.quiet, questions: options.questions });
+      const { data, changed } = await runCallMe(client, { action: act, after: options.after, quiet: options.quiet, questions: options.questions, now: options.now });
       if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); return; }
       const p = (data && data.policy) || {};
-      announce('quox', 'approvals call-me', { result: `${changed ? 'set ' : ''}${p.enabled ? `ON after ${p.age_threshold_minutes} min` : 'OFF'}` });
+      announce('quox', 'approvals call-me', { result: `${changed ? 'set ' : ''}${p.enabled ? (p.ring_now === true ? 'ON, rings at once' : `ON after ${p.age_threshold_minutes} min`) : 'OFF'}` });
       for (const l of statusLines(data)) console.log(l);
+    }));
+
+  // CLI-QUOXON-13: how long a run request sent to a slot no person holds stays open (an org owner decides it).
+  // Human org admin only, refused for agents and service keys by the server; every change is audited.
+  approvals
+    .command('run-ttl [action] [minutes]')
+    .description('How long owner-routed run requests stay open: show (default) or set <minutes> (5-240, human org admin only)')
+    .action(announceOnFail('quox', 'approvals run-ttl', async (action, minutes) => {
+      auth.requireAuth();
+      const act = action || 'show';
+      const { data, changed } = await runRunTtl(client, { action: act, minutes });
+      if (program.opts().output === 'json') { console.log(JSON.stringify(data, null, 2)); return; }
+      const s = (data && data.setting) || {};
+      announce('quox', 'approvals run-ttl', { result: `${changed ? 'set ' : ''}${s.owner_routed_min} min` });
+      for (const l of runTtlLines(data)) console.log(l);
     }));
 
   // VULCAN #447 slice 2: the visible switch for when auth starts REFUSING a human decision a service relays without
@@ -325,12 +343,16 @@ export function registerApprovalsCommands(program, ctx) {
   // which `approvals list` (the inbox) never shows. This leaf reads the same QuoxFlow route so a person can check
   // chat's answer. Read only: it never decides anything.
   const WORKFLOW_APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'expired', 'cancelled'];
+  // #6294: QuoxFlow also stores held native tool calls (approvalGate.js) under this workflowId; they are inbox
+  // cards in `approvals list`, so they are hidden here by default, counted, and shown again with --include-tools.
+  const NATIVE_TOOL_WORKFLOW_ID = 'native-tool-execution';
   approvals
     .command('workflows')
-    .description('List workflow approvals waiting in QuoxFlow (separate from the approval cards `quox approvals list` shows); read only')
+    .description('List workflow approvals waiting in QuoxFlow (separate from the approval cards `quox approvals list` shows); held tool calls are hidden unless --include-tools; read only')
     .option('--status <status>', `pending (default), ${WORKFLOW_APPROVAL_STATUSES.slice(1).join(', ')}`, 'pending')
     .option('--workflow <id>', 'only approvals for this workflow id')
     .option('--limit <n>', 'max results', '50')
+    .option('--include-tools', 'also show held native tool calls (normally listed as cards by `quox approvals list`)')
     .action(async (options) => {
       auth.requireAuth();
       const status = String(options.status || 'pending').toLowerCase();
@@ -340,7 +362,12 @@ export function registerApprovalsCommands(program, ctx) {
       const ep = resolveEndpoint('workflows.approvalsList');
       const query = { status, limit: options.limit, ...(options.workflow ? { workflowId: options.workflow } : {}) };
       const data = await client.get(ep.path, { service: ep.service, query });
-      const body = Array.isArray(data) ? data : (data && Array.isArray(data.data) ? data.data : []);
+      const all = Array.isArray(data) ? data : (data && Array.isArray(data.data) ? data.data : []);
+      const body = options.includeTools ? all : all.filter((a) => !(a && a.workflowId === NATIVE_TOOL_WORKFLOW_ID));
+      const hidden = all.length - body.length;
+      const hiddenNote = hidden > 0
+        ? `${hidden} held tool call${hidden === 1 ? '' : 's'} not shown; see quox approvals list, or add --include-tools`
+        : null;
       const rows = body.map((a) => ({
         id: a.id,
         status: a.status,
@@ -352,7 +379,7 @@ export function registerApprovalsCommands(program, ctx) {
         resolution: a.resolution || null,
       }));
       if (program.opts().output === 'json') {
-        console.log(JSON.stringify({ total: rows.length, approvals: rows }, null, 2));
+        console.log(JSON.stringify({ total: rows.length, hidden_tool_approvals: hidden, approvals: rows }, null, 2));
         return;
       }
       const human = wantsHumanView(program);
@@ -373,7 +400,8 @@ export function registerApprovalsCommands(program, ctx) {
           expires: human ? (untilText(r.expires_at) || r.expires_at || '') : (r.expires_at || ''),
           approvers: Array.isArray(r.approvers) ? r.approvers.join(', ') : String(r.approvers ?? ''),
         })),
-      }, { format: program.opts().output, emptyMessage: 'No workflow approvals are waiting.', full: human });
+      }, { format: program.opts().output, emptyMessage: status === 'pending' ? 'No workflow approvals are waiting.' : `No ${status} workflow approvals.`, full: human });
+      if (hiddenNote) console.log(hiddenNote);
     });
 
   // AQ-9H LADON Phase 5 (plan v6.2 3.7): several ids loop the SAME single-card decide call above, one card at a

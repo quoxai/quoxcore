@@ -81,6 +81,14 @@ function cliLeafField(tool, input) {
   try { leaf = require('./quoxCliTools.js').cliLeafOf(input, { tool }); } catch { leaf = null; }
   return typeof leaf === 'string' && /^[a-z0-9][a-z0-9 -]{0,80}$/.test(leaf) ? { cli_leaf: leaf } : {};
 }
+// cli_args (WEB-TERMINAL 2026-12-20): the id-shaped argument values of that call (allowlisted shapes only), so a proof case
+// can bind the leaf to the id the user asked about.
+function cliArgsField(tool, input) {
+  if (tool !== 'quox_cli' && tool !== 'quox_cli_write') return {};
+  let args = null;
+  try { args = require('./quoxCliTools.js').cliArgsOf(input); } catch { args = null; }
+  return Array.isArray(args) && args.length ? { cli_args: args } : {};
+}
 
 function summarizeToolCall(tool, input) {
   const args = pickSafeArgs(input, SAFE_ARG_KEYS).map(([k, v]) => `${k}=${v}`).join(' ');
@@ -345,8 +353,22 @@ function inputFingerprintOf(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   try { return require('./approvalGate.js').computeInputFingerprint(input); } catch { return null; }
 }
+// QINTEL 2026-11-30 (VULCAN review): the CARD's own stored fingerprint, the value the person approved and the one
+// approvals result returns. A tool that binds its input before the card (proposals_request_decision pins proposal_id/
+// revision/round/action_hash into a copy) files a card whose fingerprint covers the bound input, so hashing the chat's
+// raw input made every correct, human-approved execution look like a mismatch. approval.requested is emitted only for a
+// filed card, so no readable row (a race or a store fault), a row of another org, or no turn org gives NULL: a real-
+// looking raw-input hash would be confidently wrong for a binding tool. Hash only, never the input.
+function heldFingerprintOf(ev, orgId) {
+  if (!ev || !ev.approval_id || !orgId) return null;
+  try {
+    const r = require('./approvalGate.js').getStoredInputFingerprint(String(ev.approval_id));
+    if (r && r.ok && r.row && r.row.org_id === orgId && typeof r.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(r.fingerprint)) return r.fingerprint;
+  } catch { /* store fault: null below */ }
+  return null;
+}
 
-function createToolEventBridge({ emit, dashboardOrigin = '', trace, corr = '', onQuoxEvent = null }) {
+function createToolEventBridge({ emit, dashboardOrigin = '', trace, corr = '', onQuoxEvent = null, orgId = null }) {
   // QUOX-ANNOUNCE A2: read-only report of the Quox effect, derived from the raw event (input + result) this bridge already holds.
   // A separate sink (not `emit`): callers that do not opt in see exactly the frames they saw before.
   const reportQuoxEffect = (type, ev) => {
@@ -358,7 +380,7 @@ function createToolEventBridge({ emit, dashboardOrigin = '', trace, corr = '', o
     if (!ev || !ev.type) return;
     switch (ev.type) {
       case 'tool.started':
-        emit('tool.started', { call_id: ev.call_id, tool: ev.tool, summary: summarizeToolCall(ev.tool, ev.input), ...(ev.cli_command ? { cli_command: ev.cli_command } : {}), ...cliLeafField(ev.tool, ev.input), ...delegationFields(ev.tool, ev.input), ...inputIdsField(ev.input) });
+        emit('tool.started', { call_id: ev.call_id, tool: ev.tool, summary: summarizeToolCall(ev.tool, ev.input), ...(ev.cli_command ? { cli_command: ev.cli_command } : {}), ...cliLeafField(ev.tool, ev.input), ...cliArgsField(ev.tool, ev.input), ...delegationFields(ev.tool, ev.input), ...inputIdsField(ev.input) });
         break;
       case 'tool.finished':
         emit('tool.finished', {
@@ -404,7 +426,7 @@ function createToolEventBridge({ emit, dashboardOrigin = '', trace, corr = '', o
           // QINTEL (VULCAN, FND_01M86TJWJ433KW2FJQWSJSWK3E): the held input's fingerprint, HASH ONLY (the gate's own
           // computeInputFingerprint, the value getStoredInputFingerprint later returns), so a proof binds the approval's
           // execution record to this exact input. Null without an input object, never the hash of an invented {}.
-          input_fingerprint: inputFingerprintOf(ev.input),
+          input_fingerprint: heldFingerprintOf(ev, orgId),
         });
         reportQuoxEffect('approval.requested', ev);
         doTrace({ protocol: 'aee', label: 'approval requested', ref: ev.approval_id, detail: `${ev.tool} held for a human` });
@@ -419,4 +441,4 @@ function createToolEventBridge({ emit, dashboardOrigin = '', trace, corr = '', o
   };
 }
 
-module.exports = { cliLeafField, routedToolOf, failureReason, licenceRequiredOf, ROUTER_TOOLS, scrubLine, summarizeToolCall, summarizeToolResult, classifyToolStatus, approvalFromResult, dashboardUrlFor, createToolEventBridge, delegationResultFields, resultCardFields };
+module.exports = { cliLeafField, cliArgsField, routedToolOf, failureReason, licenceRequiredOf, ROUTER_TOOLS, scrubLine, summarizeToolCall, summarizeToolResult, classifyToolStatus, approvalFromResult, dashboardUrlFor, createToolEventBridge, delegationResultFields, resultCardFields };

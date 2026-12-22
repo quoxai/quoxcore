@@ -70,6 +70,13 @@ export const mon = {
     path: () => `/api/v1/monitoring/config`,
     tags: ['live-safe'],
   },
+  // NQ-KUMA: instance admin only (requireInstanceAdminMw). Never sends body.token: secrets stay off argv.
+  'mon.config.set': {
+    method: 'PUT',
+    service: 'collector',
+    path: ({ service }) => `/api/v1/monitoring/config/${encodeURIComponent(service)}`,
+    tags: ['live-write'],
+  },
   'mon.config.grafana.get': {
     method: 'GET',
     service: 'collector',
@@ -297,6 +304,12 @@ export const mon = {
     path: ({ id } = {}) => `/api/v1/kuma/hooks/${encodeURIComponent(id)}`,
     tags: ['live-write'],
   },
+  'mon.kuma.hooks.connect': {
+    method: 'POST',
+    service: 'collector',
+    path: ({ id } = {}) => `/api/v1/kuma/hooks/${encodeURIComponent(id)}/connect`,
+    tags: ['live-write'],
+  },
   'mon.kuma.refresh.create': {
     method: 'POST',
     service: 'collector',
@@ -307,6 +320,17 @@ export const mon = {
     method: 'GET',
     service: 'collector',
     path: ({ fresh } = {}) => `/api/v1/kuma/status${fresh ? '?fresh=1' : ''}`,
+    tags: ['live-safe'],
+  },
+  'mon.kuma.board.get': {
+    method: 'GET',
+    service: 'collector',
+    path: ({ limit, fresh } = {}) => {
+      const q = [];
+      if (limit !== undefined && limit !== null) q.push(`limit=${encodeURIComponent(limit)}`);
+      if (fresh) q.push('fresh=1');
+      return `/api/v1/kuma/board${q.length ? `?${q.join('&')}` : ''}`;
+    },
     tags: ['live-safe'],
   },
   'mon.kuma.status.get': {

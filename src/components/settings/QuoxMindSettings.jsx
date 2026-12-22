@@ -9,6 +9,7 @@ import { useNavigate } from 'react-router-dom'
 import { COGNITIVE_IMPLANTS } from '../../config/cognitiveImplants'
 import { getLockedImplants } from '../../services/cognitiveTopologyService'
 import { isPluginLicensed, getActiveQuoxMindTier } from '../../services/licenseValidator'
+import { getPluginManifest } from '../../config/plugins'
 import SettingsSection from './SettingsSection'
 import PlatformFlagsPanel from './PlatformFlagsPanel'
 
@@ -56,6 +57,27 @@ export function describeImplantForTier(implant, currentTier) {
     upgrade = `Complete: ${tb.complete}`
   }
   return { current, upgrade, upsell: tb.upsell || null }
+}
+
+// REPOBRAIN-PRICE (quox#2304) — badge for one implant card. Faculties show
+// their QuoxMind tier (free/pro/complete). Standalone products (kind:
+// 'product', e.g. RepoBrain, Qortex) are separately priced plugins, so
+// implant.tier ('free' = not gated by QuoxMind Pro/Complete) must not be
+// shown as their price: show the plugin manifest priceDisplay (the single
+// price source), or Licensed once the org holds the licence.
+// Exported so the test suite can pin the contract.
+const TIER_COLORS = { free: '#22c55e', pro: '#f59e0b', complete: '#a855f7' }
+const PRODUCT_COLOR = '#06b6d4'
+export function implantBadge(implant, { locked = false, licensed = false } = {}) {
+  if (implant.kind === 'product') {
+    const manifest = getPluginManifest(implant.id)
+    const paid = manifest && manifest.license === 'paid' && manifest.priceDisplay
+    if (paid) {
+      return { label: licensed ? 'Licensed' : manifest.priceDisplay, color: manifest.accentColor || PRODUCT_COLOR }
+    }
+  }
+  const color = TIER_COLORS[implant.tier] || TIER_COLORS.complete
+  return { label: locked ? 'Locked' : implant.tier, color }
 }
 
 export default function QuoxMindSettings() {
@@ -113,7 +135,11 @@ export default function QuoxMindSettings() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 10 }}>
             {allImplants.map(implant => {
               const locked = lockedImplants.includes(implant.id)
-              const tierColor = implant.tier === 'free' ? '#22c55e' : implant.tier === 'pro' ? '#f59e0b' : '#a855f7'
+              const badge = implantBadge(implant, {
+                locked,
+                licensed: implant.kind === 'product' && isPluginLicensed(implant.id),
+              })
+              const tierColor = badge.color
               // QMH-5/4 — tooltip shows tier-aware copy: what this implant
               // does for the user today and what they'd unlock by upgrading.
               const copy = describeImplantForTier(implant, currentTier)
@@ -149,7 +175,7 @@ export default function QuoxMindSettings() {
                       background: locked ? 'rgba(255,255,255,0.06)' : `${tierColor}15`,
                       color: locked ? 'rgba(255,255,255,0.3)' : tierColor,
                     }}>
-                      {locked ? 'Locked' : implant.tier}
+                      {badge.label}
                     </span>
                   </div>
                   {/* QMH-5/4 — inline upgrade hint when there's something

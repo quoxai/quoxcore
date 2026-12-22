@@ -38,6 +38,9 @@ import lucidManifest from '../config/entities/assistants/lucid.json'
 import oculusManifest from '../config/entities/assistants/oculus.json'
 // ARBITER-R3: second reviewer for loosened test changes, attach only (no chat route yet).
 import arbiterManifest from '../config/entities/assistants/arbiter.json'
+// MCP-BOUND: read-only readers for Claude Desktop and Codex over QuoxMCP.
+import claudeDesktopReaderManifest from '../config/entities/assistants/claude-desktop-reader.json'
+import codexReaderManifest from '../config/entities/assistants/codex-reader.json'
 import nucleusManifest from '../config/entities/assistants/nucleus.json'
 import coreyManifest from '../config/entities/assistants/corey.json'
 import archivistManifest from '../config/entities/assistants/archivist.json'
@@ -199,6 +202,8 @@ const DEFAULT_ASSISTANTS = {
   lucid: lucidManifest,
   oculus: oculusManifest,
   arbiter: arbiterManifest,
+  'claude-desktop-reader': claudeDesktopReaderManifest,
+  'codex-reader': codexReaderManifest,
   nucleus: nucleusManifest,
   corey: coreyManifest,
   archivist: archivistManifest,

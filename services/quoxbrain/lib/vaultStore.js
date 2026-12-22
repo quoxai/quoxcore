@@ -726,6 +726,8 @@ export function replaceNoteChunks(note_id, vault_id, org_id, chunks = [], title 
 
   const tx = db.transaction((rows) => {
     db.prepare('DELETE FROM note_chunks WHERE note_id = ?').run(note_id)
+    // QORTEX-VNEXT 2026-12-06: new chunks are new embedding work, even when they reuse rowids (migration 044).
+    bumpEmbedGeneration(db, org_id)
     for (const { c, id, text } of rows) {
       insert.run(
         id, note_id, vault_id, org_id, c.ordinal, c.headingPath ?? null,
@@ -856,6 +858,81 @@ export function noteDateConditions(since, until) {
   return { conditions, params }
 }
 
+// The sparse fast query (CORTEX-BENCH): score the FTS index alone, then join only the best rows.
+// `conditions` are the scope/facet conditions (no MATCH); params: match, innerLimit, ...condition params, limit, offset.
+// Only with deferred snippets: snippet()/bm25() in the outer query need the MATCH context, and an outer MATCH
+// re-scores every match (measured: no gain). deferNoteMeta (QORTEX-VNEXT F2) drops the notes join: kind, dates
+// and origin sit after notes.body, so reading them for every ranked row walked the body overflow pages (~3.0 s
+// of a 7.3 s cold common-term read on a 200k-chunk brain). Valid only when no condition reads n.*.
+export function buildFastChunkSql({ conditions, deferNoteMeta = false }) {
+  const noteCols = deferNoteMeta ? '' : `
+      n.kind AS kind, n.title AS title, n.rel_path AS relPath,`
+  const noteDates = deferNoteMeta ? '' : `,
+      n.occurred_at AS occurredAt, n.updated_at AS updatedAt,
+      n.origin_store AS originStore, n.origin_id AS originId`
+  return `
+    SELECT
+      nc.id AS chunkId, nc.note_id AS noteId, nc.vault_id AS vaultId,${noteCols}
+      nc.heading_path AS headingPath, f.s AS score,
+      f.frowid AS ftsRowid, NULL AS snippet,
+      nc.char_start AS charStart, nc.char_end AS charEnd${noteDates}
+    FROM (SELECT rowid AS frowid, bm25(note_chunks_fts) AS s FROM note_chunks_fts WHERE note_chunks_fts MATCH ? ORDER BY s LIMIT ?) f
+    JOIN note_chunks nc ON nc.rowid = f.frowid${deferNoteMeta ? '' : `
+    JOIN notes n ON n.id = nc.note_id`}
+    WHERE ${conditions.join(' AND ')}
+    ORDER BY f.s
+    LIMIT ? OFFSET ?
+  `
+}
+
+/** The notes metadata read for fillNoteMeta: only these columns, by primary key (never body or frontmatter). scopeSql narrows to the caller's visibility. */
+export function noteMetaSql(n, scopeSql = null) {
+  return `SELECT id, kind, title, rel_path, occurred_at, updated_at, origin_store, origin_id FROM notes WHERE id IN (${Array.from({ length: n }, () => '?').join(',')})${scopeSql ? ` AND ${scopeSql}` : ''}`
+}
+
+/**
+ * QORTEX-VNEXT F2: fill the notes metadata on rows searchChunks returned with
+ * noteMetaPending (the deferred fast path), after the caller's quota cut them
+ * down. Rebuilds each row in the searchChunks shape and key order. A row whose
+ * note is gone is dropped, as the notes join would have dropped it. Returns a
+ * new array; rows without the flag pass unchanged.
+ */
+export function fillNoteMeta(rows, { org_id, user_id = null } = {}) {
+  const list = rows || []
+  const pending = list.filter((r) => r && r.noteMetaPending)
+  if (pending.length === 0) return list
+  const ids = [...new Set(pending.map((r) => r.noteId))]
+  const meta = new Map()
+  // VULCAN hardening: the caller's visibility (the same scope union searchChunks applies), so a note id from
+  // another org gets no metadata and its row is dropped. No caller org: nothing pending is filled.
+  if (org_id) {
+    const scoped = scopeClause(org_id, user_id)
+    const db = getDatabase()
+    for (let i = 0; i < ids.length; i += 500) {
+      const part = ids.slice(i, i + 500)
+      for (const m of db.prepare(noteMetaSql(part.length, scoped.sql)).all(...part, ...scoped.params)) meta.set(m.id, m)
+    }
+  }
+  const out = []
+  for (const r of list) {
+    if (!r || !r.noteMetaPending) { out.push(r); continue }
+    const m = meta.get(r.noteId)
+    if (!m) continue
+    const row = {
+      chunkId: r.chunkId, noteId: r.noteId, vaultId: r.vaultId,
+      kind: m.kind, title: m.title, relPath: m.rel_path,
+      headingPath: r.headingPath, score: r.score,
+    }
+    if ('ftsRowid' in r) row.ftsRowid = r.ftsRowid
+    Object.assign(row, {
+      snippet: r.snippet, charStart: r.charStart, charEnd: r.charEnd,
+      occurredAt: m.occurred_at, updatedAt: m.updated_at, originStore: m.origin_store, originId: m.origin_id,
+    })
+    out.push(row)
+  }
+  return out
+}
+
 /**
  * Scope-union BM25 search over note_chunks_fts, joined to note_chunks + notes
  * (P2.5a, roadmap QUOXBRAIN #163) — returns the union of org_id's own
@@ -932,7 +1009,7 @@ export function firstMentions(org_id, user_id, { query, byMe = false, limit = 5 
   }
 }
 
-export function searchChunks(org_id, user_id, { query, limit = 10, offset = 0, vaultIds, kinds, sources, scopes, languages, since, until, maxLimit = 50, deferSnippets = false } = {}) {
+export function searchChunks(org_id, user_id, { query, limit = 10, offset = 0, vaultIds, kinds, sources, scopes, languages, since, until, maxLimit = 50, deferSnippets = false, deferNoteMeta = false } = {}) {
   const db = getDatabase()
   if (!query) return []
 
@@ -1013,28 +1090,18 @@ export function searchChunks(org_id, user_id, { query, limit = 10, offset = 0, v
   const innerLimit = Math.max(3000, (clampedLimit + safeOffset) * 6)
   // Only with deferred snippets: snippet()/bm25() in the outer query need the
   // MATCH context, and an outer MATCH re-scores every match (measured: no gain).
-  const fastSql = deferSnippets ? `
-    SELECT
-      nc.id AS chunkId, nc.note_id AS noteId, nc.vault_id AS vaultId,
-      n.kind AS kind, n.title AS title, n.rel_path AS relPath,
-      nc.heading_path AS headingPath, f.s AS score,
-      f.frowid AS ftsRowid, NULL AS snippet,
-      nc.char_start AS charStart, nc.char_end AS charEnd,
-      n.occurred_at AS occurredAt, n.updated_at AS updatedAt,
-      n.origin_store AS originStore, n.origin_id AS originId
-    FROM (SELECT rowid AS frowid, bm25(note_chunks_fts) AS s FROM note_chunks_fts WHERE note_chunks_fts MATCH ? ORDER BY s LIMIT ?) f
-    JOIN note_chunks nc ON nc.rowid = f.frowid
-    JOIN notes n ON n.id = nc.note_id
-    WHERE ${conditions.slice(1).join(' AND ')}
-    ORDER BY f.s
-    LIMIT ? OFFSET ?
-  ` : null
+  // QORTEX-VNEXT F2: with deferNoteMeta and no notes-side filter (kinds, since,
+  // until), the fast query joins note_chunks only; the caller reads the notes
+  // metadata for the rows that survive its quota (fillNoteMeta).
+  const deferMeta = Boolean(deferNoteMeta) && !conditions.slice(1).some((c) => /\bn\./.test(c))
+  const fastSql = deferSnippets ? buildFastChunkSql({ conditions: conditions.slice(1), deferNoteMeta: deferMeta }) : null
   let rows
   let sparsePath = 'full'
   try {
     if (fastSql) {
       rows = db.prepare(fastSql).all(matchQuery, innerLimit, ...params.slice(1))
       if (rows.length < clampedLimit) rows = null
+      else if (deferMeta) { sparsePath = 'fast-deferred'; for (const r of rows) r.noteMetaPending = true }
       else sparsePath = 'fast'
     }
     if (!rows) rows = db.prepare(sql).all(...params)
@@ -2847,6 +2914,11 @@ export function getOrgIdsWithMissingEmbeddings(limit = 100) {
  * @returns {string[]}
  */
 export function getOrgIdsNeedingEmbeddingWork(limit = 100, currentModel = null) {
+  return orderOrgsByLastEmbedAttempt(orgIdsNeedingEmbeddingWorkUnordered(currentModel), limit)
+}
+
+/** Every org needing embedding work, unordered (the two index scans of getOrgIdsNeedingEmbeddingWork). */
+export function orgIdsNeedingEmbeddingWorkUnordered(currentModel = null) {
   const db = getDatabase()
   // 2026-10-10: per-org counts instead of note_chunks x chunk_embeddings
   // joins (live profile: 10.3s main-thread block per tick on 245k chunks).
@@ -2854,28 +2926,73 @@ export function getOrgIdsNeedingEmbeddingWork(limit = 100, currentModel = null) 
   // their chunk, so "an org chunk has no embedding row" is exactly "the org
   // has more chunks than embedding rows". Sentinel-retired rows still count
   // as rows and as models, as before (test/embeddingCoverageCheap.test.js).
+  // QORTEX-VNEXT 2026-12-06: the embedding counts and the 084 stale-model
+  // check share ONE scan of the (org_id, model) index (it was two).
   const totals = db.prepare('SELECT org_id AS orgId, COUNT(*) AS n FROM note_chunks GROUP BY org_id').all()
-  const emb = new Map(db.prepare('SELECT org_id AS orgId, COUNT(*) AS n, COUNT(DISTINCT model) AS models FROM chunk_embeddings GROUP BY org_id').all().map((r) => [r.orgId, r]))
+  const emb = new Map(db.prepare(`SELECT org_id AS orgId, COUNT(*) AS n, COUNT(DISTINCT model) AS models,
+      SUM(CASE WHEN ? IS NOT NULL AND model != ? THEN 1 ELSE 0 END) AS stale
+    FROM chunk_embeddings GROUP BY org_id`).all(currentModel, currentModel).map((r) => [r.orgId, r]))
   // 084: when the live provider model is known, an org whose vectors include
   // ANY other model needs healing even if it is uniformly in one old space.
-  const stale = currentModel
-    ? new Set(db.prepare('SELECT DISTINCT org_id AS orgId FROM chunk_embeddings WHERE model != ?').all(currentModel).map((r) => r.orgId))
-    : new Set()
+  const stale = new Set([...emb.values()].filter((r) => r.stale > 0).map((r) => r.orgId))
   const need = totals.filter((t) => {
     const e = emb.get(t.orgId)
     return !e || t.n > e.n || e.models > 1 || stale.has(t.orgId)
   }).map((t) => t.orgId)
   for (const orgId of stale) if (!need.includes(orgId)) need.push(orgId)
-  if (need.length === 0) return []
-  // 082: least-recently-attempted first (never-attempted orgs lead), so a few
-  // permanently-pending orgs cannot monopolise the per-tick cap.
-  const attempted = new Map(db.prepare('SELECT org_id AS orgId, last_attempt_at AS at FROM embed_org_attempts').all().map((r) => [r.orgId, r.at || '']))
-  need.sort((x, y) => {
+  return need
+}
+
+/** 082: least-recently-attempted first (never-attempted orgs lead), so a few
+ *  permanently-pending orgs cannot monopolise the per-tick cap. */
+export function orderOrgsByLastEmbedAttempt(need, limit = 100) {
+  if (!need || need.length === 0) return []
+  const attempted = new Map(getDatabase().prepare('SELECT org_id AS orgId, last_attempt_at AS at FROM embed_org_attempts').all().map((r) => [r.orgId, r.at || '']))
+  const sorted = [...need].sort((x, y) => {
     const ax = attempted.get(x) || ''
     const ay = attempted.get(y) || ''
     return ax < ay ? -1 : ax > ay ? 1 : (x < y ? -1 : x > y ? 1 : 0)
   })
-  return need.slice(0, limit)
+  return sorted.slice(0, limit)
+}
+
+/**
+ * QORTEX-VNEXT 2026-12-06: the embedding work signal. embed_generation
+ * (migration 044) is a per-org counter that only grows: triggers bump it on
+ * every embedding insert, update and delete (chunk deletes cascade into those)
+ * and replaceNoteChunks bumps it for every chunk rewrite. MAX(note_chunks
+ * rowid) is added so a raw chunk append is seen too. With an orgId it is that
+ * org's counter (point lookup); without, the whole table (one row per org),
+ * for the cached discovery list.
+ */
+export function embedWorkSignal(db = getDatabase(), orgId = null) {
+  const nc = db.prepare('SELECT MAX(rowid) AS m FROM note_chunks').get().m ?? 0
+  if (orgId) return `g${db.prepare('SELECT gen FROM embed_generation WHERE org_id = ?').get(orgId)?.gen ?? 0}:${nc}`
+  return `G${db.prepare("SELECT group_concat(org_id || ':' || gen, ',') AS s FROM (SELECT org_id, gen FROM embed_generation ORDER BY org_id)").get().s ?? ''}:${nc}`
+}
+
+export function bumpEmbedGeneration(db, orgId) {
+  db.prepare('INSERT INTO embed_generation (org_id, gen) VALUES (?, 1) ON CONFLICT(org_id) DO UPDATE SET gen = gen + 1').run(orgId)
+}
+
+/** Durable idle record (migration 044): the signal under which scopeKey last found nothing to do, or null. */
+export function getEmbedIdle(scopeKey, db = getDatabase()) {
+  return db.prepare('SELECT signal, value FROM embed_idle_state WHERE scope_key = ?').get(scopeKey) || null
+}
+
+export function setEmbedIdle(scopeKey, signal, value = null) {
+  getDatabase().prepare(`INSERT INTO embed_idle_state (scope_key, signal, value, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(scope_key) DO UPDATE SET signal = excluded.signal, value = excluded.value, updated_at = excluded.updated_at`)
+    .run(scopeKey, signal, value, now())
+}
+
+export function clearEmbedIdle(scopeKey) {
+  getDatabase().prepare('DELETE FROM embed_idle_state WHERE scope_key = ?').run(scopeKey)
+}
+
+/** Records a full discovery result (every org needing work) under its signal. */
+export function recordEmbedDiscovery(signal, orgIds) {
+  setEmbedIdle('discovery', signal, JSON.stringify(orgIds || []))
 }
 
 /** Records that the embedding scheduler visited this org (082 rotation). */

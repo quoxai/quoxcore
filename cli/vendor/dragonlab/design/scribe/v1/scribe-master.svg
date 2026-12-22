@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Scribe — ivory and ink</title>
+<g id="tail">
+<path id="tail" d="M 363 364 Q 309 420 239 407 Q 201 399 184 374 L 172 385 Q 194 431 253 433 Q 318 437 385 395 Z" fill="#26395f"/>
+<path id="tail-light" d="M 353 387 Q 274 441 204 401" fill="none" stroke="#8fa9ca" stroke-width="6"/>
+<path id="nib" d="M 180 377 L 153 359 L 137 399 L 176 393 L 187 384 Z" fill="#f3dba3"/>
+<path id="nib-split" d="M 144 394 L 172 379" fill="none" stroke="#080d19" stroke-width="4"/>
+</g>
+<g id="far-wing">
+<path id="far-sail" d="M 417 312 Q 480 228 531 174 L 527 212 L 555 226 L 530 249 L 547 276 L 498 275 L 455 333 Z" fill="#27395e"/>
+<path id="far-ribs" d="M 447 313 L 531 174 M 450 317 L 552 226 M 450 321 L 547 276" fill="none" stroke="#7da5c2" stroke-width="7"/>
+</g>
+<g id="body">
+<path id="torso" d="M 338 262 Q 391 244 428 275 Q 457 316 449 368 L 464 413 Q 416 438 351 417 L 319 377 Z" fill="#cfd6cb"/>
+<path id="breast" d="M 354 277 L 398 273 Q 423 311 415 352 L 432 402 Q 393 424 366 390 Z" fill="#f6e9c8"/>
+<path id="plates" d="M 358 315 L 414 324 M 363 342 L 418 352 M 371 371 L 424 382" fill="none" stroke="#a6a99e" stroke-width="6"/>
+<path id="haunch" d="M 338 345 Q 367 350 363 380 L 349 405 L 362 424 L 312 435 L 290 420 L 321 394 Z" fill="#b7c6c9"/>
+<path id="far-foot" d="M 421 392 L 448 398 L 474 422 L 462 437 L 417 431 Z" fill="#7891a6"/>
+<path id="claws" d="M 302 419 L 313 416 L 320 435 L 307 435 Z M 326 422 L 338 419 L 344 433 L 330 437 Z M 447 420 L 459 418 L 472 432 L 459 436 Z" fill="#f5deb0"/>
+</g>
+<g id="near-wing">
+<path id="wing-rim" d="M 340 323 Q 276 297 239 245 L 208 233 L 227 212 L 207 193 L 229 181 L 217 158 Q 302 191 351 281 Z" fill="#080d19"/>
+<path id="wing-sail" d="M 339 312 Q 285 290 251 240 L 222 230 L 242 211 L 221 193 L 243 182 L 233 170 Q 300 205 340 281 Z" fill="#25395f"/>
+<path id="wing-feathers" d="M 337 305 Q 288 226 233 170 M 334 309 L 221 193 M 335 314 L 222 230" fill="none" stroke="#80abc3" stroke-width="7"/>
+</g>
+<g id="neck">
+<path id="neck" d="M 351 210 L 408 211 Q 401 251 426 277 L 399 295 L 344 276 Q 360 245 351 210 Z" fill="#dde2d0"/>
+</g>
+<g id="head">
+<path id="far-horn" d="M 343 130 Q 307 105 317 76 Q 324 97 356 105 Z" fill="#a9bfd0"/>
+<path id="quill-horn" d="M 395 126 Q 405 82 456 44 Q 447 84 423 110 L 410 141 Z" fill="#263b60"/>
+<path id="quill-vein" d="M 407 126 L 447 57" fill="none" stroke="#9ecbda" stroke-width="5"/>
+<path id="skull" d="M 332 134 Q 377 106 417 135 L 429 177 Q 428 213 397 231 L 355 227 Q 319 207 321 168 Z" fill="#e3e5cf"/>
+<path id="cheek" d="M 418 158 L 454 143 L 441 175 L 451 196 L 421 208 Z" fill="#9db9c2"/>
+<path id="muzzle" d="M 343 193 L 319 194 L 303 208 L 311 227 L 346 240 L 386 232 L 402 211 L 377 195 Z" fill="#f4e9ca"/>
+<path id="nostrils" d="M 316 207 L 326 205 L 324 213 Z M 355 207 L 364 207 L 361 214 Z" fill="#080d19"/>
+<path id="mouth" d="M 317 228 Q 350 244 385 221" fill="none" stroke="#080d19" stroke-width="5"/>
+<path id="brow" d="M 328 151 Q 345 137 366 148 M 384 147 Q 405 135 422 149" fill="none" stroke="#51677c" stroke-width="7"/>
+<path id="chin" d="M 351 239 L 371 258 L 385 236 Z" fill="#a7bac1"/>
+</g>
+<g id="near-arm">
+<path id="arm-rim" d="M 342 299 Q 307 317 300 345 L 276 354" fill="none" stroke="#080d19" stroke-width="26"/>
+<path id="arm" d="M 342 299 Q 307 317 300 345 L 276 354" fill="none" stroke="#cedbd4" stroke-width="18"/>
+<path id="hand" d="M 276 341 L 291 349 L 289 365 L 267 372 L 255 361 L 258 349 Z" fill="#213759"/>
+</g>
+<g id="far-arm">
+<path id="far-arm" d="M 421 303 Q 446 332 433 355 L 403 365" fill="none" stroke="#a8bec4" stroke-width="18"/>
+<path id="far-hand" d="M 403 354 L 418 363 L 412 381 L 394 379 L 386 365 Z" fill="#26395f"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" d="M 324 174 C 324 140.66750000000002 366 140.66750000000002 366 174 C 366 207.33249999999998 324 207.33249999999998 324 174 Z" fill="#080d19"/>
+<path id="far-eye-white" d="M 330 174 C 330 148.6673 360 148.6673 360 174 C 360 199.3327 330 199.3327 330 174 Z" fill="#ffffff"/>
+<path id="far-pupil" d="M 342 175 C 342 163.0003 352 163.0003 352 175 C 352 186.9997 342 186.9997 342 175 Z" fill="#080d19"/>
+<path id="near-eye-socket" d="M 377 173 C 377 135.6676 427 135.6676 427 173 C 427 210.3324 377 210.3324 377 173 Z" fill="#080d19"/>
+<path id="near-eye-white" d="M 383 173 C 383 143.6674 421 143.6674 421 173 C 421 202.3326 383 202.3326 383 173 Z" fill="#ffffff"/>
+<path id="near-pupil" d="M 399 174 C 399 162.0003 409 162.0003 409 174 C 409 185.9997 399 185.9997 399 174 Z" fill="#080d19"/>
+</g>
+</svg>

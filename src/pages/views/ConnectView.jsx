@@ -16,6 +16,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
+import { extractTicket } from './connectTicketLink';
 
 /** https, or plain http only to this machine (dev). The server enforces the same rule on submit. */
 export function pageTransportIsSafe(loc = window.location) {
@@ -24,20 +25,26 @@ export function pageTransportIsSafe(loc = window.location) {
     return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.endsWith('.localhost');
 }
 
+/** Reads #t= once and strips the fragment from the address bar. Returns { ticket, problem }. */
 function readTicketOnce() {
-    const m = /^#t=([A-Za-z0-9_-]+)$/.exec(window.location.hash || '');
+    const read = extractTicket(window.location.hash);
     if (window.location.hash) {
         try { window.history.replaceState(null, '', window.location.pathname); } catch { /* best effort */ }
     }
-    return m ? m[1] : null;
+    return read;
 }
 
 export default function ConnectView() {
     const { authFetch, isAuthenticated, loading } = useAuth();
     const ticketRef = useRef(undefined);
-    if (ticketRef.current === undefined) ticketRef.current = readTicketOnce();
+    const linkProblem = useRef(null);
+    if (ticketRef.current === undefined) {
+        const read = readTicketOnce();
+        ticketRef.current = read.ticket;
+        linkProblem.current = read.problem;
+    }
 
-    // phase: loading | insecure | signin | invalid | form | submitting | oauth | redirecting | done | failed
+    // phase: loading | nolink | truncated | insecure | signin | invalid | form | submitting | oauth | redirecting | done | failed
     const [phase, setPhase] = useState('loading');
     const [info, setInfo] = useState(null); // { label, form_token, fields }
     const [values, setValues] = useState({});
@@ -46,7 +53,8 @@ export default function ConnectView() {
 
     useEffect(() => {
         if (loading || opened.current) return;
-        if (!ticketRef.current) { setPhase('invalid'); return; }
+        // No server call for these two: there is no whole ticket to send, and saying "expired" would be untrue.
+        if (!ticketRef.current) { setPhase(linkProblem.current === 'truncated' ? 'truncated' : 'nolink'); return; }
         // Plain http on a network: show why, and do not even open the link (it stays unused).
         if (!pageTransportIsSafe()) { ticketRef.current = null; setPhase('insecure'); return; }
         if (!isAuthenticated) { setPhase('signin'); return; }
@@ -60,6 +68,8 @@ export default function ConnectView() {
                 });
                 ticketRef.current = null;
                 const body = await r.json().catch(() => null);
+                if (r.status === 426) { setPhase('insecure'); return; }
+                if (r.status === 403) { setMessage(body?.message || 'Only the person the link was made for can use it.'); setPhase('failed'); return; }
                 if (!r.ok || !body || !body.form_token) { setPhase('invalid'); return; }
                 if (body.secure_transport === false) { setPhase('insecure'); return; }
                 // P6: Google consent. One button sends the person to Google; Google sends them back to Quox.
@@ -176,6 +186,18 @@ export default function ConnectView() {
                     <h1 className="qx-section-title">{info ? `Connect ${info.label}` : 'Connect'}</h1>
 
                     {phase === 'loading' && <div className="qx-spinner" aria-label="Loading" />}
+
+                    {phase === 'nolink' && (
+                        <div className="qx-banner qx-banner--info">
+                            This page opens from a connect link. Ask Quox in chat to connect your account (for example "connect my Gmail"), then open the link it gives you.
+                        </div>
+                    )}
+
+                    {phase === 'truncated' && (
+                        <div className="qx-banner qx-banner--warn">
+                            This link looks cut short, so nothing was sent and it is still unused. Copy the whole link from Quox (it may have wrapped onto two lines), or ask Quox for a new one.
+                        </div>
+                    )}
 
                     {phase === 'insecure' && (
                         <div className="qx-banner qx-banner--warn">

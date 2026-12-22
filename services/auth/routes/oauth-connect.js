@@ -73,6 +73,7 @@ import { defaultConfiguredBaseUrl, defaultGetPerson } from './connectTickets.js'
 import { createConnectOauthCompleter } from '../lib/connectOauthComplete.js';
 
 const connectStartLimiter = createLimiter({
+    name: 'connectStartLimiter',
     windowMs: 60 * 1000,
     max: 20,
     message: 'Too many connect attempts — rate limited',
@@ -80,6 +81,7 @@ const connectStartLimiter = createLimiter({
 });
 
 const tokenBrokerLimiter = createLimiter({
+    name: 'tokenBrokerLimiter',
     windowMs: 60 * 1000,
     max: 30,
     message: 'Too many token broker requests — rate limited',

@@ -205,9 +205,11 @@ function createSlotRunStore({ getDb, now = () => Date.now() } = {}) {
    * decider identity is named: any active owner who is not the requester (by user id) may claim it, once, within
    * OWNER_RUN_REQUEST_TTL_MS. The requester's person (user id) is required.
    */
-  function createOwnerDecided({ orgId, slotId, slotName, message, requesterUserId }) {
+  // CLI-QUOXON-13: ttlMs is the org's run_request_ttl_min setting (lib/runRequestTtl.js); anything else keeps the default.
+  function createOwnerDecided({ orgId, slotId, slotName, message, requesterUserId, ttlMs = OWNER_RUN_REQUEST_TTL_MS }) {
     if (!message || !message.run || !message.author_identity || !requesterUserId) return null;
-    return insertRequest({ orgId, slotId, slotName, message, deciderIdentity: null, deciderRole: 'owner', requesterUserId, ttlMs: OWNER_RUN_REQUEST_TTL_MS });
+    const ttl = Number.isInteger(ttlMs) && ttlMs > 0 ? ttlMs : OWNER_RUN_REQUEST_TTL_MS;
+    return insertRequest({ orgId, slotId, slotName, message, deciderIdentity: null, deciderRole: 'owner', requesterUserId, ttlMs: ttl });
   }
   function insertRequest({ orgId, slotId, slotName, message, deciderIdentity, deciderRole, requesterUserId, ttlMs }) {
     // FND_01M7NEY5Q68N0SSH9V7RS2FMQ2: no request is opened for a command that could show one thing and run another

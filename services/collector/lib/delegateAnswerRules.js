@@ -13,7 +13,8 @@ const LIFT_MAX = 4;
 // journey-ladon-closure 2026-11-21: ladon_delegations sets hand-off status words (constants only); delegate_to_agent carries
 // a rule only the server writes (a Ladon hand-off's constant, or delegateAnswerRuleField's lift of allowlisted rules).
 // action_add (journey-ladon-morning 2026-11-21): a constant 'added ... to-do' rule, no user text.
-const ANSWER_RULE_TOOLS = new Set(['ladon_prep', 'ladon_review', 'ladon_delegations', 'delegate_to_agent', 'action_add', 'lucid_brief']);
+// quoxbrain_search (VULCAN 2026-12-07): a constant server rule, no store text: the keyword-degraded partial-results rule.
+const ANSWER_RULE_TOOLS = new Set(['ladon_prep', 'ladon_review', 'ladon_delegations', 'delegate_to_agent', 'action_add', 'lucid_brief', 'quoxbrain_search']);
 const mayCarryRule = (toolName, toolDef) => ANSWER_RULE_TOOLS.has(String(toolName || '')) && !(toolDef && toolDef._provider);
 
 function asObject(result) {

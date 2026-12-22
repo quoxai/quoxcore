@@ -65,7 +65,7 @@ export function formatAuditRun(run) {
   const idW = Math.max(5, ...results.map((r) => String(r.id).length));
   const lines = [];
   for (const r of results) {
-    const tag = r.status === 'pinned' ? ' (pinned)' : '';
+    const tag = r.scope === 'engine' ? ' (engine, throwaway keys, not scored)' : r.status === 'pinned' ? ' (pinned)' : '';
     lines.push(`${GLYPH[r.status] || '?'} ${pad(r.id, idW)}  ${pad(r.phase || '', 4)} ${r.detail || ''}${tag}`);
   }
   const c = run.counts || {};
@@ -612,14 +612,24 @@ function registerTrustAnchors(trust, program, ctx) {
       const t = data.totals || {};
       const anchored = t.with_ots ?? data.chains.filter((c) => c.has_ots).length;
       const total = t.chains ?? data.chains.length;
-      console.log(glyphLine('quox', 'trust anchors', { result: `${anchored} of ${total} chains anchored`, status: anchored === total ? 'ok' : 'warn' }));
+      // quox#2106: a newest tip whose sinks are still running reads 'publishing' (proof seconds away), not 'no'.
+      const publishing = t.publishing ?? data.chains.filter((c) => c.state === 'publishing').length;
+      const pubNote = publishing > 0 ? `, ${publishing} publishing` : '';
+      console.log(glyphLine('quox', 'trust anchors', { result: `${anchored} of ${total} chains anchored${pubNote}`, status: anchored === total ? 'ok' : 'warn' }));
       formatOutput({
-        columns: ['chain_id', 'tip_seq', 'ots', 'tip_id'],
-        headers: ['Chain', 'Latest tip', 'OTS', 'Tip id'],
-        rows: data.chains.map((c) => ({ chain_id: c.chain_id, tip_seq: c.tip_seq ?? '-', ots: c.has_ots ? 'yes' : 'no', tip_id: c.tip_id || '-' })),
+        columns: ['chain_id', 'tip_seq', 'ots', 'anchored_seq', 'tip_id'],
+        headers: ['Chain', 'Latest tip', 'OTS', 'Last anchored', 'Tip id'],
+        rows: data.chains.map((c) => ({
+          chain_id: c.chain_id,
+          tip_seq: c.tip_seq ?? '-',
+          ots: c.has_ots ? 'yes' : (c.state === 'publishing' ? 'publishing' : 'no'),
+          anchored_seq: c.latest_anchored ? c.latest_anchored.tip_seq : (c.has_ots ? c.tip_seq : '-'),
+          tip_id: c.tip_id || '-',
+        })),
       }, { format: 'table', emptyMessage: 'No WARD chains visible to this login.' });
-      console.log(`${anchored} of ${total} chains anchored (the latest tip's hash commits to its whole chain).`);
-      if (anchored < total) console.log('An instance admin anchors the rest with: quox trust anchor-backfill');
+      console.log(`${anchored} of ${total} chains anchored${pubNote} (the latest tip's hash commits to its whole chain).`);
+      if (publishing > 0) console.log('publishing = the newest tip was just written and its proof is seconds away; Last anchored is the newest tip that already holds one.');
+      if (anchored + publishing < total) console.log('An instance admin anchors the rest with: quox trust anchor-backfill');
     });
 
   trust

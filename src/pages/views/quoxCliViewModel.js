@@ -127,7 +127,7 @@ export function showTab(tabs, id, max = MAX_KEPT_TABS) {
 }
 
 /**
- * DEVSUITE-TERMINAL phase 15: host tool tabs (btop, qllama), one per tool and
+ * DEVSUITE-TERMINAL phase 15: host tool tabs (btop; qllama moved to the qllama-deck app in phase 17), one per tool and
  * host. They ride the existing web terminal SSH session (/terminal/shell/ws?
  * mode=ssh, owner or admin, hosts on the org's allowlist with a pinned key,
  * P13), so they add no new way onto a host. The shell replaces itself with the
@@ -137,13 +137,7 @@ export const HOST_TOOLS = Object.freeze([
     Object.freeze({
         key: 'btop',
         label: 'btop',
-        command: "if command -v btop >/dev/null 2>&1; then exec btop; else echo 'btop is not installed on this host, showing top'; exec top; fi",
-    }),
-    Object.freeze({
-        key: 'qllama',
-        label: 'qllama',
-        // Loaded models (ollama ps) and installed ones (ollama list), refreshed every 2 s.
-        command: "if ! command -v ollama >/dev/null 2>&1; then echo 'Ollama is not installed on this host'; elif command -v watch >/dev/null 2>&1; then exec watch -n 2 'ollama ps; echo; ollama list'; else while :; do clear; ollama ps; echo; ollama list; sleep 2; done; fi",
+        command: "clear; if command -v btop >/dev/null 2>&1; then exec btop; else echo 'btop is not installed on this host, showing top'; exec top; fi",
     }),
 ]);
 

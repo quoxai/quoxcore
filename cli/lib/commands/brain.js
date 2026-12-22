@@ -151,6 +151,9 @@ export function scoreRetrievalEval(judgements, searches, k = 8) {
   };
 }
 
+// Degraded codes from /brain/search meaning the keyword (FTS) leg did not fully answer.
+const KEYWORD_DEGRADED_CODES = new Set(['sparse_timeout', 'sparse_busy', 'snippets_timeout', 'snippets_busy']);
+
 export function registerBrainCommands(program, ctx) {
   const { client, auth } = ctx;
 
@@ -202,9 +205,21 @@ export function registerBrainCommands(program, ctx) {
       }
       // quox#853: a keyword-only fallback fooled both the product and a
       // verifier ("0 hits" read as "does not exist"). Say it in words.
-      const degradedNote = data.retrieval === 'fts' && data.degraded
-        ? '⚠ Semantic search was unavailable for this query, so this is keyword-only: a missing or zero result does not prove the note is absent. Retry shortly.'
-        : '';
+      // QORTEX-VNEXT: the keyword leg runs on a read pool with a deadline; when it
+      // stalls or is refused the answer is partial on ANY retrieval mode.
+      const keywordDegraded = KEYWORD_DEGRADED_CODES.has(data.degraded);
+      const degradedNote = keywordDegraded
+        ? '⚠ Keyword results were unavailable (busy or timed out); this is partial, a missing result does not prove absence, retry shortly.'
+        : data.retrieval === 'fts' && data.degraded
+          ? '⚠ Semantic search was unavailable for this query, so this is keyword-only: a missing or zero result does not prove the note is absent. Retry shortly.'
+          : '';
+      if (insufficient && keywordDegraded) {
+        // Not a relevance verdict: the keyword leg never answered, so do not say "no relevant notes".
+        const legLabel = data.retrieval ? ` · ${data.retrieval}` : '';
+        console.log(glyphLine('brain2', `search "${query.slice(0, 40)}"`, { result: `partial${legLabel}`, ms: data.tookMs ?? '?' }));
+        console.log(degradedNote);
+        return;
+      }
       if (insufficient) {
         const legLabel = data.retrieval ? ` · ${data.retrieval}` : '';
         console.log(glyphLine('brain2', `search "${query.slice(0, 40)}"`, { result: `0 relevant hits${legLabel}`, ms: data.tookMs ?? '?' }));
@@ -220,7 +235,7 @@ export function registerBrainCommands(program, ctx) {
         console.log(glyphLine('brain2', `search "${query.slice(0, 40)}"`, { result: `${results.length} hits${legLabel}`, ms: data.tookMs ?? '?' }));
         if (degradedNote) console.log(degradedNote);
         if (results.length === 0) {
-          console.log(glyphLine('brain2', 'recall', { result: 'nothing on record for this query' }));
+          console.log(glyphLine('brain2', 'recall', { result: keywordDegraded ? 'no results returned (partial, see above)' : 'nothing on record for this query' }));
           return;
         }
         for (const r of results) {

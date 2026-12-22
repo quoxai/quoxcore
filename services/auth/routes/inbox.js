@@ -2921,7 +2921,7 @@ router.get('/orgs/:orgId/inbox', requireOrgMembership, async (req, res) => {
                 WHERE iia_snz.assignee_type = 'user'
                 AND iia_snz.assignee_id = ?
                 AND iia_snz.snoozed_until IS NOT NULL
-                AND iia_snz.snoozed_until > datetime('now')
+                AND julianday(iia_snz.snoozed_until) > julianday('now')
             )`);
             params.push(userId);
         }
@@ -4255,6 +4255,55 @@ router.patch('/orgs/:orgId/inbox/:itemId/snooze', requireOrgMembership, async (r
         console.error('Error updating snooze state:', error);
         res.status(500).json({ error: 'Failed to update snooze state' });
     }
+});
+
+/**
+ * ARBITER-GAPCLOSE (owner card 01M9REABFA2XCDP0BVD0PQ1M2H): the triage groups read and the dismiss / assign
+ * housekeeping for a PERSON (the internal routes above serve the collector's hitl_* tools on a service key).
+ * Same governed boundary: lib/inboxQueue.js decides visibility and refuses approval, override_required and
+ * question items. The acting user is always req.user (never a body field). Route order: queue/groups is two
+ * segments after inbox, so GET /orgs/:orgId/inbox/:itemId never shadows it; dismiss and assign are new suffixes.
+ */
+function housekeepingViewer(req) {
+    const { orgId } = req.params;
+    const userId = req.user.id;
+    const membership = req.orgMembership;
+    return { userId, isOrgAdmin: !!(membership && ['owner', 'admin'].includes(membership.role)), personalInboxId: ensurePersonalInbox(orgId, userId) };
+}
+function recordUserHousekeeping(orgId, itemId, action, userId, meta) {
+    emitItemUpdated(orgId, itemId, { housekeeping: action, updated_by: userId });
+    emitStatsUpdate(orgId);
+    createAuditEvent({ orgId, actorType: 'user', actorId: userId, action: `hitl.item_${action}`, targetType: 'inbox_item', targetId: itemId, metadata: { on_behalf_of: userId, reason: meta.reason || null, until: null, assignee_user_id: meta.assigneeUserId || null, housekeeping: true } });
+}
+
+router.get('/orgs/:orgId/inbox/queue/groups', requireOrgMembership, (req, res) => {
+    try {
+        const parsed = parseQueueFilters(req.query);
+        if (parsed.error) return res.status(400).json({ error: parsed.error });
+        res.json(groupInboxByTitle({ orgId: req.params.orgId, ...housekeepingViewer(req), filters: parsed.filters, minCount: req.query.min_count, limit: req.query.limit }));
+    } catch (error) { sendHousekeepingError(res, error, 'inbox groups read (user)'); }
+});
+
+router.post('/orgs/:orgId/inbox/:itemId/dismiss', requireOrgMembership, (req, res) => {
+    try {
+        const { orgId, itemId } = req.params;
+        const { mode = 'dismiss', reason } = req.body || {};
+        const v = housekeepingViewer(req);
+        const result = closeItem({ orgId, itemId, ...v, mode, reason, actor: { type: 'user', id: v.userId } });
+        if (result.changed) recordUserHousekeeping(orgId, itemId, mode, v.userId, { reason });
+        res.json({ item_id: itemId, action: mode, ...result });
+    } catch (error) { sendHousekeepingError(res, error, 'inbox dismiss (user)'); }
+});
+
+router.post('/orgs/:orgId/inbox/:itemId/assign', requireOrgMembership, (req, res) => {
+    try {
+        const { orgId, itemId } = req.params;
+        const assigneeUserId = typeof req.body?.assignee_user_id === 'string' ? req.body.assignee_user_id.trim() : '';
+        const v = housekeepingViewer(req);
+        const result = assignItem({ orgId, itemId, ...v, assigneeUserId });
+        if (result.changed) recordUserHousekeeping(orgId, itemId, 'assign', v.userId, { assigneeUserId });
+        res.json({ item_id: itemId, action: 'assign', ...result });
+    } catch (error) { sendHousekeepingError(res, error, 'inbox assign (user)'); }
 });
 
 /**

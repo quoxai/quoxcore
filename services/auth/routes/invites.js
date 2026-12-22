@@ -13,7 +13,7 @@ import { logMembershipEvent, AuditActions } from '../utils/audit.js';
 import { authenticate } from '../middleware/authenticate.js';
 import { OrgRoles } from '../utils/policy.js';
 import { finalizeInviteAccept } from '../utils/inviteLifecycle.js';
-import { listPendingInvitesForUser, acceptInviteById } from '../utils/myInvites.js';
+import { listPendingInvitesForUser, acceptInviteById, supersedePriorAcceptedInvites } from '../utils/myInvites.js';
 
 const router = Router();
 
@@ -51,6 +51,7 @@ router.post('/mine/:id/accept', authenticate({ required: true }), (req, res) => 
                 not_found: 'No pending invitation with that id for your account',
                 expired: 'This invite has expired',
                 already_accepted: 'This invite has already been accepted',
+                membership_suspended: 'Your membership of this organisation is suspended. Ask an admin to unsuspend it.',
             }[r.error];
             return res.status(r.status).json({ error: r.error, message: msg });
         }
@@ -204,6 +205,15 @@ router.post('/:token/accept', authenticate({ required: false }), async (req, res
                 SELECT * FROM org_memberships WHERE org_id = ? AND user_id = ?
             `).get(invite.org_id, req.user.id);
 
+            // GAP-CLOSE: an admin suspended this member; an outstanding invite must not
+            // let them re-activate themselves. Unsuspend is the admin's call.
+            if (existingMembership && existingMembership.status === 'suspended') {
+                return { error: 'membership_suspended', status: 403 };
+            }
+
+            // quox#2092: a removed member's old accepted invite would block this accept.
+            supersedePriorAcceptedInvites(db, req.user.id, invite.org_id, invite.id);
+
             if (existingMembership && existingMembership.status === 'active') {
                 // Already a member - mark invite as accepted atomically
                 db.prepare(`
@@ -283,6 +293,13 @@ router.post('/:token/accept', authenticate({ required: false }), async (req, res
             return res.status(410).json({
                 error: 'expired',
                 message: 'This invite has expired'
+            });
+        }
+
+        if (result.error === 'membership_suspended') {
+            return res.status(403).json({
+                error: 'membership_suspended',
+                message: 'Your membership of this organisation is suspended. Ask an admin to unsuspend it.'
             });
         }
 

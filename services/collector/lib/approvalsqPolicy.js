@@ -23,6 +23,8 @@ const DEFAULT_POLICY = Object.freeze({
   voicemail_policy: 'leave',
   // QUOX-VOICE-OUTBOUND P6: also ring about open `quox ask --call` decision cards ("cards from sessions"). Off by default.
   questions: false,
+  // OCULUS 12-19 (owner: "if /callforapprovals is on, call me immediately"): ring on the next check, no age wait.
+  ring_now: false,
 });
 
 const MIN_TIERS = ['tier1', 'tier2'];
@@ -89,6 +91,7 @@ function normalizePolicy(raw) {
       ? r.voicemail_policy
       : DEFAULT_POLICY.voicemail_policy,
     questions: r.questions === true,
+    ring_now: r.ring_now === true,
   };
 }
 
@@ -167,7 +170,7 @@ function isDue(item, policy, escalationRow, nowDate) {
   const created = parseCreatedAt(item.created_at);
   if (!Number.isFinite(created)) return { due: false, reason: 'bad_created_at' };
   const ageMin = (nowDate.getTime() - created) / 60000;
-  if (ageMin < policy.age_threshold_minutes) return { due: false, reason: 'too_young' };
+  if (policy.ring_now !== true && ageMin < policy.age_threshold_minutes) return { due: false, reason: 'too_young' };
   if (!callMeQuestion && !itemTierOk(item, policy.min_tier)) return { due: false, reason: 'below_min_tier' };
   if (isInQuietHours(nowDate, policy.quiet_hours)) return { due: false, reason: 'quiet_hours' };
   return { due: true, reason: 'due' };

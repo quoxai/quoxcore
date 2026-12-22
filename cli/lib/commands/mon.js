@@ -6,7 +6,7 @@
  * quox mon wazuh status|agents|alerts|vulns|deploy-history|deploy-agent|deploy-bulk|active-response
  * quox mon agh-chain leaderboard|agent|events
  * quox mon metrics
- * quox mon config get|cache|grafana
+ * quox mon config get|set|cache|grafana
  * quox mon silences [--all]
  *
  * Backend: services/collector/server.js. See endpoints/mon.js's header for
@@ -30,6 +30,7 @@ import { attachWazuhVerbs } from './wazuh.js';
 import { formatOutput, formatDetail, printSuccess, printWarning, printInfo } from '../core/output.js';
 import { parseJSON } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
+import { line as glyphLine } from '../core/quoxglyph.js';
 
 async function confirmOrSkip(program, options, message) {
   if (options.force || program.opts().yes) return true;
@@ -543,6 +544,50 @@ export function registerMonCommands(program, ctx) {
       const ep = resolveEndpoint('mon.config.get');
       const data = await client.get(ep.path, { service: ep.service });
       formatDetail(data.services || data, { format: program.opts().output, title: 'Monitoring Config' });
+    });
+
+  // NQ-KUMA: the one-line CLI fix for a wrong monitoring URL (was dashboard-only). PUT
+  // /api/v1/monitoring/config/:service, instance admin. No token/password/key flag on purpose:
+  // secrets never ride argv (the route's body.token stays dashboard/vault-only).
+  const CONFIG_SERVICES = ['prometheus', 'uptime-kuma', 'proxmox', 'grafana'];
+  config
+    .command('set')
+    .description('Set a monitoring service URL (instance admin). Services: ' + CONFIG_SERVICES.join(' | '))
+    .argument('<service>', CONFIG_SERVICES.join('|'))
+    .requiredOption('--url <url>', 'service base URL (http or https)')
+    .option('--status-page <slug>', 'uptime-kuma only: ADD this status page (never removes one; remove with the DELETE status-page route)')
+    .option('--label <label>', 'uptime-kuma only: display label for --status-page (defaults to the slug)')
+    .action(async (service, options) => {
+      const fail = (msg) => {
+        console.error(glyphLine('quox', `mon config set ${service}`, { result: msg, status: 'fail', max: 400 }));
+        process.exitCode = 1;
+      };
+      if (!CONFIG_SERVICES.includes(service)) return fail(`unknown service "${service}"; use one of ${CONFIG_SERVICES.join(', ')}`);
+      let parsed;
+      try { parsed = new URL(options.url); } catch { return fail(`--url is not a valid URL: ${options.url}`); }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fail(`--url must be http or https, got ${parsed.protocol}`);
+      if ((options.statusPage || options.label) && service !== 'uptime-kuma') return fail('--status-page and --label apply to uptime-kuma only');
+      if (options.label && !options.statusPage) return fail('--label needs --status-page');
+      auth.requireAuth();
+      const body = { url: options.url };
+      if (options.statusPage) {
+        body.statusPageSlug = options.statusPage;
+        if (options.label) body.statusPageLabel = options.label;
+      }
+      const ep = resolveEndpoint('mon.config.set', { service });
+      let data;
+      try {
+        data = await client.put(ep.path, { service: ep.service, body });
+      } catch (err) {
+        if (err && err.status === 403) return fail(`refused (HTTP 403): setting a monitoring URL needs an instance admin${err.message ? ` (${err.message})` : ''}`);
+        return fail(`${ep.method} ${ep.path} failed${err && err.status ? ` (HTTP ${err.status})` : ''}: ${(err && err.message) || err}`);
+      }
+      // An error body is not data.
+      if (!data || data.success === false) return fail(`${ep.method} ${ep.path} returned an error body: ${(data && (data.error || data.message)) || 'no body'}`);
+      const o = program.opts();
+      if (o.output === 'json' || o.json) { console.log(JSON.stringify(data, null, 2)); return; }
+      const page = body.statusPageSlug ? ` · status page ${body.statusPageSlug} added` : '';
+      console.log(glyphLine('quox', `mon config set ${service}`, { result: `${data.url || options.url}${page}`, status: 'ok', max: 400 }));
     });
 
   config

@@ -22,6 +22,10 @@
  * its promise rejects and catchupStatus().retired names it (bootState reports degraded). The pump is the runner's
  * only timer: one pending setTimeout at most, unref'd. A run(name) made by the catch-up job whose turn it is, with
  * the same name, is the same run (not counted twice).
+ *
+ * COLLECTOR-RES P1a: role (lib/jobs/collectorRole.js). In role 'api' the runner arms nothing: wrap() returns a no-op
+ * that counts the skip and logs once per job, catchup() resolves { skipped: 'role' } without running or arming the
+ * pump; run() stays transparent because it attributes inline request work. 'all' (default) and 'worker' run as before.
  */
 
 function createJobRunner({
@@ -35,7 +39,13 @@ function createJobRunner({
   setTimeoutFn = setTimeout,
   catchupGapMs = 2000,
   catchupPollMs = 5000,
+  role = 'all',
 } = {}) {
+  const { COLLECTOR_ROLES, armsBackgroundJobs } = require('./collectorRole.js');
+  if (!COLLECTOR_ROLES.includes(role)) throw new Error(`job runner role must be one of ${COLLECTOR_ROLES.join(', ')} (got "${role}")`);
+  const armsJobs = armsBackgroundJobs(role);
+  let roleSkipped = 0;
+  const roleLogged = new Set();
   const jobs = new Map(); // name -> state
   const running = new Map(); // runId -> { name, org, startedAt }
   const history = []; // finished runs, newest last
@@ -118,6 +128,17 @@ function createJobRunner({
   function wrap(name, fn, { org = null, cls = 'background', maxEmptyBackoffMs = null } = {}) {
     const s = stateOf(name, cls, org);
     if (maxEmptyBackoffMs != null) s.maxEmptyBackoffMs = maxEmptyBackoffMs;
+    if (!armsJobs) {
+      return function roleSkip() {
+        s.skipped++;
+        roleSkipped++;
+        if (!roleLogged.has(name)) {
+          roleLogged.add(name);
+          log(`[Jobs] role ${role}: background job ${name} not run here (the worker role owns background jobs)`);
+        }
+        return undefined;
+      };
+    }
     return function runJob(...args) {
       if (s.retired || now() < s.next_allowed_at) { s.skipped++; return undefined; }
       return execute(s, fn, this, args, false);
@@ -178,6 +199,16 @@ function createJobRunner({
   }
 
   function catchup(name, fn, { org = null, attempts = 1 } = {}) {
+    if (!armsJobs) {
+      const s = stateOf(name, 'catchup', org);
+      s.skipped++;
+      roleSkipped++;
+      if (!roleLogged.has(name)) {
+        roleLogged.add(name);
+        log(`[Jobs] role ${role}: catch-up job ${name} not run here (the worker role owns background jobs)`);
+      }
+      return Promise.resolve({ skipped: 'role' });
+    }
     return new Promise((resolve, reject) => {
       catchupQueue.push({ name, fn, org, attempts: Math.max(1, attempts | 0), tries: 0, resolve, reject });
       pumpCatchup();
@@ -215,6 +246,8 @@ function createJobRunner({
 
   function snapshot() {
     return {
+      role,
+      role_skipped: roleSkipped,
       running: [...running.values()].map((r) => ({ name: r.name, org: r.org, started_at: r.startedAt, age_ms: now() - r.startedAt })),
       jobs: [...jobs.values()].map((s) => ({ ...s, running: [...running.values()].some((r) => r.name === s.name) })),
       recent_runs: history.slice(-50).reverse(),

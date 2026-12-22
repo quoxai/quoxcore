@@ -17,6 +17,7 @@
  */
 
 const { createPacedYield } = require('./bootYield.js');
+const { envelopePayloadFromRow } = require('../utils/fieldEncryption.js');
 
 const LANE = 'reflection-mining';
 const READ_TIMEOUT_MS = 120000;
@@ -57,10 +58,17 @@ function createOffThreadStatements({
   return out;
 }
 
+// The statements are SELECT *, so a row carries payload and raw: the payload column is encrypted at rest, and new
+// rows keep the body only in raw (AEE retention plan step 1). envelopePayloadFromRow reads either shape.
+// An undecryptable/unparseable payload is flagged payload_unreadable (runReflectionMining counts it), never a
+// silent {} (VULCAN note on 5f503f467).
 function rowToEnvelope(row) {
   let payload = {};
-  try { payload = JSON.parse(row.payload); } catch { payload = {}; }
-  return { id: row.id, ts: row.ts, type: row.type, from: row.from, to: row.to, intent: row.intent, corr: row.corr, reply_to: row.reply_to, payload };
+  let unreadable = false;
+  try { payload = envelopePayloadFromRow(row); } catch { payload = {}; unreadable = true; }
+  const env = { id: row.id, ts: row.ts, type: row.type, from: row.from, to: row.to, intent: row.intent, corr: row.corr, reply_to: row.reply_to, payload };
+  if (unreadable) env.payload_unreadable = true;
+  return env;
 }
 
 // Map rows on the main thread in slices of at most `sliceMs`, with a TIMED yield between slices (a setImmediate

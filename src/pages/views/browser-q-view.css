@@ -2946,7 +2946,9 @@
 
 .bqv-columns {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* quox#2305: the runs stream keeps a usable 420px minimum; the preview
+     track (min 0) is the one that shrinks first on narrow main areas. */
+  grid-template-columns: minmax(0, 1fr) minmax(420px, 1fr);
   gap: 8px;
   flex: 1;
   min-height: 0;

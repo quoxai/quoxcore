@@ -138,6 +138,22 @@ function deleteHook(orgId, hookId) {
   return r.changes > 0;
 }
 
+/**
+ * NQ-KUMA-4 (quox#2217): a new secret for an existing hook of this org, plus an undo that puts the previous hash
+ * back. Only the hash is stored, so `quox kuma hooks connect` rotates JUST IN TIME (after a human approved) and
+ * hands the new secret straight to Kuma. null if the hook is not this org's.
+ */
+function rotateHookSecretWithUndo(orgId, hookId) {
+  const db = requireDb();
+  const prev = db.prepare('SELECT secret_hash FROM kuma_hooks WHERE org_id = ? AND hook_id = ?').get(orgId, String(hookId || ''));
+  if (!prev) return null;
+  const secret = `kks_${crypto.randomBytes(24).toString('base64url')}`;
+  const r = db.prepare('UPDATE kuma_hooks SET secret_hash = ? WHERE org_id = ? AND hook_id = ?').run(hashSecret(secret), orgId, String(hookId));
+  if (!r.changes) return null;
+  const undo = () => { db.prepare('UPDATE kuma_hooks SET secret_hash = ? WHERE org_id = ? AND hook_id = ?').run(prev.secret_hash, orgId, String(hookId)); };
+  return { hookId: String(hookId), secret, undo };
+}
+
 /** Timing-safe check of a presented secret against the stored hash. Returns { orgId } or null. */
 function verifyHook(hookId, presented) {
   const db = requireDb();
@@ -573,7 +589,7 @@ function _resetForTests() { flapState.clear(); }
 
 module.exports = {
   initKumaAlertsStore, setDb, setAuditFn, setNotifyFn, setLucid, setClock,
-  createHook, listHooks, deleteHook, verifyHook, hashSecret,
+  createHook, listHooks, deleteHook, verifyHook, hashSecret, rotateHookSecretWithUndo,
   parsePayload, applyEvent, listIncidents, closeIncidentsForDeletedMonitor, reconcileOrphanIncidents, CLOSE_MONITOR_DELETED, fmtDuration,
   setDiagnoser, getIncident, findIncidentForMonitor, getDiagnosis, recordDiagnosis, _drainDiagnoses,
   setWazuhContexter, recordWazuhContext,

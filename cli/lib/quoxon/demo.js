@@ -38,7 +38,11 @@ export function createDemoApi({ speed = 1, objects = false, decisionsFile = null
   const decs = decisionsFile ? decisionStore(decisionsFile) : null;
   let gate = null;
   let decision = 'approve';
+  const sessionLogs = new Map(); // TUI SESSION LOG (quox#2310): in memory only in the demo, never a server
+  const logOf = (k) => { if (!sessionLogs.has(k)) sessionLogs.set(k, []); return sessionLogs.get(k); };
   return {
+    async sessionLogAppend(key, lines) { const l = logOf(key); for (const x of lines || []) l.push({ ...x, seq: l.length + 1, ts: new Date().toISOString() }); return { ok: true, appended: (lines || []).length, last_seq: l.length }; },
+    async sessionLogRead(key, after = 0) { const rest = logOf(key).filter((x) => x.seq > (Number(after) || 0)); const page = rest.slice(0, 500); return { ok: true, lines: page, next: rest.length > 500 ? page[page.length - 1].seq : null }; },
     orgId: () => 'demo-org',
     async *stream({ turnId }, signal) {
       decision = 'approve';

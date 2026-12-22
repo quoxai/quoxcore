@@ -66,7 +66,7 @@ process.on('uncaughtException', (err) => {
 
 // Field-level encryption for sensitive envelope data
 const {
-  encryptEnvelopeFields,
+  encryptEnvelopeForStore,
   decryptEnvelopeRow,
   checkEncryptionConfig,
   isStorageDisabled
@@ -136,7 +136,7 @@ const { wardChainScope } = require('./lib/complianceTools.js');
 // P2/W2: witness externally-POSTed AEE envelopes (Matrix room DAG, plugins, …)
 // into WARD — the same intent-fork storeAuditEnvelope uses. Fail-soft.
 const { witnessStoredEnvelope } = require('./lib/witnessStoredEnvelope.cjs');
-const { storeAndWitnessEnvelope, insertEnvelopeRow } = require('./lib/aeeStoreEnvelope.cjs');
+const { storeAndWitnessEnvelope, insertEnvelopeRow, envelopeFormatError, AEE_STORE_HEAD_FIELDS } = require('./lib/aeeStoreEnvelope.cjs');
 // WARD-RECEIPT-GAP: read-path chain lookup for the /aee/conversation/:corr/bundle
 // receipt — see lib/wardReceiptResolver.js for the full diagnosis and why a
 // lookup (not persist-at-write-time) was chosen.
@@ -164,6 +164,9 @@ const { listRoutes } = loadOptionalModule(
 // SSRF guard for user-supplied outbound URLs (local inference baseUrl, etc.)
 const { validateOutboundUrl } = require('./lib/channels/baseDriver.js');
 const { resolveQuoxplanForwardOrg } = require('./lib/quoxplanProxyOrg.js');
+const { readOwnerCards, isReportPath } = require('./lib/quoxplanReportOwnerCards.js');
+const { ownerConfirmCheck } = require('./lib/quoxplanOwnerConfirm.js');
+const { requireGovernanceStepUp } = require('./lib/governanceStepUp.js');
 
 // Memory tools for agent use (Phase 2 - Memory Overhaul)
 const { handleMemoryTool, isMemoryTool } = require('./lib/memoryToolHandlers.js');
@@ -192,6 +195,7 @@ const approvalsqWatcher = require('./lib/approvalsqWatcher.js');
 const { createApprovalsqStore } = require('./lib/approvalsqStore.js');
 const { normalizePolicy: normalizeApprovalsqPolicy } = require('./lib/approvalsqPolicy.js');
 const { registerApprovalsqRoutes } = require('./lib/approvalsqRoutes.js');
+const runRequestTtl = require('./lib/runRequestTtl.js');
 const { registerFleetStandingGrantRoutes } = require('./lib/fleetStandingGrantRoutes.js');
 const { registerFleetRecipeRoutes } = require('./lib/fleetRecipeRoutes.js');
 const { isFleetReadCommand } = require('./lib/agentTools.js');
@@ -473,8 +477,8 @@ const {
 // is a separate, parallel task. See lib/buildReceiptsStore.js.
 const {
   createBuildReceiptCreateHandler,
-  createBuildReceiptsListHandler,
-  createBuildStatusHandler,
+  buildReceiptsListMiddleware,
+  buildStatusMiddleware,
 } = require('./lib/buildReceiptsStore.js');
 // G2d slice 2 — durable backup/restore receipts, the same receiving shape as
 // the build receipts above but for scripts/backup-quox.sh and
@@ -550,6 +554,7 @@ const githubProxyRoutes = require('./routes/github-proxy.js');
 
 // QuoxBox proxy routes — governed Mac-mini gateway (bearer token never reaches browser)
 const quoxboxProxyRoutes = require('./routes/quoxbox-proxy.js');
+const { quoxboxOperatorGate } = require('./lib/quoxboxOperatorGate.js');
 
 // MCPB-HARDEN Phase 2D: personalised bundle download
 const mcpBundleRoutes = require('./routes/mcp-bundle.js');
@@ -574,8 +579,10 @@ const requireLicence = createRequireLicence({
 // /api/v1/plugins prefix and so never cross the LE-3f catch-all proxy gate.
 // Mirrors that proxy's 402 LICENSE_REQUIRED body and service-key bypass; mount
 // AFTER requireServiceOrUserAuth(). See lib/requirePluginEntitlement.js.
-const { createRequirePluginEntitlement } = require('./lib/requirePluginEntitlement.js');
+const { createRequirePluginEntitlement, createRequireServiceOrgEntitlement } = require('./lib/requirePluginEntitlement.js');
 const requirePluginEntitlement = createRequirePluginEntitlement({ isPluginLicensed: isPluginLicensedForOrg, licenseVerdict: licenseVerdictForOrg });
+// quox#489: a priced route also checks the org a service-key call acts for (chat tools).
+const requireServiceOrgEntitlement = createRequireServiceOrgEntitlement({ isPluginLicensed: isPluginLicensedForOrg, licenseVerdict: licenseVerdictForOrg });
 // Owner ruling 2026-09-01: first FREE_FLEET_HOSTS managed hosts are free on
 // bastion-fleet (see lib/fleetFreeAllowance.js). Wraps the entitlement check.
 const { createFleetAllowanceGate } = require('./lib/fleetFreeAllowance.js');
@@ -596,7 +603,7 @@ const requireFleetAllowance = createFleetAllowanceGate({
 // VULCAN (PR #1571 review): the instance fleet's HTTP doors (/api/v1/fleet/status|summary|hosts, /api/v1/agents*)
 // go through the same boundary as the fleet_status tool: the operator org or an instance admin reads the fleet,
 // another org gets an honest empty, no org or an unconfirmable check fails closed (lib/operatorOnlyTools.js).
-const { instanceFleetRouteGate, instanceOperatorRouteGate, instanceProxmoxRouteGate, proxmoxEnvFallbackAllowed, instanceOperatorVerdict, operatorOrgVerdict } = require('./lib/operatorOnlyTools.js');
+const { fleetCallerCtx, instanceFleetRouteGate, instanceOperatorRouteGate, instanceProxmoxRouteGate, proxmoxEnvFallbackAllowed, instanceOperatorVerdict, operatorOrgVerdict } = require('./lib/operatorOnlyTools.js');
 const { quoxplanDecideRefusal, quoxplanServiceHeaders } = require('./lib/quoxplanDecideGate.js'); // VULCAN FND_01M7GY8GWQ1XHADMRDK2TGKR68
 const { authorizeShellUpgrade, shellPtyEnv } = require('./lib/shellWsGate.cjs'); // VULCAN FND_01M7GM9PR74Y6012AQYJD5202A
 // VULCAN FND_01M7RVSJESDV5W4CN74N238ND6: the sessions list is caller-scoped and observing needs an owner-minted token.
@@ -1922,7 +1929,7 @@ async function handleGeminiChat(req, res, opts) {
 // org-scoped store of local inference sources, only now a durable one.
 const inferenceHostsLib = require('./lib/inferenceHosts.js');
 const localInferenceSourcesStore = inferenceHostsLib.createInferenceHosts({
-  vault: inferenceHostsLib.createAuthVaultClient({ authBaseUrl: `${AUTH_BASE_URL}/api` }),
+  vault: inferenceHostsLib.createAuthVaultClient({ authBaseUrl: `${AUTH_BASE_URL}/api`, serviceKey: process.env.INTERNAL_SERVICE_KEY }),
   resolveCredentialById,
 });
 
@@ -1945,10 +1952,14 @@ async function resolveLocalSource(sourceId, requestBody, orgId) {
   // source is ONLY one of the caller org's vault hosts, with the Ollama egress rules.
   void requestBody;
   if (!orgId) return null;
-  return await localInferenceSourcesStore.getForOrg(sourceId, orgId);
+  // QLLAMA watch-only (VULCAN): naming a host lifts no_auto_route, never protection. A protected host (or an
+  // unreadable list) comes back blocked, which the chat branch refuses like an egress block.
+  return await require('./lib/qllama/protectedCheck.js').guardNamedSource(await localInferenceSourcesStore.getForOrg(sourceId, orgId));
 }
 
 async function handleLocalInferenceChat(req, res, opts) {
+  // QLLAMA watch only (ARBITER 12-07): never follow a redirect from a local host (a 307 could replay the turn on a protected host).
+  const ollamaLib = require('./lib/ollamaProvider.js');
   const {
     source,
     model,
@@ -2012,7 +2023,7 @@ async function handleLocalInferenceChat(req, res, opts) {
         conversation_history,
         voltRunId,
         inferenceRecord: localInferenceRecord,
-      }, openaiToolLoopDeps());
+      }, { ...openaiToolLoopDeps(), fetchFn: ollamaLib.noRedirectFetch(fetchWithTimeout) });
     } catch (err) {
       if (err.code === 'tool_calling_unsupported') {
         console.warn(`[LocalInference] ${source.id} does not support tools via chat completions — retrying without tool calls`);
@@ -2035,7 +2046,7 @@ async function handleLocalInferenceChat(req, res, opts) {
           conversation_history,
           voltRunId,
           inferenceRecord: localInferenceRecord,
-        }, openaiToolLoopDeps());
+        }, { ...openaiToolLoopDeps(), fetchFn: ollamaLib.noRedirectFetch(fetchWithTimeout) });
       } else {
         console.error(`[LocalInference] API error ${err.status || 'unknown'}:`, (err.body || err.message || '').substring(0, 200));
         if (err.status === 404) {
@@ -2197,6 +2208,39 @@ const executionLedger = require('./lib/executionLedger.js');
 // QUOXTRUST WP4.2 — armed in server.listen once the ward service resolves;
 // /health reads its status (null-safe → 'disabled').
 let _evidenceReconciler = null;
+// COLLECTOR-RES P1b: the job runner exists BEFORE any boot timer is armed (the AEE init below arms the first), so
+// every background timer can be handed to collectorJobs.wrap and the api role (lib/jobs/collectorRole.js) skips it.
+// INCIDENT-700: names the blocking route in our own log (see lib/eventLoopWatchdog.js).
+// COLLECTOR-RES P0b: every background job runs through one runner (lib/jobs/jobRunner.js) so a block names the job,
+// and blocks + job runs persist in collector-runtime.db on the data volume (a rebuild keeps them; finding E9).
+const COLLECTOR_BOOT_ID = `${new Date().toISOString()}-${process.pid}`;
+const COLLECTOR_BOOT_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
+let collectorRuntimeStore = null;
+try {
+  collectorRuntimeStore = require('./lib/jobs/runtimeStore.js').openRuntimeStore(path.join(path.dirname(AEE_DB_PATH), 'collector-runtime.db'));
+  collectorRuntimeStore.recordBoot(COLLECTOR_BOOT_ID, COLLECTOR_BOOT_STARTED_AT, process.env.QUOX_BUILD_COMMIT || null);
+} catch (err) {
+  console.warn('[CollectorRuntime] runtime store unavailable, blocks and job runs are logged only:', err.message);
+}
+// COLLECTOR-RES P1a: the process role (all | api | worker) is read once; an unknown value throws here, before listen.
+const COLLECTOR_ROLE = require('./lib/jobs/collectorRole.js').readCollectorRole();
+const { armsBackgroundJobs } = require('./lib/jobs/collectorRole.js');
+if (COLLECTOR_ROLE !== 'all') console.log(`[CollectorRuntime] role ${COLLECTOR_ROLE}${COLLECTOR_ROLE === 'api' ? ': background jobs are not armed in this process' : ''}`);
+const collectorJobs = require('./lib/jobs/jobRunner.js').createJobRunner({
+  role: COLLECTOR_ROLE,
+  record: (run) => collectorRuntimeStore?.recordRun(COLLECTOR_BOOT_ID, run),
+});
+// COLLECTOR-RES P0b2: lib/* scheduler ticks attribute their work through lib/jobs/defaultRunner.js runAttributed().
+require('./lib/jobs/defaultRunner.js').setDefaultRunner(collectorJobs);
+// COLLECTOR-RES P1f: the durable job drain (lib/jobs/jobDrain.js, P1e) over the runtime store's jobs table (P1d). Built
+// here, armed next to the boot-state timer below; drain.job() is collectorJobs.wrap(DRAIN_JOB_NAME, tick), so the api
+// role gets the counted no-op and only the worker (today: the single process) drains. The owner is this boot's id: a
+// restarted worker is a new owner, and the P1e owner + claim-token fence makes the old boot's late completion `lost`.
+// No kind is registered yet (every tick is EMPTY, backed off to 60 s): the first producer and its handler are the next slice.
+const collectorJobDrain = collectorRuntimeStore?.jobs
+  ? require('./lib/jobs/jobDrain.js').createJobDrain({ jobs: collectorRuntimeStore.jobs, runner: collectorJobs, owner: `collector:${COLLECTOR_BOOT_ID}` })
+  : null;
+
 let aeeDb = null;
 let lucidDb = null; // LUCID's own small SQLite file (lib/lucid/db.js)
 try {
@@ -2255,14 +2299,11 @@ try {
   }
 
   // Periodic WAL checkpoint every 6 hours
-  const walCheckpointTimer = setInterval(() => {
-    try {
-      collectorJobs.run('aee-wal-checkpoint', () => aeeDb.pragma('wal_checkpoint(TRUNCATE)'));
-      console.log('[AEE] WAL checkpoint completed');
-    } catch (err) {
-      console.error('[AEE] WAL checkpoint failed:', err.message);
-    }
-  }, 6 * 60 * 60 * 1000);
+  // COLLECTOR-RES P1b: a worker-role job; the api process's own connection relies on SQLite's autocheckpoint.
+  const walCheckpointTimer = setInterval(collectorJobs.wrap('aee-wal-checkpoint', () => {
+    aeeDb.pragma('wal_checkpoint(TRUNCATE)');
+    console.log('[AEE] WAL checkpoint completed');
+  }), 6 * 60 * 60 * 1000);
   if (walCheckpointTimer.unref) walCheckpointTimer.unref();
 
   console.log(`[AEE] SQLite database initialized at ${AEE_DB_PATH}`);
@@ -2324,6 +2365,54 @@ try {
   // are now redundant idempotent no-ops against an already-migrated DB).
   runMigrations({ db: voltDb, migrationsDir: migrationsDirFor('volt'), log: (m) => console.log(`[VOLT] ${m}`) });
   console.log('[TRV] Trace persistence tables initialized');
+
+  // PROTECTED-HOSTS (owner card 01M95XY11QS5G18V0F1V14PXCD): the one fail-closed protected-host list every
+  // write/route/register/SSH path asks. Configured here, once; if voltDb never opens it stays unconfigured and
+  // refuses every guarded action (lib/protectedHosts.js).
+  require('./lib/protectedHosts.js').configureProtectedHosts({ getDb: () => voltDb });
+
+  // PROTECTED-HOSTS step 6: a one-off, read-only audit of registrations stored BEFORE the list existed (every
+  // org's inference hosts via auth's service listing + listForService, every org's pinned web terminal SSH hosts).
+  // One quox.protected_hosts.audit envelope + one log line, never an identifier value (lib/protectedHostsAudit.js).
+  // Deferred so auth and the settings tables are up; async, errors logged, never blocks or crashes boot.
+  setTimeout(collectorJobs.wrap('protected-hosts-registration-audit', () => {
+    (async () => {
+      const authPost = async (p, body) => {
+        const resp = await fetch(`${AUTH_BASE_URL}/api/setup/internal/${p}`, {
+          method: 'POST',
+          headers: buildScopedServiceHeaders('credential', { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body || {}),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!resp.ok) throw new Error(`auth ${p} answered HTTP ${resp.status}`);
+        return resp.json();
+      };
+      const auditHosts = require('./lib/inferenceHosts.js').createInferenceHosts({
+        vault: null,
+        resolveCredentialById,
+        listHostRefs: async (orgId) => {
+          const d = await authPost('inference-hosts', { org_id: orgId });
+          if (!d || !Array.isArray(d.hosts)) throw new Error('auth inference-hosts returned no host list');
+          return d.hosts;
+        },
+      });
+      const { auditExistingRegistrations, readAllWebtermSshHosts } = require('./lib/protectedHostsAudit.js');
+      await auditExistingRegistrations({
+        getDb: () => voltDb,
+        listInferenceHosts: async () => {
+          const d = await authPost('inference-host-orgs', {});
+          if (!d || !Array.isArray(d.org_ids)) throw new Error('auth inference-host-orgs returned no org list');
+          const all = [];
+          for (const orgId of d.org_ids) all.push(...await auditHosts.listForService(orgId));
+          return all;
+        },
+        listWebtermSshHosts: async () => readAllWebtermSshHosts(voltDb),
+        resolve: async (name) => (await require('dns').promises.lookup(name, { all: true })).map((r) => r.address),
+        auditOp,
+        log: console,
+      });
+    })().catch((e) => console.error('[PROTECTED-HOSTS] audit of existing registrations crashed:', e && e.message ? e.message : e));
+  }), 90000).unref();
 
   // GOV-1: Initialize policies table and seed defaults
   initPolicyStore(voltDb);
@@ -3647,7 +3736,8 @@ function storeAuditEnvelope(envelope) {
     const raw = JSON.stringify(envelope);
 
     // Encrypt sensitive fields
-    const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeFields({
+    // AEE retention plan step 1: the body is stored once, in raw (payload '').
+    const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeForStore({
       ...envelope,
       id,
       ts,
@@ -3809,7 +3899,7 @@ function flushHeartbeatBuffer() {
             agent_version: data.agent?.version
           }
         };
-        const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeFields(envelope);
+        const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeForStore(envelope);
         aeeStatements.insert.run(
           envelope.id, envelope.v, envelope.ts, envelope.type,
           envelope.from, envelope.to, envelope.intent, envelope.corr,
@@ -3952,7 +4042,7 @@ if (aeeDb && process.env.NODE_ENV !== 'test') {
   const { decidePruneRun, recordPruneOutcome } = require('./lib/aeePruneSchedule.js');
   const pruneBootMs = Date.now();
   const pruneSettleMs = 30 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000);
-  const pruneTick = setInterval(async () => {
+  const pruneTick = setInterval(collectorJobs.wrap('aee-retention-prune', async () => {
     try {
       const d = decidePruneRun({ db: aeeDb, now: Date.now(), bootMs: pruneBootMs, settleMs: pruneSettleMs });
       if (!d.run) return;
@@ -3964,7 +4054,7 @@ if (aeeDb && process.env.NODE_ENV !== 'test') {
     } catch (err) {
       console.warn('[Audit] Retention prune tick failed:', err.message);
     }
-  }, 15 * 60 * 1000);
+  }), 15 * 60 * 1000);
   if (pruneTick.unref) pruneTick.unref();
 }
 
@@ -3980,7 +4070,7 @@ if (process.env.NODE_ENV !== 'test') {
   const incPruneBootMs = Date.now();
   const incPruneSettleMs = 30 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000);
   let incPruneRunning = false;
-  const incPruneTick = setInterval(async () => {
+  const incPruneTick = setInterval(collectorJobs.wrap('governance-incident-prune', async () => {
     if (!voltDb || incPruneRunning) return;
     try {
       const d = decideIncidentPruneRun({ db: voltDb, now: Date.now(), bootMs: incPruneBootMs, settleMs: incPruneSettleMs });
@@ -3999,7 +4089,7 @@ if (process.env.NODE_ENV !== 'test') {
     } finally {
       incPruneRunning = false;
     }
-  }, 15 * 60 * 1000);
+  }), 15 * 60 * 1000);
   if (incPruneTick.unref) incPruneTick.unref();
 }
 
@@ -4210,23 +4300,6 @@ app.post(QLLAMA_INGEST_PATH, ...qllamaPush.ingestPre(express), (req, res, next) 
 app.use(brandIngestRoutes.INGEST_PATH, requireServiceOrUserAuth(), brandIngestRoutes.ingestBodyParser(express));
 app.use(express.json({ limit: '1mb' }));
 
-// INCIDENT-700: names the blocking route in our own log (see lib/eventLoopWatchdog.js).
-// COLLECTOR-RES P0b: every background job runs through one runner (lib/jobs/jobRunner.js) so a block names the job,
-// and blocks + job runs persist in collector-runtime.db on the data volume (a rebuild keeps them; finding E9).
-const COLLECTOR_BOOT_ID = `${new Date().toISOString()}-${process.pid}`;
-const COLLECTOR_BOOT_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
-let collectorRuntimeStore = null;
-try {
-  collectorRuntimeStore = require('./lib/jobs/runtimeStore.js').openRuntimeStore(path.join(path.dirname(AEE_DB_PATH), 'collector-runtime.db'));
-  collectorRuntimeStore.recordBoot(COLLECTOR_BOOT_ID, COLLECTOR_BOOT_STARTED_AT, process.env.QUOX_BUILD_COMMIT || null);
-} catch (err) {
-  console.warn('[CollectorRuntime] runtime store unavailable, blocks and job runs are logged only:', err.message);
-}
-const collectorJobs = require('./lib/jobs/jobRunner.js').createJobRunner({
-  record: (run) => collectorRuntimeStore?.recordRun(COLLECTOR_BOOT_ID, run),
-});
-// COLLECTOR-RES P0b2: lib/* scheduler ticks attribute their work through lib/jobs/defaultRunner.js runAttributed().
-require('./lib/jobs/defaultRunner.js').setDefaultRunner(collectorJobs);
 const loopWatchdog = require('./lib/eventLoopWatchdog').create({
   jobsDuring: collectorJobs.jobsDuring,
   onBlockRecord: (b) => collectorRuntimeStore?.recordBlock(COLLECTOR_BOOT_ID, b),
@@ -4246,6 +4319,14 @@ const collectorBootState = require('./lib/jobs/bootState.js').createBootState({
 collectorJobs.setCatchupGate(() => collectorBootState.catchupAllowed());
 const collectorBootStateTimer = setInterval(() => collectorBootState.tick(), 5000);
 collectorBootStateTimer.unref();
+// COLLECTOR-RES P1f: the durable job drain's timer. Role 'worker' through drain.job() (collectorJobs.wrap inside); the
+// boot-timer inventory (test/bootJobsInventory.test.js) ties this site to that drain. Without a runtime store there is
+// no drain and no timer (the store warned at boot).
+const durableJobsDrainJob = collectorJobDrain ? collectorJobDrain.job() : null;
+if (durableJobsDrainJob) {
+  const durableJobsDrainTimer = setInterval(durableJobsDrainJob, 15_000);
+  durableJobsDrainTimer.unref();
+}
 
 // COLLECTOR-AUTH #52 — default-deny auth gate, registered before every route
 // so allowlist completeness is provable by construction (docs/STREAM_COLLECTOR_AUTH_PLAN.md §3).
@@ -4267,6 +4348,14 @@ const heartbeatAuthWatch = require('./lib/heartbeatAuthWatch.js').createHeartbea
 collectorAuthGate.setHeartbeatObserver(heartbeatAuthWatch);
 setInterval(() => { heartbeatAuthWatch.evaluate().catch((e) => console.warn('[heartbeat-auth-watch] evaluate failed:', e && e.message)); }, 60 * 1000).unref();
 app.use(collectorAuthGate);
+// MCP-BOUND: a qmcp_ token bound to one agent never acts as another; a client agent id that differs is refused 403
+// here, before every handler, and witnessed (lib/mcpBoundAgent.js).
+const boundAgentGuard = require('./lib/mcpBoundAgent.js').createBoundAgentGuard({ storeAuditEnvelope });
+app.use(boundAgentGuard);
+// MCP-BOUND route containment: a bound token reaches only the QuoxMCP surface (BOUND_TOKEN_MCP_ROUTES), deny by default.
+const boundTokenRouteGuard = require('./lib/mcpBoundAgent.js').createBoundTokenRouteGuard({ storeAuditEnvelope });
+require('./lib/mcpBoundAgent.js').setBoundRouteWitness(storeAuditEnvelope); // httpAuth's qmcp_ branch witnesses here
+app.use(boundTokenRouteGuard);
 console.log(`[collector-auth] gate registered mode=${process.env.COLLECTOR_AUTH_ENFORCE === 'enforce' ? 'enforce' : 'shadow'}`);
 
 // ============================================================================
@@ -5959,6 +6048,30 @@ registerApprovalsqRoutes(app, {
     }),
   } : null,
 });
+// CLI-QUOXON-13: `quox approvals run-ttl [set <minutes>]`, how long an owner-routed run request stays open. Same
+// plugin_storage table and human-org-admin gate as call-me above, every change witnessed (AEE).
+const readRunTtlSetting = (orgId) => {
+  if (!pluginStorageStatements) return null;
+  const row = pluginStorageStatements.get.get(runRequestTtl.RUN_TTL_PLUGIN_ID, orgId, runRequestTtl.RUN_TTL_KEY);
+  if (!row) return null;
+  try { return JSON.parse(row.value); } catch { return null; }
+};
+if (pluginStorageStatements) {
+  runRequestTtl.registerRunTtlRoutes(app, {
+    auth: requireServiceOrUserAuth,
+    requireHumanAdmin,
+    readSetting: readRunTtlSetting,
+    writeSetting: (orgId, value) => pluginStorageStatements.set.run(runRequestTtl.RUN_TTL_PLUGIN_ID, orgId, runRequestTtl.RUN_TTL_KEY, JSON.stringify(value)),
+    emit: (intent, orgId, payload, actor) => storeAuditEnvelope({
+      type: 'event',
+      from: `human.${actor || 'unknown'}`,
+      to: 'system.approvalsq',
+      intent,
+      corr: `approvalsq-run-ttl:${orgId}`,
+      payload: { orgId, org_id: orgId, ...payload },
+    }),
+  });
+}
 app.get('/api/v1/plugins/:pluginId/storage', requireServiceOrUserAuth(), requirePluginStorageOrg({ isPluginLicensed: isPluginLicensedForOrg }), (req, res) => {
   if (!pluginStorageStatements) return res.status(503).json({ error: 'Storage not available' });
   const rows = pluginStorageStatements.all.all(req.params.pluginId, req.pluginStorageOrgId);
@@ -7179,6 +7292,27 @@ app.post('/api/internal/mcp/tokens/invalidate', requireInternalServiceKey, (req,
   const tokenId = req.body && typeof req.body.token_id === 'string' && req.body.token_id ? req.body.token_id : undefined;
   const dropped = require('./utils/httpAuth.js').invalidateMcpTokenCache({ tokenId });
   res.json({ ok: true, dropped });
+});
+
+// MCP-BOUND: auth asks this before minting a qmcp_ token bound to an agent: does the minter already hold every tool
+// in that agent's grant (role cap + instance-operator tools)? Body { agent_id, org_id, user_id, role }. Service key
+// only; answers { known, agent_id, tools, missing }. Auth refuses the mint on any missing tool or an unknown agent.
+app.post('/api/internal/mcp/agent-grant-check', requireInternalServiceKey, async (req, res) => {
+  const b = req.body || {};
+  if (typeof b.agent_id !== 'string' || !b.agent_id || typeof b.org_id !== 'string' || !b.org_id) {
+    return res.status(400).json({ error: 'agent_id and org_id are required' });
+  }
+  try {
+    const out = await require('./lib/mcpBoundAgent.js').agentGrantCheck({
+      agentId: b.agent_id,
+      orgId: b.org_id,
+      userId: typeof b.user_id === 'string' ? b.user_id : null,
+      role: typeof b.role === 'string' ? b.role : null,
+    });
+    return res.json(out);
+  } catch (err) {
+    return res.status(503).json({ error: 'agent grant check unavailable', detail: err.message });
+  }
 });
 
 app.post('/api/internal/connectors/invalidate-tools-cache', requireInternalServiceKey, (req, res) => {
@@ -8654,8 +8788,9 @@ app.post('/api/v1/build-receipts', requireLicence('quoxbuild', 'QuoxBuild'), cre
   emitEnvelope: (envelope) => storeAuditEnvelope(envelope),
   host: os.hostname(),
 }));
-app.get('/api/v1/build-receipts', requireLicence('quoxbuild', 'QuoxBuild'), createBuildReceiptsListHandler({ getDb: () => aeeDb }));
-app.get('/api/v1/build-status', requireLicence('quoxbuild', 'QuoxBuild'), createBuildStatusHandler({ getDb: () => aeeDb }));
+// FND_01M94XPWVBBYJ0TW05W5KGNF6P: the system (operator) bucket is read only by the instance operator.
+app.get('/api/v1/build-receipts', requireLicence('quoxbuild', 'QuoxBuild'), ...buildReceiptsListMiddleware({ getDb: () => aeeDb }));
+app.get('/api/v1/build-status', requireLicence('quoxbuild', 'QuoxBuild'), ...buildStatusMiddleware({ getDb: () => aeeDb }));
 // DEVSUITE-TERMINAL P12: the LIVE local build queue (what is building now, what is queued), read from the
 // daemon's atomic status mirror in the host home (never the daemon's scratch dir). Operator org or instance
 // admin AND an admin/owner role; honest not-reporting and stale states. See lib/buildQueueLive.js.
@@ -8851,7 +8986,7 @@ var devSessionsListInvoke = null;
   // a startup DEFAULT only, same posture as SLOT_HELD_TTL_MS below.
   const { reapIdleTmuxSessions } = require('./lib/devSessionsReaper.js');
   const TMUX_REAP_IDLE_MS = Number(process.env.QUOX_TMUX_REAP_IDLE_MS) || 60 * 60 * 1000;
-  const tmuxReapTimer = setInterval(async () => {
+  const tmuxReapTimer = setInterval(collectorJobs.wrap('dev-tmux-reap', async () => {
     if (!aeeDb) return;
     try {
       // Signing is per org: the agent only trusts envelopes signed by the
@@ -8876,7 +9011,7 @@ var devSessionsListInvoke = null;
     } catch (err) {
       console.error('[DevSessionsReap] sweep failed:', err.message);
     }
-  }, 5 * 60 * 1000);
+  }), 5 * 60 * 1000);
   if (tmuxReapTimer.unref) tmuxReapTimer.unref();
 }
 
@@ -9550,7 +9685,7 @@ app.get('/api/v1/live-sessions/restore-points', requireServiceOrUserAuth(), (req
         const d = await getJson(`${base}/brain/decisions?since=${encodeURIComponent(new Date(ctx.sinceMs).toISOString())}`, req, ctx);
         return { items: away.mapDecisions(listOf(d, 'decisions')) };
       },
-      turns: async () => ({ items: away.failedTurns(aee(), ctx) }),
+      turns: async () => away.readFailedTurns(aee(), ctx), // { items, unreadable }
       activity: async () => ({ activity: away.agentActivity(aee(), ctx) }),
     }),
   });
@@ -9635,6 +9770,8 @@ require('./lib/userPresenceRoutes.js').registerUserPresenceRoutes(app, {
   getStore: () => (aeeDb ? userPresence : null), getHold: () => (aeeDb ? presenceHold : null), auth: requireServiceOrUserAuth, resolveOrgId: resolveSlotOrgId,
   audit: (e) => storeAuditEnvelope(e),
 });
+// TUI SESSION LOG (quox#2310): append-only per-user chat log a TUI window reloads in full after a restart.
+require('./lib/tuiSessionLogRoutes.js').registerTuiSessionLogRoutes(app, { auth: requireServiceOrUserAuth });
 // PRESENCE clears ONLY through the explicit POST /api/v1/presence/activity, called by the interactive TUI or a PIN step-up.
 // Never implicitly on chat or approval routes: proof runs and agents drive `quox -p moo chat` with the owner's JWT all day.
 /** human_presence for a response about one slot: set only when that slot's human is away. Never throws. */
@@ -9750,6 +9887,10 @@ const qlarityAllowlist = require('./lib/qlarityAllowlistStore.js').createQlarity
 // quox#1171: per-org URL-prefix allowlist behind the governed agent fetch tool
 // (web_fetch_allowlisted). Routes are mounted next to the qlarity-allowlist ones.
 const agentFetchAllowlist = require('./lib/agentFetchAllowlistStore.js').createAgentFetchAllowlistStore({ getDb: () => aeeDb });
+// quox#2090: which org owns a RepoBrain target on the shared bundled engine
+// (migrations/aee/086). Read by the nucleus proxy and the codebase_query tool.
+const nucleusTargetOwners = require('./lib/nucleusTargetScope.js').createNucleusTargetOwnersStore({ getDb: () => aeeDb });
+require('./lib/nucleusTargetScope.js').configureNucleusTargetOwners(nucleusTargetOwners);
 require('./lib/allowlistedFetchTool.js').configureAllowlistedFetch({
   store: agentFetchAllowlist,
   audit: (e) => storeAuditEnvelope(e),
@@ -10629,7 +10770,7 @@ app.post('/api/v1/slots/:name/say', requireServiceOrUserAuth(), requireAgentSlot
       attachTakeover: Boolean(attach.value && attach.value.takeover === true),
     });
     slotSayIdem.complete(sayIdemToken, { ok: true, message: stored, ...fromSlotFields, bridges: [] });
-    if (runCheck.value && ownerDecided) slotRunStore.createOwnerDecided({ orgId, slotId: slot.id, slotName: slot.name, message: stored, requesterUserId: ownerDecided.requesterUserId });
+    if (runCheck.value && ownerDecided) slotRunStore.createOwnerDecided({ orgId, slotId: slot.id, slotName: slot.name, message: stored, requesterUserId: ownerDecided.requesterUserId, ttlMs: runRequestTtl.resolveOwnerRunTtlMs(readRunTtlSetting, orgId) });
     else if (runCheck.value) slotRunStore.create({ orgId, slotId: slot.id, slotName: slot.name, message: stored, deciderIdentity });
 
     storeAuditEnvelope({
@@ -10877,6 +11018,38 @@ const slotControl = slotControlLib.createSlotControlHandlers({
   isHumanAdmin,
   audit: storeAuditEnvelope,
 });
+// SLOT-AUTOCOMPACT (owner 2026-12-14): the owner policy for keeper autocompact. PUT is human owner/admin only
+// (decided in lib/slotControl.js); GET is the org's status. The keeper gets its rule with control/pending.
+app.get('/api/v1/slots/autocompact', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotControl.autocompactStatus(req, res);
+});
+app.put('/api/v1/slots/autocompact', requireServiceOrUserAuth(), requireLicence('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotControl.autocompactSet(req, res);
+});
+// DEVSUITE-SLOTS-22 compact requests (owner order 2026-12-20): the slot holder files ONE y/n owner card; only a
+// human approve (verified against the stored card) runs the existing compact control. lib/slotCompactRequest.js.
+const slotCompactRequestLib = require('./lib/slotCompactRequest.js');
+const slotCompactRequest = slotCompactRequestLib.createSlotCompactRequestHandlers({
+  devSlots,
+  controlStore: slotControlLib.createSlotControlStore({ getDb: () => aeeDb }),
+  store: slotCompactRequestLib.createSlotCompactRequestStore({ getDb: () => aeeDb }),
+  resolveOrgId: resolveSlotOrgId,
+  audit: storeAuditEnvelope,
+  mintInboxItem: (fields) => require('./lib/inboxMint.js').mintInboxItem(fields),
+  // The auth service's internal single-item GET (filters on id AND org), shared with the Qlarity grant flow.
+  fetchItem: (a) => require('./lib/qlarityGrantRequest.js').fetchQlarityGrantItem(a),
+});
+app.post('/api/v1/slots/:name/compact-request', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotCompactRequest.file(req, res);
+});
+app.post('/api/internal/slots/compact-request/decide', requireServiceOrUserAuth(), (req, res) => {
+  if (!req.service) return res.status(401).json({ error: 'This endpoint requires internal service authentication' });
+  if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
+  return slotCompactRequest.decide(req, res);
+});
 app.post('/api/v1/slots/:name/control', requireServiceOrUserAuth(), requireAgentSlotAllowance('quoxslots', 'QuoxSlots'), (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'storage unavailable' });
   return slotControl.request(req, res);
@@ -11097,7 +11270,7 @@ const SLOT_STALE_TTL_MS = Number(process.env.QUOX_SLOT_STALE_TTL_MS) || 30 * 60 
 const COLLECTOR_BOOT_AT_MS = Date.now();
 let slotGraceLogged = false;
 let slotGraceEndLogged = false;
-const slotSweepTimer = setInterval(() => {
+const slotSweepTimer = setInterval(collectorJobs.wrap('dev-slot-sweep', () => {
   if (!aeeDb) return;
   try {
     const upMs = Date.now() - COLLECTOR_BOOT_AT_MS;
@@ -11131,7 +11304,7 @@ const slotSweepTimer = setInterval(() => {
   } catch (err) {
     console.error('[DevSlots] sweep failed:', err.message);
   }
-}, 60 * 1000);
+}), 60 * 1000);
 if (slotSweepTimer.unref) slotSweepTimer.unref();
 
 // ONE-BRAIN CX6 — topic subscriptions: "tell my slot when new notes about X
@@ -11623,12 +11796,18 @@ app.get('/api/v1/tools/list', async (req, res) => {
   // lib/toolsListForAgent.js for why the merge is service-key gated.
   // VULCAN FND_01M6V4Q3HDFBWV9JY3CSCG93PW: the org comes from the caller (toolsListOrgId), not the raw query.
   const { resolveAgentToolList, hasInternalServiceKey, toolsListOrgId } = require('./lib/toolsListForAgent.js');
-  const tools = await resolveAgentToolList({
-    agentId: agent_id || 'quox',
+  // MCP-BOUND: a bound token lists its own agent's grant intersected with the user's role (boundAgentGuard has
+  // already refused any other agent_id); everyone else is unchanged.
+  const _bound = require('./lib/mcpBoundAgent.js');
+  const _boundAgent = _bound.boundAgentOf(req);
+  const _listAgent = _boundAgent || agent_id || 'quox';
+  let tools = await resolveAgentToolList({
+    agentId: _listAgent,
     orgId: toolsListOrgId(req),
     serviceAuthenticated: hasInternalServiceKey(req),
   }, { getToolsForAgentAsync, getToolsWithConnectors });
-  res.json({ tools, agent: agent_id || 'quox', count: tools.length });
+  if (_boundAgent) tools = _bound.capToolsForRole(tools, require('./lib/roleToolCap.js').callerOrgRole(req));
+  res.json({ tools, agent: _listAgent, count: tools.length });
 });
 
 // ─── STUDY-REV-2/P1.A: OpenAPI + MCP registration endpoints ───────────────
@@ -13372,8 +13551,9 @@ app.post('/api/internal/agents/invoke', toolLimiter, requireServiceOrUserAuth(),
           failoverPlan = resolved.plan;
           candidates = buildCandidateChain({ plan: resolved.plan, policyContext: resolved.policyContext });
         } catch (planErr) {
-          console.warn(`[Internal] Policy resolution failed for ${agent_id}, defaulting to anthropic/${catalogDefaultModel()}: ${planErr.message}`);
-          candidates = [{ provider: 'anthropic', model: requestedModelRaw || catalogDefaultModel(), source: 'default' }];
+          // FND_01M9914MQXEV82GKM7AZPE5G8D (VULCAN): a failed plan fails CLOSED; a default would drop the org's routing policy.
+          console.warn(`[Internal] Policy resolution failed for ${agent_id}, request refused (fail closed): ${planErr.message}`);
+          return res.status(503).json({ success: false, error: 'policy_plan_failed', message: 'Your organisation\'s model policy could not be checked, so this request did not run. Please try again.' });
         }
       }
 
@@ -13669,11 +13849,9 @@ app.post('/api/internal/agents/vision-invoke', toolLimiter, requireServiceOrUser
         visionPlan = resolved.plan;
         candidates = buildCandidateChain({ plan: resolved.plan, policyContext: resolved.policyContext });
       } catch (planErr) {
-        console.warn(`[Vision] Policy resolution failed for ${agent_id}, defaulting to anthropic/openai order: ${planErr.message}`);
-        candidates = [
-          { provider: 'anthropic', model: catalogDefaultModel(), source: 'default' },
-          { provider: 'openai', model: 'gpt-4o', source: 'default' },
-        ];
+        // FND_01M9914MQXEV82GKM7AZPE5G8D (VULCAN): a failed plan fails CLOSED; a default would drop the org's routing policy.
+        console.warn(`[Vision] Policy resolution failed for ${agent_id}, request refused (fail closed): ${planErr.message}`);
+        return res.status(503).json({ success: false, error: 'policy_plan_failed', message: 'Your organisation\'s model policy could not be checked, so this request did not run. Please try again.' });
       }
     }
 
@@ -13688,15 +13866,11 @@ app.post('/api/internal/agents/vision-invoke', toolLimiter, requireServiceOrUser
       if (localRefusal) return res.status(503).json({ success: false, error: localRefusal.error, message: localRefusal.message });
     }
 
-    let supportedCandidates = candidates.filter((c) => c.provider === 'anthropic' || c.provider === 'openai');
+    const supportedCandidates = candidates.filter((c) => c.provider === 'anthropic' || c.provider === 'openai');
     if (supportedCandidates.length === 0) {
-      // Resolved plan pointed at a provider with no vision support here —
-      // fall back to the same anthropic/openai order the pre-Phase-2.3
-      // handler always used, rather than erroring outright.
-      supportedCandidates = [
-        { provider: 'anthropic', model: catalogDefaultModel(), source: 'vision_fallback' },
-        { provider: 'openai', model: 'gpt-4o', source: 'vision_fallback' },
-      ];
+      // FND_01M99A781F917FNDF4JDB3CJ5Y (ARBITER, VULCAN): the org's plan names no provider with vision here. A
+      // hard-coded anthropic/openai chain would ignore the org's allowed providers and allow_oauth, so refuse.
+      return res.status(503).json({ success: false, error: 'vision_provider_unavailable', message: 'None of the AI providers your organisation allows can read images here, so the image was not sent anywhere.' });
     }
 
     const visionCorrId = resolveCorrelationId(req, req.body);
@@ -14402,17 +14576,18 @@ wazuhWrites.setPinnedKeyLookup(createOperatorPinnedKeyLookup({
       return Array.isArray(d.orgIds) ? d.orgIds : null;
     } catch { return null; }
   };
-  setTimeout(async () => {
-    try {
-      const res = await collectorJobs.run('wazuh-deploylog-org-backfill', () => backfillDeployLogOrg({
-        db: wazuhDb,
-        listOrgIds,
-        isOrgConfigured: async (orgId) => (await checkConfigured(orgId, { resolveCredentialForAgent, resolveWazuhConnection })).ok,
-        log: (m) => console.log(`[Wazuh DB] ${m}`),
-      }));
-      if (res.retry && attempt < 5) scheduleWazuhDeployLogBackfill(attempt + 1);
-    } catch (err) { console.error('[Wazuh DB] deploy_log org backfill failed:', err.message); }
-  }, Math.min(30000 * attempt, 300000)).unref?.();
+  // COLLECTOR-RES P1b (VULCAN fix 1): no inner catch. A throw reaches the runner, which logs
+  // "[Jobs] wazuh-deploylog-org-backfill failed: <error>", counts it and backs the job off; a one-shot timer is not
+  // re-armed after a throw, exactly as before, when the catch only logged.
+  setTimeout(collectorJobs.wrap('wazuh-deploylog-org-backfill', async () => {
+    const res = await backfillDeployLogOrg({
+      db: wazuhDb,
+      listOrgIds,
+      isOrgConfigured: async (orgId) => (await checkConfigured(orgId, { resolveCredentialForAgent, resolveWazuhConnection })).ok,
+      log: (m) => console.log(`[Wazuh DB] ${m}`),
+    });
+    if (res.retry && attempt < 5) scheduleWazuhDeployLogBackfill(attempt + 1);
+  }), Math.min(30000 * attempt, 300000)).unref?.();
 })();
 
 // ── Stream WAZ P2: AEE + HITL helpers ───────────────────────────────────────
@@ -15452,7 +15627,7 @@ app.get('/docker/fleet', instanceFleetRouteGate(() => ({ success: true, hosts: [
   try {
     const { TOOL_DEFS } = require('./lib/agentTools');
     const tools = TOOL_DEFS;
-    const result = await tools.docker_fleet_scan.execute({});
+    const result = await tools.docker_fleet_scan.execute({}, fleetCallerCtx(req));
     const now = new Date().toISOString();
     // Only cache if we actually found hosts
     if (require('./lib/dockerCachePolicy').shouldCacheDockerResult(result, 'hosts')) {
@@ -15489,7 +15664,7 @@ app.get('/docker/containers', instanceFleetRouteGate(() => ({ success: true, con
     const result = await tools.docker_fleet_containers.execute({
       host,
       all: req.query.all !== 'false'
-    });
+    }, fleetCallerCtx(req));
     const now = new Date().toISOString();
     // Only cache if we actually found containers
     if (require('./lib/dockerCachePolicy').shouldCacheDockerResult(result, 'containers')) {
@@ -15515,8 +15690,8 @@ app.get('/docker/containers/:id', instanceFleetRouteGate(null), async (req, res)
     const { TOOL_DEFS } = require('./lib/agentTools');
     const tools = TOOL_DEFS;
     const [stats, logs] = await Promise.all([
-      tools.docker_fleet_stats.execute({ host, container_id: req.params.id }),
-      tools.docker_fleet_logs.execute({ host, container_id: req.params.id, tail: 50 })
+      tools.docker_fleet_stats.execute({ host, container_id: req.params.id }, fleetCallerCtx(req)),
+      tools.docker_fleet_logs.execute({ host, container_id: req.params.id, tail: 50 }, fleetCallerCtx(req))
     ]);
     // DEVFLEET-DOCKER: a refused/failed read is not data; surface it instead of {stats:undefined}.
     const bad = [stats, logs].find(r => r && r.success === false);
@@ -15534,7 +15709,7 @@ app.get('/docker/containers/:id/inspect', instanceFleetRouteGate(null), async (r
   if (!host) return res.status(400).json({ success: false, error: 'host query param required' });
   try {
     const { TOOL_DEFS } = require('./lib/agentTools');
-    const result = await TOOL_DEFS.docker_extended.execute({ host, operation: 'inspect', container: req.params.id });
+    const result = await TOOL_DEFS.docker_extended.execute({ host, operation: 'inspect', container: req.params.id }, fleetCallerCtx(req));
     res.json(result);
   } catch (err) {
     console.error('[Docker Fleet] Inspect error:', err.message);
@@ -15583,7 +15758,7 @@ app.get('/docker/containers/:id/logs', instanceFleetRouteGate(null), async (req,
     const tools = TOOL_DEFS;
     const result = await tools.docker_fleet_logs.execute({
       host, container_id: req.params.id, tail: parseInt(req.query.tail) || 100
-    });
+    }, fleetCallerCtx(req));
     res.json(result);
   } catch (err) {
     console.error('[Docker Fleet] Logs error:', err.message);
@@ -15600,7 +15775,7 @@ app.get('/docker/containers/:id/stats', instanceFleetRouteGate(null), async (req
     const tools = TOOL_DEFS;
     const result = await tools.docker_fleet_stats.execute({
       host, container_id: req.params.id
-    });
+    }, fleetCallerCtx(req));
     res.json(result);
   } catch (err) {
     console.error('[Docker Fleet] Stats error:', err.message);
@@ -15613,7 +15788,7 @@ app.get('/docker/stacks', instanceFleetRouteGate(() => ({ success: true, stacks:
   try {
     const { TOOL_DEFS } = require('./lib/agentTools');
     const tools = TOOL_DEFS;
-    const result = await tools.docker_fleet_stacks.execute({ host: req.query.host || null });
+    const result = await tools.docker_fleet_stacks.execute({ host: req.query.host || null }, fleetCallerCtx(req));
     res.json(result);
   } catch (err) {
     console.error('[Docker Fleet] Stacks error:', err.message);
@@ -15628,7 +15803,7 @@ app.get('/docker/system-df', instanceFleetRouteGate(null), async (req, res) => {
   try {
     const { TOOL_DEFS } = require('./lib/agentTools');
     const tools = TOOL_DEFS;
-    const result = await tools.docker_fleet_system_df.execute({ host });
+    const result = await tools.docker_fleet_system_df.execute({ host }, fleetCallerCtx(req));
     res.json(result);
   } catch (err) {
     console.error('[Docker Fleet] System DF error:', err.message);
@@ -15649,13 +15824,20 @@ app.get('/api/v1/resources/list', async (req, res) => {
   const { orgId, isOperator } = await resolveMcpResourceScope(req);
   const { resolvePrometheusTarget } = require('./lib/alertmanagerConfig.js');
   const prom = await resolvePrometheusTarget(req.user && req.user.org_id, { readUrl: () => process.env.PROMETHEUS_URL || '' });
-  const resources = buildResourceDefs({ AGENT_TOOLS, agentsMap: agents, aeeDb, orgId, isOperator, prometheusUrl: prom.url });
+  let resources = buildResourceDefs({ AGENT_TOOLS, agentsMap: agents, aeeDb, orgId, isOperator, prometheusUrl: prom.url });
+  // MCP-BOUND: a bound token sees only its agent's explicit resource allowlist (deny by default, never org-wide).
+  // QuoxMCP serves resources/read from this list, so this one filter scopes both list and read.
+  const _boundAgent = require('./lib/mcpBoundAgent.js').boundAgentOf(req);
+  if (_boundAgent) resources = require('./lib/mcpBoundAgent.js').filterResourcesForBoundAgent(resources, _boundAgent);
   res.json({ resources, count: resources.length });
 });
 
 // GET /api/v1/prompts/list - Returns MCP prompt definitions for QuoxMCP
 app.get('/api/v1/prompts/list', (req, res) => {
-  const prompts = buildPromptDefs();
+  let prompts = buildPromptDefs();
+  // MCP-BOUND: a bound token sees only its agent's explicit prompt allowlist (deny by default).
+  const _boundAgent = require('./lib/mcpBoundAgent.js').boundAgentOf(req);
+  if (_boundAgent) prompts = require('./lib/mcpBoundAgent.js').filterPromptsForBoundAgent(prompts, _boundAgent);
   res.json({ prompts, count: prompts.length });
 });
 
@@ -15784,6 +15966,8 @@ const { resolveOrgId: resolveNucleusOrgId } = require('./lib/feedApiHandlers');
 // the single hardcoded REPOBRAIN_URL below with a licenseGate-shaped cache
 // over the auth service's repobrain-resolve endpoint.
 const { resolveRepoBrainBackend } = require('./lib/repobrainRegistry');
+// quox#2090: per-org target scoping on the bundled engine.
+const { runScopedNucleusRequest } = require('./lib/nucleusProxyScope');
 
 // GOVERNED. RepoBrain is a licensed plugin. Before QN Phase 0 this
 // proxy was an unauthenticated passthrough (requireAuth required:false, no org,
@@ -15861,23 +16045,41 @@ app.all('/api/v1/nucleus/*', requireServiceOrUserAuth(), async (req, res) => {
       fetchOpts.body = JSON.stringify(outBody);
     }
 
-    const resp = await fetch(targetUrl, fetchOpts);
-    const contentType = resp.headers.get('content-type') || '';
+    // quox#2090: on the shared bundled engine, scope targets per org (a
+    // hidden target is indistinguishable from a nonexistent one). An org's
+    // own RepoBrain connection holds only its own targets and passes through.
+    const upstream = async (method, path, body) => {
+      const opts = { ...fetchOpts, method, headers: { ...fetchOpts.headers }, signal: AbortSignal.timeout(30000) };
+      if (body !== undefined && ['POST', 'PUT', 'PATCH'].includes(method)) opts.body = JSON.stringify(body);
+      else delete opts.body;
+      const r = await fetch(`${backend.baseUrl}${path}`, opts);
+      const ct = r.headers.get('content-type') || '';
+      if (ct.includes('json') && !ct.includes('text/event-stream')) return { status: r.status, contentType: ct, json: await r.json() };
+      return { status: r.status, contentType: ct, text: await r.text() };
+    };
+    const out = await runScopedNucleusRequest({
+      method: req.method,
+      apiPath: targetPath,
+      query: req.query,
+      body: fetchOpts.body !== undefined ? JSON.parse(fetchOpts.body) : undefined,
+      orgId,
+      userId: req.user?.id || null,
+      scoped: backend.source === 'bundled',
+      upstream,
+      owners: nucleusTargetOwners,
+    });
 
-    res.status(resp.status);
+    res.status(out.status);
 
-    if (contentType.includes('text/event-stream')) {
+    if (out.sse !== undefined) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
-      const text = await resp.text();
-      res.end(text);
-    } else if (contentType.includes('json')) {
-      const data = await resp.json();
-      res.json(data);
+      res.end(out.sse);
+    } else if (out.json !== undefined) {
+      res.json(out.json);
     } else {
-      const text = await resp.text();
-      res.send(text);
+      res.send(out.text);
     }
   } catch (err) {
     if (err.name === 'TimeoutError' || err.name === 'AbortError') {
@@ -16098,6 +16300,17 @@ app.all('/api/v1/quoxplan/*', requireServiceOrUserAuth(), requirePluginEntitleme
       fetchOpts.headers['X-Quoxplan-Org'] = forwardOrg;
     }
 
+    // QUOXPLAN-TERMINAL P15 (VULCAN): confirm_owner is only a boolean to the
+    // QuoxPlan server, so the real owner check is here: a person, an owner of
+    // this org, with a live step-up PIN. Refused before anything is forwarded.
+    const ownerCheck = await ownerConfirmCheck(req, { orgId: forwardOrg || callerOrgId, verifyOrgRole: verifyQuoxplanOrgRole });
+    if (ownerCheck && ownerCheck.refuse) {
+      return res.status(ownerCheck.refuse.status).json(ownerCheck.refuse.body);
+    }
+    if (ownerCheck && ownerCheck.stepUp && !requireGovernanceStepUp(req, res, 'Owner confirmation on QuoxPlan')) {
+      return;
+    }
+
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.body && Object.keys(req.body).length > 0) {
       // Governance/first-run F6.3: stamp the SERVER-AUTHORITATIVE actor so QuoxPlan's activity feed
       // attributes each mutation to the real authenticated user, not the spoofable client-supplied
@@ -16126,6 +16339,17 @@ app.all('/api/v1/quoxplan/*', requireServiceOrUserAuth(), requirePluginEntitleme
 
     if (contentType.includes('json')) {
       const data = await resp.json();
+      // QUOXPLAN-TERMINAL P16: the Monday report's ONE reader. QuoxPlan counts
+      // what it owns; owner cards live in the inbox, so they are added here,
+      // read with the caller's own session (never a service widening).
+      if (req.method === 'GET' && resp.status === 200 && data && typeof data === 'object'
+        && isReportPath(targetPath.replace(/^\/api\/v1/, '').split('?')[0])) {
+        data.owner_cards = await readOwnerCards({
+          orgId: forwardOrg || callerOrgId,
+          authorization: req.user ? req.headers.authorization : null,
+          authBaseUrl: process.env.AUTH_SERVICE_URL || 'http://quox-auth:3101',
+        });
+      }
       res.json(data);
     } else {
       const text = await resp.text();
@@ -16577,13 +16801,12 @@ let quoxseoSchedulerRunner = null;
 function startQuoxseoScheduler() {
   if (quoxseoSchedulerRunner || !voltDb) return;
   try { quoxseoScheduler.initSchema(voltDb); } catch (e) { console.error('[QuoxSEO sched] schema init failed:', e.message); return; }
-  quoxseoSchedulerRunner = setInterval(async () => {
-    try {
-      await collectorJobs.run('quoxseo-due-schedules', () => quoxseoScheduler.runDueSchedules({ db: voltDb, nowMs: Date.now(), deliver: quoxseoScheduledDeliver, log: (m) => console.log(m) }));
-    } catch (err) {
-      console.error('[QuoxSEO sched] runner tick error:', err.message);
-    }
-  }, 60000);
+  // COLLECTOR-RES P1b (VULCAN fix 1): no inner catch. A throw reaches the runner ("[Jobs] quoxseo-due-schedules
+  // failed: <error>"), is counted, backs the tick off (30 s doubling to 30 min) and after 10 consecutive failures
+  // RETIRES the job until the next boot, which is the incident line the STATUS row names.
+  quoxseoSchedulerRunner = setInterval(collectorJobs.wrap('quoxseo-due-schedules', async () => {
+    await quoxseoScheduler.runDueSchedules({ db: voltDb, nowMs: Date.now(), deliver: quoxseoScheduledDeliver, log: (m) => console.log(m) });
+  }), 60000);
   quoxseoSchedulerRunner.unref?.();
   console.log('[QuoxSEO sched] server-side report scheduler started (60s interval)');
 }
@@ -16972,6 +17195,11 @@ function resolveSignalAeeIntent(method, relPath) {
   let m;
   if (method === 'POST' && relPath === '/sources') {
     return { intent: 'signal.source.followed', ids: {} };
+  }
+  // `quox signal sources remove`: unfollowing a source (optionally purging its items) gets its own
+  // intent so "who stopped following what, when" is answerable from the evidence trail alone.
+  if (method === 'DELETE' && (m = relPath.match(/^\/sources\/([^/]+)$/))) {
+    return { intent: 'signal.source.unfollowed', ids: { source_id: decodeURIComponent(m[1]) } };
   }
   if (method === 'POST' && relPath === '/items') {
     return { intent: 'signal.item.discovered', ids: {} };
@@ -17591,9 +17819,11 @@ app.post('/api/feed/ai-history', requireServiceOrUserAuth(), createIngestAiHisto
 // lib/brainOverviewHandler.js (dependency-injected, unit-tested); this
 // just wires auth + mount — mirrors the /api/feed/* mounts directly above.
 // Not in utils/collectorAuthGate.js's ALLOWLIST: requireServiceOrUserAuth()
-// here IS the gate, same posture as /api/feed/sources.
+// here IS the auth gate, same posture as /api/feed/sources.
+// quox#489: the overview is the paid Brain2 cockpit, so it also carries
+// requirePluginEntitlement('quox-brain2'). The engine (citations) stays free.
 const { createGetOverviewHandler } = require('./lib/brainOverviewHandler');
-app.get('/api/brain/overview', requireServiceOrUserAuth(), createGetOverviewHandler());
+app.get('/api/brain/overview', requireServiceOrUserAuth(), requirePluginEntitlement('quox-brain2'), requireServiceOrgEntitlement('quox-brain2'), createGetOverviewHandler({ isOrgLicensedFn: (orgId) => isPluginLicensedForOrg(orgId, 'quox-brain2') }));
 
 // ═══════════════════════════════════════════════════════════════════
 // BRAIN2-CORTEX P1a — GET /api/brain/citations/:sessionId: per-turn honest
@@ -17656,12 +17886,14 @@ app.get('/api/brain/citations/:sessionId', requireServiceOrUserAuth(), (req, res
 // visualiser). Same org-resolution + service-key forwarding pattern as
 // lib/toolExecutors/quoxbrain.js's BRAIN_URL/SERVICE_KEY calls and the
 // /api/brain/citations/:sessionId route directly above (requireServiceOrUserAuth()
-// IS the gate; caller org resolved the same way, never trusted from a body).
+// IS the auth gate; caller org resolved the same way, never trusted from a body).
+// quox#489: part of the paid Brain2 cockpit, so entitlement gated on
+// quox-brain2, unlike the free citations route.
 // The collector never invents brain data itself — on any non-2xx or network
 // failure this still returns 200 with honestly-zeroed sections (+ `error`)
 // so a polling visualiser never breaks on a transient quoxbrain hiccup.
 const brainActivityBase = () => require('./lib/brainAddress.js').brainUrl(); // CX-1 single registry-aware address
-app.get('/api/brain/activity', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/api/brain/activity', requireServiceOrUserAuth(), requirePluginEntitlement('quox-brain2'), requireServiceOrgEntitlement('quox-brain2'), async (req, res) => {
   const callerOrg = req.user?.org_id || (req.service ? req.headers['x-org-id'] : undefined);
   const zeroed = (extra = {}) => ({
     ingest: { count: 0, noteIds: [] },
@@ -19230,6 +19462,7 @@ quoxCliWss.on('connection', (ws, req) => {
     const spawnSpec = buildQuoxCliSpawn({
       cliPath,
       appArgs: authResult.appArgs || [],
+      orgId: (authResult.user && authResult.user.orgId) || null,
       cwd: userHome,
       token,
       homeDir: userHome,
@@ -19319,6 +19552,17 @@ require('./lib/sshHostAllowlistRoutes.cjs').registerSshHostAllowlistRoutes(app, 
     if (r.status === 404) return false;
     throw new Error(`bastion ${r.status}`);
   },
+  auditOp,
+  deriveActorType,
+});
+
+// PROTECTED-HOSTS step 5: the instance owner manages the protected-host list (`quox admin protected-hosts
+// list|add|remove`; writes need the step-up PIN), and Bastion asks GET /api/v1/protected-hosts/check (service key only).
+require('./lib/protectedHostsRoutes.cjs').registerProtectedHostsRoutes(app, {
+  requireAuth,
+  serviceOrUserAuth: requireServiceOrUserAuth,
+  getDb: () => voltDb,
+  resolveOperatorOrg: () => resolveFleetOperatorOrgId(),
   auditOp,
   deriveActorType,
 });
@@ -20031,9 +20275,9 @@ app.post('/aee/store', requireAeeAuth(), (req, res) => {
   }
 
   const envelope = req.body;
-  if (!envelope.id || !envelope.v || !envelope.type) {
-    return res.status(400).json({ error: 'Invalid envelope format' });
-  }
+  // GAP-CLOSE: the 400 names the missing field(s) (lib/aeeStoreEnvelope.cjs envelopeFormatError).
+  const headError = envelopeFormatError(envelope, AEE_STORE_HEAD_FIELDS);
+  if (headError) return res.status(400).json(headError);
 
   // Server-side `from` derivation (only once enforcement is on — see
   // deriveAeeFrom jsdoc). A human/JWT caller can no longer forge
@@ -20050,6 +20294,10 @@ app.post('/aee/store', requireAeeAuth(), (req, res) => {
   const storeFrom = resolveStoreFrom(req, envelope, isAeeAuthEnforced());
   if (storeFrom.refuse) return res.status(401).json({ error: storeFrom.refuse });
   envelope.from = storeFrom.from;
+  // GAP-CLOSE: after the server's own defaults, a NOT NULL field still empty would be dropped by INSERT OR IGNORE
+  // and answered as the generic 422; name it as a 400 instead.
+  const fieldError = envelopeFormatError(envelope);
+  if (fieldError) return res.status(400).json(fieldError);
 
   try {
     // AEE corr fix: lib/aeeStoreEnvelope.cjs defaults an empty corr to the id (older CLIs sent corr:null,
@@ -20069,7 +20317,7 @@ app.post('/aee/store', requireAeeAuth(), (req, res) => {
       insertStmt: aeeStatements.insert,
       envelope,
       orgId,
-      encrypt: encryptEnvelopeFields,
+      encrypt: encryptEnvelopeForStore,
       // Fail-soft: a witness error must not fail the store (envelope is persisted).
       witness: (e, o) => witnessStoredEnvelope(e, o, { wardHookAEE, wardHookAOCL }),
     });
@@ -20152,8 +20400,8 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
         } else if (enforceAeeAuth) {
           envelope.from = deriveAeeFrom(req, envelope.from);
         }
-        // Encrypt sensitive fields before storage
-        const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeFields(envelope);
+        // Encrypt before storage; AEE retention plan step 1: the body is stored once, in raw (payload '').
+        const { payload: encryptedPayload, raw: encryptedRaw } = encryptEnvelopeForStore(envelope);
         // AEE-ORG-1: authenticated caller's org wins (trust boundary); then a
         // batch-level org_id on the request body; then the envelope's own
         // signals (payload.orgId / org.<id> address); null if unknown — never
@@ -20171,7 +20419,7 @@ app.post('/aee/sync', requireAeeAuth(), async (req, res) => {
         // 10x more envelopes through this code path.
         // AEE corr fix: INSERT OR IGNORE drops a duplicate id silently; record only rows actually written
         // so the witness loop below never witnesses a dropped envelope.
-        if (insertEnvelopeRow(aeeStatements.insert, envelope, { payload: encryptedPayload || null, raw: encryptedRaw || null, orgId })) {
+        if (insertEnvelopeRow(aeeStatements.insert, envelope, { payload: encryptedPayload ?? null, raw: encryptedRaw || null, orgId })) {
           syncStored.add(envelope);
         }
       }
@@ -20234,6 +20482,7 @@ const AEE_QUERY_TIMEOUT_MS = parseInt(process.env.AEE_QUERY_TIMEOUT_MS, 10) || 1
 // quox#1546: staleness bounded (was: an entry of any age served while revalidating).
 const aeeQueryAsyncCache = require('./lib/sqliteProbeWorker.js').createAsyncProbeCache({ ttlMs: 60000, maxStaleMs: 60000 });
 const { aeeQueryReadMode } = require('./lib/aeeQueryFreshness.js');
+const { resolveAeeTotal } = require('./lib/aeeQueryTotal.js');
 app.get('/aee/query', requireAeeAuth(), async (req, res) => {
   if (!aeeDb) {
     return res.status(503).json({ error: 'AEE storage not available' });
@@ -20350,8 +20599,10 @@ app.get('/aee/query', requireAeeAuth(), async (req, res) => {
     const countKey = JSON.stringify([orgId, type || null, intent || null, from || null, to || null, after || null, before || null, corr || null]);
     const cachedTotal = aeeCountCache.get(countKey);
     let total;
+    let totalUnavailable;
     if (cachedTotal && (Date.now() - cachedTotal.at) < AEE_COUNT_CACHE_TTL_MS) {
       total = cachedTotal.total;
+      totalUnavailable = cachedTotal.totalUnavailable;
     } else {
       const countParams = {
         type: type || null,
@@ -20381,13 +20632,20 @@ app.get('/aee/query', requireAeeAuth(), async (req, res) => {
           const q = statusProbeSql.buildCountOrgScoped(countParams);
           countSql = q.sql; countArgs = q.params;
         }
-        total = (await runProbe(AEE_DB_PATH, countSql, countArgs, { mode: 'get', timeoutMs: AEE_QUERY_TIMEOUT_MS, lane: 'aee-count' })).total;
+        // TRUST-PROOF-RECOVER (receipts/aee-query-before): an unbounded COUNT that times out
+        // no longer 503s rows that already came back (lib/aeeQueryTotal.js). The unavailable
+        // result is cached for the TTL like a real total so pollers do not re-burn the timeout.
+        ({ total, total_unavailable: totalUnavailable } = await resolveAeeTotal(
+          async () => (await runProbe(AEE_DB_PATH, countSql, countArgs, { mode: 'get', timeoutMs: AEE_QUERY_TIMEOUT_MS, lane: 'aee-count' })).total,
+        ));
       }
       if (aeeCountCache.size >= 500) aeeCountCache.clear();
-      aeeCountCache.set(countKey, { total, at: Date.now() });
+      aeeCountCache.set(countKey, { total, totalUnavailable, at: Date.now() });
     }
 
-    res.json({ count: envelopes.length, total, envelopes });
+    res.json(totalUnavailable
+      ? { count: envelopes.length, total, total_unavailable: totalUnavailable, envelopes }
+      : { count: envelopes.length, total, envelopes });
   } catch (err) {
     if (/probe timeout|probe worker restarted/.test(err && err.message)) {
       console.error('[AEE] Query timed out (narrow the filters, e.g. add corr/after/before):', err.message);
@@ -20457,6 +20715,7 @@ const aeeHeavyReads = aeeDb ? require('./lib/aeeHeavyReads.js').createAeeHeavyRe
     return { list: aeeStatements[list].source, count: aeeStatements[count].source };
   },
   listSql: aeeStatements.getConversations.source,
+  statsSql: aeeStatements.statsOrgScoped.source, // GET /aee/stats scan path
   firstByCorrSql: aeeStatements.getFirstByCorrForOrg.source, // bounded: LIMIT 20; org-visible rows only
   groupedByCorrSql: aeeStatements.groupedByCorrForOrg.source, // strict org
   summarySql: {
@@ -20659,33 +20918,23 @@ app.get('/aee/conversations/enriched', requireAeeAuth(), async (req, res) => {
 // collector (event loop never free -> /health 000). It's a status badge, not a
 // realtime figure, so cache the result per-org for AEE_STATS_CACHE_TTL_MS and
 // serve subsequent polls from cache (at most one cold query per org per window).
-const AEE_STATS_CACHE_TTL_MS = Number(process.env.AEE_STATS_CACHE_TTL_MS) || 300000;
-const aeeStatsCache = new Map(); // cacheKey -> { value, expiresAt }
+// TRUST-LAYER (2026-12-21): the cold scan passed the 10 s probe timeout on a large org and every poll answered 500
+// (17.8 s live), so nothing was ever cached. The route now reads through aeeHeavyReads.stats: a READY org in read model
+// mode 'on' is served from the conversation summary (one row per corr, same numbers as the scan), any other org by
+// the scan off the main thread with the heavy-read cache (fresh 120 s, stale-while-refresh, 504 + Retry-After while
+// a first load runs). The four response fields are unchanged; stale and as_of are added.
 app.get('/aee/stats', requireAeeAuth(), async (req, res) => {
-  if (!aeeDb) {
+  if (!aeeDb || !aeeHeavyReads) {
     return res.status(503).json({ error: 'AEE storage not available' });
   }
 
   try {
     // Trusted service-key callers (the aee_get_stats tool) carry the org as ?org_id=; JWT users never can.
     const orgId = req.user?.org_id || (req.service ? req.query.org_id : null) || null;
-    const cacheKey = orgId || '__no_org__';
-    const now = Date.now();
-    const cached = aeeStatsCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return res.json(cached.value);
-    }
-    const stats = orgId
-      ? await aeeStatsAsyncCache.get(`aee:${orgId}`, () => runProbe(AEE_DB_PATH, aeeStatements.statsOrgScoped.source, [orgId]))
-      : { total: 0, conversations: 0, oldest: null, newest: null };
-    const payload = {
-      total_envelopes: stats.total || 0,
-      conversations: stats.conversations || 0,
-      oldest_ts: stats.oldest || null,
-      newest_ts: stats.newest || null
-    };
-    aeeStatsCache.set(cacheKey, { value: payload, expiresAt: now + AEE_STATS_CACHE_TTL_MS });
-    res.json(payload);
+    const { status, body, source } = await aeeHeavyReads.stats({ orgId });
+    if (source) res.set('X-Quox-Read-Source', source);
+    if (body.retry_after_s) res.set('Retry-After', String(body.retry_after_s));
+    res.status(status).json(body);
   } catch (err) {
     console.error('[AEE] Stats error:', err);
     res.status(500).json({ error: 'Failed to get stats' });
@@ -20799,7 +21048,7 @@ app.get('/aee/admin/retention/policy', requireServiceOrUserAuth(), (req, res) =>
  * Admin endpoint — run one GC pass on demand. Protected by service key
  * so accidental browser fetches can't fire it.
  */
-app.post('/aee/admin/retention/run', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/aee/admin/retention/run', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const result = await runRetentionGc();
     res.json(result);
@@ -21184,7 +21433,7 @@ app.get('/aee/conversation/:corr/witnesses', requireServiceOrUserAuth(), async (
  * tuning (if a short-TTL intent is a common parent, its child intents
  * end up orphaned).
  */
-app.get('/aee/admin/orphans', requireServiceOrUserAuth(), (req, res) => {
+app.get('/aee/admin/orphans', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, (req, res) => {
   if (!aeeDb) return res.status(503).json({ error: 'AEE storage not available' });
   const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
   try {
@@ -21202,14 +21451,14 @@ app.get('/aee/admin/orphans', requireServiceOrUserAuth(), (req, res) => {
 // in aee_gc_state) AND inside the quiet window (AEE_GC_WINDOW_UTC, default
 // 03:00-05:00 UTC). AEE_GC_ENABLED=0 disables. No setTimeout-after-boot.
 if (aeeDb && process.env.NODE_ENV !== 'test') {
-  const gcTick = setInterval(() => {
+  const gcTick = setInterval(collectorJobs.wrap('aee-retention-gc', () => {
     try {
       const { shouldRunGc } = require('./lib/aeeRetentionGc.cjs');
       const d = shouldRunGc({ db: aeeDb });
       if (!d.run) return;
       runRetentionGc().catch((err) => console.warn('[AEE GC] scheduled run failed:', err.message));
     } catch (err) { console.warn('[AEE GC] tick failed:', err.message); }
-  }, 30 * 60 * 1000);
+  }), 30 * 60 * 1000);
   if (gcTick.unref) gcTick.unref();
 }
 
@@ -21616,7 +21865,12 @@ app.post('/volt/sync', requireServiceOrUserAuth(), (req, res) => {
 // is honored ONLY for trusted service-key callers, and no resolvable org yields
 // honest empty (never global). Response shape ({runs,total,offset,limit})
 // unchanged for its compliance/certification consumers.
-app.get('/volt/runs', requireServiceOrUserAuth(), (req, res) => {
+// quox#489: the VOLT evidence views and exports (runs, events, bundles, HITL
+// decisions, acceptance) are the priced Decision Evidence product and carry
+// requirePluginEntitlement('decision-evidence'). /volt/sync (capture),
+// /volt/stats (status badge) and the certificate routes stay free; see
+// COLLECTOR_ROUTES_LEFT_FREE in services/shared/premiumRouteManifest.cjs.
+app.get('/volt/runs', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), (req, res) => {
   if (!voltDb || !voltStatements) {
     return res.status(503).json({ error: 'VOLT storage not available' });
   }
@@ -21684,11 +21938,11 @@ app.get('/volt/stats', requireServiceOrUserAuth(), async (req, res) => {
 // /volt/stats above, so an unauthenticated caller always 401s regardless
 // of the gate's shadow/enforce mode.
 const { createGetHitlDecisionsHandler } = require('./lib/hitlDecisionsHandler');
-app.get('/volt/hitl/decisions', requireServiceOrUserAuth(), createGetHitlDecisionsHandler({ voltStatements }));
+app.get('/volt/hitl/decisions', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), createGetHitlDecisionsHandler({ voltStatements }));
 
 const { getArchivedAnchor } = require('./lib/voltArchivedRun');
 // Get VOLT events for a run
-app.get('/volt/runs/:runId/events', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/volt/runs/:runId/events', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), async (req, res) => {
   if (!voltDb || !voltStatements) {
     return res.status(503).json({ error: 'VOLT storage not available' });
   }
@@ -21719,7 +21973,7 @@ app.get('/volt/runs/:runId/events', requireServiceOrUserAuth(), async (req, res)
 });
 
 // Get VOLT bundle for a run
-app.get('/volt/runs/:runId/bundle', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/volt/runs/:runId/bundle', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), async (req, res) => {
   if (!voltDb || !voltStatements) {
     return res.status(503).json({ error: 'VOLT storage not available' });
   }
@@ -21745,7 +21999,7 @@ app.get('/volt/runs/:runId/bundle', requireServiceOrUserAuth(), async (req, res)
 });
 
 // CRP-BE-4: Server-side bundle creation — assembles evidence bundle from server data
-app.post('/volt/bundles/create', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/volt/bundles/create', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), async (req, res) => {
   if (!voltDb || !voltStatements) {
     return res.status(503).json({ error: 'VOLT storage not available' });
   }
@@ -21790,7 +22044,7 @@ app.post('/volt/bundles/create', requireServiceOrUserAuth(), async (req, res) =>
 });
 
 // CRP-BE-4: Download evidence bundle as portable JSON
-app.get('/volt/bundles/:bundleId/download', requireServiceOrUserAuth(), (req, res) => {
+app.get('/volt/bundles/:bundleId/download', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), (req, res) => {
   if (!voltDb || !voltStatements) {
     return res.status(503).json({ error: 'VOLT storage not available' });
   }
@@ -22141,11 +22395,14 @@ function calculateComplianceNextRun(interval, dayOfWeek, dayOfMonth) {
 }
 
 // POST /compliance/jobs — Create a scheduled compliance job
+// quox#489: compliance jobs, report history and the posture score are the
+// priced AOCL Compliance Suite and carry requirePluginEntitlement
+// ('aocl-compliance-suite'). SoA, DPIA and classification stay free.
 // GOV-TRUTH tail: capture the creating caller's org (JWT user locked to their
 // own org; trusted service-key callers may pass ?org_id=<org> — same SAFE
 // pattern as GET /compliance/reports above) so the job runner can later tag
 // the reports it generates with a real org instead of always null.
-app.post('/compliance/jobs', requireServiceOrUserAuth(), (req, res) => {
+app.post('/compliance/jobs', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const { format, schedule, options } = req.body;
@@ -22169,7 +22426,7 @@ app.post('/compliance/jobs', requireServiceOrUserAuth(), (req, res) => {
 });
 
 // GET /compliance/jobs — List all jobs
-app.get('/compliance/jobs', requireServiceOrUserAuth(), (req, res) => {
+app.get('/compliance/jobs', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const orgId = resolveComplianceOrgId(req);
@@ -22183,7 +22440,7 @@ app.get('/compliance/jobs', requireServiceOrUserAuth(), (req, res) => {
 });
 
 // DELETE /compliance/jobs/:id — Cancel/delete a job
-app.delete('/compliance/jobs/:id', requireServiceOrUserAuth(), (req, res) => {
+app.delete('/compliance/jobs/:id', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const orgId = resolveComplianceOrgId(req);
@@ -22199,7 +22456,7 @@ app.delete('/compliance/jobs/:id', requireServiceOrUserAuth(), (req, res) => {
 
 // PATCH /compliance/jobs/:id — Update job (pause/resume/modify)
 // CRP-AU-5: Accept status, schedule, next_run — not just status
-app.patch('/compliance/jobs/:id', requireServiceOrUserAuth(), (req, res) => {
+app.patch('/compliance/jobs/:id', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const orgId = resolveComplianceOrgId(req);
@@ -22247,7 +22504,7 @@ async function isComplianceOperatorOrg(orgId) {
 // body/query (matches monitor/posture's req.query.org_id || req.user?.org_id
 // fallback so internal tools with no browser session can still tag reports
 // they generate on an org's behalf). Never fabricated — null when unknown.
-app.post('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
+app.post('/compliance/reports', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const { format, period, summary, report_data, job_id } = req.body;
@@ -22277,7 +22534,7 @@ app.post('/compliance/reports', requireServiceOrUserAuth(), (req, res) => {
 // blended/global score while the already org-scoped Monitor tab
 // (/api/v1/compliance/monitor/posture) showed the caller's real score.
 // No resolvable org -> honest empty list, never global.
-app.get('/compliance/reports', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/compliance/reports', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), async (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     const limit = parseInt(req.query.limit) || 50;
@@ -22301,7 +22558,7 @@ app.get('/compliance/reports', requireServiceOrUserAuth(), async (req, res) => {
 });
 
 // GET /compliance/reports/:id — Get full report (including report_data)
-app.get('/compliance/reports/:id', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/compliance/reports/:id', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), async (req, res) => {
   if (!complianceStatements) return res.status(503).json({ error: 'Compliance storage not available' });
   try {
     // AEE-ORG-1 (tenant isolation): JWT/cookie users are LOCKED to their own
@@ -23019,7 +23276,7 @@ app.get('/api/v1/compliance/monitor/domains', (req, res) => {
  * org (service-key with no org_id anywhere) gets an honest empty/not_assessed
  * posture — never another tenant's data, never a fabricated one.
  */
-app.get('/api/v1/compliance/monitor/posture', requireServiceOrUserAuth(), (req, res) => {
+app.get('/api/v1/compliance/monitor/posture', requireServiceOrUserAuth(), requirePluginEntitlement('aocl-compliance-suite'), requireServiceOrgEntitlement('aocl-compliance-suite'), (req, res) => {
   try {
     if (!aeeDb) return res.status(503).json({ error: 'AEE storage not available' })
     const thresholdDays = parseInt(req.query.drift_days) || MON_DEFAULT_THRESHOLD
@@ -24209,7 +24466,7 @@ app.use('/api/v1/cli-snapshots', requireServiceOrUserAuth(), cliSnapshotRoutes.r
 // record, its AEE envelope, and its own witnessed VOLT run.
 // ROADY 2026-11-23: accept / acceptance resolve the id a user holds (execution id or corr) like every other VOLT route.
 runAcceptanceRoutes.init({ voltDb, voltStatements, voltEmitter, resolveRequestOrgId, auditOp, resolveRun: voltRunResolver ? (id, orgId) => resolveVoltRunForOrg(id, orgId) : null });
-app.use('/volt/runs/:runId/acceptance', requireServiceOrUserAuth(), runAcceptanceRoutes.router);
+app.use('/volt/runs/:runId/acceptance', requireServiceOrUserAuth(), requirePluginEntitlement('decision-evidence'), requireServiceOrgEntitlement('decision-evidence'), runAcceptanceRoutes.router);
 
 // ============================================================
 // QUOXLENS-UI: dashboard read routes (Lenses, eval results, findings)
@@ -24401,7 +24658,7 @@ const complianceJobRunnerCounters = { completed: 0, failed: 0, invalidInterval: 
 function startComplianceJobRunner() {
   if (complianceJobRunner || !complianceStatements || !aeeStatements) return;
 
-  complianceJobRunner = setInterval(async () => {
+  complianceJobRunner = setInterval(collectorJobs.wrap('compliance-report-jobs-tick', async () => {
     try {
       const jobs = collectorJobs.run('compliance-active-jobs-read', () => complianceStatements.getActiveJobs.all());
       const now = new Date().toISOString();
@@ -24424,7 +24681,7 @@ function startComplianceJobRunner() {
     } catch (err) {
       console.error('[Compliance] Job runner error:', err.message);
     }
-  }, 60000); // Check every 60 seconds
+  }), 60000); // Check every 60 seconds
 
   complianceJobRunner.unref?.();
   console.log('[Compliance] Server-side job runner started (60s interval)');
@@ -24479,7 +24736,7 @@ function startGovernanceBaselineRunner() {
     }
   };
 
-  governanceBaselineRunner = setInterval(async () => {
+  governanceBaselineRunner = setInterval(collectorJobs.wrap('governance-baseline', async () => {
     try {
       const d = decideBaselineRun({ db: voltDb, now: Date.now(), bootMs: baselineBootMs, settleMs: baselineSettleMs });
       if (!d.run) return;
@@ -24491,10 +24748,10 @@ function startGovernanceBaselineRunner() {
     } catch (err) {
       console.warn('[MON-GOV] baseline schedule tick failed:', err.message);
     }
-  }, 15 * 60 * 1000);
+  }), 15 * 60 * 1000);
   governanceBaselineRunner.unref?.();
 
-  governanceAnomalyRunner = setInterval(() => {
+  governanceAnomalyRunner = setInterval(collectorJobs.wrap('governance-anomaly-tick', () => {
     try {
       const fired = collectorJobs.run('governance-anomaly-detect', () => detectAgentAnomalies(voltDb));
       if (fired.length) {
@@ -24541,7 +24798,7 @@ function startGovernanceBaselineRunner() {
     } catch (err) {
       console.warn('[MON-GOV] anomaly detector failed:', err.message);
     }
-  }, 60 * 1000);
+  }), 60 * 1000);
   governanceAnomalyRunner.unref?.();
 
   console.log('[MON-GOV] baseline runner started (daily recompute in the 04:00-06:00 UTC window, 60s anomaly check)');
@@ -24631,7 +24888,7 @@ async function signBundleManifest(manifest) {
  * legacy/spec plural `bundle.signatures` array, and cryptographically
  * verifies each signature before counting it as signed.
  */
-const { evaluateBundleSignatures, verifyTimestamps, autoSignBundle } = require('./lib/volt-certifier.js');
+const { evaluateBundleSignatures, verifyTimestamps, autoSignBundle, signatureCheckMessage } = require('./lib/volt-certifier.js');
 
 /**
  * Inline certification engine for CJS collector context.
@@ -24746,13 +25003,7 @@ async function runCertification(input, events, bundle) {
   checks.push({
     code: 'NO_SIGNATURE',
     passed: _sigPinned,
-    message: sigEval.signatures.length > 0
-      ? (_sigPinned
-          ? `${sigEval.signatures.length} signature(s) found, pinned Ed25519 identity-verified valid`
-          : sigEval.any_valid
-            ? `${sigEval.signatures.length} signature(s) found but self-signed (embedded key); signer identity NOT verified against the pinned collector key`
-            : `${sigEval.signatures.length} signature(s) found but none verified valid`)
-      : 'No bundle signature',
+    message: signatureCheckMessage(sigEval),
     tier: 'gold'
   });
 
@@ -24858,13 +25109,13 @@ function generateCertBadgeSVG(tier, certId, expiresAt, tierName) {
 // FND_01M4HZQ5P004YSXH0BWY04YSXH follow-up: retry failed erasure legs every
 // 5 minutes (backoff, failure accounting and loud retirement live in the outbox).
 const gdprErasureOutbox = require('./lib/gdprErasureOutbox.js');
-setInterval(() => {
+setInterval(collectorJobs.wrap('gdpr-erasure-outbox-drain', () => {
   if (!aeeDb) return;
   try { gdprErasureOutbox.ensureTable(aeeDb); } catch (e) { console.error(`[GDPR] erasure outbox unavailable: ${e.message}`); return; }
   gdprErasureOutbox.drainTick(aeeDb, { runCascade: require('./lib/gdprErasureCascade.js').runErasureCascade })
     .then((r) => { if (r.due) console.log(`[GDPR] erasure retry tick: ${JSON.stringify(r)}`); })
     .catch((e) => console.error(`[GDPR] erasure retry tick failed: ${e.message}`));
-}, 5 * 60_000).unref();
+}), 5 * 60_000).unref();
 
 app.delete('/api/v1/users/:userId/data', async (req, res) => {
   const { userId } = req.params;
@@ -25286,8 +25537,9 @@ async function summariseForCompaction({ orgId, userId, conversationId, userAcces
     plan = resolved.plan;
     candidates = buildCandidateChain({ plan: resolved.plan, policyContext: resolved.policyContext });
   } catch (planErr) {
-    console.warn(`[compact] Policy resolution failed, defaulting to anthropic: ${planErr.message}`);
-    candidates = [{ provider: 'anthropic', model: configResolver.getSetting(orgId || null, 'ANTHROPIC_MODEL').value || 'claude-sonnet-5', source: 'default' }];
+    // FND_01M9914MQXEV82GKM7AZPE5G8D (VULCAN): a failed plan fails CLOSED; a default would drop the org's routing policy.
+    console.warn(`[compact] Policy resolution failed, summary refused (fail closed): ${planErr.message}`);
+    const e = new Error('policy_plan_failed'); e.code = 'policy_plan_failed'; throw e;
   }
   if (plan?.credentialConstraints?.allowOAuth === false) cliOAuthToken = '';
   const supported = candidates.filter((c) => c.provider === 'anthropic' || c.provider === 'openai');
@@ -25411,6 +25663,8 @@ async function chatStreamHandler(req, res) {
   const _turnTiming = { t0: Date.now(), connector_tools_ms: null, connector_cache: null };
   // 2026-10-16: per-step ms for the dispatch [TurnTiming] line (the first turn after boot took ~32 s, unnamed)
   const _turnPhases = require('./lib/turnPhases.js').createTurnPhases({ t0: _turnTiming.t0 });
+  // quox#2157: every pre-turn await on an external dependency is bounded and degrades on timeout (the AOCL gate is not).
+  const { boundPreTurn, PRE_TURN_BOUNDS_MS: _PTB } = require('./lib/preTurnBound.js');
 
   // AOCL-FULL-2: run identity + policy gates BEFORE sending any SSE frames.
   // If L1/L3 reject, we return a plain HTTP error (not a partial SSE response)
@@ -25539,7 +25793,7 @@ async function chatStreamHandler(req, res) {
   // (plus their `seq`); turnStream adds text.delta, turn.started and turn.finished alongside them.
   // After a disconnect the sink stops writing frames but keeps logging, so a replay ends honestly.
   // QUOXON-LATENCY: every frame feeds the turn's timing record (turn.timing before turn.finished).
-  const turnTiming = require('./lib/turnTiming.js').createTurnTiming({ t0: _turnTiming.t0 });
+  const turnTiming = require('./lib/turnTiming.js').createTurnTiming({ t0: _turnTiming.t0, phases: _turnPhases });
   const writeRaw = (data) => { turnTiming.observe(data); return turnSink.write(data); };
 
   // Send initial connected event
@@ -25600,6 +25854,8 @@ async function chatStreamHandler(req, res) {
   const bindPassthrough = ({ orgId, agentId, conversationIds }) => {
     if (!orgId || req.method !== 'POST') return null;
     passRelease = require('./lib/delegatePassthrough.js').registerLiveTurn({ orgId, agentId, conversationIds, show: passGate.show,
+      // NQ-KUMA-11: a tool's display block (kuma_board), the turn's own or a delegate's, opens the answer.
+      block: passGate.showBlock, blocks: passGate.displayBlocks,
       // QUOXON 2026-10-17: a specialist's real tool calls name what the waiting spinner is waiting on.
       progress: (ev) => { try { turnStream.emit('delegation.progress', ev); return true; } catch { return false; } },
       breach: (b) => {
@@ -25677,7 +25933,8 @@ async function chatStreamHandler(req, res) {
 
     // QUOXON-MIRROR: the same [SELF-KNOWLEDGE] (with this org's server Mirror) POST /chat injects.
     _turnPhases.mark('sse_setup');
-    parsedContext = await require('./lib/streamSelfKnowledge.js').injectStreamSelfKnowledge({
+    const _skFallback = parsedContext && typeof parsedContext === 'object' ? parsedContext : {};
+    parsedContext = await boundPreTurn('self_knowledge', () => require('./lib/streamSelfKnowledge.js').injectStreamSelfKnowledge({
       context: parsedContext,
       orgId: [req._aoclCtx?.orgId, req.user?.org_id].find((o) => o && o !== '__default__') || '',
       agentId: (assistant || 'quox').toLowerCase(),
@@ -25701,7 +25958,7 @@ async function chatStreamHandler(req, res) {
         ]);
         return fi.joinBlocks(sk, focus, presenceContextBlock(orgId)); // PRESENCE: [OWNER PRESENCE] when a human is away
       },
-    });
+    }), _PTB.self_knowledge, { fallback: _skFallback, phases: _turnPhases });
     _turnPhases.mark('self_knowledge_focus');
 
     // ========== ROUTING DECISION ==========
@@ -25826,12 +26083,12 @@ async function chatStreamHandler(req, res) {
     if (streamHistory.length > 0 && streamJwtOrgId && historySessionId) {
       try {
         const oobMod = require('./lib/outOfBandApprovals.js');
-        const oob = await oobMod.buildOutOfBandApprovalNote({
+        const oob = await boundPreTurn('oob_approvals', () => oobMod.buildOutOfBandApprovalNote({
           orgId: streamJwtOrgId,
           conversationId: historySessionId,
           sinceMs: chatSessionHistory.lastTurnAt({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId }),
           fetchItems: oobMod.internalInboxFetcher({ authBase: AUTH_SERVICE_URL, serviceKey: process.env.INTERNAL_SERVICE_KEY || '' }),
-        });
+        }), _PTB.oob_approvals, { fallback: { note: '', error: `timed out after ${_PTB.oob_approvals} ms` }, phases: _turnPhases });
         if (oob.error) console.warn(`[Chat] out-of-band approvals unavailable (note skipped): ${oob.error}`);
         if (oob.note) parsedContext = oobMod.withOutOfBandNote(parsedContext, oob.note);
       } catch (oobErr) {
@@ -25842,10 +26099,10 @@ async function chatStreamHandler(req, res) {
     // logged, never reported to the model as "nothing finished").
     if (streamHistory.length > 0 && streamJwtOrgId && historySessionId) {
       try {
-        const fin = await require('./lib/objectiveFinishedNote.js').buildFinishedObjectivesNote({
+        const fin = await boundPreTurn('finished_objectives', () => require('./lib/objectiveFinishedNote.js').buildFinishedObjectivesNote({
           orgId: streamJwtOrgId, userId: streamJwtUserId, conversationId: historySessionId,
           sinceMs: chatSessionHistory.lastTurnAt({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId }),
-        });
+        }), _PTB.finished_objectives, { fallback: { note: '', error: `timed out after ${_PTB.finished_objectives} ms` }, phases: _turnPhases });
         if (fin.error) console.warn(`[Chat] finished-objectives note unavailable (skipped): ${fin.error}`);
         if (fin.note) parsedContext = require('./lib/outOfBandApprovals.js').withOutOfBandNote(parsedContext, fin.note);
       } catch (finErr) {
@@ -25858,10 +26115,10 @@ async function chatStreamHandler(req, res) {
       try {
         const bd = require('./lib/blogDraftTools.js').getBlogDrafts();
         if (bd) {
-          const pub = await bd.publishedNoteFor(
+          const pub = await boundPreTurn('published_drafts', () => bd.publishedNoteFor(
             { orgId: streamJwtOrgId, userId: streamJwtUserId, isAdmin: false, actor: 'agent', agentId: 'quox' },
             { conversationId: historySessionId, sinceMs: chatSessionHistory.lastTurnAt({ orgId: streamJwtOrgId, userId: streamJwtUserId, sessionId: historySessionId }) },
-          );
+          ), _PTB.published_drafts, { fallback: { note: '', error: `timed out after ${_PTB.published_drafts} ms` }, phases: _turnPhases });
           if (pub.error) console.warn(`[Chat] published-blog-drafts note unavailable (skipped): ${pub.error}`);
           if (pub.note) parsedContext = require('./lib/outOfBandApprovals.js').withOutOfBandNote(parsedContext, pub.note);
         }
@@ -25899,7 +26156,12 @@ async function chatStreamHandler(req, res) {
             return f && f.source === 'setting' ? !!f.on : null;
           } }),
       });
-      const mem = await started.memory;
+      // quox#2157: both implants share one wall (they run concurrently); a timed-out implant applies nothing, as on error.
+      const _implantsDeadline = Date.now() + _PTB.implants;
+      const _implantLeft = () => Math.max(250, _implantsDeadline - Date.now());
+      const _implantTimeout = (ms) => ({ block: '', error: `timed out after ${ms} ms`, ms });
+      const _memBound = _implantLeft();
+      const mem = await boundPreTurn('memory_implant', started.memory, _memBound, { fallback: _implantTimeout(_memBound), phases: _turnPhases });
       if (mem.error) console.error(`[MemoryImplant] stream injection failed, proceeding without it: ${mem.error}`);
       else {
         const memBlock = mem.block;
@@ -25910,7 +26172,8 @@ async function chatStreamHandler(req, res) {
       // with both running, memory_implant is the wait until memory is in and brain_implant the extra wait for
       // brain beyond it (the sequential phases still sum to the turn); each one's own duration is noted *_par
       _turnPhases.mark('memory_implant');
-      const brn = await started.brain;
+      const _brnBound = _implantLeft();
+      const brn = await boundPreTurn('brain_implant', started.brain, _brnBound, { fallback: _implantTimeout(_brnBound), phases: _turnPhases });
       if (brn.error) console.error(`[BrainImplant] stream injection failed, proceeding without it: ${brn.error}`);
       else {
         const knowledgeBlock = brn.block;
@@ -25950,8 +26213,19 @@ async function chatStreamHandler(req, res) {
     // /chat/claude (handleCollectorChat) uses, instead of erroring whenever no
     // raw Anthropic API key is configured.
     _turnPhases.mark('context');
-    const claudeKeys = await getClaudeKeys(streamOrgId);
-    const providerKeys = await getProviderKeys(streamOrgId);
+    // quox#2157: a timed-out key read must NOT degrade to {}: the next line would fall through to the server's own
+    // ANTHROPIC_API_KEY and run this org's turn on it (REGRESSIONS review). A timeout ends the turn with a plain error
+    // instead, like the Ollama prepare path. (A read that errors keeps today's behaviour; that is a separate question.)
+    const KEY_READ_TIMEOUT = { __preTurnTimeout: true };
+    const claudeKeys = await boundPreTurn('claude_keys', () => getClaudeKeys(streamOrgId), _PTB.claude_keys, { fallback: KEY_READ_TIMEOUT, phases: _turnPhases });
+    const providerKeys = claudeKeys === KEY_READ_TIMEOUT ? KEY_READ_TIMEOUT
+      : await boundPreTurn('provider_keys', () => getProviderKeys(streamOrgId), _PTB.provider_keys, { fallback: KEY_READ_TIMEOUT, phases: _turnPhases });
+    if (claudeKeys === KEY_READ_TIMEOUT || providerKeys === KEY_READ_TIMEOUT) {
+      send({ type: 'error', error: 'Reading your organisation\'s model keys timed out, so this turn did not start. Please try again.', reason: 'provider_keys_timeout' });
+      clearInterval(pingInterval);
+      if (!res.writableEnded) res.end();
+      return;
+    }
     const anthropicApiKey = claudeKeys.anthropic_api_key || process.env.ANTHROPIC_API_KEY || '';
     let cliOAuthToken = resolveCliOAuthToken(claudeKeys);
 
@@ -25960,7 +26234,8 @@ async function chatStreamHandler(req, res) {
 
     let collectorPlan;
     try {
-      const resolved = await resolveCollectorPolicyPlan({
+      // quox#2157: a timed-out plan read throws PRETURN_TIMEOUT; the catch below ends the turn (fail closed).
+      const resolved = await boundPreTurn('policy_plan', () => resolveCollectorPolicyPlan({
         orgId: streamOrgId,
         userAccessToken: streamUserAccessToken,
         selectedAgent: assistant,
@@ -25969,7 +26244,7 @@ async function chatStreamHandler(req, res) {
         anthropicApiKey,
         cliOAuthToken,
         providerKeys,
-      });
+      }), _PTB.policy_plan, { throwOnTimeout: true, phases: _turnPhases });
       collectorPlan = resolved.plan;
       // CLI-QUOX B3: an explicit `ollama` request (not in the static model catalogue, so the
       // shared resolver would swap it for the system default) keeps the policy's say.
@@ -25980,12 +26255,27 @@ async function chatStreamHandler(req, res) {
       // QUOXON-MODEL: models are discovered live, so an explicit claude-* / gpt-* request is kept, not reset to the catalogue default.
       collectorPlan = require('./lib/modelDiscovery.js').applyDiscoveredSelection(collectorPlan, { requestedProvider: streamRequestedProvider, requestedModel: streamRequestedModel });
     } catch (planErr) {
+      // quox#2157 (VULCAN review): a policy step fails CLOSED on timeout. The default plan below would drop the org's
+      // routing policy (lane, provider, allow_oauth=false), so a slow plan read ends the turn instead of proceeding
+      // unplanned. (The same catch's ordinary-error default is a separate VULCAN finding, not changed here.)
+      if (planErr && planErr.code === 'PRETURN_TIMEOUT') {
+        send({ type: 'error', error: 'Checking your organisation\'s model policy timed out, so this turn did not start. Please try again.', reason: 'policy_plan_timeout' });
+        clearInterval(pingInterval);
+        if (!res.writableEnded) res.end();
+        return;
+      }
       // QLLAMA-P1d: a failed plan for a LOCAL request is not defaulted to anthropic; the guard below refuses it.
       const localAsked = require('./lib/localProviderGuard.js').isLocalProvider(streamRequestedProvider);
-      console.warn(`[SSE] Policy resolution failed for ${assistant || 'quox'}, ${localAsked ? 'local request refused' : 'defaulting to anthropic'}: ${planErr.message}`);
-      collectorPlan = localAsked
-        ? { provider: null, model: null, credentialConstraints: { allowOAuth: true } }
-        : { provider: 'anthropic', model: streamRequestedModel || 'claude-sonnet-5-5', credentialConstraints: { allowOAuth: true } };
+      console.warn(`[SSE] Policy resolution failed for ${assistant || 'quox'}, ${localAsked ? 'local request refused' : 'turn ended (fail closed)'}: ${planErr.message}`);
+      if (!localAsked) {
+        // FND_01M9914MQXEV82GKM7AZPE5G8D (VULCAN): any failed plan fails CLOSED, like the timeout above. The old default
+        // (anthropic with OAuth allowed) dropped the org's routing policy (lane, provider, allow_oauth=false).
+        send({ type: 'error', error: 'Your organisation\'s model policy could not be checked, so this turn did not start. Please try again.', reason: 'policy_plan_failed' });
+        clearInterval(pingInterval);
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      collectorPlan = { provider: null, model: null, credentialConstraints: { allowOAuth: true } };
     }
 
     // QLLAMA-P1d: a local request (local source, lmstudio, vllm, ollama) that did not survive the
@@ -26012,10 +26302,10 @@ async function chatStreamHandler(req, res) {
     // model and host that will actually run. Any failure is an honest error, never a fallback.
     let ollamaTurn = null;
     if (collectorPlan.provider === 'ollama') {
-      ollamaTurn = await require('./lib/ollamaProvider.js').prepareOllamaTurn(
+      ollamaTurn = await boundPreTurn('ollama_prepare', () => require('./lib/ollamaProvider.js').prepareOllamaTurn(
         { orgId: streamOrgId, requestedModel: collectorPlan.model },
         { resolveCredentials, resolveCredentialById },
-      );
+      ), _PTB.ollama_prepare, { fallback: { ok: false, error: 'ollama_prepare_timeout', message: `Preparing the Ollama connection timed out after ${_PTB.ollama_prepare} ms.` }, phases: _turnPhases });
       if (!ollamaTurn.ok) {
         send({ type: 'error', error: ollamaTurn.message, provider: 'ollama', reason: ollamaTurn.error });
         clearInterval(pingInterval);
@@ -26026,11 +26316,11 @@ async function chatStreamHandler(req, res) {
       // with the model (warm before installed, then shorter queue), or fails here. Never a cloud fallback.
       const qllamaRouter = require('./lib/qllama/router.js');
       if (qllamaRouter.isLocalMarked({ requestedProvider: streamRequestedProvider })) {
-        const routed = await qllamaRouter.routeLocalOllamaTurn({ orgId: streamOrgId, token: streamUserAccessToken, prepared: ollamaTurn }, {
+        const routed = await boundPreTurn('ollama_route', () => qllamaRouter.routeLocalOllamaTurn({ orgId: streamOrgId, token: streamUserAccessToken, prepared: ollamaTurn }, {
           status: (o, t) => qllamaStatus.status(o, t),
           admissionSnapshot: (o) => require('./lib/qllama/admission.js').admission.snapshot(o),
           reprepare: (hostId, model) => require('./lib/ollamaProvider.js').prepareOllamaTurn({ orgId: streamOrgId, requestedModel: model, hostId }, { resolveCredentials, resolveCredentialById }),
-        });
+        }), _PTB.ollama_route, { fallback: { ok: false, error: 'ollama_route_timeout', message: `Routing the local Ollama turn timed out after ${_PTB.ollama_route} ms.` }, phases: _turnPhases });
         if (!routed.ok) {
           send({ type: 'error', error: routed.message, provider: 'ollama', reason: routed.error });
           clearInterval(pingInterval);
@@ -26048,10 +26338,10 @@ async function chatStreamHandler(req, res) {
     // Any failure is an honest error naming the preset, never a fallback to another provider.
     let compatTurn = null;
     if (collectorPlan.provider === 'openai_compatible') {
-      compatTurn = await require('./lib/openaiCompatProvider.js').prepareCompatTurn(
+      compatTurn = await boundPreTurn('compat_prepare', () => require('./lib/openaiCompatProvider.js').prepareCompatTurn(
         { orgId: streamOrgId, preset: collectorPlan.preset, requestedModel: collectorPlan.model },
         { resolveCredentials, resolveCredentialById },
-      );
+      ), _PTB.compat_prepare, { fallback: { ok: false, error: 'compat_prepare_timeout', message: `Preparing the ${collectorPlan.preset || 'OpenAI-compatible'} connection timed out after ${_PTB.compat_prepare} ms.` }, phases: _turnPhases });
       if (!compatTurn.ok) {
         send({ type: 'error', error: compatTurn.message, provider: collectorPlan.preset || 'openai_compatible', reason: compatTurn.error });
         clearInterval(pingInterval);
@@ -26065,7 +26355,11 @@ async function chatStreamHandler(req, res) {
     let effectiveModel = collectorPlan.model || 'claude-sonnet-5-5';
     // QUOXON-MODEL: a Claude family alias (opus, sonnet, ...) on the API path becomes the newest discovered id of that family;
     // the subscription path passes the alias to the CLI, which resolves it itself.
-    if (effectiveProvider === 'anthropic' && anthropicApiKey) effectiveModel = await require('./lib/modelDiscovery.js').resolveClaudeAlias(effectiveModel, { orgId: streamOrgId, apiKey: anthropicApiKey });
+    if (effectiveProvider === 'anthropic' && anthropicApiKey) effectiveModel = await boundPreTurn('model_alias', () => require('./lib/modelDiscovery.js').resolveClaudeAlias(effectiveModel, { orgId: streamOrgId, apiKey: anthropicApiKey }), _PTB.model_alias, { fallback: effectiveModel, phases: _turnPhases });
+    // quox#2174: the instance Prometheus tools (operatorOnlyTools OPERATOR_ONLY_PROMETHEUS_TOOLS) are offered only when this
+    // turn's org IS the operator org (the same rule resolvePrometheusTarget enforces). Once per turn, bounded; a timeout or
+    // an error is NOT operator (fail closed), so another org is never offered tools that can only be refused.
+    const streamInstanceOperator = await boundPreTurn('instance_operator', () => require('./lib/operatorOnlyTools.js').prometheusOfferAllowed({ orgId: streamJwtOrgId }), _PTB.instance_operator, { fallback: false, phases: _turnPhases }).catch(() => false);
 
     // Register the running turn (org + user from the verified claim) so
     // /api/v1/conversations/:cid/turns/:tid/{interrupt,steer} can find it. No
@@ -26124,8 +26418,11 @@ async function chatStreamHandler(req, res) {
     // Claude CLI branch, where calls run through `quox tool exec` (Tools API +
     // QuoxHat authz). The OpenAI stream loop still sends no tools.
     _turnPhases.mark('keys_model');
+    // Brand Canon: the org's effective brand, resolved ONCE per turn from the verified token's org (never
+    // body/query/headers) and reused by every prompt build below. null = today's fixed house voice.
+    const streamEffectiveBrand = await require('./lib/brandCanonClient.js').resolveBrandForPrompt(streamJwtOrgId);
     const streamAgentCtx = await require('./lib/streamAgentContext.js').resolveStreamAgentContext(
-      { agent: assistant || 'cipher', orgId: streamJwtOrgId || null, withTools: (effectiveProvider === 'anthropic' && !anthropicApiKey && !!cliOAuthToken), },
+      { agent: assistant || 'cipher', orgId: streamJwtOrgId || null, effectiveBrand: streamEffectiveBrand, withTools: (effectiveProvider === 'anthropic' && !anthropicApiKey && !!cliOAuthToken), },
       { getAssistantPrompt, getToolsWithConnectors: async (a, o) => {
         const meta = {};
         const t = Date.now();
@@ -26151,7 +26448,7 @@ async function chatStreamHandler(req, res) {
     // offer or delegation hint names one (presentation only; the executeTool agent licence gate still enforces).
     let streamUnlicensedAgents = null;
     try { streamUnlicensedAgents = await require('./lib/agentTools.js').unlicensedAgentsFor(streamJwtOrgId); } catch (e) { console.warn(`[ToolOffer] unlicensed agents unresolved, offers unfiltered (gate still enforces): ${e && e.message}`); }
-    const buildStreamToolOffer = ({ provider, pool, history, hatManifest: offerHm }) => require('./lib/turnToolSelection.js').buildStreamToolOffer({ instanceAdmin: streamInstanceAdmin, unlicensedAgents: streamUnlicensedAgents, agentScope: (require('./lib/delegationRoster.js').hatAgentScope(offerHm) || {}).agents || null, provider, pool, history, message: decodedPrompt, agent: assistant || 'cipher', trace: turnStream.trace, turnId: turnIdentity.turnId, profile: streamPromptProfile(provider), slotNames: require('./lib/slotTools.js').slotNamesForOrg(streamJwtOrgId), terminal: fromTerminal, plan: planTurn, fetchAllowlisted: require('./lib/allowlistedFetchTool.js').fetchAllowlistProbe(streamJwtOrgId) }); // QUOXON-ENGINE: a message to a slot routes to slot_say
+    const buildStreamToolOffer = ({ provider, pool, history, hatManifest: offerHm }) => require('./lib/turnToolSelection.js').buildStreamToolOffer({ instanceAdmin: streamInstanceAdmin, instanceOperator: streamInstanceOperator === true, unlicensedAgents: streamUnlicensedAgents, agentScope: (require('./lib/delegationRoster.js').hatAgentScope(offerHm) || {}).agents || null, provider, pool, history, message: decodedPrompt, agent: assistant || 'cipher', trace: turnStream.trace, turnId: turnIdentity.turnId, profile: streamPromptProfile(provider), slotNames: require('./lib/slotTools.js').slotNamesForOrg(streamJwtOrgId), terminal: fromTerminal, plan: planTurn, fetchAllowlisted: require('./lib/allowlistedFetchTool.js').fetchAllowlistProbe(streamJwtOrgId) }); // QUOXON-ENGINE: a message to a slot routes to slot_say
     const runGovernedStreamTurn = async ({ provider, pathLabel, streamConvId, runLoop, normalizeUsage, mapError, toolPool, hatManifest: turnHatManifest, fallbackReason }) => {
       const { createToolEventBridge } = require('./lib/conversationToolEvents.js');
       const dashboardOrigin = process.env.QUOX_PUBLIC_URL
@@ -26165,7 +26462,7 @@ async function chatStreamHandler(req, res) {
       // resolved during the turn stream approval.resolved + the result (R1 #30).
       const govHooks = require('./lib/openaiStreamTurn.js').createGovernedStreamHooks({
         turnStream,
-        bridge: createToolEventBridge({ emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.explicit ? turnIdentity.turnId : streamConvId, dashboardOrigin, onQuoxEvent: (qe) => turnStream.emit('quox_event', qe) }),
+        bridge: createToolEventBridge({ emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.explicit ? turnIdentity.turnId : streamConvId, dashboardOrigin, orgId: streamJwtOrgId || null, onQuoxEvent: (qe) => turnStream.emit('quox_event', qe) }),
         orgId: streamJwtOrgId || null,
         passthrough: bindPassthrough({ orgId: streamJwtOrgId, agentId: assistant || 'cipher', conversationIds: [streamConvId, turnIdentity.conversationId, session_id, validSessionId] }), // quox#1044
       });
@@ -26443,7 +26740,7 @@ async function chatStreamHandler(req, res) {
               apiUrl: 'https://api.openai.com/v1/chat/completions',
               headers: { 'Authorization': `Bearer ${openaiKey}`, 'Content-Type': 'application/json' },
               model: effectiveModel || 'gpt-5.4',
-              systemPrompt: require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: nonAnthropicSystemPrompt, profile: streamPromptProfile('openai'), toolCount: streamToolSet.tools.length }),
+              systemPrompt: require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: nonAnthropicSystemPrompt, profile: streamPromptProfile('openai'), toolCount: streamToolSet.tools.length, effectiveBrand: streamEffectiveBrand }),
               toolOffer: buildStreamToolOffer({ provider: 'openai', pool: streamToolSet.tools, history: govHistory, hatManifest: streamToolSet.hatManifest }),
               userMessage: require('./lib/liveDataPrefetch.js').withLiveData(nonAnthropicUserMsg, livePrefetch),
               selected_agent: assistant || 'cipher',
@@ -26590,8 +26887,8 @@ async function chatStreamHandler(req, res) {
         const ollamaProfile = streamPromptProfile('ollama');
         const ollamaModelTurn = ollamaTurn.modelTurn || null;
         const ollamaPromptFor = (n) => (governedToolsOptIn
-          ? require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: nonAnthropicSystemPrompt, profile: ollamaProfile, toolCount: n }) + require('./lib/hatSwitchNote.js').hatSwitchBlock(ollamaToolSet.hatSwitchNote)
-          : (ollamaProfile === 'compact' ? (require('./lib/entityAssistantLoader.js').getAssistantPromptCompact(String(assistant || 'cipher').toLowerCase()) || nonAnthropicSystemPrompt) : nonAnthropicSystemPrompt));
+          ? require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: nonAnthropicSystemPrompt, profile: ollamaProfile, toolCount: n, effectiveBrand: streamEffectiveBrand }) + require('./lib/hatSwitchNote.js').hatSwitchBlock(ollamaToolSet.hatSwitchNote)
+          : (ollamaProfile === 'compact' ? (require('./lib/entityAssistantLoader.js').getAssistantPromptCompact(String(assistant || 'cipher').toLowerCase(), { effectiveBrand: streamEffectiveBrand }) || nonAnthropicSystemPrompt) : nonAnthropicSystemPrompt));
         let ollamaBudget = null; let ollamaToolsRan = [];
         await runGovernedStreamTurn({
           provider: 'ollama', pathLabel: ollamaToolSet.tools.length > 0 ? 'stream_ollama_tools' : 'stream_ollama', streamConvId, toolPool: governedToolsOptIn ? ollamaToolSet.tools : undefined, hatManifest: ollamaToolSet.hatManifest || undefined,
@@ -26673,8 +26970,8 @@ async function chatStreamHandler(req, res) {
         // D3: same offer/profile rules as Ollama; self-hosted presets (lmstudio, vllm) default to compact.
         const compatProfile = streamPromptProfile(compatTurn.preset);
         const compatPromptFor = (n) => (governedToolsOptIn
-          ? require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: nonAnthropicSystemPrompt, profile: compatProfile, toolCount: n }) + require('./lib/hatSwitchNote.js').hatSwitchBlock(compatToolSet.hatSwitchNote)
-          : (compatProfile === 'compact' ? (require('./lib/entityAssistantLoader.js').getAssistantPromptCompact(String(assistant || 'cipher').toLowerCase()) || nonAnthropicSystemPrompt) : nonAnthropicSystemPrompt));
+          ? require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: nonAnthropicSystemPrompt, profile: compatProfile, toolCount: n, effectiveBrand: streamEffectiveBrand }) + require('./lib/hatSwitchNote.js').hatSwitchBlock(compatToolSet.hatSwitchNote)
+          : (compatProfile === 'compact' ? (require('./lib/entityAssistantLoader.js').getAssistantPromptCompact(String(assistant || 'cipher').toLowerCase(), { effectiveBrand: streamEffectiveBrand }) || nonAnthropicSystemPrompt) : nonAnthropicSystemPrompt));
         await runGovernedStreamTurn({
           provider: compatTurn.preset, pathLabel: compatToolSet.tools.length > 0 ? `stream_${compatTurn.preset}_tools` : `stream_${compatTurn.preset}`, streamConvId, toolPool: governedToolsOptIn ? compatToolSet.tools : undefined, hatManifest: compatToolSet.hatManifest || undefined,
           normalizeUsage: compatLib.compatTurnUsage(compatTurn.preset),
@@ -26795,7 +27092,7 @@ async function chatStreamHandler(req, res) {
       const cliPass = bindPassthrough({ orgId: streamJwtOrgId, agentId: assistant || 'quox', conversationIds: [validSessionId, session_id, turnIdentity.conversationId] });
       if (cliPass && !cliStreamOptIn) cliPass.attach(() => {});
       const cliBridge = cliStreamOptIn ? require('./lib/cliStreamJson.js').createCliTurnBridge({
-        emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.turnId,
+        emit: turnStream.emit, trace: turnStream.trace, corr: turnIdentity.turnId, orgId: streamJwtOrgId || null,
         envelopeFor: (tool) => require('./lib/turnEnvelopeLedger.js').sharedLedger.claim(effectiveStreamSessionId, tool), // EVIDENCE: tool.finished carries the receipt envelope id
         // quox#1090: a call the #970 bash guard denied is logged and witnessed (hash + redacted preview).
         onBashDenied: (rec) => {
@@ -26880,6 +27177,7 @@ async function chatStreamHandler(req, res) {
           cliHatSwitchNote = cliPool.hatSwitchNote || null;
           const cliOffer = require('./lib/cliToolOffer.js').buildCliToolOffer({
             instanceAdmin: streamInstanceAdmin,
+            instanceOperator: streamInstanceOperator === true,
             agentScope: cliHatAgentScope ? cliHatAgentScope.agents : null,
             unlicensedAgents: streamUnlicensedAgents,
             provider: 'anthropic', pool: cliPool.tools, message: decodedPrompt, history: streamHistory, agent: cliAgentId,
@@ -27138,7 +27436,7 @@ async function chatStreamHandler(req, res) {
       // only the evidence-free checks run (commands, slash commands, the real command for a "can't").
       // quox#1044: after a passthrough, the answer is exactly what the user was shown.
       if (cliResult.salvaged) { /* already exactly what was shown */ }
-      else if (passGate.used()) cliResult.text = cliBridge ? passGate.composeFinal(cliResult.text) : passGate.composeBatch(cliResult.text);
+      else if (passGate.used() || passGate.blockShown()) cliResult.text = cliBridge ? passGate.composeFinal(cliResult.text) : passGate.composeBatch(cliResult.text);
       if (cliSalvageNote) {
         cliResult.text += cliSalvageNote;
         if (cliBridge && cliBridge.streamedChars() > 0) { try { turnStream.emit('text.delta', { content: cliSalvageNote }); } catch { /* client write only */ } }
@@ -27246,7 +27544,7 @@ async function chatStreamHandler(req, res) {
           runLoop: ({ govHooks, govHistory, toolVoltRunId, loopSignal, loopControl, livePrefetch }) => executeAnthropicToolLoop(req, {
             headers: { ...anthAuthHeaders, 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' },
             model: effectiveModel || 'claude-sonnet-5-5',
-            systemPrompt: require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: systemPrompt, profile: streamPromptProfile('anthropic'), toolCount: anthStreamToolSet.tools.length }) + require('./lib/hatSwitchNote.js').hatSwitchBlock(anthStreamToolSet.hatSwitchNote),
+            systemPrompt: require('./lib/streamAgentContext.js').buildTurnSystemPrompt({ agent: assistant || 'cipher', fullPrompt: systemPrompt, profile: streamPromptProfile('anthropic'), toolCount: anthStreamToolSet.tools.length, effectiveBrand: streamEffectiveBrand }) + require('./lib/hatSwitchNote.js').hatSwitchBlock(anthStreamToolSet.hatSwitchNote),
             toolOffer: buildStreamToolOffer({ provider: 'anthropic', pool: anthStreamToolSet.tools, history: govHistory, hatManifest: anthStreamToolSet.hatManifest }),
             userMessage: require('./lib/liveDataPrefetch.js').withLiveData(userMsg, livePrefetch),
             selected_agent: assistant || 'cipher',
@@ -28701,7 +28999,10 @@ Always identify yourself as QuoxCORE or QUOX.`;
     // also moves down so it records the real per-provider outcome.
 
     // Load agent identity from entity JSON (works for all agents — hardcoded and custom)
-    const entityPrompt = await getAssistantPrompt(selected_agent);
+    // Brand Canon: the org's effective brand shapes the house voice, from the verified jwtOrgId resolved above
+    // (never re-read from the body here). null (no org, unlicensed, no brand, resolve failed) = today's fixed voice.
+    const chatEffectiveBrand = await require('./lib/brandCanonClient.js').resolveBrandForPrompt(jwtOrgId);
+    const entityPrompt = await getAssistantPrompt(selected_agent, { effectiveBrand: chatEffectiveBrand });
     if (entityPrompt) {
       // STUDY-REV W3 fix #4 (2026-05-03): combine entity prompt + caller
       // system_prompt instead of overwriting. Fix #3 had a logic bug — it
@@ -29186,10 +29487,17 @@ Always identify yourself as QuoxCORE or QUOX.`;
       });
     }
 
+    // quox#2247: this non-stream turn binds the live-turn registry too, so a delegate's display block (kuma_board)
+    // and a specialist's verbatim list/table answer reach this reply as they reach a streamed one (lib/batchPassthrough.js).
+    const batchPass = require('./lib/batchPassthrough.js').bindBatchPassthrough({ orgId: jwtOrgId || null, agentId: selected_agent || 'quox', conversationIds: [session_id, effectiveSessionId] });
+    // an async chat turn (lib/chatTurns.js) hands this handler a stand-in res with no .once; release still runs in the res.json wrapper
+    if (typeof res.once === 'function') res.once('close', () => batchPass.release());
     // QMD-A: Wrap res.json to capture response data for enrichment pipeline
     const startTime = Date.now()
     const originalJson = res.json.bind(res)
     res.json = (body) => {
+      try { body = batchPass.compose(body); } catch { /* the reply stands as the model wrote it */ }
+      batchPass.release();
       const normalizedBody = (body && typeof body === 'object') ? body : { result: body };
       if (!normalizedBody.execution) {
         normalizedBody.execution = buildExecutionMeta({
@@ -29251,6 +29559,10 @@ Always identify yourself as QuoxCORE or QUOX.`;
     // carries the caller's bearer only when it is that same org+user, delegatedBearer above) + auth's answer; never
     // the body. Presentation only; the tool's own gate still decides.
     const hopInstanceAdmin = await require('./lib/turnInstanceAdmin.js').turnInstanceAdminFor({ message: prompt || userMessage || '', token: req.pluginAuth ? '' : userAccessToken, userId: jwtUserId, verify: verifyToken });
+    // quox#2174: the instance Prometheus tools are presented on this hop only for the operator org (bounded; a timeout or
+    // an error is NOT operator, fail closed). executeTool refuses them for anyone else regardless.
+    const { boundPreTurn, PRE_TURN_BOUNDS_MS: _hopPTB } = require('./lib/preTurnBound.js');
+    const hopInstanceOperator = await boundPreTurn('instance_operator', () => require('./lib/operatorOnlyTools.js').prometheusOfferAllowed({ orgId: jwtOrgId }), _hopPTB.instance_operator, { fallback: false }).catch(() => false);
     // VAULT-OAUTH-ROUTING: this hop's selection never names an agent the org is not licensed for either.
     let hopUnlicensedAgents = null;
     try { hopUnlicensedAgents = await require('./lib/agentTools.js').unlicensedAgentsFor(jwtOrgId); } catch (e) { console.warn(`[ToolOffer] hop unlicensed agents unresolved, offer unfiltered (gate still enforces): ${e && e.message}`); }
@@ -29262,7 +29574,7 @@ Always identify yourself as QuoxCORE or QUOX.`;
         // VULCAN follow-up: a delegate or service-key hop's prompt is agent-written; the human's own message decides the fetch route.
         const fetchProbeMessage = aft.hopFetchProbeMessage({ serviceHop: serviceAuth || req._delegatedHop === true, sessionId: effectiveSessionId, orgId: jwtOrgId, fallback: prompt || userMessage || '' });
         // VAULT-OAUTH-ROUTING: the org's unlicensed agents ride an ambient scope around the hop reach (never named by the widener).
-        return cto.withUnlicensedAgents(hopUnlicensedAgents, () => cto.buildPresentedCliReach({ presented: agentTools, authorizedPool: pool, message: prompt || userMessage || '', fetchProbeMessage, agent: selected_agent, fetchAllowlisted: aft.fetchAllowlistProbe(jwtOrgId), instanceAdmin: hopInstanceAdmin }));
+        return cto.withUnlicensedAgents(hopUnlicensedAgents, () => cto.buildPresentedCliReach({ presented: agentTools, authorizedPool: pool, message: prompt || userMessage || '', fetchProbeMessage, agent: selected_agent, fetchAllowlisted: aft.fetchAllowlistProbe(jwtOrgId), instanceAdmin: hopInstanceAdmin }), { instanceOperator: hopInstanceOperator === true });
       } catch (reachErr) {
         console.warn(`[ToolOffer] hop reach failed, the listed tools stand (exec stays gated): ${reachErr && reachErr.message}`);
         return { presented: agentTools, index: [], widen: null, routeSteer: '' };
@@ -30273,6 +30585,10 @@ require('./lib/proposals/draftRoute.js').mount(app, { requireServiceOrUserAuth, 
 require('./lib/proposals/routes.js').mount(app, { requireServiceOrUserAuth, onProposalChanged: () => require('./lib/proposals/inboxCards.js').defaultRunner().nudge() });
 // QINTEL-R3: the intelligence model (`quox intel`): watch targets, append-only states and hypothesis evidence.
 require('./lib/intel/routes.js').mount(app, { requireServiceOrUserAuth });
+// QINTEL-INTEL phase 1: the org's variable catalogue and the comparison matrix (`quox intel variables|compare`).
+require('./lib/intel/routes.js').mountMatrix(app, { requireServiceOrUserAuth });
+// QINTEL-INTEL phase 2: watched sources and refresh through the governed web reader (`quox intel source|refresh`).
+require('./lib/intel/routes.js').mountSources(app, { requireServiceOrUserAuth });
 // QINTEL phase 1: the org's own lens library (`quox lens add|library|edit`): name + one question, every edit a version.
 require('./lib/lensLibrary/routes.js').mount(app, { requireServiceOrUserAuth });
 // QINTEL-R4: quox outcomes (define, readings, verdict). Subjects are verified read-only against the proposals store.
@@ -30284,7 +30600,8 @@ require('./lib/proposals/seoProducer.js').mount(app, { requireServiceOrUserAuth,
 // QuoxSEO and investigations as the caller's org; writes `discovered` opportunities only, never a proposal.
 require('./lib/proposals/opportunityMiner.js').mount(app, { requireServiceOrUserAuth, sourceDeps: { seoUrl: QUOXSEO_URL, signalUrl: QUOXSIGNAL_URL } });
 // QINTEL-R4 QuoxReports: quox reports generate|list|show. Reads its sources only (proposals store, tasks, NotesQ).
-require('./lib/reports/routes.js').mount(app, { requireServiceOrUserAuth });
+// QINTEL-R5: render (html/pdf) and deliver-to-self (the caller's own email, PDF attached, AEE quox.reports.deliver).
+require('./lib/reports/routes.js').mount(app, { requireServiceOrUserAuth, audit: storeAuditEnvelope });
 
 // ── RepoBrain private repos — git credential broker (owner 2026-10-05) ────
 // The RepoBrain engine calls this, service-key authenticated, right before it
@@ -31549,15 +31866,9 @@ app.post('/chat/complete', chatLimiter, requireServiceOrUserAuth(), async (req, 
     failoverPlan = resolved.plan;
     candidates = buildCandidateChain({ plan: resolved.plan, policyContext: resolved.policyContext });
   } catch (planErr) {
-    console.warn(`[chat/complete] Policy resolution failed, defaulting to anthropic: ${planErr.message}`);
-    // BRAIN2 P4a: claude-sonnet-4-20250514 is retired (CLI 404s on it, proven
-    // live 2026-08-25); fall back to the current Sonnet alias instead.
-    // VAULT-INTEG P17: was a bare process.env read — now resolved via
-    // configResolver.getSetting(orgId, ...) (platformCapabilities.js
-    // ANTHROPIC_MODEL), called fresh on every request that falls into this
-    // catch branch.
-    const anthropicModelDefault = configResolver.getSetting(orgId || null, 'ANTHROPIC_MODEL').value || 'claude-sonnet-5';
-    candidates = [{ provider: 'anthropic', model: requestedModelRaw || anthropicModelDefault, source: 'default' }];
+    // FND_01M9914MQXEV82GKM7AZPE5G8D (VULCAN): a failed plan fails CLOSED; a default would drop the org's routing policy.
+    console.warn(`[chat/complete] Policy resolution failed, request refused (fail closed): ${planErr.message}`);
+    return res.status(503).json({ success: false, error: 'policy_plan_failed', message: 'Your organisation\'s model policy could not be checked, so this request did not run. Please try again.' });
   }
 
   // QLLAMA-P1d: a local request the resolver swapped for a cloud default (or whose plan failed), or
@@ -31671,6 +31982,18 @@ const { registerWebhook: registerTelegramWebhook, setCommands: setTelegramComman
 // owner chat), so setup, deactivate, bind-owner and send-owner need a HUMAN INSTANCE ADMIN or a service-key caller
 // (the TG_BACKEND=botapi shell shim calls send-owner with X-Service-Key). Any other signed-in user gets 403.
 // requireInstanceAdminMw is a hoisted function declaration further down this file.
+// FND_01M9599X842WNR4CC5C4EC5N0W (TRUST-LAYER 2026-12-06): instance-wide AEE admin routes (the cross-org orphans list,
+// the on-demand retention GC run) pass only a BARE service key, i.e. an internal job that names no acting user, or a
+// human instance admin. A service-key call carrying X-Org-Id / X-User-Id acts for a user, so it goes through
+// requireInstanceAdminMw, which accepts only a human session and therefore refuses it (fail closed).
+// requireInstanceAdminMw is a hoisted function declaration further down this file.
+async function requireBareServiceOrInstanceAdminMw(req, res, next) {
+  const h = req.headers || {};
+  const names = (k) => typeof h[k] === 'string' && h[k].trim() !== '';
+  if (req.service === true && !names('x-org-id') && !names('x-user-id')) return next();
+  return requireInstanceAdminMw(req, res, next);
+}
+
 async function requireServiceOrInstanceAdminMw(req, res, next) {
   if (req.service === true) return next();
   return requireInstanceAdminMw(req, res, next);
@@ -31799,7 +32122,7 @@ app.post('/webhook/telegram/deactivate', requireServiceOrUserAuth(), requireServ
   }
 });
 
-app.get('/webhook/telegram/info', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/webhook/telegram/info', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const config = await getWebhookConfig();
     const botToken = config.bot_token;
@@ -31843,8 +32166,9 @@ app.post('/webhook/telegram/:botId?', express.json(), (req, res) => {
 // a user JWT).
 
 const sessionLeaseStore = require('./lib/telegramPro/sessionLeaseStore');
+const { sessionLeaseOperatorGate } = require('./lib/telegramPro/sessionLeaseGate'); // VULCAN FND_01M954NREV7F7K9M8SH9J9S2SK: operator only
 
-app.post('/session-leases/acquire', requireServiceOrUserAuth(), (req, res) => {
+app.post('/session-leases/acquire', requireServiceOrUserAuth(), sessionLeaseOperatorGate(), (req, res) => {
   const { terminal, session_id, host, stream } = req.body || {};
   if (!terminal || !session_id) {
     return res.status(400).json({ error: 'terminal and session_id are required' });
@@ -31857,7 +32181,7 @@ app.post('/session-leases/acquire', requireServiceOrUserAuth(), (req, res) => {
   res.json(result);
 });
 
-app.post('/session-leases/heartbeat', requireServiceOrUserAuth(), (req, res) => {
+app.post('/session-leases/heartbeat', requireServiceOrUserAuth(), sessionLeaseOperatorGate(), (req, res) => {
   const { terminal, lease_id } = req.body || {};
   if (!terminal || !lease_id) {
     return res.status(400).json({ error: 'terminal and lease_id are required' });
@@ -31867,7 +32191,7 @@ app.post('/session-leases/heartbeat', requireServiceOrUserAuth(), (req, res) => 
   res.json(result);
 });
 
-app.post('/session-leases/release', requireServiceOrUserAuth(), (req, res) => {
+app.post('/session-leases/release', requireServiceOrUserAuth(), sessionLeaseOperatorGate(), (req, res) => {
   const { terminal, lease_id } = req.body || {};
   if (!terminal || !lease_id) {
     return res.status(400).json({ error: 'terminal and lease_id are required' });
@@ -31877,7 +32201,7 @@ app.post('/session-leases/release', requireServiceOrUserAuth(), (req, res) => {
   res.json(result);
 });
 
-app.get('/session-leases', requireServiceOrUserAuth(), (req, res) => {
+app.get('/session-leases', requireServiceOrUserAuth(), sessionLeaseOperatorGate(), (req, res) => {
   res.json({ leases: sessionLeaseStore.list() });
 });
 
@@ -31895,7 +32219,7 @@ app.get('/session-leases', requireServiceOrUserAuth(), (req, res) => {
 
 const onboardingService = require('./lib/telegramPro/onboardingService');
 
-app.get('/telegram-pro/onboarding/status', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/telegram-pro/onboarding/status', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const status = await onboardingService.getOnboardingStatus({ botId: req.query.bot_id || undefined });
     res.json(status);
@@ -31964,7 +32288,7 @@ app.post('/telegram-pro/send-owner', requireServiceOrUserAuth(), requireServiceO
 const pollingManager = require('./lib/telegramPro/pollingManager');
 const telegramProStore = require('./lib/telegramPro/telegramProStore');
 
-app.post('/telegram-pro/polling/start', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/telegram-pro/polling/start', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   const botId = req.body?.bot_id;
   if (!botId) {
     return res.status(400).json({ error: 'bot_id is required' });
@@ -31986,7 +32310,7 @@ app.post('/telegram-pro/polling/start', requireServiceOrUserAuth(), async (req, 
   }
 });
 
-app.post('/telegram-pro/polling/stop', requireServiceOrUserAuth(), (req, res) => {
+app.post('/telegram-pro/polling/stop', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, (req, res) => {
   const botId = req.body?.bot_id;
   if (!botId) {
     return res.status(400).json({ error: 'bot_id is required' });
@@ -31996,7 +32320,7 @@ app.post('/telegram-pro/polling/stop', requireServiceOrUserAuth(), (req, res) =>
   res.json({ ok: true, stopped, bot_id: botId });
 });
 
-app.get('/telegram-pro/polling/status', requireServiceOrUserAuth(), (req, res) => {
+app.get('/telegram-pro/polling/status', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, (req, res) => {
   try {
     const polling = pollingManager.listPolling();
     const modes = telegramProStore.listModes();
@@ -32182,7 +32506,7 @@ app.post('/webhook/discord/relay', express.json(), (req, res) => {
 });
 
 // Setup: verify bot token and register /ask slash command
-app.post('/webhook/discord/setup', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/webhook/discord/setup', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const { bot_token, public_key, application_id } = req.body;
     if (!bot_token) {
@@ -32243,7 +32567,7 @@ app.post('/webhook/discord/setup', requireServiceOrUserAuth(), async (req, res) 
 });
 
 // Deactivate Discord webhook
-app.post('/webhook/discord/deactivate', requireServiceOrUserAuth(), async (req, res) => {
+app.post('/webhook/discord/deactivate', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const authBaseUrl = `http://${process.env.AUTH_HOST || 'auth'}:${process.env.AUTH_PORT || '3101'}`;
     await fetch(`${authBaseUrl}/api/internal/discord-webhook-config`, {
@@ -32264,7 +32588,7 @@ app.post('/webhook/discord/deactivate', requireServiceOrUserAuth(), async (req, 
 });
 
 // Discord webhook info
-app.get('/webhook/discord/info', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/webhook/discord/info', requireServiceOrUserAuth(), requireBareServiceOrInstanceAdminMw, async (req, res) => {
   try {
     const config = await getDiscordWebhookConfig();
     if (!config.bot_token) {
@@ -34014,7 +34338,7 @@ app.delete('/api/v1/admin/plugins/:pluginId/backend', requireServiceOrUserAuth()
 /**
  * GET /api/v1/admin/plugins/backends — List all registered plugin backends + health
  */
-app.get('/api/v1/admin/plugins/backends', requireServiceOrUserAuth(), (req, res) => {
+app.get('/api/v1/admin/plugins/backends', requireServiceOrUserAuth(), requireInstanceAdminMw, (req, res) => {
   res.json({ success: true, backends: listPluginBackends() });
 });
 
@@ -34106,7 +34430,7 @@ app.post('/api/v1/admin/plugins/:pluginId/tools', requireServiceOrUserAuth(), _p
 /**
  * GET /api/v1/admin/plugins/:pluginId/health — Health check a specific plugin backend
  */
-app.get('/api/v1/admin/plugins/:pluginId/health', requireServiceOrUserAuth(), async (req, res) => {
+app.get('/api/v1/admin/plugins/:pluginId/health', requireServiceOrUserAuth(), requireInstanceAdminMw, async (req, res) => {
   const { pluginId } = req.params;
   const result = await healthCheckPlugin(pluginId);
   res.json({ success: true, pluginId, ...result });
@@ -34606,7 +34930,9 @@ app.use('/github', requireServiceOrUserAuth(), requirePluginEntitlement('github'
 // /collector/ passthrough (i.e. browser calls /collector/api/quoxbox/*).
 // LL-6d: gated on the 'quoxbox-macmini' entitlement — a stripped first-party
 // plugin (LL-7i1), so an entitled org resolves once provisioned and passes.
-app.use('/api/quoxbox', requireServiceOrUserAuth(), requirePluginEntitlement('quoxbox-macmini'), quoxboxProxyRoutes);
+// VULCAN FND_01M9599WFA5QK8E27KMA2335KP: the gateway is the operator's one Mac mini, so after the entitlement only the
+// operator org (or an instance admin) with a human admin/owner role passes. See lib/quoxboxOperatorGate.js.
+app.use('/api/quoxbox', requireServiceOrUserAuth(), requirePluginEntitlement('quoxbox-macmini'), ...quoxboxOperatorGate(), quoxboxProxyRoutes);
 
 // ============================================================================
 // STUDY-REV P6.C — QuoxFlow evidence + observations proxy
@@ -35045,11 +35371,16 @@ app.use((err, req, res, next) => {
 
 // ============================================================================
 // P10.I-3: Quox Brain suggestions API
-//   GET  /api/suggestions/list?orgId=:id&tier=:tier → top-3 active suggestions
-//   POST /api/suggestions/dismiss                   → write 7-day sticky
+//   GET  /api/suggestions/list   → top-3 active suggestions
+//   POST /api/suggestions/dismiss → write 7-day sticky
+// quox#489: the org is the token's org and the tier is derived HERE from the
+// org's entitlement, never read from the request. The Brain rules sold on the
+// Compliance Suite card (crystal promotion) fire only for a suite licence.
 // ============================================================================
 if (aeeDb) {
-  mountSuggestionsRoutes(app, aeeDb, requireServiceOrUserAuth);
+  mountSuggestionsRoutes(app, aeeDb, requireServiceOrUserAuth, {
+    resolveTier: async (orgId) => ((await isPluginLicensedForOrg(orgId, 'aocl-compliance-suite')) ? 'tier_a' : 'tier_free'),
+  });
   console.log('[QuoxBrain] Suggestions routes mounted');
 } else {
   console.warn('[QuoxBrain] aeeDb unavailable — suggestions routes skipped');
@@ -35180,11 +35511,11 @@ server.listen(PORT, '0.0.0.0', () => {
   }
   // WAZ-2: one-time env -> owner-org vault import (idempotent, bounded retries, no values logged).
   if (process.env.WAZUH_HOST && process.env.WAZUH_API_PASSWORD) {
-    setTimeout(() => {
+    setTimeout(collectorJobs.wrap('wazuh-env-import-once', () => {
       require('./lib/wazuhEnvImport.js').importWazuhEnvOnce({
         emit: (intent, payload) => { try { storeAuditEnvelope({ type: 'event', from: 'system', to: 'agent.argus', intent, corr: `WAZ_${Date.now()}`, payload }); } catch (e) { console.error('[WazuhEnvImport] AEE emit failed:', e.message); } },
       }).catch((e) => console.error('[WazuhEnvImport] boot import failed:', e.message));
-    }, 10000);
+    }), 10000);
   }
   // QLOOP durability: this process just started, so any core-local loop still marked running lost its child. Resume it
   // from its last witnessed turn or end it with a named reason (never leave it streaming forever).
@@ -35223,15 +35554,20 @@ server.listen(PORT, '0.0.0.0', () => {
       // before re-emitting; if WARD never initializes (no-ward deployment),
       // re-emit anyway — a stored receipt beats a lost one, and the
       // reconciler keeps the unwitnessed state visible.
-      try {
-        const ward = await getWardService();
-        for (let i = 0; i < 30; i++) {
-          if (ward && typeof ward.getHookChainId === 'function' && ward.getHookChainId()) break;
-          await new Promise((r) => setTimeout(r, 1000));
-        }
-      } catch { /* no ward module — proceed, stored beats lost */ }
       // COLLECTOR-RES P0c: boot catch-up, not boot rush: waits for serving, one catch-up job at a time (jobRunner).
-      const reRes = await collectorJobs.catchup('evidence-outbox-boot-reemit', () => collectorJobs.run('evidence-outbox-boot-reemit', () => reEmitOwedReceiptsNow(200)));
+      // COLLECTOR-RES P1b: the bounded WARD wait is part of the job, so the api role skips the wait with the re-emit
+      // (the runner resolves { skipped: 'role' } without running this function) and the boot-timer inventory ties the
+      // 1 s sleep to this catch-up job. WARD is normally initialised long before serving, so the loop ends at once.
+      const reRes = await collectorJobs.catchup('evidence-outbox-boot-reemit', async () => {
+        try {
+          const ward = await getWardService();
+          for (let i = 0; i < 30; i++) {
+            if (ward && typeof ward.getHookChainId === 'function' && ward.getHookChainId()) break;
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+        } catch { /* no ward module: proceed, stored beats lost */ }
+        return collectorJobs.run('evidence-outbox-boot-reemit', () => reEmitOwedReceiptsNow(200));
+      });
       if (reRes.reEmitted > 0 || reRes.stillOwed > 0) {
         console.warn(`[AEE] WP4.1b evidence-outbox recovery: ${reRes.delivered}/${reRes.reEmitted} owed receipts re-emitted, ${reRes.stillOwed} still owed`);
       }
@@ -35284,7 +35620,7 @@ server.listen(PORT, '0.0.0.0', () => {
       catch (e) { console.warn('[ApprovalExpiry] tick failed:', e && e.message); }
       finally { _expiryRunning = false; }
     };
-    setInterval(_expiryTick, 5 * 60 * 1000).unref?.();
+    setInterval(collectorJobs.wrap('approval-expiry-sweep', _expiryTick), 5 * 60 * 1000).unref?.();
     console.log('[ApprovalExpiry] stale execution-approval sweeper armed (1h TTL, every 5 min after a 30-60 min boot settle, chunked walk)');
   } catch (axErr) {
     console.warn('[ApprovalExpiry] sweeper failed to arm:', axErr.message);
@@ -35309,6 +35645,7 @@ server.listen(PORT, '0.0.0.0', () => {
           return;
         }
         const { createEvidenceReconciler, OPEN_QTRUST_INCIDENTS_SQL } = require('./lib/evidenceReconciler.js');
+        const aeeRetentionBoundary = require('./lib/aeeRetentionBoundary.js').createRetentionBoundary({ db: aeeDb });
         const { reconcilerEnvelopeFromRow } = require('./lib/reconcilerEnvelopeSource.js');
         _evidenceReconciler = createEvidenceReconciler({
           aeeDb,
@@ -35332,23 +35669,20 @@ server.listen(PORT, '0.0.0.0', () => {
               return reconcilerEnvelopeFromRow(row, decryptEnvelopeRow);
             } catch { return null; }
           },
-          // Retention floor = oldest surviving envelope ts. The AEE store
-          // prunes while the WARD chain is append-only, so a missing source
-          // OLDER than this is retention, not tamper (the first live run
-          // raised 40+ false 'cannot be read' incidents over pruned rows).
-          // Cached 1h — MIN(ts) walks the table.
+          // Retention floor (AEE retention plan step 3a, VULCAN gate): the EXPLICIT, durable boundary in
+          // aee_retention_boundary, never the live MIN(ts) of surviving rows. The AEE store prunes while the
+          // WARD chain is append-only, so a missing source OLDER than the floor is retention, not tamper (the
+          // first live run raised 40+ false 'cannot be read' incidents over pruned rows). The floor is frozen
+          // from MIN(ts) once (idx_ts seek) and only advanceArchivedBoundary with a manifest moves it, so a
+          // deletion of old rows can no longer pull the floor forward and pass as retention. Cached 1 h.
           getRetentionFloorTs: (() => {
-            let cached = null, cachedAt = 0;
+            let last = null;
             return () => {
-              try {
-                if (!cached || (Date.now() - cachedAt) > 3600000) {
-                  cached = aeeDb.prepare('SELECT MIN(ts) m FROM envelopes').get().m || null;
-                  cachedAt = Date.now();
-                }
-              } catch { /* keep last */ }
-              return cached;
+              try { last = aeeRetentionBoundary.getFloorTs(); } catch { /* keep last */ }
+              return last;
             };
           })(),
+          getRetentionBoundary: () => aeeRetentionBoundary.getBoundary(),
           config: {
             // QUOXTRUST D3 (2026-09-29): the source-loss fix epoch. A missing
             // source for a WARD entry witnessed BEFORE this instant is the KNOWN,
@@ -35368,7 +35702,12 @@ server.listen(PORT, '0.0.0.0', () => {
         const RECON_BASE_MS = 5 * 60 * 1000;
         const RECON_MAX_MS = 60 * 60 * 1000;
         let reconDelay = RECON_BASE_MS;
-        const reconLoop = async () => {
+        // COLLECTOR-RES P1b (VULCAN note): this job RE-ARMS ITSELF from inside the wrapped callback (the setTimeout
+        // below), so its inner catch is deliberate and must stay: if a throw reached the runner, the runner would
+        // back the job off or retire it, the re-arm line would never run again, and the reconciler would stop for
+        // good until the next boot. Its own triad is reconDelay (doubling to RECON_MAX_MS). Do not remove the
+        // catch the way the wazuh and quoxseo jobs' catches were removed.
+        const reconLoop = collectorJobs.wrap('evidence-reconciler-tick', async () => {
           try {
             const flushed = reEmitOwedReceiptsNow(100);
             // Hand the loop back between the synchronous re-emit and the reconciler pass.
@@ -35388,7 +35727,7 @@ server.listen(PORT, '0.0.0.0', () => {
           }
           const t = setTimeout(reconLoop, reconDelay);
           if (t.unref) t.unref();
-        };
+        });
         // 2026-11-09: the first tick was armed 90 s after every boot and froze the loop ~10.6 s after the
         // 21:19:50 boot. A boot never triggers it now: the first tick waits a 30-60 min jittered settle
         // (state is persisted in evidence_reconciliation_state, so it resumes where the last process stopped).
@@ -35465,6 +35804,9 @@ server.listen(PORT, '0.0.0.0', () => {
     // TRUST-LAYER P2: trust.signer_mode (default local) and the quox-signer facade used in signer mode.
     signerMode: trustSignerMode,
     signer: trustSigner.facade,
+    // COLLECTOR-RES P1c: one WARD background writer. The api role initialises WARD for request-path witnesses but
+    // arms neither the tip publish backfill nor the source-counts rollup backfill; the worker (or 'all') does.
+    backgroundWriters: armsBackgroundJobs(COLLECTOR_ROLE),
   })
     .then(() => {
       // VULCAN FND_01M7391KT61BM0RDQDD6SAAZZ5: POST /ward/verify of a chain outside the caller's own org
@@ -35490,7 +35832,10 @@ server.listen(PORT, '0.0.0.0', () => {
       // FND_01M85RQW698NNFTKPZFB4V3TRC: retry WARD tips whose sink publish failed (bounded, backoff, retirement;
       // services/ward/lib/tipPublish.js). On by default like the evidence reconciler; state on /health under
       // ward_hooks.tipPublishBackfill. A boot never triggers it: the first tick waits the 30 to 60 min settle.
-      if (typeof wardHooksModule.startTipPublishBackfill === 'function') {
+      // COLLECTOR-RES P1c: a WARD background writer runs in one process only; the api role arms none of them.
+      if (!armsBackgroundJobs(COLLECTOR_ROLE)) {
+        console.log('[WARD] role api: background writers (tip publish backfill, source-counts backfill) are not armed in this process; the worker runs them');
+      } else if (typeof wardHooksModule.startTipPublishBackfill === 'function') {
         const { reconcilerSettleMs } = require('./lib/evidenceReconcilerSchedule.js');
         const firstDelayMs = reconcilerSettleMs();
         const st = wardHooksModule.startTipPublishBackfill({ firstDelayMs });

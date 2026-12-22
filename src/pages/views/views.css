@@ -8281,6 +8281,20 @@
     max-width: 100%;
 }
 
+/* NQ-KUMA-11 polish: the uptime board in chat (a code fence whose first line is the board header), coloured from its glyphs by kumaBoardTokens.js. */
+.message-text .kuma-board { line-height: 1.35; }
+.message-text .kuma-board code { white-space: pre; font-variant-ligatures: none; }
+.message-text .kuma-board .kb-ok { color: var(--status-online, #30ff90); }
+.message-text .kuma-board .kb-warn { color: var(--status-warning, #f59e0b); }
+.message-text .kuma-board .kb-error { color: var(--status-error, #ef4444); }
+.message-text .kuma-board .kb-info { color: var(--q-indigo, #6366f1); }
+.message-text .kuma-board .kb-spark { color: var(--status-active, #38bdf8); }
+/* Owner rule: no grey text. Secondary lines keep the full text colour; the column header takes the label hue. */
+.message-text .kuma-board .kb-muted { color: inherit; }
+.message-text .kuma-board .kb-label { color: #a5b4fc; font-weight: 600; }
+.message-text .kuma-board .kb-name { font-weight: 600; }
+.message-text .kuma-board .kb-brand { color: var(--q-teal, #06b6d4); font-weight: 600; }
+
 .chat-table {
     width: 100%;
     border-collapse: collapse;

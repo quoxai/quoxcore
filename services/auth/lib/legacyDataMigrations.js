@@ -671,19 +671,26 @@ export function backfillWidgetIdentitySecrets(database) {
  * CHECK (status IN (...)) and SQLite cannot ALTER a CHECK, so rebuild the table
  * with the widened list, using the documented 12-step procedure
  * (foreign_keys OFF around the swap; indexes recreated). Idempotent: a table
- * whose CHECK already allows 'degraded' is left alone.
+ * whose CHECK already allows 'degraded' and 'deferred' is left alone.
+ *
+ * HYP-BACKUP-DEFERRED (owner card 01M9RE9S46BZXDKY5FJHE10AT1): also 'deferred' (aee.db skipped by the
+ * size guard and covered by the fresh verified weekly copy; see lib/backupStatus.js). A table that
+ * already has 'degraded' gains only 'deferred'.
  */
+const WIDENED_BACKUP_STATUSES = ['degraded', 'deferred'];
 export function widenBackupsStatusCheck(database) {
     const row = database.prepare(
         `SELECT sql FROM sqlite_master WHERE type='table' AND name='backups'`
     ).get();
-    if (!row || !row.sql || row.sql.includes("'degraded'")) return;
+    if (!row || !row.sql) return;
+    const missing = WIDENED_BACKUP_STATUSES.filter((st) => !row.sql.includes(`'${st}'`));
+    if (missing.length === 0) return;
 
     const widened = row.sql
         .replace(/CHECK\s*\(\s*status\s+IN\s*\(([^)]*)\)\s*\)/i,
-            (m, list) => `CHECK (status IN (${list.trim()}, 'degraded'))`)
+            (m, list) => `CHECK (status IN (${list.trim()}, ${missing.map((st) => `'${st}'`).join(', ')}))`)
         .replace(/CREATE TABLE\s+(IF NOT EXISTS\s+)?"?backups"?/i, 'CREATE TABLE backups_new');
-    if (!widened.includes("'degraded'")) {
+    if (!missing.every((st) => widened.includes(`'${st}'`))) {
         console.warn('[legacyDataMigrations] widenBackupsStatusCheck: status CHECK not found, leaving table as-is');
         return;
     }
@@ -702,7 +709,7 @@ export function widenBackupsStatusCheck(database) {
             database.exec('ALTER TABLE backups_new RENAME TO backups');
             for (const idx of indexes) database.exec(idx);
         })();
-        console.log("GRIPE-710: backups.status CHECK widened to allow 'degraded'");
+        console.log(`GRIPE-710/HYP-BACKUP-DEFERRED: backups.status CHECK widened to allow ${missing.join(', ')}`);
     } finally {
         database.pragma('foreign_keys = ON');
     }

@@ -2,7 +2,7 @@
 import {flattenPath,sampleShape} from '../design/stage3/svg-coverage.js';
 import {makeField,fieldToCells} from '../vendor/quox-dragon/qart.js';
 const attr=(s,k)=>s.match(new RegExp(`(?:^|\\s)${k}="([^"]*)"`))?.[1];
-export function parseSvgRig(svg){
+export function parseSvgRig(svg,{requireEyes=true}={}){
  if(!svg.includes('viewBox="0 0 800 480"'))throw Error('Expected authored 800x480 master');
  const ids=new Set(),groups=new Map(),stack=[];
  for(const [tag]of svg.matchAll(/<g\s[^>]*>|<\/g>|<path\s[^>]*\/>/g)){
@@ -20,7 +20,7 @@ export function parseSvgRig(svg){
   const name=p.id.slice(0,-11),white=paths.find(p=>p.id===name+'-eye-white'),pupil=paths.find(p=>p.id===name+'-pupil');
   if(!white||!pupil)throw Error('Every eye needs white and pupil');return {name,socket:p,white,pupil};
  });
- if(!paths.length||!eyes.length)throw Error('Missing anatomy or eyes');
+ if(!paths.length||(requireEyes&&!eyes.length))throw Error('Missing anatomy or eyes');
  const points=paths.flatMap(p=>p.polygons.flat());
  const x=points.map(p=>p[0]),y=points.map(p=>p[1]);
  return {paths,eyes,bounds:{left:Math.min(...x),top:Math.min(...y),right:Math.max(...x),bottom:Math.max(...y)}};
@@ -34,7 +34,22 @@ export function renderSvgRig(rig,{cols=39,rows=11,mono=false}={}){
  const field=makeField(W,H),labels=new Array(W*H).fill(''),colour=new Array(W*H).fill(null);
  const coverage=p=>{const indices=[];sampleShape(p.polygons,{...geometry,stroke:p.stroke},(x,y)=>indices.push(y*W+x));return indices;};
  const eyeIds=new Set(rig.eyes.flatMap(e=>[e.socket.id,e.white.id,e.pupil.id]));
- function paint(p){for(const i of coverage(p)){field.v[i]=p.erase?0:1;labels[i]=p.id;colour[i]=p.rgb;}}
+ const highlights=new Map();
+ let tintLayer=0;
+ function paint(p){
+  if(p.tint&&mono)return;
+  if(p.tint)tintLayer++;
+  for(const i of coverage(p)){
+   if(p.tint){
+    if(field.v[i]&&labels[i]===p.tint){colour[i]=p.rgb;highlights.set(i,tintLayer);}
+   }else{
+    field.v[i]=p.erase?0:1;
+    labels[i]=p.id;
+    colour[i]=p.rgb;
+    highlights.delete(i);
+   }
+  }
+ }
  for(const p of rig.paths)if(!eyeIds.has(p.id))paint(p);
  // Track eye cells for diagnostics; carve only the curved socket coverage.
  const owned=new Set();
@@ -57,7 +72,7 @@ export function renderSvgRig(rig,{cols=39,rows=11,mono=false}={}){
  const frame=fieldToCells(field,{color:false,quant:false});let ink=0;
  for(let y=0;y<rows;y++)for(let x=0;x<cols;x++){
   const c=frame[y][x];c.bg=null;c.rgb=null;let chosen=-1,rank=-1;
-  for(let dy=0;dy<4;dy++)for(let dx=0;dx<2;dx++){const i=(y*4+dy)*W+x*2+dx;if(!field.v[i])continue;const r=labels[i].endsWith('-eye-white')?2:1;if(r>rank){rank=r;chosen=i;}}
+  for(let dy=0;dy<4;dy++)for(let dx=0;dx<2;dx++){const i=(y*4+dy)*W+x*2+dx;if(!field.v[i])continue;const r=labels[i].endsWith('-eye-white')?Infinity:highlights.get(i)||0;if(r>rank){rank=r;chosen=i;}}
   if(chosen>=0){ink++;if(!mono)c.rgb=[...colour[chosen]];}
  }
  return {ok:true,frame,geometry,metrics:{cols,rows,ink,pupilDots,eyeOwnedCells:owned.size},visualOnly:true,demo:true};

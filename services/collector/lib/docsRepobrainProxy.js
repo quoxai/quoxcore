@@ -125,6 +125,37 @@ async function queryRepobrain({ question, target = 'quox-dashboard', maxSnippets
   return { status: res.status, ok: res.ok, body, base };
 }
 
+// FND_01MACGN5823NP4BGNAQSX28SVS: this route reached the bundled RepoBrain
+// engine with only the default-deny gate in front of it, so any org could
+// search any target (a scratch org got snippets from quox-dashboard). It now
+// gates exactly like the /api/v1/nucleus/* proxy (server.js): an org is
+// required, the quox-nucleus licence is required (fail closed, same message),
+// and a target the caller's org cannot see answers the engine's own "not
+// found" (nucleusProxyScope.hiddenTargetResponse), all before any fetch.
+const NUCLEUS_PLUGIN_ID = 'quox-nucleus';
+const NUCLEUS_UNLICENSED = 'RepoBrain is not licensed for this organisation';
+let configuredLicenceCheck = null;
+// Tests inject a checker; null restores the shared licence gate.
+function configureDocsSearchLicence(fn) { configuredLicenceCheck = typeof fn === 'function' ? fn : null; }
+async function nucleusLicensed(orgId, check) {
+  try {
+    const fn = check || configuredLicenceCheck || require('./licenseGate.js').isPluginLicensed;
+    return (await fn(orgId, NUCLEUS_PLUGIN_ID)) === true;
+  } catch {
+    return false; // fail closed, like the proxy
+  }
+}
+
+// Same trust boundary as the nucleus proxy's resolveNucleusOrgId
+// (feedApiHandlers.resolveOrgId): the JWT org wins; a service caller may name
+// the org via query. Copied, not required, because feedApiHandlers loads
+// utils/httpAuth.js, which exits the process when no JWT secret is set.
+function resolveCallerOrgId(req) {
+  if (req.user && req.user.org_id) return req.user.org_id;
+  if (req.service) return (req.query && req.query.org_id) || (req.body && req.body.org_id) || null;
+  return null;
+}
+
 function createDocsSearchHandler(deps = {}) {
   return async function docsSearchHandler(req, res) {
     const q = req.query && req.query.q;
@@ -132,6 +163,25 @@ function createDocsSearchHandler(deps = {}) {
 
     if (!q || typeof q !== 'string') {
       return res.status(400).json({ error: 'missing_query', detail: 'q is required' });
+    }
+
+    const orgId = (deps.resolveOrgId || resolveCallerOrgId)(req);
+    if (!orgId) {
+      return res.status(401).json({ error: 'Organisation context required for RepoBrain' });
+    }
+    if (!(await nucleusLicensed(orgId, deps.isLicensed))) {
+      return res.status(403).json({ error: NUCLEUS_UNLICENSED });
+    }
+    const { makeTargetVisibility } = require('./nucleusTargetScope');
+    const isVisible = makeTargetVisibility({
+      orgId,
+      ...(deps.ownerOrgId !== undefined ? { ownerOrgId: deps.ownerOrgId } : {}),
+      ...(typeof deps.ownerOf === 'function' ? { ownerOf: deps.ownerOf } : {}),
+    });
+    if (!isVisible(repo)) {
+      const { hiddenTargetResponse } = require('./nucleusProxyScope');
+      const r = hiddenTargetResponse('POST', `/api/targets/${repo}/query`, repo);
+      return res.status(r.status).json(r.body);
     }
 
     try {
@@ -151,4 +201,6 @@ module.exports = {
   resolveRepobrainBase,
   queryRepobrain,
   createDocsSearchHandler,
+  configureDocsSearchLicence,
+  resolveCallerOrgId,
 };

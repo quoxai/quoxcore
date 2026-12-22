@@ -439,6 +439,54 @@ export function registerAuthCommands(program, ctx) {
       printSuccess(`Account created for ${options.email}. Check your email for verification.`);
     });
 
+  // GAP-CLOSE (QUOXON/SEER): verify the signup email from the terminal, no browser and
+  // no stored session needed. The token is sent once and never printed back.
+  // (`quox admin verify-email` is the separate instance-admin override.)
+  const wantsJson = () => {
+    const o = program.opts();
+    return Boolean(o.json || o.output === 'json');
+  };
+
+  program
+    .command('verify-email')
+    .description('Verify your email with the token from the verification email (works before you are logged in)')
+    .argument('<token>', 'the token from the verification link (the part after token=)')
+    .action(async (token) => {
+      const ep = resolveEndpoint('auth.verify-email');
+      try {
+        await client.post(ep.path, { service: ep.service, body: { token }, noAuth: true });
+      } catch (err) {
+        const code = err?.body?.error || err?.code;
+        if (err?.status === 400 && (code === 'invalid_token' || code === 'token_expired' || code === 'validation_error')) {
+          const why = code === 'token_expired'
+            ? 'That verification token has expired.'
+            : 'That verification token is not valid (it may have been used already or replaced by a newer one).';
+          throw new QuoxUserError(`${why} Get a new link with: quox resend-verification <your email>`, { code, status: 400 });
+        }
+        throw err;
+      }
+      if (wantsJson()) {
+        console.log(JSON.stringify({ ok: true, message: 'Email verified' }, null, 2));
+        return;
+      }
+      printSuccess('Email verified. You can now log in with: quox login');
+    });
+
+  program
+    .command('resend-verification')
+    .description('Send a new email verification link to the address you signed up with (works before you are logged in)')
+    .argument('<email>', 'the email address you signed up with')
+    .action(async (email) => {
+      const ep = resolveEndpoint('auth.resend-verification');
+      const data = await client.post(ep.path, { service: ep.service, body: { email }, noAuth: true });
+      const message = data?.message || 'If the email exists, a verification link has been sent';
+      if (wantsJson()) {
+        console.log(JSON.stringify({ ok: true, email, message }, null, 2));
+        return;
+      }
+      printSuccess(`If ${email} has an unverified account, a new verification link is on its way. Then run: quox verify-email <token>`);
+    });
+
   // quox mfa
   const mfa = program
     .command('mfa')

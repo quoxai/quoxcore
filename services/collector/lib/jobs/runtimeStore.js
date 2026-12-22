@@ -13,18 +13,34 @@ const Database = require('better-sqlite3');
 // RUNTIME_STORE_FLUSH_MS, or at once when RUNTIME_STORE_BUFFER_CAP are pending; every read flushes first, so a
 // reader still sees each accepted record; close() flushes. Settings, boots and parity rows stay immediate (rare,
 // and the read switch must be durable the moment it is set).
+const { createDurableJobs } = require('./durableJobs.js');
 const RUNTIME_STORE_FLUSH_MS = 5000;
 const RUNTIME_STORE_BUFFER_CAP = 200;
 // VULCAN on a87e2f288: the block that explains a crash is the one a buffer loses. A block at or above this many
 // milliseconds (the degraded threshold, the blocks `quox collector status` counts) is written at once, with
 // whatever else is pending; smaller blocks and job runs stay buffered.
 const RUNTIME_STORE_IMMEDIATE_BLOCK_MS = 1000;
+// COLLECTOR-RES 2026-12-11: the WAL checkpoint (SQLite's default: inside whichever commit crosses 1000 WAL pages, with
+// an fsync of the WAL and the database file) runs on a worker thread instead (lib/jobs/runtimeCheckpointRunner.js).
+// HYPERION's 2026-12-07 profile showed the flush commits costing 2.69 s of main-thread time in 90 s in 9 spiky IO
+// stalls (1347 ms the largest) while the inserts cost 0.09 s. The main connection keeps auto-checkpointing until the
+// worker's FIRST successful checkpoint, and gets it back the moment the worker retires, errors, exits or goes silent
+// (the staleness watchdog below), so the WAL stays bounded in every state.
+const RUNTIME_STORE_AUTOCHECKPOINT_PAGES = 1000;
+const { startCheckpointRunner, RUNTIME_STORE_CHECKPOINT_MS, CHECKPOINT_BACKOFF_CAP_MS } = require('./runtimeCheckpointRunner');
+// VULCAN on 9efeb8313: a worker HUNG inside the checkpoint fsync (the very disk stall this targets) neither reports nor
+// exits, so without a main-side watchdog wal_autocheckpoint would stay off and the WAL would grow without bound. The
+// store checks staleness on every flush (the moment the WAL grows): no report for longer than the worker's backoff cap
+// plus two intervals means the worker is treated as dead, autocheckpoint returns to the main connection and the thread
+// is terminated.
+const RUNTIME_STORE_CHECKPOINT_STALE_MS = CHECKPOINT_BACKOFF_CAP_MS + 2 * RUNTIME_STORE_CHECKPOINT_MS;
 
-function openRuntimeStore(dbPath, { maxBlocks = 500, maxRuns = 2000, maxBoots = 50, flushMs = RUNTIME_STORE_FLUSH_MS, bufferCap = RUNTIME_STORE_BUFFER_CAP, immediateBlockMs = RUNTIME_STORE_IMMEDIATE_BLOCK_MS, setTimeoutFn = setTimeout } = {}) {
+function openRuntimeStore(dbPath, { maxBlocks = 500, maxRuns = 2000, maxBoots = 50, flushMs = RUNTIME_STORE_FLUSH_MS, bufferCap = RUNTIME_STORE_BUFFER_CAP, immediateBlockMs = RUNTIME_STORE_IMMEDIATE_BLOCK_MS, setTimeoutFn = setTimeout, checkpointRunner = startCheckpointRunner, checkpointMs = RUNTIME_STORE_CHECKPOINT_MS, checkpointStaleMs = RUNTIME_STORE_CHECKPOINT_STALE_MS, now = Date.now } = {}) {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('busy_timeout = 2000');
+  db.pragma(`wal_autocheckpoint = ${RUNTIME_STORE_AUTOCHECKPOINT_PAGES}`);
   db.exec(`
     CREATE TABLE IF NOT EXISTS loop_blocks (id INTEGER PRIMARY KEY, boot_id TEXT, at INTEGER NOT NULL, ms INTEGER NOT NULL,
       in_flight TEXT, suspects TEXT, jobs TEXT);
@@ -85,6 +101,7 @@ function openRuntimeStore(dbPath, { maxBlocks = 500, maxRuns = 2000, maxBoots = 
     }
   });
   const flush = () => {
+    checkStale();
     if (flushTimer) { flushTimer.clear(); flushTimer = null; }
     if (pending.length === 0) return 0;
     const items = pending; pending = [];
@@ -101,7 +118,63 @@ function openRuntimeStore(dbPath, { maxBlocks = 500, maxRuns = 2000, maxBoots = 
     }
   };
 
+  // The off-thread checkpoint. mode: 'auto' (main connection checkpoints, SQLite default) until the worker reports its
+  // first checkpoint, then 'worker'; 'retired' (back to auto) when it fails MAX times, errors or exits. The worker is
+  // started after the schema exists (it opens the file with fileMustExist).
+  // incomplete: consecutive PASSIVE checkpoints that left WAL frames behind (busy, or checkpointed < log: a reader
+  // pinned the WAL). They count as reports, not failures, but the status shows the streak so a growing WAL is visible.
+  const ckpt = { mode: 'auto', last: null, failures: 0, incomplete: 0, retired: null, runner: null, last_report_at: now(), last_check_at: now(), blocked_ms: 0 };
+  let closed = false;
+  const autoCheckpoint = (on) => { if (closed) return; try { db.pragma(`wal_autocheckpoint = ${on ? RUNTIME_STORE_AUTOCHECKPOINT_PAGES : 0}`); } catch { /* closing */ } };
+  const retireWorker = (reason) => { if (ckpt.retired) return; ckpt.retired = reason; ckpt.mode = 'auto'; autoCheckpoint(true); };
+  // The hung-worker watchdog (see RUNTIME_STORE_CHECKPOINT_STALE_MS). Runs on every flush, so it fires exactly while
+  // the WAL is being written to; a quiet store has nothing to bound.
+  // COLLECTOR-RES 2026-12-13 (live 00:27:29Z): the clock runs on the main thread, and the worker's reports are
+  // delivered by the main thread's event loop. A 192453 ms main-thread block (LoopWatchdog) held the reports back, and
+  // the first check after it read "no report for 194454 ms" and retired a healthy worker. So a check that comes more
+  // than two flush intervals after the previous one does not count that late gap toward staleness: the excess is
+  // credited (blocked_ms, cleared by the next report) and the skip is logged. On-time checks still retire a real hang.
+  const checkStale = () => {
+    if (closed) return;
+    const t = now();
+    const gap = t - ckpt.last_check_at;
+    ckpt.last_check_at = t;
+    if (ckpt.mode !== 'worker' || ckpt.retired) return;
+    const age = t - ckpt.last_report_at;
+    if (age <= checkpointStaleMs) return;
+    const late = gap - 2 * flushMs;
+    if (late > 0) {
+      ckpt.blocked_ms += late;
+      console.warn(`[RuntimeStore] checkpoint staleness check skipped: main thread was blocked (or the store idle) for ${gap} ms since the last check; the worker's reports could not be delivered in that time, so it is not counted as worker silence (no report for ${age} ms)`);
+    }
+    const since = age - ckpt.blocked_ms;
+    if (since <= checkpointStaleMs) return;
+    const credited = ckpt.blocked_ms > 0 ? `, ${since} ms of it with the main thread running` : '';
+    const reason = `stale: no checkpoint report for ${age} ms (since ${new Date(ckpt.last_report_at).toISOString()}${credited}); the worker is treated as hung`;
+    console.warn(`[RuntimeStore] checkpoint worker ${reason}; wal_autocheckpoint is back on the main connection`);
+    retireWorker(reason);
+    if (ckpt.runner) { try { ckpt.runner.stop(); } catch { /* already gone */ } }
+  };
+  if (checkpointRunner) {
+    ckpt.runner = checkpointRunner({
+      dbPath,
+      intervalMs: checkpointMs,
+      onCheckpoint: (r) => {
+        if (ckpt.retired) return; // a late report from a worker the watchdog already retired changes nothing
+        ckpt.last = r; ckpt.failures = 0; ckpt.last_report_at = now(); ckpt.blocked_ms = 0;
+        ckpt.incomplete = (r.busy || Number(r.checkpointed) < Number(r.log)) ? ckpt.incomplete + 1 : 0;
+        if (ckpt.mode !== 'worker') { ckpt.mode = 'worker'; autoCheckpoint(false); }
+      },
+      onError: (e) => { if (ckpt.retired) return; ckpt.failures = e.failures; ckpt.last_report_at = now(); ckpt.blocked_ms = 0; },
+      onRetire: retireWorker,
+    });
+  }
+
+  // COLLECTOR-RES P1d: the durable job queue (`jobs` table) on this same connection; see lib/jobs/durableJobs.js.
+  const jobs = createDurableJobs(db, { now });
+
   return {
+    jobs,
     recordBoot(bootId, startedAt, image = null) { st.boot.run(bootId, startedAt, image); st.pruneBoots.run(maxBoots); },
     markBoot(bootId, { listening_at = null, serving_at = null }) { st.bootMark.run({ boot_id: bootId, listening_at, serving_at }); },
     recordBlock(bootId, b) {
@@ -113,6 +186,14 @@ function openRuntimeStore(dbPath, { maxBlocks = 500, maxRuns = 2000, maxBoots = 
     pending() { return pending.length; },
     flush,
     pragmas() { return { journal_mode: db.pragma('journal_mode', { simple: true }), synchronous: db.pragma('synchronous', { simple: true }) }; },
+    // Where the WAL checkpoint runs right now, and the last one the worker reported (log and checkpointed are WAL frames).
+    checkpointing() {
+      return { mode: ckpt.mode, interval_ms: checkpointMs, stale_ms: checkpointStaleMs, last: ckpt.last, last_report_at: ckpt.last_report_at,
+        failures: ckpt.failures, incomplete: ckpt.incomplete, retired: ckpt.retired,
+        wal_autocheckpoint: closed ? null : db.pragma('wal_autocheckpoint', { simple: true }) };
+    },
+    // A worker checkpoint now (tests, operators) -> the worker's report, or { type: 'retire' } when there is no worker.
+    checkpointNow() { return ckpt.runner ? ckpt.runner.now() : Promise.resolve({ type: 'retire', reason: 'no checkpoint worker' }); },
     recentBlocks(limit = 50) {
       flush();
       return st.recentBlocks.all(limit).map((r) => ({ ...r, in_flight: parse(r.in_flight), suspects: parse(r.suspects), jobs: parse(r.jobs) }));
@@ -151,8 +232,8 @@ function openRuntimeStore(dbPath, { maxBlocks = 500, maxRuns = 2000, maxBoots = 
     },
     updateParity(id, r) { st.parityUpdate.run({ id, ...parityCols(r) }); },
     recentParityAllOrgs(limit = 50) { return st.parityRecent.all(limit).map((r) => ({ ...r, mismatch_corrs: parse(r.mismatch_corrs) || [], families: parse(r.families) || [] })); },
-    close() { flush(); db.close(); },
+    close() { flush(); closed = true; if (ckpt.runner) ckpt.runner.stop(); db.close(); },
   };
 }
 
-module.exports = { openRuntimeStore, RUNTIME_STORE_FLUSH_MS, RUNTIME_STORE_BUFFER_CAP, RUNTIME_STORE_IMMEDIATE_BLOCK_MS };
+module.exports = { openRuntimeStore, RUNTIME_STORE_FLUSH_MS, RUNTIME_STORE_BUFFER_CAP, RUNTIME_STORE_IMMEDIATE_BLOCK_MS, RUNTIME_STORE_CHECKPOINT_MS, RUNTIME_STORE_CHECKPOINT_STALE_MS, RUNTIME_STORE_AUTOCHECKPOINT_PAGES };

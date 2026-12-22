@@ -92,7 +92,7 @@ function isDirectRequest(conversationId, orgId, now = Date.now()) {
   if (!e) return null;
   if (now - e.at > TTL_MS) { _byConv.delete(String(conversationId)); return null; }
   if (e.orgId !== String(orgId) || e.tainted) return null;
-  return { userId: e.userId, orgId: e.orgId, role: e.role || null, ask: e.ask || null, message: e.ask || null, agentId: e.agentId || null, delegatedTo: e.delegatedTo || null };
+  return { userId: e.userId, orgId: e.orgId, role: e.role || null, ask: e.ask || null, message: e.ask || null, agentId: e.agentId || null, delegatedTo: e.delegatedTo || null, at: e.at };
 }
 
 /** SITE-CLI ruling (a): does the human's own words name this specialist (id, display name, short name)? */

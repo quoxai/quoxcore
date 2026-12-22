@@ -40,6 +40,8 @@
  * through the one shared runtime rather than each computing its own envelope.
  */
 
+const { envelopePayloadFromRow } = require('../../utils/fieldEncryption.js');
+
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_WINDOW_DAYS = 30;
 
@@ -67,11 +69,17 @@ function isToolExecutionIntent(intent) {
   return intent === 'aocl.tool.execute' || intent.endsWith('.executed');
 }
 
-function safeParsePayload(raw) {
-  if (raw && typeof raw === 'object') return raw;
-  if (typeof raw !== 'string' || !raw) return null;
+// A row is either a decrypted envelope (payload already an object) or a raw envelopes row (SELECT *, e.g. the
+// digest scheduler's default reader) whose payload column is encrypted at rest, or '' with the body in raw for
+// new rows (AEE retention plan step 1). envelopePayloadFromRow reads both raw-row shapes; unreadable -> null.
+function safeParsePayload(row) {
+  const p = row && row.payload;
+  if (p && typeof p === 'object') return p;
+  const hasPayload = typeof p === 'string' && p !== '';
+  const hasRaw = typeof row?.raw === 'string' && row.raw !== '';
+  if (!hasPayload && !hasRaw) return null;
   try {
-    return JSON.parse(raw);
+    return envelopePayloadFromRow(row);
   } catch (_err) {
     return null;
   }
@@ -144,7 +152,7 @@ async function computeLeastPrivilege({ agentId, orgId, windowDays = DEFAULT_WIND
 
   const toolExecutionRows = envelopeRows.filter((row) => isToolExecutionIntent(row && row.intent));
   const toolCounts = countBy(toolExecutionRows, (row) => {
-    const payload = safeParsePayload(row.payload);
+    const payload = safeParsePayload(row);
     return payload && payload.tool_name;
   });
 
@@ -153,7 +161,7 @@ async function computeLeastPrivilege({ agentId, orgId, windowDays = DEFAULT_WIND
   // attribute — counting them into "unused" would be a false claim, so they
   // are surfaced loudly and, below, suppress tool recommendations entirely.
   const unattributedToolRows = toolExecutionRows.filter((row) => {
-    const payload = safeParsePayload(row.payload);
+    const payload = safeParsePayload(row);
     return !(payload && payload.tool_name);
   }).length;
 

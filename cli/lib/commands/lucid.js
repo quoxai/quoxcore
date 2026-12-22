@@ -40,6 +40,16 @@ export const SESSION_ACTIVITIES = ['working', 'waiting', 'turn_done', 'ended'];
 const SESSION_SOURCE = Object.freeze({ surface: 'claude-code', feed: 'session-hooks', writer: 'hook' });
 
 /**
+ * quox#2222 (owner 2026-12-14): Claude Code also sends a Notification when something FINISHED, e.g. "Claude Code login
+ * successful" after /login. The hook reports every Notification as waiting, which LUCID and OCULUS then showed as
+ * "<session> is waiting for you". A finished notice is not an ask.
+ */
+const FINISHED_NOTICE = /\blog(?:in|ged in)\s+(?:was\s+)?successful(?:ly)?\b|\blogged in successfully\b/i;
+export function isFinishedNotice(text) {
+  return FINISHED_NOTICE.test(String(text ?? ''));
+}
+
+/**
  * The session hook's event, built here so the hook carries no logic but the name. Returns { event } or { error }.
  * Shape matches what ~/.claude/hooks/lucid-session-activity.sh posted to the internal route before AS-10(a).
  */
@@ -54,6 +64,7 @@ export function buildSessionEvent({ session, activity, ask, sessionId } = {}, no
     return { event: { ledger: 'operational', subject, kind: 'retract', state: { status: 'ended', activity: 'ended', activity_at: now }, source, ts: now } };
   }
   const sid = sessionId == null ? '' : String(sessionId).slice(0, 120);
+  if (activity === 'waiting' && isFinishedNotice(ask)) activity = 'turn_done'; // quox#2222: a finished /login waits on nobody
   const waiting = activity === 'waiting';
   const text = waiting ? String(ask == null || ask === '' ? 'needs your attention' : ask).slice(0, 200) : '';
   return {
@@ -396,7 +407,7 @@ export function registerLucidCommands(program, ctx) {
         return;
       }
       if (wantJson(cmd)) { console.log(JSON.stringify(data, null, 2)); return; }
-      printSuccess(`LUCID heard ${built.event.subject} ${options.activity}`);
+      printSuccess(`LUCID heard ${built.event.subject} ${built.event.state.activity || options.activity}`);
     });
 
   const measuresOf = (item) => (item && item.L2 && item.L2.measures) || [];

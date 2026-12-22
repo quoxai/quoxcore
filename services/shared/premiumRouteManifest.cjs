@@ -355,7 +355,7 @@ const PREMIUM_ROUTES = [
     note,
   })),
 
-  // ── auth: Brand Canon soft archive + move default (CO-P0) ────────────────
+  // ── auth: Brand Canon soft archive, move default, rename, hard delete ────
   // Org-owned brand writes on services/auth/routes/brandCanon.js, behind its
   // writeGate (requireAuth, requireOrgMembership, requireBrandLicence,
   // requireSettingsCap). Its own family because the plugins.js suite cannot
@@ -365,11 +365,13 @@ const PREMIUM_ROUTES = [
     ['auth.brandq.archive', '/orgs/:orgId/brands/:brand/archive', 'Soft-archive a brand (undoable). Refuses the org default brand with 409 default_brand.'],
     ['auth.brandq.unarchive', '/orgs/:orgId/brands/:brand/unarchive', 'Undo a soft archive; the brand returns as a non-default brand.'],
     ['auth.brandq.default', '/orgs/:orgId/brands/:brand/default', 'Move the org default brand (one transaction, one default per org). Refuses an archived brand with 409 brand_archived.'],
-  ].map(([id, routerPath, note]) => ({
+    ['auth.brandq.rename', '/orgs/:orgId/brands/:brand/rename', 'Rename a brand (display name only; the slug stays). Refuses 409 name_taken, name_is_slug or brand_archived.'],
+    ['auth.brandq.delete', '/orgs/:orgId/brands/:brand', 'PERMANENT delete of an archived, non-default brand and its revisions. Also needs a person and a one-shot step-up token (requireStepUpStrict, scope override); 409 brand_not_archived otherwise.', 'DELETE'],
+  ].map(([id, routerPath, note, method = 'POST']) => ({
     id,
     service: 'auth',
     family: 'brand-canon',
-    method: 'POST',
+    method,
     path: `/api${routerPath}`,
     routerPath,
     plugin: 'brandq',
@@ -434,6 +436,50 @@ const PREMIUM_ROUTES = [
     gate: 'requirePluginEntitlement (at the server.js mount, after requireServiceOrUserAuth)',
     seeds: ['user token carrying org_id'],
     expect: { unentitled: { status: 402, error: 'LICENSE_REQUIRED' }, unauthenticated: 401, entitled: entitledStatus || (id === 'collector.contentq.drafts.create' ? 201 : 200) },
+    note,
+  })),
+
+  // ── collector: priced routes declared directly in server.js (quox#489) ──
+  // Catalogue products whose surface is a handful of routes written straight
+  // into server.js rather than a route module, so guard B cannot see them and
+  // the catch-all proxy never fronts them. Each declaration carries
+  // requirePluginEntitlement(<plugin>) after requireServiceOrUserAuth(). Driven
+  // in test/premiumRouteCoverage.test.js (behaviour against the REAL gate, plus
+  // a source-shape check on the exact server.js declaration line). The routes
+  // under the same prefixes that stay FREE on purpose are listed, each with a
+  // why, in COLLECTOR_ROUTES_LEFT_FREE below.
+  ...[
+    // decision-evidence: the VOLT evidence views and exports.
+    ['collector.volt.runs.list', 'GET', '/volt/runs', '/volt/runs', 'decision-evidence', 'List evidence runs for the org.'],
+    ['collector.volt.runs.events', 'GET', '/volt/runs/run_cov/events', '/volt/runs/:runId/events', 'decision-evidence', 'The event chain of one run.'],
+    ['collector.volt.runs.bundle', 'GET', '/volt/runs/run_cov/bundle', '/volt/runs/:runId/bundle', 'decision-evidence', 'Export one run as an evidence bundle.'],
+    ['collector.volt.bundles.create', 'POST', '/volt/bundles/create', '/volt/bundles/create', 'decision-evidence', 'Build a multi-run evidence bundle.'],
+    ['collector.volt.bundles.download', 'GET', '/volt/bundles/bnd_cov/download', '/volt/bundles/:bundleId/download', 'decision-evidence', 'Download a built bundle.'],
+    ['collector.volt.hitl.decisions', 'GET', '/volt/hitl/decisions', '/volt/hitl/decisions', 'decision-evidence', 'The human-in-the-loop decision log.'],
+    ['collector.volt.runs.acceptance', 'ALL', '/volt/runs/run_cov/acceptance', '/volt/runs/:runId/acceptance', 'decision-evidence', 'Run acceptance router (app.use mount).'],
+    // aocl-compliance-suite: scheduled compliance jobs, report history, posture.
+    ['collector.compliance.jobs.create', 'POST', '/compliance/jobs', '/compliance/jobs', 'aocl-compliance-suite', 'Schedule a compliance job.'],
+    ['collector.compliance.jobs.list', 'GET', '/compliance/jobs', '/compliance/jobs', 'aocl-compliance-suite', 'List scheduled compliance jobs.'],
+    ['collector.compliance.jobs.delete', 'DELETE', '/compliance/jobs/job_cov', '/compliance/jobs/:id', 'aocl-compliance-suite', 'Cancel a compliance job.'],
+    ['collector.compliance.jobs.update', 'PATCH', '/compliance/jobs/job_cov', '/compliance/jobs/:id', 'aocl-compliance-suite', 'Pause, resume or modify a compliance job.'],
+    ['collector.compliance.reports.create', 'POST', '/compliance/reports', '/compliance/reports', 'aocl-compliance-suite', 'Store a generated compliance report.'],
+    ['collector.compliance.reports.list', 'GET', '/compliance/reports', '/compliance/reports', 'aocl-compliance-suite', 'Compliance report history.'],
+    ['collector.compliance.reports.get', 'GET', '/compliance/reports/rpt_cov', '/compliance/reports/:id', 'aocl-compliance-suite', 'One full compliance report.'],
+    ['collector.compliance.monitor.posture', 'GET', '/api/v1/compliance/monitor/posture', '/api/v1/compliance/monitor/posture', 'aocl-compliance-suite', 'Continuous compliance posture score.'],
+    // quox-brain2: the paid cockpit (the engine, citations included, stays free).
+    ['collector.brain.overview', 'GET', '/api/brain/overview', '/api/brain/overview', 'quox-brain2', 'The Brain2 cockpit overview.'],
+    ['collector.brain.activity', 'GET', '/api/brain/activity', '/api/brain/activity', 'quox-brain2', 'The Brain2 cockpit activity feed.'],
+  ].map(([id, method, path, routerPath, plugin, note]) => ({
+    id,
+    service: 'collector',
+    family: 'priced-collector-route',
+    method,
+    path,
+    routerPath,
+    plugin,
+    gate: 'requirePluginEntitlement (on the server.js declaration, after requireServiceOrUserAuth)',
+    seeds: ['user token carrying org_id'],
+    expect: { unentitled: { status: 402, error: 'LICENSE_REQUIRED' }, unauthenticated: 401 },
     note,
   })),
 
@@ -535,6 +581,50 @@ const ROUTES_NOT_LICENCE_GOVERNED = [
   { key: 'GET /orgs/:orgId/plugin-revocations', why: 'Org plugin revocation administration (SDK-TEAM W5). A security control that only ever REMOVES the ability to run code; gating it behind a licence would stop a lapsed org from revoking a leaked key.' },
   { key: 'POST /orgs/:orgId/plugin-revocations', why: 'As above.' },
   { key: 'DELETE /orgs/:orgId/plugin-revocations/:revocationId', why: 'As above.' },
+];
+
+// ── Collector routes left FREE on purpose (quox#489) ────────────────────────
+//
+// The same server.js prefixes the priced-collector-route rows live under
+// (/volt, /compliance, /api/v1/compliance, /api/brain) also carry routes that
+// must NOT be entitlement gated. Each is listed here with its reason. The
+// collector suite asserts every declaration under those prefixes is either a
+// priced row or an entry here, and that no entry here carries
+// requirePluginEntitlement, so an accidental gate (say on /volt/sync, which
+// would stop evidence capture for every free org) turns the suite red.
+// method + routerPath, exactly as written in server.js.
+const COLLECTOR_ROUTE_PREFIXES_CLASSIFIED = ['/volt', '/compliance/', '/api/v1/compliance/', '/api/brain/'];
+const COLLECTOR_ROUTES_LEFT_FREE = [
+  { key: 'POST /volt/sync', why: 'Evidence capture from every client. Gating it would silently stop free orgs recording evidence at all.' },
+  { key: 'GET /volt/stats', why: 'The status badge rendered on every page; a free org must still see it.' },
+  { key: 'POST /volt/certify', why: 'Certificates are not sold by any catalogue feature.' },
+  { key: 'GET /volt/cert/:certId', why: 'Public certificate verify route; a third party with no account must be able to check a certificate.' },
+  { key: 'GET /volt/cert/run/:runId', why: 'Public certificate verify route, looked up by run.' },
+  { key: 'GET /volt/cert/:certId/badge', why: 'Public certificate badge, embedded by third parties.' },
+  { key: 'GET /volt/certs', why: 'Certificate listing; no catalogue feature sells certificates.' },
+  { key: 'GET /volt/certs/stats', why: 'Certificate counts; no catalogue feature sells certificates.' },
+  { key: 'POST /volt/cert/:certId/revoke', why: 'Revocation only ever removes trust; a lapsed org must still be able to revoke.' },
+  { key: 'GET /api/brain/citations/:sessionId', why: 'Owner ruling 2026-10-06: the Brain2 engine, citations included, is free; only the cockpit is paid.' },
+  { key: 'GET /api/v1/compliance/soa', why: 'Statement of Applicability; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/soa/definitions', why: 'Public SoA reference definitions; no catalogue feature sells them.' },
+  { key: 'POST /api/v1/compliance/soa', why: 'Statement of Applicability; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/soa/:id', why: 'Statement of Applicability; no catalogue feature sells it.' },
+  { key: 'PUT /api/v1/compliance/soa/:id', why: 'Statement of Applicability; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/soa/:id/export', why: 'Statement of Applicability export; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/soa/:id/pdf', why: 'Statement of Applicability PDF; no catalogue feature sells it.' },
+  { key: 'POST /api/v1/compliance/pdf', why: 'Generic compliance PDF render used by the SoA, DPIA and classification views; no catalogue feature sells it.' },
+  { key: 'POST /api/v1/compliance/assurance-pack/pdf', why: 'Assurance pack PDF; not named by the quox#489 catalogue mapping, left as it was pending a ruling.' },
+  { key: 'GET /api/v1/compliance/dpia/:id/pdf', why: 'DPIA PDF; no catalogue feature sells DPIAs.' },
+  { key: 'POST /api/v1/compliance/dpia', why: 'DPIA; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/dpia', why: 'DPIA; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/dpia/:id', why: 'DPIA; no catalogue feature sells it.' },
+  { key: 'PUT /api/v1/compliance/dpia/:id', why: 'DPIA; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/classification/questions', why: 'Public AI system classification questionnaire; no catalogue feature sells it.' },
+  { key: 'POST /api/v1/compliance/classification', why: 'AI system classification; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/classification', why: 'AI system classification; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/classification/:id', why: 'AI system classification; no catalogue feature sells it.' },
+  { key: 'PUT /api/v1/compliance/classification/:id', why: 'AI system classification; no catalogue feature sells it.' },
+  { key: 'GET /api/v1/compliance/monitor/domains', why: 'Public list of monitored compliance domains (reference data, no org data); the posture score built on it is the priced route.' },
 ];
 
 // ── Catalogue-family completeness (guard B) ─────────────────────────────────
@@ -647,6 +737,8 @@ module.exports = {
   COVERED_ROUTERS,
   QUOXCHAT_GOVERNED_PREFIXES,
   ROUTES_NOT_LICENCE_GOVERNED,
+  COLLECTOR_ROUTE_PREFIXES_CLASSIFIED,
+  COLLECTOR_ROUTES_LEFT_FREE,
   ROUTE_MODULE_ID_ALIASES,
   ACKNOWLEDGED_UNGATED_FAMILIES,
   FAIL_OPEN_PENDING_RULING,

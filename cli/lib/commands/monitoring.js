@@ -14,6 +14,9 @@
  *                                       (quox.governance.incident.updated; lib/governanceIncidentLifecycle.js)
  *   POST /governance/incidents/:id/assign — hand it to a slot (notified there) or a registered agent, witnessed
  *                                       (same envelope, path 'assign'; createIncidentAssignHandler)
+ *   (none) incidents simulate --fixture <file>: VIGIL incident correlation P1: replays a fixture of alert events
+ *                                       through the alert correlator locally (lib/monitoring/alertCorrelator.cjs, a
+ *                                       byte-identical copy of services/collector/lib/alertCorrelator.js); no call, nothing created
  *   POST /governance/incidents/resolve-bulk — bulk close qtrust:integrity incidents witnessed before a cut, dry run
  *                                       by default, one quox.governance.incidents.bulk_resolved envelope (lib/governanceIncidentBulkResolve.js)
  *
@@ -27,6 +30,11 @@ import { formatOutput, formatDetail } from '../core/output.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { QuoxError } from '../core/errors.js';
 import { afterClaimLine, afterAssignLines, nextStep } from '../core/incidentFlow.js';
+import { readFileSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
+import { createRequire } from 'node:module';
+
+const requireCjs = createRequire(import.meta.url);
 
 // WAZ P11 slice 1b: statuses a person can move an incident to from the CLI. The collector
 // validates against INCIDENT_STATUSES and enforces the resolution rule too; this only saves a call.
@@ -85,6 +93,70 @@ async function postResolveBulk(client, program, body) {
   if (data.oldest) console.log(`  oldest: ${data.oldest.id} (seq ${data.oldest.seq}, witnessed ${data.oldest.witnessed_at})`);
   if (data.newest) console.log(`  newest: ${data.newest.id} (seq ${data.newest.seq}, witnessed ${data.newest.witnessed_at})`);
   if (data.dry_run) console.log('  Nothing changed. Add --apply to resolve these.');
+}
+
+// VIGIL incident correlation P1: a dry run of the grouping. Reads a local fixture, never calls the collector.
+const SIM_MAX_S = 86400;
+function simIntOpt(name, raw, dflt) {
+  if (raw === undefined) return dflt;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > SIM_MAX_S) {
+    throw new QuoxError(`quox monitoring incidents simulate: --${name} must be a whole number of seconds from 0 to ${SIM_MAX_S} (got "${raw}").`, 1);
+  }
+  return n;
+}
+// VULCAN (10ff26e25 review): the path is the caller's, so errors name only the basename and a fixed reason,
+// never the error text or any slice of the file (a JSON.parse message quotes the input). Regular files and
+// stdin only, capped at 5 MB before reading. The leaf is classed never, so chat cannot drive it at all.
+const SIM_MAX_BYTES = 5 * 1024 * 1024;
+const defaultReadStdin = () => readFileSync(0, 'utf8');
+function readFixtureText(file, readStdin) {
+  const fail = (msg) => { throw new QuoxError(`quox monitoring incidents simulate: ${msg}`, 1); };
+  if (file === '-') {
+    let text;
+    try { text = String(readStdin()); } catch { fail('cannot read the fixture: fixture not found or not readable (stdin).'); }
+    if (Buffer.byteLength(text, 'utf8') > SIM_MAX_BYTES) fail('the fixture is over 5 MB (stdin).');
+    return { text, name: 'stdin' };
+  }
+  const name = basename(file) || 'fixture';
+  let st;
+  try { st = statSync(file); } catch { fail(`cannot read the fixture: fixture not found or not readable (${name}).`); }
+  if (!st.isFile()) fail(`the fixture is not a regular file (${name}).`);
+  if (st.size > SIM_MAX_BYTES) fail(`the fixture is over 5 MB (${name}).`);
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch { fail(`cannot read the fixture: fixture not found or not readable (${name}).`); }
+  if (Buffer.byteLength(text, 'utf8') > SIM_MAX_BYTES) fail(`the fixture is over 5 MB (${name}).`);
+  return { text, name };
+}
+function runSimulate(program, options, readStdin = defaultReadStdin) {
+  const fail = (msg) => { throw new QuoxError(`quox monitoring incidents simulate: ${msg}`, 1); };
+  const file = String(options.fixture || '');
+  const { text, name } = readFixtureText(file, readStdin);
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { fail(`the fixture is not JSON: fixture is not valid JSON (${name}).`); }
+  const events = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.events) ? parsed.events : null);
+  if (!events) fail(`the fixture (${name}) must be an array of alert events, or an object with an "events" array.`);
+  const { simulate, DEFAULTS } = requireCjs('../monitoring/alertCorrelator.cjs');
+  const windowS = simIntOpt('window', options.window, DEFAULTS.windowS);
+  const settleS = simIntOpt('settle', options.settle, DEFAULTS.settleS);
+  const r = simulate(events, { windowS, settleS });
+  const o = program.opts();
+  if (o.json || o.output === 'json') { console.log(JSON.stringify({ fixture: file, ...r }, null, 2)); return; }
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  console.log(`◐ incidents simulate │ ${plural(r.events, 'alert event')} · window ${r.window_s}s · settle ${r.settle_s}s │ ${plural(r.incidents.length, 'incident')} · notifications ${r.before} -> ${r.after}`);
+  for (const inc of r.incidents) {
+    const shared = inc.shared_keys.length ? ` · shared ${inc.shared_keys.map((k) => k.replace(':', ' ')).join(', ')}` : '';
+    const coin = inc.coincident.length ? ` · coincident ${inc.coincident.join(', ')}` : '';
+    const state = inc.quiet ? 'resolved inside settle, nothing sent' : inc.status;
+    console.log(`  ${inc.id}  ${inc.org_id}  ${inc.severity}  ${state}  ${plural(inc.members.length, 'member')}${shared}${coin}`);
+    console.log(`      ${inc.members.map((m) => (m.source === 'kuma' ? m.source_ref : `${m.source}:${m.source_ref}`)).join(', ')}`);
+  }
+  if (r.notifications.length) {
+    console.log('  notifications it would send:');
+    for (const n of r.notifications) console.log(`    ${n.at}  ${n.kind.padEnd(8)}  ${n.outage_id}  ${n.title}`);
+  }
+  if (r.rejected) console.log(`  ⚠ ${plural(r.rejected, 'event')} rejected (needs org_id, source, source_ref and a parseable at)`);
+  console.log('  Nothing was created: this is a dry run of the grouping, run locally on the fixture.');
 }
 
 export function registerMonitoringCommands(program, ctx) {
@@ -241,6 +313,14 @@ export function registerMonitoringCommands(program, ctx) {
       if (resolution) body.resolution = resolution;
       await postTransition(client, program, 'status', id, body);
     });
+
+  incidents
+    .command('simulate')
+    .description('Dry run of alert correlation: replay a fixture of alert events and print the incidents it would create and the notification count before and after (local, nothing created)')
+    .requiredOption('--fixture <file>', 'JSON file (or - for stdin, at most 5 MB): an array of alert events {source, source_ref, org_id, at, severity, state, infra}, or {events: [...]}')
+    .option('--window <seconds>', 'join window W: an alert joins an outage within this many seconds of its last member (default 300)')
+    .option('--settle <seconds>', 'settle window S: hold the first notification this many seconds (default 60)')
+    .action((options) => runSimulate(program, options, ctx.readStdin || defaultReadStdin));
 
   incidents
     .command('resolve-bulk')

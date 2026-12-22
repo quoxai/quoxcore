@@ -277,6 +277,22 @@ async function performRouterosRequest(args, { env = process.env, connect = tls.c
   const lookup = tenant && typeof orgEgress.lookup === 'function' ? orgEgress.lookup : undefined;
   const policy = readPolicy(env, { orgPin });
 
+  // 0. PROTECTED-HOSTS step 8b (owner card 01M95XY11QS5G18V0F1V14PXCD: an owner device is WATCH ONLY): a
+  //    state-changing request to a protected device is refused before anything is sent. A GET is a status read.
+  if (String(method || 'GET').toUpperCase() !== 'GET') {
+    const h = typeof host === 'string' ? host.trim().replace(/^\[|\]$/g, '') : '';
+    try {
+      await require('./protectedHosts.js').assertNotProtectedResolved(net.isIP(h) ? { ip: h } : { hostname: h }, 'write');
+    } catch (e) {
+      if (e && e.code === 'protected_host') {
+        log.error('[SECURITY] RouterOS write refused: the target is a protected device (watch only). Nothing was sent.');
+        return refusal('PROTECTED_HOST', 'the router is a protected device (watch only): only status reads are allowed; nothing was sent.');
+      }
+      log.error('[SECURITY] RouterOS write refused: the protected-host list could not be checked. Nothing was sent.');
+      return refusal('PROTECTED_HOSTS_UNAVAILABLE', 'the protected-host list could not be checked, so the write was refused; nothing was sent.');
+    }
+  }
+
   // 1. Plain HTTP: refused unless the loudly-named dev opt-in is set.
   if (!useSSL) {
     if (!policy.insecureDev) {

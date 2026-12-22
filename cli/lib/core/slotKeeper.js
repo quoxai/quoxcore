@@ -13,7 +13,7 @@
  * environmental (clock, sleep, probe, signals, fs dir) is injected.
  */
 
-import { decideWake, wakeText, draftLines, promptBoxState, isWakeLine, isWakePrefix, wakeQueued, WAKE_SETTLE_MS } from './slotWake.js';
+import { decideWake, wakeText, draftLines, promptBoxState, isWakeLine, isWakePrefix, wakeQueued, turnRunning, aboveFooter, WAKE_SETTLE_MS } from './slotWake.js';
 import {
   openSync, closeSync, writeSync, readFileSync, unlinkSync, appendFileSync,
   statSync, writeFileSync, mkdirSync, chmodSync,
@@ -62,6 +62,71 @@ export const FORCE_SUBMIT_WAIT_STEPS = 15; // ~6s for the wake line to leave the
 export const WAKE_LAND_STEPS = 10; // ~4s for the typed line to show in the box
 export const WAKE_ENTER_TRIES = 4; // Enters sent at most (each only while the box holds only the wake line)
 export const WAKE_ENTER_WAIT_STEPS = 6; // ~2.4s for the box to clear after each Enter
+// DEVSUITE-SLOTS (live 2026-12-22, vulcan + seer): an Enter sent while Claude Code is still finishing a compact
+// (SessionStart hooks, redraw) is dropped, and one capture of a box redrawn empty looked like "submitted". The
+// resume line counts as sent only once the box stays clear of it over a settle window; while it is seen again,
+// Enter is pressed again (only on the keeper's exact line), a bounded number of times.
+export const RESUME_VERIFY_STEPS = 6; // captures in the settle window
+export const RESUME_VERIFY_STEP_MS = 1000; // apart: ~6s the box must stay clear of the resume line
+export const RESUME_ENTER_RETRIES = 5; // extra Enters while the box still holds exactly the resume line
+// DEVSUITE-SLOTS (live 2026-12-22, vulcan 11:03:39 to 11:03:41): retries ~1s apart spanned only ~3s of a compact
+// finish that was still dropping Enter, and the third only just landed. Before each retry the keeper now waits a
+// growing settle (2s, 4s, 8s, 16s, 16s), so the retries cover ~50s of real time in all, bounded under a minute.
+export const RESUME_RETRY_BACKOFF_MS = 2000;
+export const RESUME_RETRY_BACKOFF_CAP_MS = 16000;
+// The same settle-window check for a wake line: after Enter, the box must stay clear of it over this window.
+export const WAKE_VERIFY_STEPS = 5; // captures in the window
+export const WAKE_VERIFY_STEP_MS = 600; // apart: ~3s the box must stay clear of the wake line
+// COMPACT-RESUME (owner 2026-12-10): /compact goes in only at an idle prompt, and once compaction has finished
+// the session is told to carry on, so it never sits dormant after a compact.
+export const COMPACT_TIMEOUT_MS = 5 * 60 * 1000; // how long to wait for compaction to finish before giving up on the resume
+export const COMPACT_POLL_MS = 5 * 1000; // between idle checks while compaction runs
+export const COMPACT_RESUME_TEXT = 'Context was compacted. Re-read your handover / RESUME POINT and continue your current task; if nothing is in flight, listen on your slot.';
+// SLOT-AUTOCOMPACT (owner 2026-12-14 "fix the compaction"): with the slot's owner policy on
+// (`quox slot autocompact`), the keeper compacts its OWN pane once the session is past the token line, idle,
+// has a quox-compact snapshot on disk, and was not auto-compacted in the last 30 minutes. The line comes from
+// the server with the pending queue; 170k sits well above the ~105-118k a freshly compacted session carries.
+export const AUTOCOMPACT_DEFAULT_AT = 170000;
+export const AUTOCOMPACT_COOLDOWN_MS = 30 * 60 * 1000;
+// quox#2264 (DEVSUITE-SLOTS-22 compact requests): a compact the owner approved on a y/n card (requested_via
+// 'approval') is acked done only once the keeper saw the context tokens drop AND the resume turn start; checks
+// are COMPACT_POLL_MS apart, this many times (~1 min) each.
+export const COMPACT_VERIFY_TRIES = 12;
+// DEVSUITE-SLOTS-22 (owner card 01MA89R8JDW2N0GQ2YC4299C03): the rule may also carry cooldown_ms, handover
+// ('snapshot' | 'none'), resume (false = no resume message) and force_at (opt-in, off by default): past
+// force_at, a pane busy mid-turn for this long is interrupted and compacted, never with an unsent draft.
+export const AUTOCOMPACT_FORCE_BUSY_MS = 10 * 60 * 1000;
+export const AUTOCOMPACT_FORCE_SETTLE_TRIES = 12; // COMPACT_POLL_MS apart: ~1 min for an interrupted turn to stop
+// quox#2298: a session woken every few minutes was busy at every scheduled tick, so autocompact never found it idle.
+// While a compact is pending the keeper reads the pane this often between ticks and compacts on the first idle edge.
+// A wake that finds the pane idle with a compact pending waits only for that compact (bounded by the compact timeout).
+export const AUTOCOMPACT_EDGE_POLL_MS = 5 * 1000;
+
+const SESSION_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+/**
+ * Context tokens of the Claude session running as `pid`, as quox-compact's statusline recorded them:
+ * ~/.claude/sessions/<pid>.json names the session id, ~/.claude/quox-compact/state/<id>.json holds
+ * `tokens` and `last_snapshot`. -> { sessionId, tokens, snapshot (path, only if the file exists), updatedAt
+ * (state mtime ms) } or null. Never throws.
+ */
+function claudeDir() { return process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'); }
+export function readCompactState(pid, {
+  sessionsDir = join(claudeDir(), 'sessions'),
+  stateDir = join(claudeDir(), 'quox-compact', 'state'),
+} = {}) {
+  try {
+    const sid = JSON.parse(readFileSync(join(sessionsDir, `${Number(pid)}.json`), 'utf-8')).sessionId;
+    if (typeof sid !== 'string' || !SESSION_ID_RE.test(sid) || sid.startsWith('.')) return null;
+    const path = join(stateDir, `${sid}.json`);
+    const st = JSON.parse(readFileSync(path, 'utf-8'));
+    const tokens = Number.isFinite(st?.tokens) ? st.tokens : null;
+    let snapshot = null;
+    if (typeof st?.last_snapshot === 'string' && st.last_snapshot) {
+      try { if (statSync(st.last_snapshot).isFile()) snapshot = st.last_snapshot; } catch { /* gone */ }
+    }
+    return { sessionId: sid, tokens, snapshot, updatedAt: statSync(path).mtimeMs };
+  } catch { return null; }
+}
 
 export function keeperDir() {
   return join(homedir(), '.quox', 'keepers');
@@ -125,6 +190,14 @@ export async function runKeeper(opts) {
     reexec = null,
     kill = (pid, sig) => process.kill(pid, sig),
     now = () => Date.now(),
+    // COMPACT-RESUME: the most a compact waits for the prompt to come back before acking without a resume.
+    compactTimeoutMs = COMPACT_TIMEOUT_MS,
+    // SLOT-AUTOCOMPACT (all optional; absent policy = never autocompacts): the slot's current rule
+    // ({ on, at } from the server, or null), the session's quox-compact state reader, and how to post one
+    // slot line.
+    autocompactPolicy = null,
+    readCompactState: readCompact = readCompactState,
+    announce = null,
     installSignals = (cleanup) => {
       const h = () => { cleanup(); process.exit(0); };
       process.once('SIGTERM', h);
@@ -271,6 +344,8 @@ export async function runKeeper(opts) {
         ctlSkip = Math.min(2 ** (ctlFails - 1) - 1, CONTROL_BACKOFF_CAP_TICKS);
         log(`control poll FAILED (${ctlFails} consecutive, skipping ${ctlSkip} tick(s)): ${err.status || ''} ${err.message}`);
       }
+      // Its own try: an autocompact fault is logged and never counted as a control poll failure.
+      try { await autoTick(); } catch (err) { log(`autocompact FAILED: ${err.message}`); }
     };
     const fmtDur = (sec) => {
       const s = Math.max(0, Math.floor(sec));
@@ -321,6 +396,7 @@ export async function runKeeper(opts) {
     };
     const runWake = async (row) => {
       if (!tmuxPane) return { status: 'failed', result: NO_TMUX_RESULT };
+      if (await compactBeforeWake(row)) return null;
       // The 10m budget runs from the REQUEST (server created_at), not from this keeper's first sight of
       // it: a re-exec'd keeper continues the same budget, and an old request is not mistaken for a new one.
       if (!wakeSeen.has(row.id)) {
@@ -357,6 +433,30 @@ export async function runKeeper(opts) {
     // WAKE-REAL: type the fixed line (unless it is already in the box), let it land, Enter, and verify it left the
     // box. Enter is re-pressed only while the box holds exactly this slot's wake line, so nothing else is ever sent.
     // -> { ok: true, queued } | { ok: false, why }
+    // The settle window after a box that looked clear: 'clear' (the wake line never seen again; any other text is a
+    // person typing after a submitted line), 'own' (exactly the wake line is back) or 'other' (the line with more typed
+    // after it: not submitted, and a human's now, never Enter-ed). -> { seen, screen (the last capture) }
+    const wakeWindow = async () => {
+      let screen = null;
+      for (let k = 0; k < WAKE_VERIFY_STEPS; k += 1) {
+        await settle(WAKE_VERIFY_STEP_MS);
+        screen = await capture();
+        const lines = draftLines(screen);
+        if (isWakeLine(lines, name)) return { seen: 'own', screen };
+        if (Array.isArray(lines) && lines.length && lines.join('').replace(/\s+/g, '').includes(wakeText(name).replace(/\s+/g, ''))) return { seen: 'other', screen };
+      }
+      return { seen: 'clear', screen };
+    };
+    const wakeOk = (id, screen) => {
+      const queued = wakeQueued(screen);
+      log(`wake ${id}: outcome ${queued ? 'typed but not submitted (held in Claude Code\'s queue until the turn ends)' : 'submitted'}`);
+      return { ok: true, queued };
+    };
+    const wakeTyping = (id) => {
+      log(`wake ${id}: the wake line is still in the box with more typed after it (someone is typing); no Enter sent`);
+      log(`wake ${id}: outcome typed but not submitted`);
+      return { ok: false, why: 'the wake line was typed but not submitted: the prompt box changed while waking (someone is typing), so nothing was sent' };
+    };
     const submitWakeLine = async (id, { typed = false, clearOnFail = true } = {}) => {
       if (!typed) {
         await keys('-l', wakeText(name));
@@ -382,20 +482,26 @@ export async function runKeeper(opts) {
           return { ok: false, why: 'the wake line was typed but not submitted: the prompt box changed while waking (someone is typing), so nothing was sent' };
         }
         if (t > 0 && !(Array.isArray(b) && b.length)) {
-          const queued = wakeQueued(await capture());
-          log(`wake ${id}: outcome ${queued ? 'typed but not submitted (held in Claude Code\'s queue until the turn ends)' : 'submitted'}`);
-          return { ok: true, queued };
+          const v = await wakeWindow();
+          if (v.seen === 'clear') return wakeOk(id, v.screen);
+          if (v.seen === 'other') return wakeTyping(id);
+          continue; // the wake line is back exactly: the top of the loop presses Enter again
         }
         await keys('Enter');
         if (t > 0) log(`wake ${id}: Enter was not taken; pressed it again (${t + 1} of ${WAKE_ENTER_TRIES})`);
         for (let k = 0; k < WAKE_ENTER_WAIT_STEPS; k += 1) {
-          const screen = await capture();
-          const after = draftLines(screen);
+          const after = draftLines(await capture());
           if (Array.isArray(after) && !after.length) {
-            log(`wake ${id}: wake line submitted (${t + 1} Enter${t ? 's' : ''})`);
-            const queued = wakeQueued(screen);
-            log(`wake ${id}: outcome ${queued ? 'typed but not submitted (held in Claude Code\'s queue until the turn ends)' : 'submitted'}`);
-            return { ok: true, queued };
+            // DEVSUITE-SLOTS (VULCAN 2026-12-22): one empty capture can be a redraw frame with the line still in the
+            // box. It counts as submitted only once the box stays clear of the line over the settle window.
+            const v = await wakeWindow();
+            if (v.seen === 'clear') {
+              log(`wake ${id}: wake line submitted (${t + 1} Enter${t ? 's' : ''}; box verified clear of it over ${Math.round((WAKE_VERIFY_STEPS * WAKE_VERIFY_STEP_MS) / 1000)}s)`);
+              return wakeOk(id, v.screen);
+            }
+            if (v.seen === 'other') return wakeTyping(id);
+            log(`wake ${id}: the box looked clear but the wake line is back in it`);
+            break;
           }
           if (!isWakeLine(after, name)) break;
           await settle(FORCE_STEP_MS);
@@ -491,23 +597,304 @@ export async function runKeeper(opts) {
       if (row.command === 'wake') return runWake(row);
       if (row.command !== 'compact') return { status: 'failed', result: `unsupported command ${row.command}` };
       if (!tmuxPane) return { status: 'failed', result: NO_TMUX_RESULT };
+      if (row.requested_via === 'approval') return runApprovedCompact(row);
+      return runCompact(row);
+    };
+    // COMPACT-RESUME: the same busy/idle reading a wake uses (two captures WAKE_SETTLE_MS apart, the
+    // running-turn spinner, the prompt box state). -> 'unreadable' | 'busy' | 'draft' | 'nobox' | 'idle'
+    // quox#2264 + DEVSUITE-SLOTS-22: paneRead also hands back the last capture (the resume check needs the
+    // prompt box of a busy pane, and a forced compact checks it for an unsent draft).
+    const paneRead = async () => {
+      const before = await capture();
+      await settle(WAKE_SETTLE_MS);
+      const after = await capture();
+      if (typeof before !== 'string' || typeof after !== 'string') return { state: 'unreadable', after };
+      if (aboveFooter(before) !== aboveFooter(after) || turnRunning(after)) return { state: 'busy', after };
+      const box = promptBoxState(after);
+      return { state: box === 'empty' ? 'idle' : box === 'draft' ? 'draft' : 'nobox', after };
+    };
+    const paneState = async () => (await paneRead()).state;
+    const squash = (t) => String(t).replace(/\s+/g, '');
+    const boxHolds = (lines, text) => Array.isArray(lines) && lines.length > 0 && squash(lines.join('')) === squash(text);
+    // DEVSUITE-SLOTS-23 (live 2026-12-22, web-terminal + vulcan): C-u in Claude Code kills ONE visual row, so a wrapped
+    // line is not gone after one press. Start only on the exact line, then keep clearing while what is left is a prefix of it.
+    const boxPrefixOf = (lines, text) => Array.isArray(lines) && lines.length > 0 && squash(text).startsWith(squash(lines.join('')));
+    const clearOwnText = async (text) => {
+      if (!boxHolds(draftLines(await capture()), text)) return;
+      for (let k = 0; k < 12 && boxPrefixOf(draftLines(await capture()), text); k += 1) { await keys('C-u'); await settle(FORCE_STEP_MS); }
+    };
+    // Type one fixed line, let it land, Enter, and check it left the box (re-pressing Enter only while the box
+    // holds exactly that line, as a wake does). A line that never submits is cleared, never left as a draft.
+    // An empty capture is never taken as "sent" on its own: the box must then stay clear over a settle window.
+    const submitLine = async (id, text) => {
+      await keys('-l', text);
+      for (let k = 0; k < WAKE_LAND_STEPS && !boxHolds(draftLines(await capture()), text); k += 1) await settle(FORCE_STEP_MS);
+      let looksClear = false;
+      for (let t = 0; t < WAKE_ENTER_TRIES && !looksClear; t += 1) {
+        const b = draftLines(await capture());
+        if (Array.isArray(b) && !b.length) { looksClear = true; break; }
+        if (!boxHolds(b, text)) return { ok: false, why: 'the prompt box changed while typing it (someone is typing), so no Enter was sent' };
+        await keys('Enter');
+        for (let k = 0; k < WAKE_ENTER_WAIT_STEPS; k += 1) {
+          const after = draftLines(await capture());
+          if (Array.isArray(after) && !after.length) { looksClear = true; break; }
+          if (!boxHolds(after, text)) break;
+          await settle(FORCE_STEP_MS);
+        }
+      }
+      if (!looksClear) {
+        await clearOwnText(text);
+        return { ok: false, why: `Claude Code did not take Enter (${WAKE_ENTER_TRIES} tries), so it was cleared from the box` };
+      }
+      // The settle window: 'clear' (never seen again), 'own' (exactly the line is back) or 'other' (anything else
+      // that still carries the line, i.e. a person typed on after it: theirs now, never Enter-ed or cleared).
+      const settleWindow = async () => {
+        for (let k = 0; k < RESUME_VERIFY_STEPS; k += 1) {
+          await settle(RESUME_VERIFY_STEP_MS);
+          const lines = draftLines(await capture());
+          if (boxHolds(lines, text)) return 'own';
+          if (Array.isArray(lines) && lines.length && squash(lines.join('')).includes(squash(text))) return 'other';
+        }
+        return 'clear';
+      };
+      for (let retry = 0; ; retry += 1) {
+        const seen = await settleWindow();
+        if (seen === 'clear') {
+          log(`compact ${id}: resume message submitted (box verified clear of it over ${Math.round((RESUME_VERIFY_STEPS * RESUME_VERIFY_STEP_MS) / 1000)}s)`);
+          return { ok: true };
+        }
+        if (seen === 'other') {
+          log(`compact ${id}: resume line still in the prompt box with more typed after it (a human draft); left untouched, no Enter sent`);
+          return { ok: false, why: `the resume line is still in the prompt box with more typed after it, so it was left untouched as a human draft: "${text}"` };
+        }
+        if (retry >= RESUME_ENTER_RETRIES) break;
+        // Let the UI settle before pressing again (an Enter is dropped while a compact finish is still settling).
+        const wait = Math.min(RESUME_RETRY_BACKOFF_MS * 2 ** retry, RESUME_RETRY_BACKOFF_CAP_MS);
+        await settle(wait);
+        if (!boxHolds(draftLines(await capture()), text)) continue;
+        log(`compact ${id}: resume line still in the prompt box; pressing Enter again (retry ${retry + 1}/${RESUME_ENTER_RETRIES}, after ${Math.round(wait / 1000)}s for the screen to settle)`);
+        await keys('Enter');
+      }
+      log(`compact ${id}: resume line still in the prompt box after every Enter retry: "${text}"`);
+      await clearOwnText(text);
+      return { ok: false, why: `the resume line stayed in the prompt box after ${RESUME_ENTER_RETRIES} Enter retries ("${text}"), so it was cleared from the box` };
+    };
+    // DEVSUITE-SLOTS-23 (live 2026-12-21, VULCAN stuck at 229k): a resume line this keeper typed and that never
+    // submitted is its own text, not a human draft. Left in the box it blocked every later compact, so it is
+    // cleared (C-u, as submitLine does) and the pane read again. Any other box content is still a human draft.
+    const holdsOwnResume = (screen) => boxHolds(draftLines(screen), COMPACT_RESUME_TEXT);
+    const clearOwnResume = async (id) => {
+      await clearOwnText(COMPACT_RESUME_TEXT);
+      log(`compact ${id}: cleared its own resume line from the prompt box (left unsent earlier; not a human draft)`);
+    };
+    let lastCompactSentAt = null;
+    const runCompact = async (row, { resume = true } = {}) => {
+      const pr = await paneRead();
+      let st = pr.state;
+      if (st === 'draft' && holdsOwnResume(pr.after)) { await clearOwnResume(row.id); st = await paneState(); }
+      if (st === 'busy') return { status: 'failed', result: 'busy mid-turn; compact not sent, try again when idle' };
+      if (st === 'draft') return { status: 'failed', result: 'an unsent draft is in the prompt box (typing would send it); compact not sent' };
+      if (st === 'nobox') return { status: 'failed', result: 'no empty prompt (a dialog or menu is open); compact not sent, try again when idle' };
+      if (st !== 'idle') return { status: 'failed', result: 'could not read the session pane; compact not sent' };
       try {
         await execFile('tmux', ['send-keys', '-t', tmuxPane, '/compact', 'Enter']);
-        return { status: 'done', result: `sent /compact to ${tmuxPane}` };
       } catch (err) {
         return { status: 'failed', result: `tmux send-keys failed: ${err.message}` };
       }
+      lastCompactSentAt = now();
+      log(`compact ${row.id}: sent /compact to ${tmuxPane}; waiting for the prompt to come back`);
+      const started = now();
+      let idle = false;
+      while (!idle && now() - started < compactTimeoutMs) {
+        await settle(COMPACT_POLL_MS);
+        idle = (await paneState()) === 'idle';
+      }
+      if (!idle) {
+        const mins = Math.round(compactTimeoutMs / 60000);
+        log(`compact ${row.id}: prompt not idle after ${mins}m; resume not sent`);
+        return { status: 'done', result: `compacted ${tmuxPane} (sent /compact), but the resume message was not sent (timed out after ${mins}m waiting for the prompt to come back)` };
+      }
+      if (!resume) return { status: 'done', result: `compacted ${tmuxPane}; resume message off by the slot rule, so none was sent` };
+      try {
+        const r = await submitLine(row.id, COMPACT_RESUME_TEXT);
+        if (!r.ok) {
+          log(`compact ${row.id}: resume not submitted: ${r.why}`);
+          return { status: 'done', result: `compacted ${tmuxPane}, but the resume message was not sent: ${r.why}` };
+        }
+      } catch (err) {
+        return { status: 'done', result: `compacted ${tmuxPane}, but the resume message was not sent: tmux send-keys failed: ${err.message}` };
+      }
+      return { status: 'done', result: `compacted ${tmuxPane} and sent the resume message; the session is carrying on` };
+    };
+
+    // quox#2264: an owner-approved compact (y on a compact-request card) is reported done only after it is seen
+    // to have taken: a token count refreshed after /compact that is lower than before, and the resume turn running
+    // (session busy, prompt box empty). Anything less is acked failed as "compact not verified: <reason>".
+    const kFmt = (n) => `${Math.round(n / 1000)}k`;
+    const readTokens = () => { try { return claude && claude.pid ? readCompact(claude.pid) : null; } catch { return null; } };
+    const runApprovedCompact = async (row) => {
+      const before = readTokens();
+      const r = await runCompact(row);
+      if (r.status !== 'done') return r;
+      if (!/and sent the resume message/.test(r.result)) return { status: 'failed', result: `compact not verified: ${r.result}` };
+      const sentAt = lastCompactSentAt;
+      let started = false;
+      for (let k = 0; k < COMPACT_VERIFY_TRIES; k += 1) {
+        const pr = await paneRead();
+        if (pr.state === 'busy' && promptBoxState(pr.after) === 'empty') { started = true; break; }
+        await settle(COMPACT_POLL_MS);
+      }
+      const notVerified = (why) => {
+        log(`compact ${row.id}: compact not verified: ${why}`);
+        return { status: 'failed', result: `compact not verified: ${why}` };
+      };
+      if (!before || !Number.isFinite(before.tokens)) return notVerified('no context token count before the compact to compare against');
+      let after = null;
+      for (let k = 0; k < COMPACT_VERIFY_TRIES; k += 1) {
+        const st = readTokens();
+        if (st && Number.isFinite(st.tokens) && sentAt !== null && st.updatedAt > sentAt) { after = st; break; }
+        await settle(COMPACT_POLL_MS);
+      }
+      if (!after) return notVerified(`the context token count was not refreshed after /compact (still ${kFmt(before.tokens)} tokens)`);
+      if (!(after.tokens < before.tokens)) return notVerified(`context tokens did not drop (${kFmt(before.tokens)} before, ${kFmt(after.tokens)} after)`);
+      if (!started) return notVerified(`tokens dropped (${kFmt(before.tokens)} to ${kFmt(after.tokens)}) but the resume turn did not start (session not busy with an empty prompt box)`);
+      log(`compact ${row.id}: verified: ${kFmt(before.tokens)} to ${kFmt(after.tokens)} tokens, resume turn running`);
+      return { status: 'done', result: `compacted ${tmuxPane}, verified: context ${kFmt(before.tokens)} to ${kFmt(after.tokens)} tokens and the resume turn started` };
+    };
+
+    // SLOT-AUTOCOMPACT. Cheap checks first (policy, tokens, snapshot, cooldown); the pane is read last.
+    // The last autocompact time is a file next to the lock, so a re-exec'd or restarted keeper keeps the
+    // once-per-30-min promise. A state file not refreshed since that compact is not trusted (its token count
+    // may predate the compact).
+    const autoStampPath = join(dir, `${name}.autocompact`);
+    const readAutoStamp = () => { try { const n = Number(readFileSync(autoStampPath, 'utf-8').trim()); return Number.isFinite(n) ? n : null; } catch { return null; } };
+    let autoWaitWhy = null;
+    const autoWait = (why) => { if (why !== autoWaitWhy) { autoWaitWhy = why; log(`autocompact: waiting (${why})`); } };
+    const fmtK = (n) => `${Math.round(n / 1000)}k`;
+    // DEVSUITE-SLOTS-22: when the busy run past force_at began (null = not busy past it).
+    let forceBusySince = null;
+    // The slot's effective settings, read the same way for the tick, the idle edge and the wake hold:
+    // -> { reset } (off or under the line) | { cooling } | { wait: why } | { pol, at, st } (a compact is pending).
+    const autoEligible = () => {
+      const pol = typeof autocompactPolicy === 'function' ? autocompactPolicy() : null;
+      if (!pol || pol.on !== true || !tmuxPane || !claude || !claude.pid) return { reset: true };
+      const at = Number.isInteger(pol.at) && pol.at > 0 ? pol.at : AUTOCOMPACT_DEFAULT_AT;
+      const cooldown = Number.isInteger(pol.cooldown_ms) && pol.cooldown_ms > 0 ? pol.cooldown_ms : AUTOCOMPACT_COOLDOWN_MS;
+      const last = readAutoStamp();
+      if (last !== null && now() - last < cooldown) return { cooling: true };
+      const st = readCompact(claude.pid);
+      if (!st || !Number.isFinite(st.tokens) || st.tokens < at) return { reset: true };
+      if (last !== null && !(st.updatedAt > last)) return { wait: 'token count not refreshed since the last autocompact' };
+      if (pol.handover !== 'none' && !st.snapshot) return { wait: `no quox-compact snapshot on disk for session ${st.sessionId || '?'}; past ${fmtK(at)} but not compacting without one` };
+      return { pol, at, st };
+    };
+    // quox#2298: edge watch is armed while a compact is pending and not yet sent; edgeIdle is the last pane reading.
+    let edgeWatch = false;
+    let edgeIdle = false;
+    let pendingSince = null;
+    const notPending = () => { edgeWatch = false; pendingSince = null; };
+    const autoTick = async () => {
+      const e = autoEligible();
+      if (e.reset) { autoWaitWhy = null; forceBusySince = null; notPending(); return; }
+      if (e.cooling) { notPending(); return; }
+      if (e.wait) { notPending(); return autoWait(e.wait); }
+      const { pol, at, st } = e;
+      if (pendingSince === null) pendingSince = now();
+      edgeWatch = true;
+      // TODO(DEVSUITE-SLOTS-22 'ask' mode, not built): when the slot's autocompact policy is 'ask', file a
+      // compact request (POST /api/v1/slots/<slot>/compact-request, as `quox slot compact-request`) here instead
+      // of compacting. Needs a mode value the on/off rule cannot carry today (PUT takes a boolean `on`).
+      // The hard ceiling (opt-in): past force_at, a turn busy for AUTOCOMPACT_FORCE_BUSY_MS is interrupted
+      // (Escape) so the compact can go in. Never when the prompt box holds an unsent draft.
+      const forceAt = Number.isInteger(pol.force_at) && pol.force_at > at ? pol.force_at : null;
+      let forced = false;
+      if (forceAt !== null && st.tokens >= forceAt) {
+        const pr = await paneRead();
+        if (pr.state === 'busy') {
+          edgeIdle = false;
+          if (promptBoxState(pr.after) === 'draft' && holdsOwnResume(pr.after)) await clearOwnResume('auto');
+          else if (promptBoxState(pr.after) === 'draft') return autoWait(`past the ${fmtK(forceAt)} ceiling but an unsent draft is in the prompt box; never forced over a draft`);
+          if (forceBusySince === null) forceBusySince = now();
+          if (now() - forceBusySince < AUTOCOMPACT_FORCE_BUSY_MS) return autoWait(`busy mid-turn past the ${fmtK(forceAt)} ceiling; forcing a compact once busy for 10 min`);
+          if (promptBoxState(pr.after) !== 'empty') return autoWait(`past the ${fmtK(forceAt)} ceiling but no readable empty prompt box; not forcing`);
+          log(`autocompact: past the ${fmtK(forceAt)} ceiling and busy 10+ min; interrupting the turn to compact`);
+          forceBusySince = now(); // one interrupt per busy window, never an Escape every tick
+          await execFile('tmux', ['send-keys', '-t', tmuxPane, 'Escape']);
+          for (let k = 0; k < AUTOCOMPACT_FORCE_SETTLE_TRIES; k += 1) {
+            await settle(COMPACT_POLL_MS);
+            if ((await paneState()) !== 'busy') break;
+          }
+          forced = true;
+        } else {
+          forceBusySince = null;
+        }
+      } else {
+        forceBusySince = null;
+      }
+      const r = await runCompact({ id: 'auto' }, { resume: pol.resume !== false });
+      if (r.status !== 'done') {
+        // Only a pane that was not idle can show an idle edge later; an idle pane that failed (tmux) is not retried each poll.
+        edgeIdle = !/^(busy mid-turn|an unsent draft|no empty prompt)/.test(r.result);
+        return autoWait(r.result);
+      }
+      autoWaitWhy = null;
+      forceBusySince = null;
+      notPending();
+      try { writeFileSync(autoStampPath, String(now())); } catch (e) { log(`autocompact: stamp not written: ${e.message}`); }
+      const why = forced ? ` (forced past the ${fmtK(forceAt)} ceiling after 10+ min busy)` : '';
+      log(`autocompact: auto-compacted at ${fmtK(st.tokens)} tokens (line ${fmtK(at)})${why}: ${r.result}`);
+      if (typeof announce === 'function') {
+        try { await announce(`auto-compacted at ${fmtK(st.tokens)} tokens${why}`); } catch (e) { log(`autocompact: slot line not posted: ${e.message}`); }
+      }
+    };
+
+    // quox#2298: the first idle reading after a busy one, while a compact is pending, compacts at once.
+    const edgeCheck = async () => {
+      const idle = (await paneState()) === 'idle';
+      const was = edgeIdle;
+      edgeIdle = idle;
+      if (!idle || was) return;
+      const e = autoEligible();
+      if (!e.pol) { edgeWatch = false; return; }
+      log(`autocompact: compacting on idle edge at ${fmtK(e.st.tokens)}`);
+      await autoTick();
+    };
+    // The wait between control ticks. While a compact is pending, the pane is read every AUTOCOMPACT_EDGE_POLL_MS
+    // inside it; the period is the same length either way and ends in one sleep.
+    const gap = async (ms) => {
+      if (!edgeWatch || !tmuxPane) return sleep(ms);
+      const end = now() + ms;
+      while (edgeWatch && tmuxPane && end - now() > AUTOCOMPACT_EDGE_POLL_MS + WAKE_SETTLE_MS) {
+        await settle(AUTOCOMPACT_EDGE_POLL_MS);
+        if (claude && !sameProcess(probe, claude.pid, claude.starttime)) break;
+        try { await edgeCheck(); } catch (err) { log(`autocompact FAILED: ${err.message}`); }
+      }
+      await sleep(Math.max(0, end - now()));
+    };
+    // quox#2298: a wake that finds the pane idle (empty box) while a compact is pending lets the compact go first,
+    // then is delivered as usual. In every other case (draft, busy, cooldown, off, under the line) it is not held.
+    // -> true when the wake should be retried next poll (the compact ran or was attempted and the pane moved on).
+    const compactBeforeWake = async (row) => {
+      const e = autoEligible();
+      if (!e.pol) return false;
+      if ((await paneState()) !== 'idle') return false;
+      log(`autocompact: holding wake ${row.id} for ${name} until compact (pane idle at ${fmtK(e.st.tokens)}, line ${fmtK(e.at)}); compacting first`);
+      try { await autoTick(); } catch (err) { log(`autocompact FAILED: ${err.message}`); }
+      const ran = !autoEligible().pol;
+      log(ran ? `autocompact: compact done, delivering held wake ${row.id}` : `autocompact: compact not run, delivering wake ${row.id}`);
+      wakeSeen.set(row.id, now()); // the compact does not eat the wake's own 10m budget
+      return ran;
     };
 
     for (;;) {
       let remaining = delay;
       while (pollControl && remaining > CONTROL_POLL_MS) {
-        await sleep(CONTROL_POLL_MS);
+        await gap(CONTROL_POLL_MS);
         remaining -= CONTROL_POLL_MS;
         await controlTick();
         if (staleBuild()) return { code: 0, reason: 'reexec' };
       }
-      await sleep(remaining);
+      await gap(remaining);
       if (pollControl) await controlTick();
       if (staleBuild()) return { code: 0, reason: 'reexec' };
 

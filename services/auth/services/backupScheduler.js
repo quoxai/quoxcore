@@ -19,7 +19,7 @@ import { ulid, createAuditEvent } from '../utils/helpers.js';
 import { emitItemCreated, emitStatsUpdate } from '../utils/inboxEvents.js';
 import { spawn } from 'child_process';
 import { tryLaunchDetachedBackup } from '../lib/backupDetach.js';
-import { classifyBackupExit, parseSkippedRequired, degradedMessage, emptyArchiveMessage, hasArchive, parseArchivePath } from '../lib/backupStatus.js';
+import { classifyBackupExit, parseSkippedRequired, degradedMessage, parseDeferred, deferredMessage, emptyArchiveMessage, hasArchive, parseArchivePath, parseOffboxArchive } from '../lib/backupStatus.js';
 import * as fs from 'fs/promises';
 import { existsSync } from 'fs';
 import { createHash } from 'crypto';
@@ -59,9 +59,45 @@ export async function resolveCheckIntervalMs(deps = {}) {
 
 // #727: runaway guard for the detached backup container (the scheduler itself
 // has never killed a run). Same knob as the stale sweep, default 180 minutes.
-function schedulerTimeoutMs() {
-    const m = Number(process.env.BACKUP_STALE_MINUTES);
+function schedulerTimeoutMs(env = process.env) {
+    const m = Number(env.BACKUP_STALE_MINUTES);
     return (m > 0 ? m : 180) * 60 * 1000;
+}
+
+// HYP-WEEKLY-FULL (owner card 01M9TD7R93WWZNB2WKPTK4KMSH): the weekly FULL was killed at the
+// 180 min guard on 2026-12-06 and 12-13 (the 14 GB aee.db VACUUM INTO + quick_check alone takes
+// 2 to 2.5 h). A scheduled full gets 6 h; a quick keeps its own guard. (A fixed value, not
+// another env-only knob.) The stale sweep never marks a row whose container is still running, so the
+// longer deadline needs no change there.
+export const FULL_BACKUP_TIMEOUT_MINUTES_DEFAULT = 360;
+function fullSchedulerTimeoutMs() {
+    return FULL_BACKUP_TIMEOUT_MINUTES_DEFAULT * 60 * 1000;
+}
+
+/**
+ * Env for the child-process fallback. FULL_OFFBOX_TEST_OVERRIDES (the only switch that lets
+ * backup-quox.sh honour a non-pinned PBS client or image) is dropped: a scheduled run never
+ * carries it. The detached container never passes it either (not a BACKUP_/QUOX_ name).
+ */
+export function scheduledChildEnv(env, backupId, extraEnv = {}) {
+    const out = { ...env, ...extraEnv, BACKUP_ID: backupId };
+    delete out.FULL_OFFBOX_TEST_OVERRIDES;
+    return out;
+}
+
+/**
+ * Mode, container deadline and extra env for a scheduled run. A scheduled full also asks
+ * backup-quox.sh to stream the staged backup off-box (BACKUP_OFFBOX=1); the script does so only
+ * when ~/.config/quox/pbs-full-weekly.env is configured and usable, and otherwise writes the local
+ * archive exactly as before. Manual runs (routes/backups.js) never set it.
+ */
+export function scheduledLaunchSettings(schedule, env = process.env) {
+    const quick = schedule.backup_type === 'quick';
+    return {
+        mode: quick ? '--quick' : '--full',
+        timeoutMs: quick ? schedulerTimeoutMs(env) : fullSchedulerTimeoutMs(),
+        extraEnv: quick ? {} : { BACKUP_OFFBOX: '1' },
+    };
 }
 
 let schedulerInterval = null;
@@ -179,11 +215,13 @@ export function notifyBackupResult(orgId, scheduleName, backupId, success, detai
         const priority = success ? 'low' : 'high';
         const title = success
             ? `Backup completed: ${scheduleName}`
-            : (details.selfVerifyUnscheduled ? `Backup self-verify could not be scheduled: ${scheduleName}` : details.integrity ? `Backup FAILED integrity check: ${scheduleName}` : details.degraded ? `Backup DEGRADED (incomplete): ${scheduleName}` : `Backup FAILED: ${scheduleName}`);
+            : (details.selfVerifyUnscheduled ? `Backup self-verify could not be scheduled: ${scheduleName}` : details.integrity ? `Backup FAILED integrity check: ${scheduleName}` : details.deferred ? `Backup DEFERRED (aee.db in weekly copy): ${scheduleName}` : details.degraded ? `Backup DEGRADED (incomplete): ${scheduleName}` : `Backup FAILED: ${scheduleName}`);
         const body = success
             ? `Scheduled backup **${scheduleName}** completed successfully.\n\n- Size: ${formatBytes(details.sizeBytes || 0)}\n- Duration: ${details.durationMs || 0}ms`
             : (details.integrity
                 ? `Backup **${scheduleName}** failed its integrity check.\n\n${details.error}\n\nThe archive is corrupt or was altered. It was marked failed and will not be offered as the latest good backup.`
+                : details.deferred
+                ? `Scheduled backup **${scheduleName}** produced an archive without aee.db, which is covered by the verified weekly aee copy.\n\n${details.error}\n\nThe archive was kept and marked deferred. Restore aee.db from the weekly copy.`
                 : details.degraded
                 ? `Scheduled backup **${scheduleName}** produced an archive but it is **INCOMPLETE**.\n\n${details.error}\n\nThe archive was kept and marked degraded. Do not treat it as a full backup.`
                 : `Scheduled backup **${scheduleName}** failed.\n\nError: ${details.error || 'Unknown error'}`);
@@ -224,7 +262,8 @@ export async function runScheduledBackup(schedule) {
     const backupId = ulid();
     const timestamp = new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
     const backupName = `Scheduled: ${schedule.name} (${timestamp})`;
-    const mode = schedule.backup_type === 'quick' ? '--quick' : '--full';
+    const launch = scheduledLaunchSettings(schedule);
+    const mode = launch.mode;
     const startTime = Date.now();
 
     console.log(`[BackupScheduler] Starting scheduled backup: ${schedule.name} (${schedule.schedule_type})`);
@@ -288,12 +327,12 @@ export async function runScheduledBackup(schedule) {
         // with an honest log line when docker is unavailable.
         tryLaunchDetachedBackup({
             backupId, mode, orgId: schedule.org_id, origin: 'scheduler', scheduleId: schedule.id,
-            operator: 'backup_scheduler', timeoutMs: schedulerTimeoutMs(),
+            operator: 'backup_scheduler', timeoutMs: launch.timeoutMs, extraEnv: launch.extraEnv,
             backupScript: BACKUP_SCRIPT, backupRoot: BACKUP_ROOT
         }).then((detached) => {
         const proc = detached || spawn(BACKUP_SCRIPT, [mode], {
             cwd: hostHome(),
-            env: { ...process.env, BACKUP_ID: backupId }
+            env: scheduledChildEnv(process.env, backupId, launch.extraEnv)
         });
 
         let stdout = '';
@@ -351,9 +390,16 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
     let archiveSize = 0;
 
     // Find the created archive
-    const archivePath = parseArchivePath(stdout);
+    let archivePath = parseArchivePath(stdout);
     if (archivePath && existsSync(archivePath)) {
         archiveSize = (await fs.stat(archivePath)).size;
+    }
+    // HYP-WEEKLY-FULL: no local archive, but the staged backup went to PBS and its restored
+    // manifest compared equal. The row points at the snapshot (pbs:<ns>:<snapshot>).
+    const offbox = !hasArchive(archiveSize) ? parseOffboxArchive(stdout) : null;
+    if (offbox) {
+        archivePath = offbox.archivePath;
+        archiveSize = offbox.bytes;
     }
     // QUOXON-PROOF (quox#823): no archive (lock skip, or 0 bytes) backed nothing up.
     let emptyRunMessage = null;
@@ -364,11 +410,26 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
     let status = exitClass === 'failed' ? 'failed' : 'completed';
     const isDegraded = exitClass === 'degraded';
     const skippedRequired = isDegraded ? parseSkippedRequired(stdout) : [];
+    // HYP-BACKUP-DEFERRED: aee.db only, covered by the fresh verified weekly copy -> 'deferred'.
+    const deferredReason = isDegraded ? parseDeferred(stdout) : null;
+    const incompleteStatus = deferredReason ? 'deferred' : 'degraded';
+    const incompleteMessage = deferredReason ? deferredMessage(deferredReason) : degradedMessage(skippedRequired);
 
     if (exitClass !== 'failed') {
 
         let manifestJson = null;
-        if (archivePath && existsSync(archivePath)) {
+        if (offbox) {
+            // The script verified it (snapshot listed, meta.pxar restored, manifest.json compared
+            // byte for byte); there is no local file to hash.
+            manifestJson = JSON.stringify({
+                archivePath,
+                totalBytes: archiveSize,
+                createdAt: new Date().toISOString(),
+                offbox: { ns: offbox.ns, snapshot: offbox.snapshot, manifest_sha256: offbox.manifestSha256, encrypted: offbox.encrypted, verified_by: 'meta-restore-compare' },
+                ...(isDegraded ? { degraded: true, skipped_required: skippedRequired } : {}),
+                ...(deferredReason ? { deferred: true, deferred_reason: deferredReason } : {})
+            });
+        } else if (archivePath && existsSync(archivePath)) {
 
             // Generate manifest
             try {
@@ -379,7 +440,8 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
                     totalBytes: archiveSize,
                     createdAt: new Date().toISOString(),
                     checksumAlgorithm: 'sha256',
-                    ...(isDegraded ? { degraded: true, skipped_required: skippedRequired } : {})
+                    ...(isDegraded ? { degraded: true, skipped_required: skippedRequired } : {}),
+                    ...(deferredReason ? { deferred: true, deferred_reason: deferredReason } : {})
                 });
             } catch { /* ignore manifest errors */ }
         }
@@ -390,10 +452,10 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
                 manifest_json = ?, duration_ms = ?, completed_at = datetime('now'), updated_at = datetime('now'),
                 error_message = ?
             WHERE id = ?
-        `).run(isDegraded ? 'degraded' : 'completed', archivePath, archiveSize, manifestJson, duration,
-            isDegraded ? degradedMessage(skippedRequired) : null, backupId);
+        `).run(isDegraded ? incompleteStatus : 'completed', archivePath, archiveSize, manifestJson, duration,
+            isDegraded ? incompleteMessage : null, backupId);
 
-        console.log(`[BackupScheduler] Backup ${isDegraded ? 'DEGRADED' : 'completed'}: ${backupName} (${duration}ms)${isDegraded ? ` ${degradedMessage(skippedRequired)}` : ''}`);
+        console.log(`[BackupScheduler] Backup ${isDegraded ? incompleteStatus.toUpperCase() : 'completed'}: ${backupName} (${duration}ms)${isDegraded ? ` ${incompleteMessage}` : ''}`);
     } else {
         prepare(`
             UPDATE backups
@@ -419,13 +481,14 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
         UPDATE backup_schedules
         SET last_run_at = datetime('now'), next_run_at = ?, last_backup_id = ?, last_status = ?, updated_at = datetime('now')
         WHERE id = ?
-    `).run(nextRun, backupId, isDegraded ? 'degraded' : (status === 'completed' ? 'success' : 'failed'), schedule.id);
+    `).run(nextRun, backupId, isDegraded ? incompleteStatus : (status === 'completed' ? 'success' : 'failed'), schedule.id);
 
     logSchedulerAudit(schedule.org_id, isDegraded ? 'SCHEDULED_BACKUP_DEGRADED' : (status === 'completed' ? 'SCHEDULED_BACKUP_COMPLETED' : 'SCHEDULED_BACKUP_FAILED'), backupId, schedule.id, {
         scheduleName: schedule.name,
         duration,
-        status: isDegraded ? 'degraded' : status,
-        ...(isDegraded ? { skippedRequired } : {})
+        status: isDegraded ? incompleteStatus : status,
+        ...(isDegraded ? { skippedRequired } : {}),
+        ...(deferredReason ? { deferredReason } : {})
     });
 
     // Log to main audit trail so backup events appear in Org Audit Log.
@@ -447,12 +510,14 @@ export async function finalizeScheduledRun({ schedule, backupId, backupName, sta
         sizeBytes: status === 'completed' ? (archiveSize || 0) : 0,
         durationMs: duration,
         degraded: isDegraded,
-        error: isDegraded ? degradedMessage(skippedRequired) : (status === 'failed' ? (emptyRunMessage || stderr || `Exit code ${code}`) : null)
+        deferred: Boolean(deferredReason),
+        error: isDegraded ? incompleteMessage : (status === 'failed' ? (emptyRunMessage || stderr || `Exit code ${code}`) : null)
     });
 
     // quox#1205: the new backup (completed OR degraded: status is 'completed' for both here) verifies
     // itself on a later tick, outside the PBS window. An enqueue failure is counted and raised.
-    if (status === 'completed') {
+    // An off-box archive has no local file for the self-verify to hash; the push verified it.
+    if (status === 'completed' && !offbox) {
         tryEnqueueSelfVerify(getDb(), backupId, schedule.org_id, (err) => {
             notifyBackupResult(schedule.org_id, schedule.name, backupId, false, {
                 selfVerifyUnscheduled: true,
@@ -482,7 +547,7 @@ async function enforceRetention(schedule) {
             const cutoff = new Date(Date.now() - retention_days * 24 * 60 * 60 * 1000).toISOString();
             const expired = prepare(`
                 SELECT id, archive_path FROM backups
-                WHERE org_id = ? AND created_at < ? AND status IN ('completed', 'verified', 'degraded')
+                WHERE org_id = ? AND created_at < ? AND status IN ('completed', 'verified', 'degraded', 'deferred')
             `).all(org_id, cutoff);
 
             for (const backup of expired) {
@@ -506,7 +571,7 @@ async function enforceRetention(schedule) {
         if (max_backups > 0) {
             const excess = prepare(`
                 SELECT id, archive_path FROM backups
-                WHERE org_id = ? AND status IN ('completed', 'verified', 'degraded')
+                WHERE org_id = ? AND status IN ('completed', 'verified', 'degraded', 'deferred')
                 ORDER BY created_at DESC
                 LIMIT -1 OFFSET ?
             `).all(org_id, max_backups);

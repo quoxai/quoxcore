@@ -35,6 +35,19 @@ export const auth = {
     tags: ['live-write'],
   },
   // QUOXON-C2c: one-time dashboard sign-in link (10 min, single-use, user+org bound).
+  // GAP-CLOSE: unauthenticated email verification from the CLI (`quox verify-email`, `quox resend-verification`).
+  'auth.verify-email': {
+    method: 'POST',
+    service: 'auth',
+    path: () => `/api/auth/verify-email`,
+    tags: ['live-write'],
+  },
+  'auth.resend-verification': {
+    method: 'POST',
+    service: 'auth',
+    path: () => `/api/auth/resend-verification`,
+    tags: ['live-write'],
+  },
   'auth.login-link': {
     method: 'POST',
     service: 'auth',

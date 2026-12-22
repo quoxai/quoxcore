@@ -56,6 +56,7 @@ const SYSTEM_ORG_ID = 'default';
 // own resolved org.
 const { resolveOrgId } = require('./feedApiHandlers.js');
 const { scrubBuildLogTail } = require('./buildLogScrub.js');
+const { instanceOperatorVerdict } = require('./operatorOnlyTools.js');
 
 // result vocabulary is intentionally NOT an enum here — see the migration
 // file's comment. The daemon's real call sites use "ok" / "FAIL" /
@@ -165,7 +166,13 @@ function recordBuildReceipt(db, payload, { now = () => Date.now(), host = 'unkno
 // visible to every authenticated caller, while a tenant-scoped receipt stays
 // private to its org. When org_id is omitted (a pure service/operator caller
 // with no asserted org), no org filter is applied and all rows are returned.
-function listBuildReceipts(db, { target, result, host, org_id, limit = 50 } = {}) {
+//
+// VULCAN FND_01M94XPWVBBYJ0TW05W5KGNF6P (2026-12-06): the system bucket is the
+// INSTANCE OPERATOR's (host, stream, terminal, log_tail of the dev box's own
+// builds), so it is included only with includeSystem: true, which the routes
+// set from instanceOperatorVerdict (buildReceiptsSystemScope below). Default
+// false: every other org reads ONLY `org_id = @org_id`.
+function listBuildReceipts(db, { target, result, host, org_id, includeSystem = false, limit = 50 } = {}) {
   if (!db) return [];
   const clauses = [];
   const params = {};
@@ -175,11 +182,13 @@ function listBuildReceipts(db, { target, result, host, org_id, limit = 50 } = {}
   // without it every host's receipts interleave into one stream.
   if (host) { clauses.push('host = @host'); params.host = host; }
   if (org_id) {
-    // Own org OR the shared system bucket — never a bare `org_id = @org_id`,
-    // which is what blinded real users to daemon-written system receipts.
-    clauses.push('(org_id = @org_id OR org_id = @systemOrg)');
+    if (includeSystem === true) {
+      clauses.push('(org_id = @org_id OR org_id = @systemOrg)');
+      params.systemOrg = SYSTEM_ORG_ID;
+    } else {
+      clauses.push('org_id = @org_id');
+    }
     params.org_id = org_id;
-    params.systemOrg = SYSTEM_ORG_ID;
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   params.limit = normalizeLimit(limit, 50, 500);
@@ -204,11 +213,13 @@ function listBuildReceipts(db, { target, result, host, org_id, limit = 50 } = {}
 // ?org_id= scopes to "own org OR the shared system bucket" — see
 // listBuildReceipts' header comment and SYSTEM_ORG_ID above for why system
 // receipts must remain visible to every authenticated caller.
-function latestBuildReceiptPerTarget(db, { limit = 500, org_id } = {}) {
+// FND_01M94XPWVBBYJ0TW05W5KGNF6P: same includeSystem rule as listBuildReceipts.
+function latestBuildReceiptPerTarget(db, { limit = 500, org_id, includeSystem = false } = {}) {
   if (!db) return [];
-  const where = org_id ? 'WHERE (org_id = @org_id OR org_id = @systemOrg)' : '';
+  const withSystem = includeSystem === true;
+  const where = org_id ? (withSystem ? 'WHERE (org_id = @org_id OR org_id = @systemOrg)' : 'WHERE org_id = @org_id') : '';
   const params = { limit: normalizeLimit(limit, 500, 2000) };
-  if (org_id) { params.org_id = org_id; params.systemOrg = SYSTEM_ORG_ID; }
+  if (org_id) { params.org_id = org_id; if (withSystem) params.systemOrg = SYSTEM_ORG_ID; }
   const rows = db.prepare(`
     SELECT * FROM build_receipts ${where} ORDER BY created_at DESC, id DESC LIMIT @limit
   `).all(params);
@@ -315,7 +326,7 @@ function createBuildReceiptsListHandler(deps = {}) {
       // resolved org (same resolveOrgId as the write side); listBuildReceipts
       // ALWAYS applies this filter when it is passed, no bypass.
       const orgId = resolveOrgId(req) || 'default';
-      const receipts = listBuildReceipts(db, { target: q.target, result: q.result, host: q.host, limit: q.limit, org_id: orgId });
+      const receipts = listBuildReceipts(db, { target: q.target, result: q.result, host: q.host, limit: q.limit, org_id: orgId, includeSystem: req.includeSystemReceipts === true });
       return res.json({ count: receipts.length, receipts });
     } catch (err) {
       return res.status(500).json({ error: 'build_receipts_list_failed', detail: err.message });
@@ -330,7 +341,7 @@ function createBuildStatusHandler(deps = {}) {
       const db = getDb();
       // SEC-AUDIT (2026-08-11) S5 — same org scoping as the list handler above.
       const orgId = resolveOrgId(req) || 'default';
-      const targets = latestBuildReceiptPerTarget(db, { org_id: orgId });
+      const targets = latestBuildReceiptPerTarget(db, { org_id: orgId, includeSystem: req.includeSystemReceipts === true });
       return res.json({
         count: targets.length,
         targets,
@@ -342,6 +353,39 @@ function createBuildStatusHandler(deps = {}) {
   };
 }
 
+// FND_01M94XPWVBBYJ0TW05W5KGNF6P: decides whether this read may include the
+// system bucket, by the SAME verdict the live build queue's gate uses
+// (instanceOperatorVerdict: the operator org, or an instance admin). Caller
+// resolution mirrors instanceOperatorRouteGate: a user by req.user; a service
+// call by the org it asserts (resolveOrgId, the bob self-fetch shape). Never
+// refuses: a non-operator simply reads its own org only. Anything that cannot
+// be confirmed is treated as not the operator (fail closed).
+function buildReceiptsSystemScope(deps = {}) {
+  return async function buildReceiptsSystemScopeMw(req, res, next) {
+    req.includeSystemReceipts = false;
+    let ctx;
+    if (req.user) ctx = { orgId: req.user.org_id || req.user.orgId, userId: req.user.id };
+    else ctx = { orgId: resolveOrgId(req) || null };
+    try {
+      const v = await instanceOperatorVerdict(ctx, deps);
+      req.includeSystemReceipts = !!v && v.verdict === 'operator';
+    } catch {
+      req.includeSystemReceipts = false;
+    }
+    return next();
+  };
+}
+
+/** The chain server.js mounts for GET /api/v1/build-receipts. deps.operator goes to the verdict (tests inject it). */
+function buildReceiptsListMiddleware(deps = {}) {
+  return [buildReceiptsSystemScope(deps.operator || {}), createBuildReceiptsListHandler(deps)];
+}
+
+/** The chain server.js mounts for GET /api/v1/build-status. */
+function buildStatusMiddleware(deps = {}) {
+  return [buildReceiptsSystemScope(deps.operator || {}), createBuildStatusHandler(deps)];
+}
+
 module.exports = {
   isValidReceiptPayload,
   recordBuildReceipt,
@@ -350,4 +394,7 @@ module.exports = {
   createBuildReceiptCreateHandler,
   createBuildReceiptsListHandler,
   createBuildStatusHandler,
+  buildReceiptsSystemScope,
+  buildReceiptsListMiddleware,
+  buildStatusMiddleware,
 };

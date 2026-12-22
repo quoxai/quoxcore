@@ -224,18 +224,54 @@ function buildContext(db, orgId, tier) {
 // ── Route handlers ──────────────────────────────────────────────────────────
 
 /**
- * GET /api/suggestions/list?orgId=:id&tier=:tier
- *
- * Returns top-3 active (non-dismissed) suggestions ranked by score.
+ * quox#489: the org and the tier are never the client's to assert. A user
+ * caller's org is the token's org (a query orgId is ignored), and a token with
+ * no org is refused rather than served whatever org it names. Only a pure
+ * service-key caller (no req.user) names the org, as on every collector route.
+ * Returns { orgId } or { refuse: true }.
  */
-function handleListSuggestions(db) {
+function callerOrg(req, named) {
+  if (req.user) {
+    if (!req.user.org_id) return { refuse: true };
+    return { orgId: String(req.user.org_id) };
+  }
+  return { orgId: named || '' };
+}
+
+/**
+ * The tier is derived server side from the org's entitlement by the injected
+ * resolver (server.js maps a Compliance Suite licence to tier_a). No resolver,
+ * or a resolver that throws, is tier_free: fail closed, never open.
+ */
+async function serverTier(resolveTier, orgId) {
+  if (typeof resolveTier !== 'function') return 'tier_free';
+  try {
+    return (await resolveTier(orgId)) || 'tier_free';
+  } catch (_) {
+    return 'tier_free';
+  }
+}
+
+/**
+ * GET /api/suggestions/list
+ *
+ * Returns top-3 active (non-dismissed) suggestions ranked by score. A tier in
+ * the query string is ignored (quox#489).
+ */
+function handleListSuggestions(db, { resolveTier } = {}) {
   return async (req, res) => {
-    const orgId = req.query.orgId || req.query.org_id || '';
-    const tier = req.query.tier || 'tier_free';
+    const query = req.query || {};
+    const caller = callerOrg(req, query.orgId || query.org_id);
+    if (caller.refuse) {
+      return res.status(403).json({ error: 'no_org_context', message: 'Your token carries no organisation' });
+    }
+    const { orgId } = caller;
 
     if (!orgId) {
       return res.status(400).json({ error: 'missing_org_id', message: 'orgId is required' });
     }
+
+    const tier = await serverTier(resolveTier, orgId);
 
     try {
       // PERF 2026-10-23: buildContext is sync SQLite over a multi-million-row
@@ -268,8 +304,12 @@ function handleListSuggestions(db) {
 function handleDismissSuggestion(db) {
   return async (req, res) => {
     const { orgId, org_id, userId, user_id, suggestionId, suggestion_id } = req.body || {};
-    const resolvedOrgId = orgId || org_id || '';
-    const resolvedUserId = userId || user_id || '';
+    const caller = callerOrg(req, orgId || org_id);
+    if (caller.refuse) {
+      return res.status(403).json({ error: 'no_org_context', message: 'Your token carries no organisation' });
+    }
+    const resolvedOrgId = caller.orgId;
+    const resolvedUserId = (req.user && req.user.id) ? String(req.user.id) : (userId || user_id || '');
     const resolvedSuggestionId = suggestionId || suggestion_id || '';
 
     if (!resolvedOrgId || !resolvedSuggestionId) {
@@ -299,11 +339,13 @@ function handleDismissSuggestion(db) {
  * @param {import('express').Application} app
  * @param {import('better-sqlite3').Database} db
  * @param {Function} requireAuth  — auth middleware factory (call with no args)
+ * @param {object} [opts]
+ * @param {(orgId: string) => Promise<string>} [opts.resolveTier] server-side tier from the org's entitlement
  */
-function mountSuggestionsRoutes(app, db, requireAuth) {
+function mountSuggestionsRoutes(app, db, requireAuth, { resolveTier } = {}) {
   initSuggestionsApi(db);
 
-  app.get('/api/suggestions/list', requireAuth(), handleListSuggestions(db));
+  app.get('/api/suggestions/list', requireAuth(), handleListSuggestions(db, { resolveTier }));
   app.post('/api/suggestions/dismiss', requireAuth(), handleDismissSuggestion(db));
 }
 

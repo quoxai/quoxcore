@@ -243,10 +243,11 @@ router.post('/invites/:token/signup-and-accept', async (req, res) => {
             `).run(ulid(), invite.org_id, userId, JSON.stringify(prefs));
 
             database.prepare(`
-                INSERT OR IGNORE INTO capability_grants
-                    (id, principal_type, principal_id, capability, scope_id, granted_by)
-                VALUES (?, 'user', ?, 'assistant.use', ?, ?)
-            `).run(ulid(), userId, invite.target_scope_id, invite.invited_by);
+                INSERT INTO capability_grants
+                    (id, org_id, principal_type, principal_id, capability, scope_id, granted_by)
+                VALUES (?, ?, 'user', ?, 'assistant.use', ?, ?)
+                ON CONFLICT DO NOTHING
+            `).run(ulid(), invite.org_id, userId, invite.target_scope_id, invite.invited_by);
 
             database.prepare(`
                 UPDATE invites SET status = 'accepted', accepted_at = datetime('now'), accepted_by = ?
@@ -327,7 +328,8 @@ router.post('/invites/:token/accept-guest', authedOrTestUser, (req, res) => {
             token:  req.params.token,
             userId: req.user.id,
         });
-        emitAudit(req, 'org.invite.guest_accepted', req.params.token, {
+        // Audit the invite id, never the raw token: the token is a bearer credential (FND_01M9K9PBPTCYX6MQCEVX61Q15H).
+        emitAudit(req, 'org.invite.guest_accepted', out.inviteId, {
             user_id:         out.userId,
             target_scope_id: out.targetScopeId,
             invite_type:     out.inviteType,
@@ -340,6 +342,9 @@ router.post('/invites/:token/accept-guest', authedOrTestUser, (req, res) => {
         });
     } catch (err) {
         const msg = String(err?.message || err);
+        if (/membership suspended/i.test(msg)) {
+            return res.status(403).json({ error: 'membership_suspended', message: 'Your membership of this organisation is suspended. Ask an admin to unsuspend it.' });
+        }
         const status = /not found/i.test(msg) ? 404 : 400;
         return res.status(status).json({ error: 'invite_accept_failed', message: msg });
     }

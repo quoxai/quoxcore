@@ -317,8 +317,10 @@ function expirePending(approval_id) {
  * own session (their bearer). The async resume records the human approval here and
  * leaves the row pending; withApprovalGate's poll branch honours it on the caller's
  * next turn, then claims the row single-use as for any approval.
+ * CONTENT-OPS (VULCAN 2026-12-08): brand_record and brand_create write through the auth brand routes with the caller's
+ * bearer (ORG_MANAGE_SETTINGS), so they run the same way.
  */
-const CALLER_SESSION_RESUME_TOOLS = new Set(['quox_cli_write']);
+const CALLER_SESSION_RESUME_TOOLS = new Set(['quox_cli_write', 'brand_record', 'brand_create']);
 
 /**
  * Record a human approval on a still-pending caller-session row. -> true when recorded.

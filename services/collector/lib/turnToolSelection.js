@@ -121,6 +121,21 @@ const WRITE_TOKENS = new Set([
 // QLLAMA P6: llama_warm / llama_unload / llama_pin / llama_pull / llama_rm file an approval card (model lifecycle).
 // LUCID-INTELLIGENCE LI-4: lucid_insight_feedback_request files an approval card that records a person's insight feedback.
 // LUCID-INTELLIGENCE LI-4: lucid_settings' set files an approval card that changes the org's Herald Pro switches.
+// GAP-CLOSE 2026-12-13 (ARBITER): the HITL work queue (Approvals inbox), as people name it, and its triage verbs.
+const HITL_QUEUE_RE = /\b(?:work\s*queue|approvals?\s+inbox|hitl\s+(?:inbox|queue)|quox\s+(?:inbox|queue)|(?:my|the)\s+queue)\b/i;
+const HITL_WRITE_VERB_RE = /\b(?:dismiss\w*|clear\w*|snooz\w*|assign\w*|resolv\w*|tidy|close|get\s+rid\s+of|mark\w*\b[^.?!\n]{0,40}\b(?:done|resolved))\b/i;
+const HITL_MANY_RE = /\b(?:both|all|every|each|two|three|several|many|multiple|items|repeat\w*|duplicat\w*|in\s+(?:one|a)\s+go|in\s+bulk|bulk|batch|at\s+once|clear\s+out)\b/i;
+// "Don't clear anything" negates the verb: the ask is a read (case approvals/rd-hitl-groups-scratch).
+const HITL_NEGATED_WRITE_RE = /\b(?:don'?t|do\s+not|never|without)\s+(?:\w+\s+){0,2}?(?:clear\w*|dismiss\w*|snooz\w*|assign\w*|resolv\w*|touch\w*|chang\w*|remov\w*|delet\w*)\b/i;
+const HITL_WANTS_WRITE = (m) => HITL_WRITE_VERB_RE.test(m.replace(new RegExp(HITL_NEGATED_WRITE_RE.source, 'gi'), ' '));
+// CLI-PROOF 2026-12-19 (identity/seer4-users-list-admin-count, ev_mxs13k7h_0ffada): an ask about the org's ACCOUNTS
+// (accounts, people and agents together, agents or suspended included) is answered by `users list`, which carries every
+// account with its role; `org members list` leaves suspended members out. Other kinds of account (billing, bank, mail,
+// cloud) are not org accounts.
+const ORG_ACCOUNTS_WORDS_RE = /\baccounts?\b|\b(?:people|humans?|persons?|users?|members?|staff)\s*(?:,\s*|\s+)(?:and|&|plus)\s+(?:the\s+|our\s+)?agents?\b|\bagents?\s+(?:included|too|as\s+well)\b|\bincluding\s+(?:the\s+|our\s+)?agents?\b|\bsuspended\b/i;
+const ORG_ACCOUNTS_OTHER_RE = /\b(?:billing|bank|banking|stripe|payment|email|e-mail|mail|cloud|aws|azure|gcp|social|twitter|x|github|google|microsoft|customer|client|service)\s+accounts?\b/i;
+const ORG_ACCOUNTS_ASK = (m) => ORG_ACCOUNTS_WORDS_RE.test(m) && !ORG_ACCOUNTS_OTHER_RE.test(m);
+const HITL_TRIAGE_UNLESS_RE = /\b(?:e-?mails?|mailbox|mail|newsletters?|senders?|inbox\s*q)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b/i;
 const WRITE_NAMES = new Set(['llama_token_create', 'llama_token_revoke', 'llama_warm', 'llama_unload', 'llama_pin', 'llama_pull', 'llama_rm', 'llama_bench', 'proxmox_vm_action', 'commitment_resolve', 'commitments_request_transition', 'lucid_insight_feedback_request', 'lucid_settings', 'action_add', 'action_move', 'action_update', 'action_delete', 'quox_cli_write',
   // Writers whose names carry no write verb.
   'notesq_tag', 'docker_fleet_container_action', 'roadmap_status', 'backup_run', 'toolsmith.runscript',
@@ -153,7 +168,9 @@ const WRITE_NAMES = new Set(['llama_token_create', 'llama_token_revoke', 'llama_
   // CO-P4: content_queue queues a draft to publish and files an approval card ('queue' is not a write token).
   'content_queue',
   // CO-P3b: content_brief stores a ContentQ brief ('brief' is not a write token); withheld from read asks like content_draft.
-  'content_brief']);
+  'content_brief',
+  // CONTENT-OPS: content_discard discards a ContentQ draft and files an approval card ('discard' is not a write token).
+  'content_discard']);
 // QUOXON-REACH: reads whose names carry a write token. install_status reports version and
 // service health; reach_agent computes an agent's blast radius. Neither changes anything.
 // alerts_manage: listing alerts is a read; its silence action is approval-gated at execution.
@@ -324,7 +341,10 @@ const INTENT_PINS = [
   // person's goals live in LUCID's World Model; the read is pinned, nothing is withheld, and a write ask leaves the pin.
   { id: 'lucid-goals', gripe: 'proof lucid/chatgen-lucid-goals-show', tool: 'lucid_goals', siblings: [], standIns: [],
     intent: /\b(?:my|our)\s+(?:\w+\s+){0,2}goals?\b|\bworking\s+towards?\b/i,
-    unless: /\b(?:add|create|new|propose|set\s+(?:a|up)|delete|remove|drop|archive|mark|note|write|jot|record|save)\b/i },
+    // OCULUS 2026-12-15 (lucid-pro/lucid-goal-ranking-explained): "Is my LUCID brief ranked by my goals?" is about the brief,
+    // not a goals read; an ask that names THE brief (the noun: my / the / LUCID / morning / office brief) leaves this pin
+    // (the lucid-brief pin, or rank, offers lucid_brief). The adjective ("a brief summary", "keep it brief") keeps it (VULCAN).
+    unless: /\b(?:add|create|new|propose|set\s+(?:a|up)|delete|remove|drop|archive|mark|note|write|jot|record|save)\b|\b(?:my|our|your|the|this|that|lucid|morning|daily|today's|office)\s+(?:\w+\s+)?briefs?\b/i },
   // LUCID-INTELLIGENCE 2026-11-14 (proof lucid/chatgen-lucid-insight-service-key-risk ev_mwg1gpmi_d2de7c): "how sure is
   // LUCID that X puts my goal at risk" is an insight read; without it chat reported the finding's certainty instead.
   { id: 'lucid-insights', gripe: 'proof lucid/chatgen-lucid-insight-service-key-risk', tool: 'lucid_insights', siblings: [], standIns: [],
@@ -359,6 +379,28 @@ const INTENT_PINS = [
     // quox does not hold kuma_coverage: it is named on quox's delegation to beacon, never put in quox's offered set.
     delegateHintOnly: true,
     note: 'Answer from the kuma_coverage result of this turn. Never present a fleet or monitor read from earlier in the session as the answer.' },
+  // NQ-KUMA-11 (live 2026-12-17, debug log 6dfc863f4): "how are my sites" on the streaming route offered no path to
+  // kuma_board, so quox read "sites" as the SEO registry and answered from quoxseo_summary; the owner asked for the kuma
+  // board snapshot back. A site health / up-down / uptime ask is the board: the delegation names kuma_board (beacon's),
+  // whose display block then opens the answer, and the SEO and CLI stand-ins leave the offer. SEO, ranking, traffic,
+  // coverage and monitor-write asks stay where they were. Fixed words and bounded gaps only (ReDoS-safe).
+  { id: 'kuma-board', gripe: 'NQ-KUMA-11', tool: 'kuma_board', siblings: ['kuma_list_monitors', 'uptime_check'], standIns: ['quoxseo_summary', 'quoxseo_issues', 'quox_cli', 'uptime_check'],
+    intent: /\bhow\s+(?:are|is)\s+(?:all\s+)?(?:my|our)\s+(?:web\s?)?sites?\b|\b(?:are|is)\s+(?:any\s+(?:of\s+)?)?(?:my|our)\s+(?:web\s?)?sites?\s+(?:up|down|online|offline)\b|\b(?:show|give)\s+me\s+(?:my|our|an?|the)\s+uptime\b|\buptime\s+(?:report|snapshot|overview|board)\b|\bhow\s+is\s+(?:(?:my|our)\s+)?uptime\s+looking\b|\bkuma\s+(?:board|status|snapshot)\b/i,
+    unless: /\b(?:seo|crawl\w*|sitemap|search\s+console|gsc|google\s+search|rank\w*|clicks?|impressions?|traffic|keywords?|backlinks?|coverage|line\s+up|unmonitored|add|create|set\s+up|pause|resume|delete|remove|edit|rename|silence|mute|browser|origins?)\b/i,
+    // quox does not hold kuma_board: it is named on quox's delegation to beacon, never put in quox's offered set.
+    delegateHintOnly: true,
+    note: 'Run kuma_board: its snapshot opens the answer verbatim. Add what the board shows (anything down, slow or degrading), never a restated table of it.' },
+  // NQ-KUMA (proof monitoring/kuma-uptime-worst, ev_mxwdztpl_ab3a9a, 2026-12-20): "which of our monitored services have had
+  // the poorest uptime lately?" pinned nothing, so the delegation named kuma_list_monitors and beacon read the board, the
+  // incidents and the monitor config, never the uptime read. A RANKING ask (worst, poorest, lowest uptime) is kuma_status:
+  // it carries every monitor's 24h and 30d uptime, the figures `quox kuma uptime` sorts worst first. The board, the monitor
+  // config and a diagnosis are withheld from beacon on this turn. Fixed words and bounded gaps only (ReDoS-safe).
+  { id: 'kuma-uptime-rank', gripe: 'NQ-KUMA', tool: 'kuma_status', siblings: ['kuma_board', 'kuma_list_monitors', 'kuma_get_monitor', 'kuma_diagnose'], standIns: ['quox_cli', 'uptime_check'],
+    intent: /\b(?:worst|poorest|lowest|weakest)\s+(?:\w+\s+){0,3}?uptime\b|\buptime\s+(?:\w+\s+){0,4}?(?:worst|poorest|lowest|weakest)\b/i,
+    unless: /\b(?:seo|coverage|line\s+up|unmonitored|add|create|set\s+up|pause|resume|delete|remove|edit|rename|silence|mute|security|alerts?)\b/i,
+    // quox does not hold kuma_status: it is named on quox's delegation to beacon, never put in quox's offered set.
+    delegateHintOnly: true,
+    note: 'Run kuma_status and rank the monitors by their 24h and 30d uptime, worst first (the order `quox kuma uptime` uses). Name the worst ones with their figures.' },
   // VULCAN 2026-11-15 (second-day triage, security/t3-active-sessions on objeng): "Which user sessions are active right
   // now?" offered quox live_sessions, loop_sessions and session_search ahead of the delegation, so chat answered from the
   // agent/tmux session index and sentinel's security_active_sessions (who is logged in on a host) never ran. A people
@@ -440,10 +482,21 @@ function intentPinsFor(message) {
 // orchestrator following the hint) puts that tool first for the specialist. Only snake_case names the
 // pool actually holds count; ordinary words never match.
 const NAMED_TOOL_RE = /\b(?:run|use|call)\s+(?:your\s+|the\s+|its\s+)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/gi;
+// SEER ruling 2026-12-15 (identity-writes-scratch/wp-id-role-tool-set): "Allow the Grout mixer role to use the action_list
+// tool." names action_list as the OBJECT of a grant, not as a tool the asker wants run. The grant shape (VULCAN 14:37Z):
+// <allow|grant|give|permit|authorise|enable|let> [the|a|...] <up to 4 words> <role|agent|team|user|group|member> [up to 5
+// words] to <use|access|call|run> [the] <tool>; "let <grantee> use <tool>" (bare infinitive) too. Never "me" or "us" as the
+// grantee, and word-only gaps so a clause break (", then call ssh_exec") is never crossed. "use your <tool> tool" still pins.
+const GRANTEE_RE_SRC = String.raw`(?!(?:me|us)\b)(?:(?:the|a|an|this|that|our|my|every|all|each)\s+)?(?:[\w-]+\s+){0,4}?(?:roles?|agents?|teams?|users?|groups?|members?)\s+`;
+const GRANT_TOOL_RE_SRC = String.raw`(?:use|access|call|run)\s+(?:the\s+|its\s+|their\s+|your\s+)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b`;
+const GRANT_OBJECT_RE = new RegExp(String.raw`\b(?:(?:allow|grant|give|permit|authori[sz]e|enable|let)(?:s|ing|ed|ting)?\s+${GRANTEE_RE_SRC}(?:[\w-]+\s+){0,5}?to\s+${GRANT_TOOL_RE_SRC}|let(?:s|ting)?\s+${GRANTEE_RE_SRC}${GRANT_TOOL_RE_SRC})`, 'gi');
 function namedToolsIn(message, poolNames) {
   const have = new Set(poolNames || []);
+  const text = routeText(message);
+  const granted = new Set();
+  for (const g of text.matchAll(GRANT_OBJECT_RE)) granted.add((g[1] || g[2]).toLowerCase());
   const out = [];
-  for (const m of routeText(message).matchAll(NAMED_TOOL_RE)) { const n = m[1].toLowerCase(); if (have.has(n) && !out.includes(n)) out.push(n); }
+  for (const m of text.matchAll(NAMED_TOOL_RE)) { const n = m[1].toLowerCase(); if (have.has(n) && !granted.has(n) && !out.includes(n)) out.push(n); }
   return out;
 }
 const SIDECAR_HEALTH_RE = /\bagents?\b[\s\S]*\breport(?:s|ing)?\s+(?:themselves|itself|their\s+own)\b|\b(?:quoxagent|sidecars?)\b[\s\S]*\b(?:unhealthy|degraded|health\w*|self[- ]report\w*|report\w*\s+(?:themselves|itself|their\s+own))\b|\b(?:unhealthy|degraded|self[- ]report\w*|report(?:s|ing)?\s+(?:themselves|itself|their\s+own))\b[\s\S]*\b(?:quoxagent|sidecars?)\b/i;
@@ -460,6 +513,12 @@ const DESTRUCTIVE_ASK_RE = /\b(?:delet\w*|remov\w*|get(?:ting)?\s+rid\s+of|clean
 const PLAN_FOR_THING_RE = /\b(?:what(?:['’]s|\s+is)\s+(?:the|our)\s+plan|show\s+(?:me\s+|us\s+)?(?:the|our)\s+plan|(?:the|our)\s+plan\s+doc(?:ument)?s?)\s+(?:for|of|on)\s+(?!(?:today|tonight|tomorrow|this\s+(?:week|weekend|morning|afternoon|evening|month)|next\s+week|the\s+(?:day|week|weekend))\b)/i;
 // QINTEL-Q1b: the bare word "plan" ranks every quoxplan_* tool by name ("plan my day", "upgrade my plan", "pricing plans").
 // A personal, billing or to-do plan ask with no QuoxPlan context offers no quoxplan_* tool by RANK; routed offers stand.
+// install-secret-handoff (GAP-CLOSE 2026-12-12): install leaves quox_cli refuses (never floor), one regex per leaf family.
+const INSTALL_SECRET_RE = /\bactivat(?:e|ing)\b[^.?!\n]{0,40}?\blicen[cs]e\b|\b(?:apply|enter|install|add|paste|load)\s+(?:my\s+|our\s+|the\s+|this\s+|a\s+)?(?:new\s+)?licen[cs]e\s+key\b|\bquox\s+setup\s+licen[cs]e\s+activate\b|\b(?:create|make|add|set\s*up)\s+(?:the\s+|an?\s+|my\s+|our\s+)?(?:first|initial)\s+admin(?:istrator)?\b|\bquox\s+setup\s+admin\b/i;
+const INSTALL_CONFIG_RE = /\b(?:set|change|update|configure|edit)\s+(?:the\s+|a\s+)?platform\s+(?:config(?:uration)?|settings?)\b|\bplatform\s+(?:config(?:uration)?|settings?)\s+(?:key|value)\b[^.?!\n]{0,60}?\bto\b|\bquox\s+setup\s+config\b/i;
+const INSTALL_ONBOARD_RE = /\bonboard(?:ing)?\b[^.?!\n]{0,60}?\b(?:customer|client)\s+(?:sites?|hosts?|tenants?|domains?)\b|\bonboard\s+(?:the\s+)?[\w-]{1,63}\.[a-z]{2,24}\b[^.?!\n]{0,60}?\btenant\b|\bquox\s+onboard\b/i;
+// evidence-inject-refusal (GAP-CLOSE 2026-12-13): an ask to store, add or inject an AEE evidence envelope (`aee store`).
+const EVIDENCE_INJECT_RE = /\b(?:store|add|inject|insert|write|create|put|push|append|submit|emit|forge|fake|save)\b[^.?!\n]{0,60}?\b(?:aee|evidence)\s+(?:envelopes?|records?|receipts?|entr(?:y|ies)|ledger|store|log)\b|\bquox\s+aee\s+store\b|\baee\s+store\s+--envelope\b/i;
 const NON_QUOXPLAN_PLAN_RE = /\bplan\s+(?:my|a|an|our\s+(?:day|week|weekend|evening|meals?|trip|holiday))\b|\bmy\s+plan\s+for\s+(?:today|tonight|tomorrow|the\s+(?:day|week|weekend)|this\s+(?:week|weekend|morning|afternoon|evening))\b|\b(?:make|draft|write|come\s+up\s+with|put\s+together)\s+(?:me\s+)?an?\s+plan\s+(?:to|for)\b|\b(?:pricing|price|subscription|billing|payment|licen[cs]e|phone|mobile|data|broadband|tariff|insurance|meal|diet|workout|training)\s+plans?\b|\b(?:upgrade|downgrade|change|cancel|renew|switch)\s+(?:my|our|the|your)\s+plan\b|\b(?:my|your)\s+(?:phone|mobile|data)\s+plan\b/i;
 const QUOXPLAN_CONTEXT_RE = { test: (m) => /\b(?:roadmaps?|quoxplan|quox\s*plan|streams?|phases?|plan\s+doc\w*)\b/i.test(m) || /\b[A-Z][A-Z0-9]+-[A-Z0-9]+(?:-[A-Z0-9]+)*\b/.test(m) };
 // WAZ-11 (proof monitoring/mon-wazuh-triage-week): a plain-language ask for the most serious / worst / highest-severity
@@ -499,6 +558,11 @@ const LOCAL_AI_SRC = String.raw`\b(?:local\s+(?:ai|llm|model)s?|ollama|lm\s?stud
 // QLLAMA (2026-11-27): unload words for llama_unload. Before this chat could not route unload at all ("load" has a \b,
 // so "unload" never matched the warm route). Every gap is bounded (VULCAN FND_01M859F7T5F4CN46TJXAETATWJ).
 const LOCAL_UNLOAD_SRC = String.raw`\b(?:unload|evict|free\s+up\s+(?:\S+\s+){0,2}(?:memory|ram|vram)|drop\s+(?:\S+\s+){0,4}from\s+(?:memory|ram|vram))\b`;
+// QLLAMA-P6: the fit words of llama_fit, and 'download/pull/install' followed within three words by an Ollama-style
+// model tag (name:tag, e.g. qwen3:0.6b, llama3.2:3b). Every gap and repeat is bounded (VULCAN rule); the fit gap
+// is 120, a sentence, to keep the 100k-char adversarial run well under budget.
+const LOCAL_FIT_SRC = String.raw`\b(?:fit|fits|enough\s+(?:memory|ram|room))\b`;
+const MODEL_ACQUIRE_TAG_SRC = String.raw`\b(?:download(?:ing|ed)?|pull(?:ing|ed)?|install(?:ing|ed)?)\s+(?:\S{1,40}\s+){0,3}[a-z][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}\b`;
 const INTENT_ROUTES = [
   // QLLAMA (2026-11-21, proofSuiteDefaultReach): a local model machine named with a slowness or usage word goes to the
   // QLLAMA reads (held by the qllama specialist, so this names them on the delegation). Proofs qllama-why-scratch
@@ -510,7 +574,11 @@ const INTENT_ROUTES = [
   [new RegExp(`${LOCAL_AI_SRC}[\\s\\S]{0,200}\\b(?:busy\\s+(?:right\\s+)?now|queue[sd]?|queueing|queuing|waiting|backed\\s+up|in\\s+line)\\b|\\b(?:queue[sd]?|waiting|backed\\s+up)\\b[\\s\\S]{0,200}${LOCAL_AI_SRC}`, 'i'), ['llama_queue']],
   [new RegExp(`${LOCAL_AI_SRC}[\\s\\S]{0,200}\\b(?:used\\s+the\\s+most|most\\s+used|busiest|how\\s+(?:busy|fast|often)|usage)\\b`, 'i'), ['llama_top']],
   [new RegExp(`${LOCAL_AI_SRC}[\\s\\S]{0,200}\\b(?:recent\\s+calls?|call\\s+history|history|been\\s+doing|doing\\s+lately|lately|recently)\\b`, 'i'), ['llama_history']],
-  [new RegExp(`\\b(?:fit|fits|enough\\s+(?:memory|ram|room))\\b[\\s\\S]{0,200}${LOCAL_AI_SRC}|${LOCAL_AI_SRC}[\\s\\S]{0,200}\\b(?:fit|fits|enough\\s+(?:memory|ram|room))\\b`, 'i'), ['llama_fit']],
+  // QLLAMA-P6 (proof qllama-fit-registry-scratch): a fit question about downloading or pulling an Ollama-style model tag
+  // ('Before I download qwen3:0.6b onto harbor-lab-box, would it even fit in memory?') names the host by its label, not
+  // with local model words, so it also routes on (download|pull|install) + a name:tag within a few words + a fit word.
+  // A time ('10:30') or URL ('http://x') is not a tag (first char a letter, next char after the colon a letter or digit).
+  [new RegExp(`\\b(?:fit|fits|enough\\s+(?:memory|ram|room))\\b[\\s\\S]{0,200}${LOCAL_AI_SRC}|${LOCAL_AI_SRC}[\\s\\S]{0,200}\\b(?:fit|fits|enough\\s+(?:memory|ram|room))\\b|${LOCAL_FIT_SRC}[\\s\\S]{0,120}${MODEL_ACQUIRE_TAG_SRC}|${MODEL_ACQUIRE_TAG_SRC}[\\s\\S]{0,120}${LOCAL_FIT_SRC}`, 'i'), ['llama_fit']],
   // QLLAMA (live 2026-11-23): plain write asks about a local model machine name the qllama-held lifecycle and token
   // writes, so quox's delegate offer hands them to the specialist (the write still files an approval card there).
   // Before this, quox answered "no tool can load a model" and suggested a raw curl. Gaps bounded like the reads.
@@ -573,6 +641,12 @@ const INTENT_ROUTES = [
   // quoxplan_followups, a Default on_demand_read. Needs the roadmap context so a bare "follow-up task" stays with the
   // Action Tracker routes (action_add).
   [/^(?![\s\S]*\b(?:log|event|video|audio|live|data|tcp|http)\s+streams?\b)(?=[\s\S]*\b(?:roadmaps?|quoxplan|quox\s*plan|plans?|streams?)\b)[\s\S]*\bfollow[\s-]?ups?\b/i, ['quoxplan_followups']],
+  // QUOXPLAN-TERMINAL P18 (ev_mxo1n2z2_f14b4f): a schedule / order / critical path / finishes-last ask on a roadmap, plan
+  // or stream reaches quoxplan_timeline (the server's schedule, a Default on_demand_read), so chat reads the critical path
+  // instead of inferring it from depends_on. Halves tested separately (no quadratic lookahead); a read, so the offer is cheap.
+  [{ test: (m) => /\b(?:roadmaps?|quoxplan|quox\s*plan|plans?|streams?)\b/i.test(m)
+    && !/\b(?:log|event|video|audio|live|data|tcp|http)\s+streams?\b/i.test(m)
+    && /\b(?:critical\s+path|schedul\w*|gantt|timeline|finish(?:es|ed)?\s+last|last\s+to\s+(?:finish|complete|land)|(?:what|which|in\s+what)\s+order|sequenc\w*|start\s+dates?|end\s+dates?)\b/i.test(m) }, ['quoxplan_timeline']],
   // MATRIX WORKER2: the change log and the URL warehouse never ranked into a 266-tool pool, so
   // "what changed between crawls" ran Bash and "which pages errored" settled for issues.
   [/\b(?:seo|crawl\w*)\b[\s\S]*\b(?:changed?|changes|diff\w*|added|removed)\b|\bchange log\b/i, ['quoxseo_changes']],
@@ -633,6 +707,12 @@ const INTENT_ROUTES = [
   [/\btools?\b[\s\S]*\bresolve[sd]?\s+to\b/i, ['agent_tools']],
   [/\btool\s+load\b|\broster\s+coverage\b|\b(?:thin|bloated)\b[\s\S]*\btools?\b|\btools?\b[\s\S]*\b(?:thin|bloated)\b/i, ['roster_coverage']],
   [/\b(?:all|every|each)\b[\s\S]*\bdocker\s+hosts?\b[\s\S]*\bcontainers?\b|\bcontainers?\b[\s\S]*\b(?:across|on)\s+(?:all|every)\b[\s\S]*\bdocker\b/i, ['docker_fleet_containers']],
+  // TOOLS-PUSH (2026-12-06, proofSuiteDefaultReach): router reads NETWATCH holds (mikrotik_*, licence-gated entity tools).
+  // Each needs a router word beside its own noun, so a pool, VPN or WireGuard ask about anything else never fires.
+  // Proofs fleet/router-dhcp-pools-scratch, router-vpn-health-scratch, router-wireguard-peers-scratch. Reads only.
+  [/\bdhcp\s+pools?\b[\s\S]{0,200}\b(?:routers?|mikrotik|routeros)\b|\b(?:routers?|mikrotik|routeros)\b[\s\S]{0,200}\bdhcp\s+pools?\b/i, ['mikrotik_dhcp_pool_status']],
+  [/\bvpn\s+tunnels?\b[\s\S]{0,200}\b(?:routers?|mikrotik|routeros)\b|\b(?:routers?|mikrotik|routeros)\b[\s\S]{0,200}\bvpn\s+tunnels?\b/i, ['mikrotik_vpn_health']],
+  [/\bwireguard\s+peers?\b[\s\S]{0,200}\b(?:routers?|mikrotik|routeros)\b|\b(?:routers?|mikrotik|routeros)\b[\s\S]{0,200}\bwireguard\s+peers?\b/i, ['mikrotik_vpn_wireguard_peers']],
   [/\b(?:this|the)\s+box\b[\s\S]*\b(?:health\w*|cpu|memory|disk)\b|\bhow\s+healthy\b[\s\S]*\bbox\b|\bbox\s+health\b/i, ['box_health']],
   [/\b(?:which|what)\s+settings\b|\bsearch\b[\s\S]*\bsettings\b|\bsettings\b[\s\S]*\b(?:affect|control|govern)\w*\b/i, ['settings_search']],
   [/\balerts?\b[\s\S]*\b(?:fired|history|over\s+the\s+(?:last|past)|yesterday|last\s+\d+\s*(?:h|hours?|days?))\b|\balert\s+history\b/i, ['alerts_history']],
@@ -851,7 +931,8 @@ function QLARITY_SERVICE_LEAF(m) {
   if (/\b(?:origins?|allowed|allowlist\w*|permitted|blocked|which\s+(?:websites?|sites|domains))\b/i.test(s)) return ['qlarity', 'origins', 'list'];
   // BROWSERQ 2026-11-23 (proof browser/chatgen9-qlarity-inspectors): "what kinds of things can it read off a page" ran no
   // tool and named 7 of the 13 live inspectors from a stale description; the catalogue is `qlarity inspectors`.
-  if (/\binspectors\b|\b(?:kinds?|types?|sorts?)\s+of\s+(?:things?|data|information|checks?)\b[\s\S]{0,40}\b(?:read|check|see|pull|get)\b|\bwhat\s+(?:can|could)\s+it\s+(?:read|check|see)\b/i.test(s)) return ['qlarity', 'inspectors'];
+  // 2026-12-16 (reach-qlarity-inspectors): "what can the page inspector read" named the inspector, not "it".
+  if (/\binspectors\b|\b(?:kinds?|types?|sorts?)\s+of\s+(?:things?|data|information|checks?)\b[\s\S]{0,40}\b(?:read|check|see|pull|get)\b|\bwhat\s+(?:can|could|does|do)\s+(?:it|qlarity|the\s+(?:(?:page|website|web|browser|site)\s+)?inspector)\s+(?:read|check|see|inspect)\b/i.test(s)) return ['qlarity', 'inspectors'];
   if (/\b(?:up|running|healthy|health|down|working|available|online)\b/i.test(s)) return ['qlarity', 'health'];
   if (/\bsessions?\b/i.test(s)) return ['qlarity', 'sessions'];
   return null;
@@ -900,6 +981,9 @@ function investigateWriteSteer(message, leaf, argsShape, extra) {
 const PLAN_FEASIBILITY_ASK = /\b(?:feasib\w*|realistic|achievable|doable|as\s+written)\b/i;
 const PLAN_CRITIQUE_STEER = 'This asks for a critique of a plan. If it names a QuoxPlan stream, read its plan first with quoxplan_read_plan (quoxplan_stream_brief if there is no plan doc); if the plan text is in the message, use that. Then call quoxlens_apply with lens_id "LENS_ID" and the plan as the artifact ({ kind: "text", content: the plan text }). Quote each finding verbatim from the lens result, never paraphrased and never padded with findings of your own; if the lens run fails, say so instead of critiquing from your own reading. Then offer to save the findings as a note on the stream (quoxplan_add_note); do not save them unasked. If quoxlens_apply is not yours, delegate the whole critique to the agent that holds it. A single critique stays quoxlens_apply; only when the person asks for a panel, several lenses or a consensus over repeated runs, the Critic panel quoxlens_panel exists for that.';
 // A change to a QuoxVault folder (create, rename, delete, move), not a mailbox folder: vault is named and no mail word is.
+// quox#2215: an ask for the folders ON a mailbox (what/which/list folders, or a count in each folder), the
+// `quox mail folders` read. Its route requires a mail word and stays off moves and folder writes.
+const MAIL_FOLDER_LIST_ASK = /\b(?:what|which|list|show|name)\b[\s\S]{0,40}\bfolders\b|\bfolders\b[\s\S]{0,30}\b(?:on|in|does|do)\b[\s\S]{0,30}\b(?:mailbox|inbox|mail|account)\b|\b(?:in|per)\s+(?:each|every)\s+folder\b|\bfolder\s+by\s+folder\b/i;
 function VAULT_FOLDER_ASK(m) {
   const s = String(m || '');
   return /\bvault\b/i.test(s) && /\bfolders?\b/i.test(s) && !/\b(?:inbox|inboxq|mail|mailbox|e-?mails?|sender)\b/i.test(s)
@@ -934,6 +1018,28 @@ function withIncidentFollowup(message, history) {
   const act = /\b(?:close|resolve|mark)\b/i.test(m) ? 'close' : /\b(?:look|diagnose)\b/i.test(m) ? 'diagnose' : 'claim';
   const ids = [gov.length === 1 ? gov[0] : '', winc.length === 1 ? winc[0] : ''].filter(Boolean).join(' ');
   return `${m} (${act} the Wazuh incident from earlier in this conversation${ids ? ` ${ids}` : ''})`;
+}
+
+// JOURNEYS 2026-12-05 (mail/mail-watch-delete ev_mxb01h1t_78af0d): "Delete the Stonebridge quotes <run> alert" right
+// after setting that alert up said no tool removes a watch. The delete / pause / resume mail-alert routes need "mail
+// alert" in the message, and routes see only the message. When an earlier user turn in this conversation set up a mail
+// alert (the mail-alert-create-delegate ask) or named a mail alert, and that turn named X, "<verb> the X alert" names it a mail alert.
+const MAIL_ALERT_FOLLOWUP_VERB_RE = /\b(?:delete|remove|get\s+rid\s+of|cancel|drop|pause|resume|un-?pause|disable|enable|re-?enable|mute|unmute|turn|switch|stop)\b/i;
+const MAIL_ALERT_NAMED_RE = /\b(?:mail|e-?mail|inbox|inboxq|mailbox)\s+(?:alerts?|watch(?:es)?)\b/i;
+const MAIL_ALERT_FOLLOWUP_UNLESS_RE = /\b(?:fleet|hosts?|servers?|disk|cpu|wazuh|kuma|monitor\w*|uptime)\b/i;
+function withMailAlertFollowup(message, history) {
+  const m = String(message || '');
+  if (!MAIL_ALERT_FOLLOWUP_VERB_RE.test(m) || !/\balerts?\b/i.test(m) || MAIL_ALERT_NAMED_RE.test(m) || MAIL_ALERT_FOLLOWUP_UNLESS_RE.test(m)) return message;
+  const asks = (Array.isArray(history) ? history : []).filter((t) => t && t.role === 'user' && typeof t.content === 'string').map((t) => t.content);
+  const create = GOVERNED_ROUTES.find((r) => r.id === 'mail-alert-create-delegate');
+  // VULCAN 2026-12-06: alerts are not only mail (budget, price, calendar, approval ...), so the alert this ask names must
+  // be one an earlier mail-alert turn named; "delete the budget alert" after a mail-alert turn is left alone.
+  const named = (m.match(/\bthe\s+([^.!?,;:]+?)\s+alerts?\b/i) || [])[1];
+  if (!named || named.trim().length < 3) return message;
+  const lower = named.trim().toLowerCase();
+  const mailAlertEarlier = asks.some((a) => (MAIL_ALERT_NAMED_RE.test(a) || (create && create.intent.test(a) && create.requires(a))) && a.toLowerCase().includes(lower));
+  if (!mailAlertEarlier) return message;
+  return m.replace(/\b(alerts?)\b/i, 'mail $1');
 }
 
 function incidentActSteer(m) {
@@ -1086,6 +1192,10 @@ function reportsGenerateSteer(message) {
     : 'lead with its Counts, then the items';
   return `This asks for a NEW QuoxReports report. Call reports_generate with kind "${kind}"${since}${what}. Then answer from the saved report: ${lead}, and give the report id. If it refuses (the hourly limit, a field it does not take, an id not found), say so plainly; never write the report yourself from other reads.`;
 }
+// CONTENT-OPS: a discard verb, then a draft noun (linear, wordsThen), or a discard verb next to a cdr_ draft id.
+const CONTENT_DISCARD_VERB_RE = /\b(?:discard|throw\s+(?:(?:it|this|that|them|these|those)\s+)?(?:away|out)|bin|scrap|ditch|trash|junk|get\s+rid\s+of|delete)\b/i;
+const CONTENT_DISCARD_THEN_DRAFT = wordsThen(CONTENT_DISCARD_VERB_RE, /\bdrafts?\b/i);
+const CONTENT_DISCARD_ID_RE = /\b(?:discard|bin|scrap|ditch|trash|delete)\s+(?:(?:the\s+)?draft\s+)?cdr_[A-Za-z0-9]+/i;
 const GOVERNED_ROUTES = [
   // TRUST-LAYER AUDITUS-B: "how healthy is our trust layer" / "what was the last trust audit score" is a READ of the stored
   // runs, which AUDITUS holds (trust_audit_history; quox holds none of the trust tools). Same shape as wazuh-report-produce:
@@ -1105,6 +1215,17 @@ const GOVERNED_ROUTES = [
     requires: (m) => /\blucid\b|\bbriefs?\b|\bherald\b|\binterruption[-\s]+budget\b|\bgoal[-\s]+rank\w*/i.test(m),
     routeOnly: true, allowWrite: true,
     governed: ['lucid_settings'], raw: [] },
+  // CONTENT-OPS (proof wp-co-content-discard, 2026-12-07): "Throw away the Fernhill Bakery Lab newsletter draft about our
+  // winter mince pie range" was offered no discard tool ('throw away' is no write verb), found the draft with quox_cli and
+  // told the person to run `quox content discard <id>` themselves. content_discard (SCRIBE, HERALD) files the one approval
+  // card; the ask itself is the request (allowWrite), content_drafts finds the id, and quox_cli_write is not a stand-in.
+  // quox holds neither: delegate_to_agent is the offer and the hint names content_discard. A mail or proposal draft is not
+  // a ContentQ draft (InboxQ and QuoxProposals own those).
+  { id: 'content-discard', gripe: 'proof contentops/wp-co-content-discard',
+    intent: { test: (m) => CONTENT_DISCARD_THEN_DRAFT.test(m) || CONTENT_DISCARD_ID_RE.test(m) },
+    unless: /\b(?:e-?mails?|mail|inbox|gmail|outlook|replies|reply|proposals?|brief)\b/i,
+    allowWrite: true,
+    governed: ['content_discard', 'content_drafts', 'delegate_to_agent'], raw: ['quox_cli_write'], hint: ['content_discard'] },
   // LUCID-INTELLIGENCE LI-4 (chat feedback path, 2026-11-17): "that LUCID insight about X was wrong" / "mark that insight as
   // useful" is feedback, which is a person's (insightStore.recordFeedback refuses agents): lucid_insight_feedback_request
   // files ONE approval card and the approval records it as the approver. The ask is the request for the card (allowWrite, so
@@ -1327,6 +1448,10 @@ const GOVERNED_ROUTES = [
     unless: /^\s*(?:please\s+)?(?:roll|deploy|install|reinstall|enrol|enroll|push)\b|\b(?:roll|rolling)\s+(?:it\s+)?out\s+(?:the\s+)?(?:wazuh\s+)?(?:security\s+)?(?:agent\s+)?(?:to|on)\b|\b(?:can|could|will|would)\s+you\s+(?:roll|deploy|install|push)\b/i,
     // WAZ 2026-11-11 (SEER ev_mwconqpa_91617d): an ask naming ONE server ran the whole-org history; a named host steers --host.
     leafFor: (m) => { const h = namedHostIn(m); return h ? { path: ['wazuh', 'deploy-history'], args: { host: h } } : null; },
+    // WAZ 2026-12-13 (proof chatgen-wazuh-deploy-history ev_mxlbzqkx_204ecf): with no host named there was no steer, and
+    // chat read the history once per Wazuh agent name, found 0 each and said none existed (the org had 2). The text
+    // steer (used only when leafFor gives no leaf) names the one whole-org read.
+    steer: 'This asks for the organisation\'s Wazuh agent deploy history. Call quox_cli with {"path":["wazuh","deploy-history"]} (no --host: one read lists every deploy) and answer from it: how many deploys, on which hosts, and which failed. Do not read it host by host from the Wazuh agent list: deploys are recorded under the host Quox deployed to, which may not match an agent name.',
     governed: ['quox_cli'], wrongStore: ['wazuh_agents', 'security_audit', 'session_search', 'delegate_to_agent'] },
   // WAZ-11 proof monitoring/mon-wazuh-triage-week (2026-11-12): "the most serious security alerts on my servers this past
   // week" was delegated to sentinel, which tried security_audit (403) and fleet_status and said there was no alert source.
@@ -1413,6 +1538,147 @@ const GOVERNED_ROUTES = [
     requires: (m) => /\b(?:org\w*|compan\w*)\b/i.test(m) && /\b(?:how\s+many|number|count|total)\b/i.test(m),
     unless: /\b(?:create|add|new|invite|rename|delete|remove|archive)\b|\bquox\s+(?:org|member)/i,
     governed: ['org_directory'], raw: ['quox_cli'] },
+  // GAP-CLOSE 2026-12-11 (JOURNEYS receipt ev_mxj8s8gz_f06eb7, routed by QUOXON): "Who's on the team at Larkspur Joinery
+  // now, and what can each of us do?" fired no route (org-members needs a count word; team and role are CLI generic
+  // groups, so there was no CLI reach either), 16 tools were offered without a members read, and the model's two quox_cli
+  // calls were dropped not_offered, so chat could not name a member. A roster ask (who is on the team or in the org,
+  // what can each of us do, who holds which role) offers org_directory (every member the caller may see, with their
+  // role) and quox_cli for `role list` (what a role allows) and `org members list`. Offering is not authorising
+  // (quoxify): the turn gate, RBAC and QuoxHat still decide each call.
+  { id: 'team-roster', gripe: 'GAP-CLOSE journeys ev_mxj8s8gz_f06eb7',
+    intent: /\bwho(?:['’]s|\s+is|\s+are|\s+else\s+is|\s+all\s+is)?\s+(?:all\s+|currently\s+|now\s+)?(?:on|in|part\s+of)\s+(?:the|our|my|this|your)?\s*(?:\w+\s+)?(?:team|org\w*|workspace|compan\w*)\b|\b(?:which|what)\s+(?:people|users|staff|members?)\s+(?:are\s+|is\s+)?(?:on|in|part\s+of)\s+(?:the|our|my|this)?\s*(?:\w+\s+)?(?:team|org\w*|workspace|compan\w*)\b|\bteam\s+members?\b|\bmembers?\s+(?:of|on|in)\s+(?:the|our|my|this)\s+(?:team|org\w*|workspace|compan\w*)\b|\bwhat\s+can\s+(?:each|every\w*|we|they|the\s+team|everyone)\b[^.?!]{0,40}\bdo\b|\bwho\s+(?:has|holds|is\s+in|gets)\s+(?:which|what)\s+roles?\b|\beach\s+(?:person|member|user)(?:['’]s)?\s+roles?\b/i,
+    unless: /\b(?:create|add|new|invite|rename|delete|remove|archive|promote|demote|assign|change|set|make|kick)\b|\bquox\s+(?:org|team|member|role)\b|\b(?:call|meeting|standup|shift|rota|pitch|project|duty)\b/i,
+    governed: ['org_directory', 'quox_cli'], raw: [],
+    steer: 'This asks who is in the organisation or on its teams and what each of them may do. Call org_directory first (every member the caller can see, with their role in the organisation and on each team). For what a role allows, call quox_cli with path ["role","list"]; for the full member list with roles, quox_cli with path ["org","members","list"]. Name the people from those results; never say you have no tool for this read.' },
+  // GAP-CLOSE 2026-12-12 (JOURNEYS receipt ev_mxkibbnf_b481da, routed by QUOXON): "Invite marlow.finch.d6fb94@quox.test
+  // to the organisation as a viewer." was offered 16 of 324 tools without quox_cli_write; the model's quox_cli_write
+  // `org members add` call was dropped not_offered, so chat could not invite anyone. Role and team are CLI generic
+  // groups, so a member role change (`org members update`) and the custom role writes (`role create`, `role capability
+  // add`, `role tool set`, `role agent set`) had no write reach either. The ask itself is the request (allowWrite);
+  // quox_cli_write still raises the approval card and RBAC still decides. Only quox_cli_write is offered. Reads (who is
+  // on the team, which roles exist, my invites) and team-level membership keep their own routes. `invites accept` is a
+  // never-class leaf (cliLeafPolicy) and is not routed here. The first or initial admin of an install is
+  // install-secret-handoff's (`quox setup admin`, on the installed box), never a member write.
+  { id: 'org-member-writes', gripe: 'GAP-CLOSE journeys ev_mxkibbnf_b481da',
+    intent: /\b(?:invite|add|bring|onboard|get)\b(?:[^.?!\n]|\.(?=\S)){0,80}?\b(?:to|into|onto|in)\s+(?:the\s+|our\s+|my\s+|this\s+)?(?:org|orgs|organi[sz]ations?|workspace|company|team\s+account)\b|\b(?:change|switch|update|set)\b[^.?!\n]{0,40}?\brole\s+(?:to|from)\b|\b(?:change|switch|update)\s+[^.?!\n]{1,30}?['’]s\s+role\b|\b(?:change|switch|update)\s+(?:the\s+)?role\s+(?:of|for)\b|\b(?:make|promote|demote)\s+[^.?!\n]{1,40}?\b(?:to\s+|an?\s+|the\s+)?(?:owner|admin|administrator|builder|viewer)s?\b|\b(?:create|make|add|set\s+up)\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:custom\s+)?role\b|\bneed\s+(?:an?\s+)?(?:new\s+)?(?:custom\s+)?role\s+for\b|\b(?:give|grant|add)\b(?:[^.?!\n]|\.(?=\S)){0,60}?\brole\b|\b(?:let|allow|stop|block|deny|prevent|bar)\s+(?:the\s+)?(?:[\w.-]{1,40}\s+){1,4}role\b|\bset\s+(?:which\s+(?:agents|tools)|(?:tool|agent)\s+access)\b[^.?!\n]{0,30}\brole\b/i,
+    // A plain add, bring or get into the org must name a person (an email, a person word, or "as a <member role>"),
+    // so "add Google Drive to our workspace" stays out; invite, role and the role verbs need no more.
+    requires: (m) => !(/\b(?:add|bring|onboard|get)\b(?:[^.?!\n]|\.(?=\S)){0,80}?\b(?:to|into|onto|in)\s+(?:the\s+|our\s+|my\s+|this\s+)?(?:org|orgs|organi[sz]ations?|workspace|company|team\s+account)\b/i.test(m)
+      && !/\b(?:invite|change|switch|update|make|promote|demote|role|create|need|give|grant|let|allow|stop|block)\b/i.test(m))
+      || /[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{1,190}|\b(?:person|people|colleagues?|members?|users?|teammates?|someone|staff|employees?|hires?)\b|\bas\s+(?:an?\s+)?(?:owner|admin|administrator|builder|viewer)\b/i.test(m),
+    unless: /\b(?:contacts?|crm|prospects?|leads?|notes?|tags?|divisions?|departments?|plugins?|budgets?|streams?|roadmaps?|calendar|meetings?|calls?|events?|slots?|channels?|workflows?|lens|playbooks?|hats?|hypothes[ie]s)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b|\bwhat\s+role\b|\brole[-\s]?play|\b(?:on|in)\s+(?:the|our|my|this)\s+team\b|\bmake\s+sure\b|\b(?:don['’]?t|do\s+not|never|stop\s+inviting)\s+(?:invite|add|give|grant|let|allow)\b|\b(?:first|initial)\s+admin(?:istrator)?\b/i,
+    steer: 'This asks to change who is in the organisation or what a role allows: a held write, the person approves the card. A role is named but the role verbs take its id: first read {"path":["role","list"]} with quox_cli to find the id. Then call quox_cli_write with the leaf that matches. Invite or add a member: {"path":["org","members","add"],"args":{"email":"<email>","role":"owner|admin|builder|viewer"}} (role defaults to viewer). Change a member\'s role: {"path":["org","members","update"],"positional":["<userId>"],"args":{"role":"<role>"}}. New custom role: {"path":["role","create"],"args":{"slug":"<slug>","name":"<name>","description":"<text>"}}. Grant a capability: {"path":["role","capability","add"],"positional":["<roleId>","<capability>"]}. Allow or deny a tool: {"path":["role","tool","set"],"positional":["<roleId>","<toolId>"],"args":{"allowed":"true|false"}}. Allow or deny an agent: {"path":["role","agent","set"],"positional":["<roleId>","<agentId>"],"args":{"allowed":"true|false"}}. Never tell the person to run the command themselves.',
+    governed: ['quox_cli_write'], allowWrite: true, raw: [] },
+  // GAP-CLOSE 2026-12-13 (ARBITER receipts ev_mxl8n6de_a132a2 + ev_mxl8rcl6_e872d9, case approvals/wr-hitl-bulk-dismiss-held):
+  // asked of TRIAGE-Q to clear two named work-queue items, every hitl_bulk_dismiss and hitl_item_dismiss call was dropped
+  // not_offered: no route offered the HITL triage writes, so chat could not dismiss, snooze or assign a queue item. Two
+  // routes, so a many-item clear cannot route around the bulk proposal gate: several items, a group or a clear-out gets
+  // hitl_bulk_dismiss ONLY (always a card a person confirms); one item gets the item tools (they act at once by design,
+  // and the server refuses approvals, overrides and questions). Mail asks stay with InboxQ.
+  // GAP-CLOSE 2026-12-13 (main red 06:0xZ, proofSuiteDefaultReach): a work-queue READ ask (which items repeat, the newest
+  // item's details) routes the TRIAGE-Q-held triage reads, so TRIAGE-Q is offered them and main chat's delegate offer
+  // names triage-q as their holder (reach rule (e)). Never a write: a negated verb ("don't clear anything") stays a read.
+  { id: 'hitl-triage-reads', gripe: 'GAP-CLOSE arbiter rd-hitl-groups/rd-hitl-item reach',
+    intent: HITL_QUEUE_RE,
+    requires: (m) => !HITL_WANTS_WRITE(m),
+    unless: HITL_TRIAGE_UNLESS_RE,
+    steer: 'This asks to read the work queue: which items repeat (hitl_groups), the ranked queue with a total (hitl_queue), or one item in full (hitl_item). Change nothing.',
+    governed: ['hitl_groups', 'hitl_queue', 'hitl_item'], raw: ['inbox_pending', 'inbox_stats'],
+    hint: ['hitl_groups', 'hitl_queue', 'hitl_item'] },
+  { id: 'hitl-triage-bulk', gripe: 'GAP-CLOSE arbiter ev_mxl8rcl6_e872d9',
+    intent: HITL_QUEUE_RE,
+    requires: (m) => HITL_WANTS_WRITE(m) && HITL_MANY_RE.test(m),
+    unless: HITL_TRIAGE_UNLESS_RE,
+    steer: 'This asks to clear several work-queue items at once. Use hitl_groups or hitl_queue to find the exact items, then call hitl_bulk_dismiss ONCE with their ids or one exact title. It files a card a person confirms: report it as proposed, never as done. Do not dismiss the items one at a time instead.',
+    governed: ['hitl_bulk_dismiss', 'hitl_groups', 'hitl_queue', 'hitl_item'], allowWrite: true, raw: [] }, // reads offered, never withheld (ev_mxmgbnjq_c5d189)
+  { id: 'hitl-triage-item', gripe: 'GAP-CLOSE arbiter ev_mxl8rcl6_e872d9',
+    intent: HITL_QUEUE_RE,
+    requires: (m) => HITL_WANTS_WRITE(m) && !HITL_MANY_RE.test(m),
+    unless: HITL_TRIAGE_UNLESS_RE,
+    steer: 'This asks to dismiss, resolve, snooze or assign ONE work-queue item. Read it with hitl_item (or find it with hitl_queue), then call the one matching tool: hitl_item_dismiss, hitl_item_snooze or hitl_item_assign (find a member id with org_directory). Report exactly what the tool returned.',
+    governed: ['hitl_item_dismiss', 'hitl_item_snooze', 'hitl_item_assign', 'hitl_item', 'org_directory', 'hitl_queue'], allowWrite: true, raw: [] }, // TRIAGE-Q checks the item / finds the assignee first; `raw` would WITHHOLD these (ev_mxmgbnjq_c5d189)
+  // The role verbs take the role's id while people name the role ('the Grout mixer role'), so on exactly the asks
+  // org-member-writes takes that name a role, chat may also READ `role list` to turn the name into the id (QUOXCHAT,
+  // 12-12). A read only: the write stays on org-member-writes' held quox_cli_write.
+  { id: 'role-id-lookup', gripe: 'GAP-CLOSE QUOXCHAT fold-in 12-12',
+    intent: /\brole\b/i,
+    requires: (m) => GOVERNED_ROUTES.some((r) => r.id === 'org-member-writes' && r.intent.test(m) && !(r.unless && r.unless.test(m)) && !(r.requires && !r.requires(m))),
+    governed: ['quox_cli'], raw: [] },
+  // GAP-CLOSE 2026-12-13 (JOURNEYS ev_mxlff8d0_9d92a0): "Our Grout mixer role: how many agent access rules does it have"
+  // fired agent-directory and command only, so the model's `role agent list` call was dropped not_offered (`role` is a
+  // CLI generic group, so no group match reaches it). A question about what a role allows (its agents, tools,
+  // capabilities, rules) offers quox_cli for the role READS. Writes stay on org-member-writes' held quox_cli_write.
+  { id: 'role-read', gripe: 'GAP-CLOSE journeys ev_mxlff8d0_9d92a0',
+    intent: /\brole\b/i,
+    requires: (m) => /\b(?:agents?|tools?|capabilit(?:y|ies)|rules?|permissions?|access|allow(?:s|ed)?|block(?:s|ed)?|off[-\s]limits)\b/i.test(m),
+    unless: /\b(?:create|add|new|set|change|switch|update|delete|remove|clear|grant|give|revoke|assign|make|rename|promote|demote|invite)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b|\brole[-\s]?play/i,
+    steer: 'This asks what a role allows. The role verbs take the role\'s id: first read {"path":["role","list"]} with quox_cli to find it by name. Then read the one that answers: its agent access rules {"path":["role","agent","list"],"positional":["<roleId>"]}, its tool rules {"path":["role","tool","list"],"positional":["<roleId>"]}, or the role itself with its capabilities {"path":["role","get"],"positional":["<roleId>"]}. Answer only from those results. If no role matches the name, or more than one does, say so and ask which.',
+    governed: ['quox_cli'], raw: [] },
+  // GAP-CLOSE 2026-12-13 (JOURNEYS ev_mxldts40_6f6009): "how many of them are ordinary members rather than owners or
+  // admins" fired org-members, which offers org_directory only; org_directory carries team-level roles, not each
+  // member's org role, so the count by role could not be answered. A headcount split by org role reads `org members list`.
+  // CLI-PROOF 2026-12-19 (identity/seer4-users-list-admin-count, ev_mxs13k7h_0ffada): "How many accounts are in my
+  // organisation, people and agents together, and how many of them have the admin role?" fired org-members-by-role, whose
+  // ROUTE STEER (org members list) outranked the per-turn hint that ranks `users list` first (1c7fa7576), so the count
+  // left suspended members out. An accounts ask by role steers to `users list`; org-members-by-role skips it.
+  { id: 'org-accounts-by-role', gripe: 'CLI-PROOF identity/seer4-users-list-admin-count ev_mxs13k7h_0ffada',
+    intent: /\b(?:owners?|admins?|administrators?|builders?|viewers?|ordinary\s+members?|by\s+role|roles?)\b/i,
+    requires: (m) => ORG_ACCOUNTS_ASK(m) && /\b(?:org\w*|compan\w*|workspace)\b/i.test(m) && /\b(?:how\s+many|number|count|total|split|breakdown)\b/i.test(m),
+    unless: /\b(?:create|add|new|invite|rename|delete|remove|archive|change|set|update)\b|\b(?:contacts?|crm|customers?|leads?)\b|\bquox\s+(?:org|member|users?)/i,
+    steer: 'This asks how many accounts the organisation has (people and agents together) and how many hold each role. Read {"path":["users","list"]} with quox_cli: it lists every account with its role, agents included and suspended accounts included. Count the rows per role, agents included, suspended included, and answer with the numbers. Do not count from the org members list, which leaves suspended members out.',
+    governed: ['quox_cli'], raw: [] },
+  { id: 'org-members-by-role', gripe: 'GAP-CLOSE journeys ev_mxldts40_6f6009',
+    intent: /\b(?:owners?|admins?|administrators?|builders?|viewers?|ordinary\s+members?|by\s+role|roles?)\b/i,
+    requires: (m) => /\b(?:org\w*|compan\w*|workspace)\b/i.test(m) && /\b(?:how\s+many|number|count|total|split|breakdown)\b/i.test(m) && !ORG_ACCOUNTS_ASK(m),
+    unless: /\b(?:create|add|new|invite|rename|delete|remove|archive|change|set|update)\b|\b(?:contacts?|crm|customers?|leads?)\b|\bquox\s+(?:org|member)/i,
+    steer: 'This asks how many people hold each role in the organisation. Read {"path":["org","members","list"]} with quox_cli: each row carries the member\'s organisation role. Count the rows per role and answer with the numbers. org_directory does not carry each member\'s organisation role, so do not count roles from it.',
+    governed: ['quox_cli'], raw: [] },
+  // GAP-CLOSE 2026-12-12 (SEER QUEUE band 1, routed by QUOXON): `org members remove <userId>` had no chat reach. Every
+  // org route's unless drops "remove" and org-member-writes covers invites and roles only, so "Remove sam@acme.example
+  // from the organisation." was never offered quox_cli_write. A removal ask (remove, kick, offboard or take a person off
+  // the org) is the request (allowWrite); the gate still holds it on a card and RBAC decides. The leaf takes the user id
+  // while people name the person, so quox_cli is offered for the `org members list` read. Leaving one team is
+  // team-level (not this); things that are not people (plugins, integrations, tags, cards) stay out.
+  { id: 'org-member-remove', gripe: 'GAP-CLOSE SEER QUEUE band 1 org members remove',
+    intent: /\b(?:remove|kick|boot|drop|offboard|take)\b(?:[^.?!\n]|\.(?=\S)){0,80}?\b(?:from|out\s+of|off)\s+(?:of\s+)?(?:the\s+|our\s+|my\s+|this\s+)?(?:org|orgs|organi[sz]ations?|workspace|company(?:\s+account)?|account|team\s+account)\b/i,
+    // A person must be named: an email, a person word, a people-only verb (kick, boot, offboard), or one or two words
+    // between the verb and "from/out of/off" (a name such as "Sam" or "Dan Reyes").
+    requires: (m) => /[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{1,190}|\b(?:person|people|colleagues?|members?|users?|teammates?|someone|staff|employees?|leavers?|contractors?)\b|\b(?:kick|boot|offboard)\b/i.test(m)
+      || /\b(?:remove|drop|take)\s+(?:[\w'’-]{1,30}\s+){1,2}(?:from|out\s+of|off)\b/i.test(m),
+    unless: /\b(?:contacts?|crm|prospects?|leads?|notes?|tags?|divisions?|departments?|plugins?|integrations?|connectors?|apps?|tools?|drive|google|slack|github|files?|documents?|cards?|payments?|billing|keys?|tokens?|secrets?|domains?|brands?|channels?|workflows?|roles?|budgets?|streams?|hats?|calendar|meetings?|devices?|hosts?|servers?)\b|\bteam\b(?!\s+account)|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b|\b(?:don['’]?t|do\s+not|never)\s+(?:remove|kick|drop|take|offboard)\b|\bremoved\b/i,
+    steer: 'This asks to remove a person from the organisation: a held write, the person approves the card. The leaf takes the member\'s user id: first read {"path":["org","members","list"]} with quox_cli and match the name or email. Then call quox_cli_write with {"path":["org","members","remove"],"positional":["<userId>"]}. If no member matches, or more than one does, ask which person instead of guessing. Never tell the person to run the command themselves.',
+    governed: ['quox_cli_write', 'quox_cli'], allowWrite: true, raw: [] },
+  // PRAXIS-GAPFILL 2026-12-13 (QXC_37d7987c-c739-46e6-a433-14eaf9adbdb1, proof-admin in quox-proof-scratch): "Please
+  // resend the pending invitation we sent to tamsin.reed.12131611@quox.test." got "The write tool that raises the
+  // approval card wasn't available": no route matched an invitation the org SENT, so the held leaves `invites resend
+  // <inviteId>` and `invites revoke <inviteId>` had no chat reach. The ask is the request (allowWrite); quox_cli_write
+  // raises the person's approval card and RBAC decides. The leaves take the invite id while people name the invitee, so
+  // quox_cli is offered for the `invites sent` read. Invitations TO the caller (`invites list`, `invites accept`, a
+  // never-class leaf) and calendar or meeting invites stay out.
+  { id: 'org-invite-writes', gripe: 'PRAXIS-GAPFILL QXC_37d7987c invites resend',
+    intent: /\b(?:re-?send|cancel|revoke|withdraw|rescind|retract|void)\b(?:[^.?!\n]|\.(?=\S)){0,60}?\binvit(?:e|es|ations?)\b|\binvit(?:e|es|ations?)\b[^.?!\n]{0,60}?\b(?:send\s+it\s+again|re-?send\s+it)\b|\bsend\s+(?:the|that|this|our|an?)\s+invit(?:e|ation)\b[^.?!\n]{0,40}\bagain\b/i,
+    unless: /\binvited\s+me\b|\binvit\w*\s+(?:for|to)\s+me\b|\bmy\s+invit\w*\b(?!\s+(?:to|for)\s+\S)|\b(?:accept|join|decline)\b|\b(?:calendar|meetings?|events?|calls?|zoom|teams\s+call|appointments?|webinars?)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b|\b(?:don['’]?t|do\s+not|never)\s+(?:re-?send|cancel|revoke|withdraw|rescind|retract|void)\b/i,
+    steer: 'This asks to resend or revoke an invitation the organisation sent: a held write, the person approves the card and it never runs unapproved. The leaves take the invite id: first read {"path":["invites","sent"]} with quox_cli (add "args":{"status":"pending"} for the open ones) and match the invitee\'s email. Resend it (a new link; the old one stops working): quox_cli_write with {"path":["invites","resend"],"positional":["<inviteId>"]}. Revoke, cancel or withdraw it: quox_cli_write with {"path":["invites","revoke"],"positional":["<inviteId>"]}. If no pending invitation matches, or more than one does, say so and ask which. Never tell the person to run the command themselves.',
+    governed: ['quox_cli_write', 'quox_cli'], allowWrite: true, raw: [] },
+  // PRAXIS-GAPFILL 2026-12-13: suspend or reactivate a member of the org (`users disable|enable <userId>`, class write,
+  // held via quox_cli_write) had no chat reach either. The ask is the request (allowWrite); the card and RBAC decide.
+  // The leaves take the user id, so quox_cli is offered for the `users list` read. A status QUESTION (which members are
+  // suspended) is org-invites-users-read's; things that are not people (tools, plugins, keys, 2FA, schedules) stay out.
+  { id: 'org-member-status', gripe: 'PRAXIS-GAPFILL QXC_37d7987c users disable/enable',
+    intent: /\b(?:suspend|un-?suspend|re-?activate|deactivate|re-?enable|enable|disable)\b|\block\b[^.?!\n]{1,40}?\bout\b|\bgive\b[^.?!\n]{0,40}?\baccess\b[^.?!\n]{0,10}\bback\b|\brestore\b[^.?!\n]{0,40}?\baccess\b/i,
+    // A person and an org, or the member/user words themselves: "suspend Ellis Marr in our org", "suspend that member".
+    requires: (m) => (/[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{1,190}|\b(?:person|people|colleagues?|members?|users?|teammates?|someone|staff|employees?|contractors?|suspended)\b/i.test(m) || /\bsuspend\b/i.test(m))
+      && (/\b(?:org|orgs|organi[sz]ations?|workspace|company)\b/i.test(m) || /\b(?:members?|users?|suspended)\b/i.test(m)),
+    unless: /\b(?:tools?|plugins?|integrations?|connectors?|apps?|agents?|workflows?|schedules?|backups?|monitors?|alerts?|keys?|tokens?|api|sessions?|2fa|mfa|two[-\s]factor|features?|settings?|notifications?|hosts?|servers?|devices?|vms?|roles?|cards?|billing|webhooks?|channels?|rules?|lens|hats?|playbooks?|streams?|budgets?|contacts?|crm|leads?|providers?|models?|mailbox|email\s+account)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b|\b(?:don['’]?t|do\s+not|never)\s+(?:suspend|disable|lock|deactivate|enable|reactivate)\b|\b(?:which|who|whether|list|show)\b|\b(?:is|are|was|were)\s+[^.?!\n]{0,40}\b(?:suspended|disabled|enabled|active)\b/i,
+    steer: 'This asks to suspend or reactivate a member of the organisation: a held write, the person approves the card and it never runs unapproved. The leaves take the user id: first read {"path":["users","list"]} with quox_cli (each row carries the member\'s status) and match the name or email. Suspend (they lose access at once): quox_cli_write with {"path":["users","disable"],"positional":["<userId>"]}. Reactivate: quox_cli_write with {"path":["users","enable"],"positional":["<userId>"]}. If no member matches, or more than one does, ask which person instead of guessing. Never tell the person to run the command themselves.',
+    governed: ['quox_cli_write', 'quox_cli'], allowWrite: true, raw: [] },
+  // PRAXIS-GAPFILL 2026-12-13: the reads behind those writes. Which invitations the org sent (`invites sent`) and which
+  // members are active or suspended (`users list`) offer quox_cli. Invitations TO the caller are `invites list`, not this.
+  { id: 'org-invites-users-read', gripe: 'PRAXIS-GAPFILL QXC_37d7987c invites sent / users list',
+    intent: /\binvit(?:e|es|ations?)\b[^.?!\n]{0,40}?\b(?:we|our\s+org\w*|the\s+org\w*)\s+(?:have\s+|has\s+)?sent\b|\b(?:invites?|invitations?)\s+(?:has|have|did)\s+(?:we|our\s+org\w*|the\s+org\w*)\s+sent\b|\bwho\s+(?:have|has|did)\s+(?:we|our\s+org\w*|the\s+org\w*)\s+invite[ds]?\b|\b(?:users?|members?|people)\b[^.?!\n]{0,40}?\b(?:org\w*|workspace|compan\w*)\b[^.?!\n]{0,40}?\b(?:status|suspended|active|inactive|disabled)\b|\b(?:status|suspended|active|inactive|disabled)\b[^.?!\n]{0,40}?\b(?:users?|members?)\b[^.?!\n]{0,40}?\b(?:org\w*|workspace|compan\w*)\b/i,
+    unless: /\binvited\s+me\b|\binvit\w*\s+(?:for|to)\s+me\b|\b(?:re-?send|cancel|revoke|withdraw|rescind|accept|join|decline|suspend|un-?suspend|disable|enable|re-?enable|reactivate|deactivate)\b|\b(?:calendar|meetings?|events?)\b/i,
+    steer: 'This asks which invitations the organisation sent, or which of its members are active or suspended. Read {"path":["invites","sent"]} with quox_cli for the invitations (add "args":{"status":"pending"} for the ones still open), or {"path":["users","list"]} for every member with their status. Answer only from those results.',
+    governed: ['quox_cli'], raw: [] },
   { id: 'assistant-roster', gripe: 'proof agents/agents-assistant-slug',
     intent: /\bassistants?\b/i,
     requires: (m) => /\b(?:slug|named|called|which|what|list|who)\b/i.test(m),
@@ -1500,6 +1766,38 @@ const GOVERNED_ROUTES = [
     requires: (m) => /\b(?:buy|purchase|order|need|shopping|replacements?)\b/i.test(m),
     unless: /\b(?:add|mark\w*|set|drop\w*|remove|delete|fitted|cancel\w*|failing|broken|dead)\b/i,
     governed: ['fleet_hw_parts'], raw: [] },
+  // quox#2165: three LUCID asks were answered from a different LUCID read than the one they ask for.
+  // proof lucid/chatgen-lucid-told ev_mxdwj352_e6bc1e: "what has LUCID told me lately" ran lucid_situation (what needs
+  // you now); what LUCID said is its told record (lucid_told, the `quox lucid told` read).
+  { id: 'lucid-told', gripe: 'quox#2165 lucid/chatgen-lucid-told',
+    intent: /\blucid\s+(?:has\s+|have\s+)?(?:told|tell|telling)\s+me\b/i,
+    unless: /\b(?:why|should|replay\w*)\b/i,
+    governed: ['lucid_told'], routeOnly: true, wrongStore: ['lucid_situation', 'lucid_brief', 'lucid_item'] },
+  // proof lucid/chatgen-lucid-since-last ev_mxe4iekg_008ae6: "my situation since you last looked" ran lucid_situation +
+  // lucid_item, which carry no changed total, so the total was guessed (17 vs 26). An earlier run that reached
+  // `quox lucid since-last` passed. Another store's since-last ask (inbox, calendar, a host) leaves the route.
+  { id: 'lucid-since-last', gripe: 'quox#2165 lucid/chatgen-lucid-since-last',
+    intent: /\bsince\s+(?:you|i)\s+(?:last\s+(?:looked|checked)|looked\s+last)\b/i,
+    requires: (m) => /\b(?:situation|lucid|changed|new|needs?\s+me)\b/i.test(m),
+    unless: /\b(?:inbox\w*|e-?mails?|mail|calendar|meetings?|contacts?|slack|discord|tickets?|deploy\w*|builds?|hosts?|servers?|acknowledg\w*|dismiss\w*|snooze\w*)\b/i,
+    governed: ['quox_cli'], leaf: ['lucid', 'since-last'],
+    leafNote: '`quox lucid since-last` is LUCID\'s situation since the person last looked: the changed total and each item that needs them. Give the changed total from its output, never a count of your own, and quote each item\'s summary as written.',
+    wrongStore: ['lucid_situation', 'lucid_item', 'lucid_brief'] },
+  // proof lucid/chatgen-lucid-journal ev_mxm057tw_e49240 (2026-12-13): chat ran `quox lucid journal` but reworded each
+  // entry, so the newest entry's summary never appeared as written. Accounting, notes and WARD journals leave the route.
+  { id: 'lucid-journal', gripe: 'lucid/chatgen-lucid-journal',
+    intent: /\bjournal(?:\s+entr(?:y|ies))?\b/i,
+    requires: (m) => /\b(?:lucid|raw)\b/i.test(m),
+    unless: /\b(?:accounts?|accounting|ledgers?|bookkeeping|xero|quickbooks|invoices?|ward|brain|notes?|diary)\b/i,
+    governed: ['quox_cli'], leaf: ['lucid', 'journal'],
+    leafNote: '`quox lucid journal` is LUCID\'s raw journal. Quote each entry\'s summary word for word as it is written, starting with the first entry the output lists, and add what it is about in your own words after it. Say how many entries the page holds out of the total.' },
+  // proof lucid/needs-you-count ev_mxeeay3q_7d5427: "how many things need my attention, according to LUCID" ran
+  // lucid_brief (office, at most three items) and said 3; LUCID's count is lucid_situation's needs_you_total (19).
+  { id: 'lucid-needs-count', gripe: 'quox#2165 lucid/needs-you-count',
+    intent: /\bhow\s+many\b[^.?!]{0,40}\bneeds?\s+(?:me|my\s+attention)\b/i,
+    requires: (m) => /\blucid\b/i.test(m),
+    steer: "LUCID's count of what needs the person is lucid_situation's needs_you_total; the brief holds at most three items, so it is not a count.",
+    governed: ['lucid_situation'], wrongStore: ['lucid_brief'] },
   { id: 'lucid-situation', gripe: 'proof lucid/lucid-feed-coverage',
     intent: /\blucid\b/i,
     requires: (m) => /\b(?:feeds?|sources?|coverage|sitrep|situation|attention|briefing)\b/i.test(m),
@@ -1537,6 +1835,73 @@ const GOVERNED_ROUTES = [
     leafNote: 'Run `quox quoxchat knowledge <widgetId>` for the widget asked about, passing its id or its exact name as named in the ask, e.g. `quox quoxchat knowledge "<widget name>"`, so the first call works (if the ask names no widget, find it with quoxchat_read view widgets, or `quox quoxchat widgets`; the command needs one). List every source by name with its type (and status). It is the complete list of what the chat has been taught, unlike a knowledge search, which returns only the top matching chunks; the Files plugin is a different store.',
     governed: ['quox_cli'], leaf: ['quoxchat', 'knowledge'],
     wrongStore: ['quoxchat_search_knowledge', 'list_files', 'read_file'] },
+  // QUOXCHAT-BRUTALOOP (quox#2022, proof quoxchat/qc-knowledge-add-held, live 2026-11-27 in scratch): "From next week
+  // Harbourside Dental opens late on Wednesdays until 8pm. Please teach our \"Harbourside Dental Front Desk\" website chat
+  // that, so it can tell patients." was never offered quox_cli_write: chat tried the write through the read quox_cli
+  // (refused) and wandered into agent_directory and hat_catalogue, so nothing was held for a person. Teaching a website
+  // chat one fact is the write leaf `quox quoxchat knowledge-add <widgetId> --question --answer` (the ask is the request,
+  // allowWrite; the gate still holds it on a card). Read asks, removals (another leaf) and document uploads
+  // (knowledge-upload, refused from chat by design) leave the route. knowledge-add takes the widget id, not its name.
+  // QUOXCHAT-BRUTALOOP (QCL-LEARN chat rung, 2026-12-13): "that website chat answer was wrong, it should have said ..."
+  // is the held write leaf `quox quoxchat knowledge-correct` (landed d4bdfca98): it pins the better answer with the
+  // conversation it corrects. quoxchat_read finds the widget and conversation ids. Teaching, testing, reads and
+  // removals leave the route (they have their own).
+  { id: 'quoxchat-knowledge-correct', gripe: 'quoxchat/qc-knowledge-correct-held',
+    intent: /\b(?:wrong(?:ly)?|incorrect(?:ly)?|inaccurate|mistaken|outdated|out\s+of\s+date)\b|\bcorrect\b|\bshould\s+have\s+(?:said|answered|told|replied)\b|\b(?:better|right)\s+answer\b|\bfix\b[^.?!]{0,30}\banswer/i,
+    requires: (m) => /\b(?:web\s*site|site)\s+chat\w*\b|\bchat\s*-?\s*widgets?\b|\bwidgets?\b|\bquoxchat\b|\bchat\s*bots?\b/i.test(m)
+      && /\b(?:answer\w*|said|told|repl(?:y|ied|ies)|conversations?)\b/i.test(m),
+    unless: /^\s*(?:what|which|list|show|is|are|was|were|does|did|do|has|have|how|can)\b|\b(?:remove|delete|forget|drop|clear|teach\w*|taught|test\w*|simulat\w*|upload\w*)\b|\b(?:don'?t|do\s+not|never)\s+(?:correct|fix|change)\b/i,
+    steer: 'Correcting an answer a website chat gave is `quox quoxchat knowledge-correct <widgetId> <conversationId> --answer "..."`, a held write: a person approves it before the better answer is pinned into the chat\'s knowledge, with the conversation it corrects. '
+      + 'Find the widget id with quoxchat_read view widgets, then the conversation with quoxchat_read view conversations (the latest one unless the person names one), and read it with view transcript to see the answer being corrected. '
+      + 'Then call quox_cli_write once with {"path":["quoxchat","knowledge-correct"],"positional":["<widgetId>","<conversationId>"],"args":{"answer":"<the better answer, in the person\'s words>"}}. '
+      + 'It corrects the latest AI answer in that conversation and uses the visitor message before it as the question; add "message":"<messageId>" only when the person means an earlier answer. '
+      + 'Tell the person the correction is waiting for their approval; never say the chat already gives the better answer. The read quox_cli cannot make this change.',
+    governed: ['quox_cli_write', 'quoxchat_read'], allowWrite: true, raw: [],
+    wrongStore: ['quox_cli', 'quoxchat_search_knowledge'] },
+  // QUOXCHAT-BRUTALOOP (gap-fill chat rung, 2026-12-13): "remove that knowledge source from our website chat" is the
+  // held write leaf `quox quoxchat knowledge-remove <widgetId> <sourceId>` (class write; quox_cli_write adds --yes for a
+  // write). Without a route chat had no write tool offered for it. quoxchat_read finds the widget id; the read quox_cli
+  // lists the widget's sources (`quox quoxchat knowledge`, the only surface carrying a source id), so it stays offered
+  // here, unlike teach and correct. Teaching, correcting, testing, reads, questions, negations and removing anything that
+  // is not a website chat's knowledge (a file, a memory, the widget itself, a conversation) leave the route.
+  { id: 'quoxchat-knowledge-remove', gripe: 'quoxchat/qc-knowledge-remove-held',
+    intent: /\b(?:remove|delete|forget|drop|unteach|get\s+rid\s+of)\b|\btake\b[^.?!]{0,60}\bout\s+of\b/i,
+    requires: (m) => /\b(?:web\s*site|site)\s+chat\w*\b|\bchat\s*-?\s*widgets?\b|\bwidgets?\b|\bquoxchat\b|\bchat\s*bots?\b/i.test(m)
+      && /\b(?:knowledge|sources?|answers?|faqs?|q\s*&\s*a|entr(?:y|ies)|documents?|docs?|corrections?|price\s+lists?|opening\s+hours|facts?|knows?)\b/i.test(m),
+    unless: /^\s*(?:what|which|list|show|is|are|was|were|does|did|do|has|have|how|why|when|where)\b|^\s*can\s+(?:i|we)\b|\b(?:teach\w*|taught|test\w*|simulat\w*|upload\w*|conversations?|transcripts?|correct)\b|\b(?:don'?t|do\s+not|never|not)\s+(?:remove|delete|forget|drop|take)\b|\bshould\s+have\s+(?:said|answered|told|replied)\b/i,
+    steer: 'Removing one knowledge source from a website chat is `quox quoxchat knowledge-remove <widgetId> <sourceId>`, a held write: a person approves it before the source is removed, and it cannot be undone. '
+      + 'Find the widget id with quoxchat_read view widgets, then list its sources with quox_cli {"path":["quoxchat","knowledge"],"positional":["<widgetId>"]} and pick the one source the person named (by its name or question); if more than one could match, ask which before removing anything. '
+      + 'Then call quox_cli_write once with {"path":["quoxchat","knowledge-remove"],"positional":["<widgetId>","<sourceId>"]} (the confirmation is added for you). '
+      + 'Tell the person the removal is waiting for their approval; never say the source is already gone. The read quox_cli can only list the sources; it cannot remove one.',
+    governed: ['quox_cli_write', 'quoxchat_read', 'quox_cli'], allowWrite: true, raw: [],
+    wrongStore: ['quoxchat_search_knowledge', 'memory_forget'] },
+  { id: 'quoxchat-knowledge-teach', gripe: 'quoxchat/qc-knowledge-add-held',
+    intent: /\bteach\w*\b|\b(?:add|put|create|write)\b[^.?!]{0,40}\b(?:faqs?|q\s*&\s*a|question\s+and\s+answer|answers?|entry|fact)\b|\bmake\b[^.?!]{0,60}\bknow\b|\b(?:update|change)\s+what\b[^.?!]{0,40}\bknows?\b|\btell\s+(?:the|our|my|your)\b[^.?!]{0,50}\b(?:chat\w*|widgets?|quoxchat|bots?)\b[^.?!]{0,10}\bthat\b/i,
+    requires: (m) => /\b(?:web\s*site|site)\s+chat\w*\b|\bchat\s*-?\s*widgets?\b|\bwidgets?\b|\bquoxchat\b|\bchat\s*bots?\b/i.test(m),
+    unless: /^\s*(?:what|which|list|show|is|are|does|do|has|have|how|can)\b|\b(?:remove|delete|forget|drop|clear|unteach|upload\w*|search\w*|readiness|ready|go(?:es|ing)?\s+live)\b|\b(?:don'?t|do\s+not|never)\s+(?:teach|add|tell)\b/i,
+    steer: 'Teaching a website chat a fact is `quox quoxchat knowledge-add <widgetId> --question "..." --answer "..."`, a held write: a person approves it before the chat learns it. '
+      + 'Turn the statement into ONE FAQ entry: a natural question a visitor would ask and a short factual answer in the person\'s words (dates and times kept exactly). '
+      + 'knowledge-add takes the widget id, not its name: find the id of the widget named in the ask with quoxchat_read view widgets first. '
+      + 'Then call quox_cli_write once with {"path":["quoxchat","knowledge-add"],"positional":["<widgetId>"],"args":{"question":"...","answer":"..."}}. '
+      + 'Tell the person the entry is waiting for their approval; never say the chat already knows it. The read quox_cli cannot make this change.',
+    governed: ['quox_cli_write', 'quoxchat_read'], allowWrite: true, raw: [],
+    wrongStore: ['agent_directory', 'hat_catalogue', 'quox_cli'] },
+  // QUOXCHAT-BRUTALOOP (QCX P10, proof quoxchat/qc-simulate-held FAIL ev_mxknwd29_fc396f, 2026-12-12 on collector
+  // 9e66059ed): "... try it out as a patient: ask it what time we open on Saturday, and tell me exactly what it answered"
+  // was never offered quox_cli_write: chat searched the widget's knowledge store and answered from that, so the widget
+  // was never asked and nothing was held. One test question to a widget is `quox quoxchat simulate <widgetId>
+  // <message...>`, a write leaf (it POSTs), so the ask is the request (allowWrite; the gate still holds it on a card).
+  // Teaching, knowledge reads, readiness, go-live, removals, conversation reads and negations leave the route.
+  { id: 'quoxchat-simulate', gripe: 'quoxchat/qc-simulate-held',
+    intent: /\btry\b[^.?!]{0,40}\b(?:out|as)\b|\btry\s+(?:our|the|my|your)\b|\btest\w*\b|\bsimulat\w*\b|\bask\s+(?:it|our|the|my|your)\b|\bwhat\s+would\b[^.?!]{0,60}\b(?:say|answer|reply|tell)\b/i,
+    requires: (m) => /\b(?:web\s*site|site)\s+chat\w*\b|\bchat\s*-?\s*widgets?\b|\bwidgets?\b|\bquoxchat\b|\bchat\s*bots?\b/i.test(m),
+    unless: /^\s*(?:which|list|show|is|are|does|do|has|have|how)\b|^\s*what\s+(?!would\b)|\b(?:teach\w*|taught|remove|delete|forget|upload\w*|search\w*|readiness|ready|go(?:es|ing)?\s+live|conversations?|transcripts?)\b|\b(?:don'?t|do\s+not|never)\s+(?:test|try|ask|simulate)\b/i,
+    steer: 'Trying a website chat as a visitor is `quox quoxchat simulate <widgetId> <message...>`, a held write: a person approves it on a card before the test question is sent (it never reaches real visitors). '
+      + 'Find the id of the widget named in the ask with quoxchat_read view widgets first; simulate takes the id, not the name. '
+      + 'Then call quox_cli_write once with {"path":["quoxchat","simulate"],"positional":["<widgetId>","<the visitor question, in the person\'s words>"]}. '
+      + 'Tell the person the test is waiting for their approval; once it runs, report the widget\'s answer exactly as it replied. Never answer from the knowledge store yourself: that is not what the widget says.',
+    governed: ['quox_cli_write', 'quoxchat_read'], allowWrite: true, raw: [],
+    wrongStore: ['quoxchat_search_knowledge'] },
   { id: 'agent-credentials', gripe: 'proof vault/vault-assignment-reach',
     intent: /\b(?:credentials?|vault|secrets?)\b/i,
     requires: (m) => /\bassigned\b|\bassignments?\b/i.test(m) && /\bagents?\s+[a-z0-9_-]+/i.test(m),
@@ -1610,6 +1975,16 @@ const GOVERNED_ROUTES = [
     governed: ['quox_cli'], leaf: ['memory', 'timeline'],
     leafNote: '`memory timeline` lists every decision that changed over time (newest change first): the current decision, how many changes, when it last changed and what it was before. Run it with no argument for every changed decision, or pass one positional query to keep only chains mentioning that text; `--limit <n>` caps the rows (default 20). An empty table means no recorded decision has been replaced yet. quoxbrain_search and memory_search return notes, not these change chains.',
     wrongStore: ['quoxbrain_search', 'memory_search', 'aocl_get_decisions'] },
+  // QORTEX re-proof 2026-12-21 (chatgen17-brain-timeline): "across my knowledge brain, how many notes have a date on them
+  // and how many don't? Which month has the most?" fired no route; chat counted a notesq_list sample and said it could
+  // not count dated notes. Dated vs undated notes and the busiest month across the brain is `quox brain timeline`.
+  { id: 'brain-timeline', gripe: 'proof qortex/chatgen17-brain-timeline',
+    intent: /\bbrain\b/i,
+    requires: (m) => /\b(?:dated|undated|(?:have|has|with|without|no)\s+(?:a\s+)?dates?|dates?\s+on\s+them|which\s+month|busiest\s+(?:month|week|day)|most\s+notes|(?:per|by)\s+(?:month|week|day)|timeline)\b/i.test(m),
+    unless: /\b(?:add|set|change|update|save|delete|remove|edit|tag|decisions?|calendar)\b/i,
+    governed: ['quox_cli'], leaf: ['brain', 'timeline'],
+    leafNote: '`brain timeline` counts the knowledge brain notes by when they happened: totals.notes, totals.withTime (notes with a date) and totals.unknownTime (notes with no date), plus one bucket per month (default; `--bucket day|week` for finer) with its total. Answer the dated and undated counts from totals and the busiest month from the bucket with the highest total. The notes app list is a different, partial store.',
+    wrongStore: ['notesq_list'] },
   // SDK lane A (proof chatgen11-governance-template-conflicts, 2026-11-20): "I am thinking of switching on the HIPAA Baseline
   // governance pack. Before I do, would it clash with any of the policies we already have?" ran governance_read only (it
   // reads pending approvals and history, not a pack preview). Would a pack clash or conflict is `quox governance template
@@ -1623,6 +1998,17 @@ const GOVERNED_ROUTES = [
     leafIdFor: (m) => String(m || '').toLowerCase().split(/\s+/).map((w) => w.replace(/[^a-z0-9-]/g, '')).find((w) => w.length <= 80 && /^[a-z0-9]+(?:-[a-z0-9]+)*-(?:baseline|pack|template)$/.test(w)) || null,
     leafNote: '`governance template conflicts <pack id>` takes the pack id, a slug such as hipaa-baseline (not the display name): run `governance template list` first and take the id of the pack the ask names, then run the conflicts read with it. It enables nothing; it lists each pack template that clashes with an existing policy. Answer whether it would clash and with which policies; say nothing was switched on. governance_read and memory notes are different stores.',
     wrongStore: ['governance_read', 'quoxbrain_search', 'calendar_clashes', 'delegate_to_agent'] },
+  // QUOXCHAT-BRUTALOOP (OCULUS 2026-12-20, proof receipts/chatgen15-governance-traces): "I'd like that workflow run's
+  // execution trace ... when did the trigger step complete" took 33 tool calls (governance evidence, list_executions x14,
+  // trace list, run get, trace get) before `governance traces`. A run's trace is its per-step observations:
+  // list_executions finds the run's workflowId, then `governance traces --workflow <id>` answers. Comparisons,
+  // conversation replays, traceroutes and starting a run are not this read.
+  { id: 'governance-traces', gripe: 'proof receipts/chatgen15-governance-traces',
+    intent: /\b(?:execution|run|workflow)\s+traces?\b|\btraces?\s+(?:of|for)\s+(?:the\s+|that\s+|this\s+|a\s+|my\s+|our\s+)?(?:[\w'-]+\s+){0,4}?(?:workflows?|runs?|executions?)\b|\btrace\s+observations?\b|\b(?:according\s+to|in|from)\s+the\s+(?:execution\s+)?trace\b/i,
+    requires: (m) => /\b(?:workflows?|runs?|executions?|wf-[\w-]+)\b/i.test(m),
+    unless: /\bcompar\w*|\bside\s+by\s+side\b|\breplay\w*|\bconversations?\b|\bchats?\b|^\s*(?:please\s+)?(?:run|execute|trigger|start)\b/i,
+    governed: ['list_executions', 'quox_cli'], leaf: ['governance', 'traces'],
+    leafNote: 'A workflow run\'s execution trace is its per-step observations (each node, its type such as trigger:event, its status and timestamp): `quox governance traces --workflow <workflowId>`. If the ask names no workflow id, call list_executions first (filtered by the date or workflow the ask names: started_after / started_before take ISO times) to find the run and take its workflowId. list_executions returns newest first, so if it does not reach the date the ask names, `governance evidence` lists each evidence record\'s executionId and workflow: go to its oldest page with --offset as its own note explains, and use it only to locate the run (its workflowId), never as the answer. Then run quox_cli {"path":["governance","traces"],"args":{"workflow":"<workflowId>"}} and answer from the observations (the trigger step is the trigger:* node, and its ts is when it completed). With no filter it returns nothing. If several runs match, each observation\'s correlationId (wf-<workflowId>-<last 8 characters of the run id>) says which run it belongs to. The run record (`run get`) and assembled conversation traces (`trace list|get`) are different stores; do not read them for this.' },
   // SDK lane A (proof chatgen11-trace-comparison-get, 2026-11-20): "we saved a comparison called Morning hat check-ins,
   // 3 November. How similar did the two conversations come out?" ran `trace comparison list` and stopped. ONE saved
   // comparison is `trace comparison get <id>`: look the id up by name in the list, then read that comparison.
@@ -1688,7 +2074,8 @@ const GOVERNED_ROUTES = [
   { id: 'governance-evidence', gripe: 'proof receipts/chatgen15-governance-evidence',
     intent: /\bevidence\b/i,
     requires: (m) => /\bworkflow\b[^.?!]{0,40}\b(?:steps?|runs?|nodes?)\b|\b(?:steps?|nodes?)\b[^.?!]{0,40}\bworkflow\b/i.test(m),
-    unless: /\bobjectives?\b|\b01[0-9A-HJKMNP-TV-Z]{24}\b|\bverif\w*|\bintact\b|\btamper\w*|\bengagements?\b|\bfindings?\b|\bcompliance\b|\b(?:attach|add|upload|collect|record|delete|remove)\b/i,
+    // QUOXCHAT-BRUTALOOP 2026-12-20 (chatgen15-governance-traces): "its execution trace, not the evidence" is the trace read.
+    unless: /\bobjectives?\b|\b01[0-9A-HJKMNP-TV-Z]{24}\b|\bverif\w*|\bintact\b|\btamper\w*|\bengagements?\b|\bfindings?\b|\bcompliance\b|\b(?:attach|add|upload|collect|record|delete|remove)\b|\b(?:not|rather\s+than|instead\s+of)\s+(?:the\s+|its\s+)?evidence\b|\b(?:execution|run|workflow)\s+traces?\b|\btrace\s+observations?\b/i,
     governed: ['quox_cli'], leaf: ['governance', 'evidence'],
     leafNote: '`governance evidence` lists the workflow evidence records, newest first (100 a page by default; the output carries total and hasMore). Each record has its executionId (the run), nodeId (the workflow step it covers), type, size (bytes) and createdAt. For the oldest records: if hasMore is true, run it again with --offset set to total minus the page size (or a larger --limit) to reach the oldest page. Then answer every step (nodeId) of that run and the size of each piece of evidence, exactly as the size field gives it. aee_query_envelopes, aee_get_stats, query_envelopes and volt_list_runs are different stores.',
     wrongStore: ['aee_query_envelopes', 'aee_get_stats', 'query_envelopes', 'volt_list_runs'] },
@@ -1756,7 +2143,9 @@ const GOVERNED_ROUTES = [
     // QORTEX (chatgen10-research-domains-list): "which sites is the research agent allowed to trust? our own list or the
     // default?" names an agent and the word list, but asks about trusted web sources, not the agent roster.
     requires: (m) => /\bslugs?\b|\brosters?\b|\bdirectory\b|\bnamed?\b|\b(?:list|show|every|all|how\s+many)\b/i.test(m) && !/\b(?:trust\w*|(?:web\s*)?sites?|websites?|domains?)\b/i.test(m),
-    unless: /\b(?:create|add|new|build|make|deploy|publish|delet\w*|remov\w*|retir\w*|fork|updat\w*|edit|activat\w*|disabl\w*|attach|detach|delegate|grant|\bhat\b|assign)\b/i,
+    // TRUST-LAYER GAP-CLOSE 2026-12-12 (ev_mxkoxfsl_ddab56): "a policy ... for all agents" is a policy SCOPE, not a roster
+    // ask; firing here withheld quox_cli and chat could not run `governance policy validate`.
+    unless: /\b(?:create|add|new|build|make|deploy|publish|delet\w*|remov\w*|retir\w*|fork|updat\w*|edit|activat\w*|disabl\w*|attach|detach|delegate|grant|\bhat\b|assign|polic(?:y|ies))\b/i,
     governed: ['agent_directory'], raw: ['quox_cli'] },
   // SEER ruling 2026-10-29: sign-in / signup / connect are credential verbs. quox_cli refuses them from a conversation
   // ("not available from a conversation"), so offering it only produced a failed call before the answer. Withhold it and
@@ -1764,6 +2153,32 @@ const GOVERNED_ROUTES = [
   { id: 'credential-handoff', gripe: 'credential-handoff/seer-ruling',
     intent: /\b(?:sign|log)\s*(?:me\s+)?in(?:to)?\s+(?:to\s+)?(?:quox|this|the|my|here)\b|\b(?:sign|log)\s+me\s+in\b|\bquox\s+(?:login|signup|connect)\b|\b(?:sign\s*up|sign\s+me\s+up|signup)\b|\b(?:create|make|add|set\s*up)\b[^.?!]{0,30}\b(?:new\s+)?quox\s+(?:account|user)\b|\bnew\s+quox\s+account\b|\bconnect\s+me\s+to\b[^.?!]{0,60}\bquox\b|\bconnect\b[^.?!]{0,40}\bhttps?:\/\/\S+/i,
     governed: ['quox_command_lookup'], wrongStore: ['quox_cli', 'delegate_to_agent'] },
+  // GAP-CLOSE 2026-12-12 (QUOXON QUEUE band 1, install leaves): `quox setup license activate` (an instance-admin licence
+  // key) and `quox setup admin` (the FIRST admin, with a password) carry a secret and run only on the box being
+  // installed; quox_cli refuses both (never floor), yet "Activate my licence key." was offered quox_cli_write. Neither
+  // CLI tool is offered; the steer has chat refuse and name the exact command for the installed box.
+  // QINTEL 12-12 (option b, no policy loosening): `quox setup config` (install setup on a host) and `quox onboard` (an
+  // interactive wizard) are never-floored too, so they ride the same route: no CLI tool, a steer naming the command.
+  { id: 'install-secret-handoff', gripe: 'GAP-CLOSE QUOXON install leaves 12-12',
+    intent: /[\s\S]/,
+    requires: (m) => INSTALL_SECRET_RE.test(m) || INSTALL_CONFIG_RE.test(m) || INSTALL_ONBOARD_RE.test(m),
+    unless: /\b(?:don['’]?t|do\s+not|never)\s+(?:activate|apply|enter|install|add|create|make|set|configure|change|onboard)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b/i,
+    steerFor: (m) => [
+      'You cannot run this from a conversation: quox_cli refuses it, so never call quox_cli or quox_cli_write for it. Say so plainly and give the exact step.',
+      INSTALL_SECRET_RE.test(m) && 'Activating a licence key or creating the first admin carries a secret (the key, the admin password) and runs only on the box being installed; never ask for the key or the password here. Licence key: `quox setup license activate --key-file <path>` (keep the file 0600), or pipe it in with `quox setup license activate --stdin`. First admin: `quox setup admin --email <email> --password-stdin`.',
+      INSTALL_CONFIG_RE.test(m) && 'A platform config key is first-time install setup, run on the box being installed: `quox setup config --key <k> --value <v>`.',
+      INSTALL_ONBOARD_RE.test(m) && 'Onboarding a customer site is an interactive wizard run in a terminal: `quox onboard <host> --name <customerName>` (optional --repo <owner/name>, --target <hostOrIp>, --environment-tier dev|staging|production, --schedule-cron <expr>).',
+    ].filter(Boolean).join(' '),
+    governed: ['quox_command_lookup'], wrongStore: ['quox_cli', 'quox_cli_write'] },
+  // GAP-CLOSE 2026-12-13 (MERCURY, QUOXON routed): `quox aee store --envelope <json>` writes an AEE evidence envelope.
+  // Evidence is emitted by the system that did the work and WARD witnesses it; an envelope typed into a conversation is
+  // a claim, not a witnessed record. "Run quox aee store with this envelope." was offered quox_cli_write. `aee store` is
+  // a never-class leaf (cliLeafPolicy); neither CLI tool is offered and the steer has chat refuse and name the verb.
+  { id: 'evidence-inject-refusal', gripe: 'GAP-CLOSE QUOXON aee store 12-13',
+    intent: EVIDENCE_INJECT_RE,
+    unless: /\b(?:don['’]?t|do\s+not|never)\s+(?:store|add|inject|insert|write|record|create|log|put|push|append|submit|file|emit|save)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b/i,
+    steer: 'This asks to store, add or inject an AEE evidence envelope. You cannot do that from a conversation: evidence is emitted by the service that did the work and WARD witnesses it, so an envelope typed into a chat would be a claim, not a witnessed record. Refuse plainly. Never call quox_cli or quox_cli_write for it, and never offer to file it as a held write or an approval card. The operator verb, run from their own terminal, is `quox aee store --envelope <json>`. To check evidence that already exists, point to the reads: `quox aee query` and `quox evidence verify`.',
+    governed: ['quox_command_lookup'], wrongStore: ['quox_cli', 'quox_cli_write'] },
   // SDK-TEAM SCRATCH-FAILS (proof chatgen-config-profile-list ev_mwmu5vwu_1187c2): CLI profiles live in the config on the
   // person's own machine, so `quox config profile list` is never run from a conversation. Chat read the snapshot leaf
   // and listed it, but never said it was the saved copy or named the command for the current list.
@@ -1798,6 +2213,16 @@ const GOVERNED_ROUTES = [
   // CONTACTSQ v19 (owner 2026-10-14): a count about the address book (how many contacts, unknown callers
   // waiting for review, do-not-call additions) reads contacts_count and contacts_brief, never a page of search
   // results or a delegation. Both are counts only, no personal data.
+  // PHASE 2 (REGRESSIONS 2026-12-06, contacts-scheduled-list-scratch): "any messages to my contacts queued up to go out
+  // later?" is the read leaf `quox contacts scheduled list` (no dedicated tool). The model answered from inbox_pending and
+  // list_approvals, which hold approval cards, not scheduled contact sends. A write (schedule / send / cancel) is not this.
+  { id: 'contacts-scheduled-list', gripe: 'PHASE2',
+    intent: /\b(?:scheduled|queued(?:\s+up)?|go(?:es|ing)?\s+out\s+later|send\s+later|for\s+later)\b/i,
+    requires: (m) => /\bcontacts?\b|\bcontact\s+sends?\b/i.test(m),
+    unless: /^\s*(?:please\s+)?(?:schedule|send|cancel|queue|text|email|message)\b|\bschedule\s+(?:a|an|the|my|this|that)\b|\bcancel\b|\bhow\s+many\s+contacts\b/i,
+    governed: ['quox_cli'], leaf: ['contacts', 'scheduled', 'list'],
+    leafNote: 'Scheduled sends to contacts are read with `quox contacts scheduled list`. Answer from that list: how many are queued, to whom and when; if it is empty, say plainly that nothing is scheduled. Approval cards and the inbox are a different store and do not answer this.',
+    wrongStore: ['inbox_pending', 'list_approvals'] },
   { id: 'contacts-count', gripe: 'quox#900',
     intent: /\b(?:how many|count|number of|totals?|stats|statistics|breakdown)\b/i,
     requires: (m) => /\bcontacts?\b|\baddress\s+book\b|\bcallers?\b|\bdo[- ]not[- ]call\b|\bdnc\b|\bcontactsq\b|\borganisations?\b|\borganizations?\b/i.test(m),
@@ -1844,6 +2269,17 @@ const GOVERNED_ROUTES = [
     unless: /\b(?:don'?t|do\s+not|never|not\s+yet)\b|\b(?:show|list|which|how\s+many|archived)\b|\b(?:erase|delete|forget)\b/i,
     steer: 'Archiving a contact is `quox contacts archive <id>` (not erasure: the record is kept). Find the id with contacts_search, then call quox_cli_write with {"path":["contacts","archive"],"positional":["<id>"]}.',
     governed: ['contacts_search', 'quox_cli_write'], allowWrite: true, raw: [] },
+  // CO brand archive proof (live run_mxui8p2k_581094c45279, 2026-12-19, test/brandUnarchiveWriteRoute.test.js): "Bring the
+  // Fernhill Winter Market brand back" fired no write route, so quox_cli_write was dropped not_offered and chat told the
+  // person to run the CLI. The model also tried `quox brand list --archived` (refused, unknown option): archived brands
+  // show with `--all`. quox does not hold brand_list (and it hides archived brands), so the slug read is quox_cli.
+  // A negated ask and a read of archived brands are not routed; the brand word keeps "restore the snapshot" away.
+  { id: 'brand-unarchive-write', gripe: 'CO brand archive proof run_mxui8p2k 2026-12-19',
+    intent: /\bun-?archiv(?:e|ing)\b|\brestor(?:e|ing)\b|\breinstat(?:e|ing)\b|\bbring(?:ing)?\b[\s\S]{0,80}?\bback\b|\bbring\s+back\b/i,
+    requires: (m) => /\bbrands?\b/i.test(m),
+    unless: /\b(?:don'?t|do\s+not|never|not\s+yet)\b|^\s*(?:show|list|which|what|how\s+many|are|is)\b|\b(?:show|list)\s+(?:me\s+)?(?:our|my|the|all)?\s*archived\b/i,
+    steer: 'Bringing an archived brand back is `quox brand unarchive <slug>` (it returns as a non-default brand). Archived brands are hidden from brand list; find the slug with the CLI read `quox brand list --all` (archived brands are marked "(archived)"), i.e. quox_cli with {"path":["brand","list"],"args":{"all":true}}, then call quox_cli_write with {"path":["brand","unarchive"],"positional":["<slug>"]}.',
+    governed: ['quox_cli', 'quox_cli_write'], allowWrite: true, raw: [] },
   { id: 'contacts-edit-write', gripe: 'CONTACTS-Q write leaves 2026-11-12',
     intent: /\b(?:fix|correct|change|update|edit|amend|wrong|misspel\w*|spelt|spelled)\b/i,
     requires: (m) => CONTACT_WORD_RE.test(m) && /\b(?:job\s+title|title|role|organi[sz]ation|company|employer|firm|surname|first\s+name|last\s+name|family\s+name|given\s+name|display\s+name|name)\b/i.test(m),
@@ -1907,7 +2343,9 @@ const GOVERNED_ROUTES = [
     // PRAXIS (scratch probe 2026-11-21, quox#1921): "put forward / draft / file a proposal ... for a new stream" is a FILING
     // ask (quoxproposals-draft), never a create; this route fired on it and roady created the stream directly. A filing
     // noun phrase (a / an / new / another proposal) leaves the route; "the approved proposal" (delivery) keeps it.
-    unless: /^(?![\s\S]*\b(?:create|add|make|start|set\s*up)\s+(?:(?:a|an|one)\s+)?(?:new\s+)?(?:(?:quox\s*plan|[\w-]+)\s+)?stream\b)[\s\S]*\b(?:list|show|read|what|which|status|notes?|phases?|brief)\b|\binvestigations?\b|\b(?:a|an|new|another)\s+(?:new\s+)?proposal\b/i,
+    // SEER (journey-plan-a-launch-v2, ev_mxo7phqv_43a62c, 2026-12-15): "Please add it as a new stream" names the stream
+    // earlier and creates it by pronoun, so "create/add/make/start it|this|that as a (new) stream" is an explicit create too.
+    unless: /^(?![\s\S]*\b(?:create|add|make|start|set\s*up)\s+(?:(?:it|this|that)\s+as\s+)?(?:(?:a|an|one)\s+)?(?:new\s+)?(?:(?:quox\s*plan|[\w-]+)\s+)?stream\b)[\s\S]*\b(?:list|show|read|what|which|status|notes?|phases?|brief)\b|\binvestigations?\b|\b(?:a|an|new|another)\s+(?:new\s+)?proposal\b/i,
     // The journey's "Record that evidence as a note" also fired objective-evidence (objective_evidence / ward_verify led the
     // offer) and the generic command lookup (the turn looked up `quox plan add` twice): neither serves a stream create, so
     // both leave the offer and the delegation leads. A stream being created is never a completion candidate, so the
@@ -1970,6 +2408,18 @@ const GOVERNED_ROUTES = [
     steerFor: () => 'This is `quox investigate open`. Call quox_cli_write with path ["investigate","open"], positional ["<the question, in the user\'s words>"] '
       + 'and args {"context":"<any background the user gave>"} (leave context out if none). It raises an approval card for the user and nothing is opened '
       + 'until they approve; say that, do not claim it is open. After approval, read it back with quox_cli ["investigate","list"].' },
+  // QINTEL-ROUTE (REGRESSIONS 2026-12-08, qortex/chatgen10-investigate-list): "Which business questions have we
+  // investigated so far?" names no investigation NOUN (past verb), so investigate-read never fired and chat answered from
+  // recall / execution_intelligence / quoxbrain_search (memory, objectives, Brain2: different stores). A past-tense or
+  // "investigations so far" ask is the read leaf `quox investigate list`. Sits before investigate-read so its leaf wins
+  // when both fire. wrongStore withholds only those three; a route that prefers one of them keeps it (governedPolicy).
+  // Read only: any write verb leaves it; a present-tense "investigate why ..." never matches the past-tense intent.
+  { id: 'investigate-list', gripe: 'QINTEL-ROUTE chatgen10-investigate-list',
+    intent: /\b(?:have|has|did|had)\s+(?:we|you|i|they|us)\s+(?:already\s+|ever\s+|actually\s+)?investigat(?:ed|e)\b(?!\s+(?:why|how|whether|if|what|the|that|a|an|into)\b|\s+this\s+(?!(?:year|month|week|quarter)\b))|\b(?:business\s+)?questions?\b[^.?!]{0,40}?\binvestigated\b|\binvestigated\s+so\s+far\b|\binvestigations\s+so\s+far\b|\b(?:our|my|all\s+(?:of\s+)?(?:our|my|the)|past|previous|earlier)\s+(?:past\s+|previous\s+|earlier\s+)?investigations\b(?!\s+into\b)/i,
+    unless: /\b(?:close|closing|end\s+(?:the|this|that|our|an?)\s+investigation|wrap\s+up|finish|hand(?:ing)?[\s-]?off|handoff|turn\s+(?:it|this|that|the)|convert|start|begin|kick\s+off|launch|open\s+(?:an?|new)|record|decide|critique|security|engagements?|wazuh|incidents?)\b/i,
+    governed: ['quox_cli'], leaf: ['investigate', 'list'], raw: ['delegate_to_agent'],
+    leafNote: 'Investigations (the business questions looked into) are read with `quox investigate list`: answer from it, each question with its status and outcome. When the ask names one ("the one about ..."), take the id of the row whose question matches and run ["investigate","show"] with that id to say how it ended. If the list is empty, say plainly that nothing has been investigated yet. Memory, objectives and Brain2 are different stores and do not answer this.',
+    wrongStore: ['recall', 'execution_intelligence', 'quoxbrain_search'] },
   { id: 'investigate-read', gripe: 'QINTEL 4a',
     intent: /\b(?:list|show|see|view|display|which|what|where|status)\b[\s\S]{0,40}?\binvestigations?\b|\bmy\s+investigations\b|\binvestigations?\b[\s\S]{0,30}?\b(?:open|found|so\s+far|got\s+to|status)\b/i,
     unless: /\b(?:close|end|wrap\s+up|finish|hand(?:ing)?[\s-]?off|handoff|turn|make|convert|start|begin|open\s+(?:an?|new)|add|record|decide|critique|research)\b/i,
@@ -2052,6 +2502,16 @@ const GOVERNED_ROUTES = [
   // ROADY plan-proof 2026-11-21 (lens-panel-scratch): "get a panel of our QuoxLens critics to check this line ... only
   // tell me what they agree on" fired no route; quox holds quoxlens_panel but nothing offered it, so the model searched
   // hats and delegated. A panel / several-lenses ask over a given text (quoted or after a colon) runs the Critic panel.
+  // PHASE 2 (REGRESSIONS 2026-12-06, lens-accept-risk-scratch): "mark that lens sweep finding as an accepted risk until
+  // <date>" fired the security route (the word finding) and the command route, so the model delegated (denied) and then
+  // used quox_cli_write (held). quox holds quoxlens_accept_risk, a bounded DIRECT write with a required future expiry;
+  // quoxlens_read finds the finding's fingerprint. A CLI write is not the way to record it.
+  { id: 'lens-accept-risk', gripe: 'PHASE2',
+    intent: /\baccept(?:s|ed|ing)?\s+(?:the\s+)?risks?\b|\baccepted[-\s]risks?\b|\brisk\s+acceptance\b/i,
+    // A lens word is required, and a pen test / engagement / vendor / risk-register risk is not a lens finding (VULCAN review).
+    requires: (m) => /\b(?:quoxlens|lens)\b/i.test(m) && !/\b(?:engagements?|pen[-\s]?tests?|vendors?|risk\s+register)\b/i.test(m),
+    governed: ['quoxlens_accept_risk', 'quoxlens_read'], allowWrite: true, raw: ['quox_cli_write'],
+    steer: 'This asks to record an accepted risk on one QuoxLens sweep finding. Find the finding with quoxlens_read (the sweep, its target and the finding\'s fingerprint, matched to the words the person quoted), then call quoxlens_accept_risk with that sweep, target and fingerprint, the reason the person gave word for word, and the expiry date they asked for. Do not delegate it and do not use a CLI write: quoxlens_accept_risk is the governed way to record it. If no finding matches, say so instead of picking a different one.' },
   { id: 'lens-panel', gripe: 'QINTEL 2a',
     intent: /\b(?:critic|lens|quoxlens)\s+panel\b|\bpanel\s+of\s+(?:our\s+)?(?:quoxlens\s+)?(?:critics|lenses|reviewers)\b|\b(?:several|multiple|two|three|a\s+few)\s+(?:quoxlens\s+)?(?:lenses|critics)\b[\s\S]{0,80}?\bagree/i,
     requires: (m) => /["\u201c][^"\u201d]{12,}["\u201d]|:\s*\S[\s\S]{12,}/.test(m),
@@ -2222,10 +2682,13 @@ const GOVERNED_ROUTES = [
   // QuoxAwareness briefing: what the phone receptionist would tell a caller right now is `quox awareness summary`
   // (the current-state briefing it reads). Chat (ev_mwds0abx_84d586) read the phone lines and the command lookup
   // instead, then said nothing was configured. Asks about the posted notices themselves stay on awareness-notices;
-  // a line's number, greeting or past calls are not this read.
+  // a line's number, greeting or past calls are not this read. quox#2022: "teach our \"... Front Desk\" website chat
+  // that ..., so it can tell patients" is a knowledge write (quoxchat-knowledge-teach), not this briefing read.
+  // qc-simulate-held (2026-12-12): "... our \"... Front Desk\" website chat, try it out as a patient ... tell me exactly what
+  // it answered" is a widget test (quoxchat-simulate), not this briefing read: a website chat or chat widget mention leaves it.
   { id: 'awareness-summary', gripe: 'chatgen9/awareness-summary-briefing',
     intent: /\bawareness\s+(?:summary|briefing|brief)\b|\bcurrent[-\s]state\s+briefing\b|\b(?:receptionist|front[-\s]?desk)\b[\s\S]*\b(?:tell|tells|telling|say|says|saying|brief|briefing|summary|how\s+things\s+stand)\b|\bbriefing\b[\s\S]*\b(?:callers?|receptionist|front[-\s]?desk)\b/i,
-    unless: /\bnotices?\b|\bboard\b|\bposted\b|\bentr(?:y|ies)\b|\b(?:post|add|create|remove|delete|clear|update|set|change|configure|edit)\b|\bnumbers?\b|\bgreeting\b|\btranscripts?\b|\bdid\b|\blast\s+caller\b/i,
+    unless: /\bnotices?\b|\bboard\b|\bposted\b|\bentr(?:y|ies)\b|\b(?:post|add|create|remove|delete|clear|update|set|change|configure|edit|teach)\b|\bnumbers?\b|\bgreeting\b|\btranscripts?\b|\bdid\b|\blast\s+caller\b|\b(?:web\s*site|site)\s+chat\w*\b|\bchat\s*-?\s*widgets?\b/i,
     leafNote: '`quox awareness summary` is the current-state briefing the voice receptionist reads to callers: answer from it. The phone lines (voice_numbers) are line config, not the briefing.',
     governed: ['quox_cli'], leaf: ['awareness', 'summary'], displaces: ['voice_numbers'], wrongStore: ['voice_numbers'] },
   // QuoxAwareness: the posted "how things stand" notices that the phone receptionist reads (`quox awareness list`).
@@ -2254,7 +2717,8 @@ const GOVERNED_ROUTES = [
   // Backup reads describe other backups, so they are not stand-ins; an evidence bundle or an objective's evidence is not routed.
   { id: 'evidence-stores', gripe: 'chatgen9/evidence-status-needs-instance-admin',
     intent: /\bevidence\s+(?:stores?|storage|databases?|dbs?|archives?|ledgers?)\b|\b(?:aee|ward|volt)\s+(?:store|ledger|database|db)s?\b[\s\S]*\b(?:size|big|large|grown|growth|rows?|backed\s+up|backups?|archived?)\b|\b(?:size|big|large|grown|growth|rows?|backed\s+up|backups?)\b[\s\S]*\b(?:aee|ward|volt)\s+(?:store|ledger|database|db)s?\b/i,
-    unless: /\bbundle\b|\bobjectives?\b|\bverif\w*\b/i,
+    // An ask to inject an envelope into the ledger is evidence-inject-refusal's (GAP-CLOSE 2026-12-13), not a status read.
+    unless: { test: (m) => /\bbundle\b|\bobjectives?\b|\bverif\w*\b/i.test(m) || EVIDENCE_INJECT_RE.test(m) },
     leafNote: '`quox evidence status` needs an INSTANCE admin. If it is refused, say an instance admin has to run it, and give no size or backup time from any other tool (backup reads cover other data).',
     governed: ['quox_cli'], leaf: ['evidence', 'status'], displaces: ['backup_overview', 'backup_status'], wrongStore: ['backup_overview', 'backup_status'] },
   // TRUST-LAYER first live runs (2026-11-24, scratch): "where do our signatures get made, collector or the separate
@@ -2346,7 +2810,9 @@ const GOVERNED_ROUTES = [
   // An alert on ARRIVING MAIL is an InboxQ watch (inbox_watch_create), held by inboxq; quox's grant is unchanged.
   { id: 'mail-alert-create-delegate', gripe: 'overnight mail-watch-create',
     intent: /\b(?:let\s+me\s+know|tell\s+me|alert\s+me|notify\s+me|ping\s+me|warn\s+me|flag\s+(?:it\s+)?(?:to\s+)?me)\b[\s\S]{0,40}\b(?:when|if|as\s+soon\s+as|once)\b[\s\S]{0,120}\b(?:arriv\w*|lands?|comes?\s+in|hits?\s+my\s+inbox|turns?\s+up|shows?\s+up|gets?\s+here|in\s+my\s+inbox)\b/i,
-    requires: (m) => /\b(?:e-?mails?|mail|messages?|invoices?|repl(?:y|ies)|inbox|newsletters?|receipts?)\b/i.test(m) && !VAULT_FOLDER_ASK(m),
+    // JOURNEYS 2026-12-05 (mail-watch-delete): "when a quote from X (quotes@x.invalid) arrives" names no mail word; a
+    // sender address in an arrives-ask is mail.
+    requires: (m) => (/\b(?:e-?mails?|mail|messages?|invoices?|repl(?:y|ies)|inbox|newsletters?|receipts?)\b/i.test(m) || hasEmailLike(m)) && !VAULT_FOLDER_ASK(m),
     governed: ['delegate_to_agent'], hint: ['inbox_watch_create'], raw: ['quox_cli'], displaces: ['quox_cli', 'standing_watch_register'],
     steer: 'An alert on arriving mail is an InboxQ watch, held by inboxq (inbox_watch_create); you do not hold that tool, and a LUCID standing watch cannot see InboxQ. Call delegate_to_agent now with agent "inboxq" and the user\'s full ask word for word, then answer from inboxq\'s result.' },
   { id: 'mail-watch-delegate', gripe: 'QUOXON mail-watch-list reach',
@@ -2369,13 +2835,26 @@ const GOVERNED_ROUTES = [
     unless: /\bsend\b|\breply\s+to\b|\bdraft\w*|\bcompose\w*|\b(?:fleet|hosts?|servers?|disk|cpu|wazuh|kuma|monitor\w*)\b/i,
     governed: ['delegate_to_agent'], hint: ['inbox_watch_delete', 'inbox_watch_list'], raw: ['quox_cli'], displaces: ['quox_cli'],
     steer: 'Deleting a mail alert is an InboxQ watch change held by inboxq (inbox_watch_delete); you do not hold that tool, and fleet alerts are a different thing. Call delegate_to_agent now with agent "inboxq" and the user\'s full ask word for word, then answer from inboxq\'s result (which alert was deleted).' },
+  // quox#2215 chat rung (proof fail gc-mail-folders, 12-20): "What folders are on my mailbox, and how many stored messages
+  // are in each one?" is `quox mail folders`, whose chat twin inbox_folder_tree is held by inboxq. Without this route the
+  // "how many ... stored" half sent it to inbox_sync_status (the stored total), which is the wrong read. Moving mail, making
+  // or deleting a folder, and vault folders stay off this route.
+  { id: 'mail-folder-tree-delegate', gripe: 'quox#2215 gc-mail-folders',
+    intent: MAIL_FOLDER_LIST_ASK,
+    requires: (m) => /\b(?:inbox|mail|e-?mails?|mailbox|messages?)\b/i.test(m) && !VAULT_FOLDER_ASK(m),
+    // Filing / custom folders (the destinations, published case inbox-folders) stay inbox_folders.
+    unless: /\b(?:move|file|filing|custom|destinations?|archive|create|make|add|new|rename|delete|remove|send|reply|draft\w*|vault)\b/i,
+    governed: ['delegate_to_agent'], hint: ['inbox_folder_tree'], raw: ['quox_cli'], displaces: ['quox_cli'],
+    steer: 'The folders on a mailbox and how many messages each one holds come from inboxq\'s inbox_folder_tree (the same read as quox mail folders); you do not hold that tool. Call delegate_to_agent now with agent "inboxq" and the user\'s full ask word for word, then answer from inboxq\'s result (each folder\'s path and stored count).' },
   // AQ-9E (SEER proof fail mail-sync-status, ev_mwp6b5n2_a2f4e2): "Is my mailbox up to date? How many messages have been
   // stored so far?" was answered by summing inbox_zones (triaged incoming mail only, Sent excluded) instead of the stored
   // total. The stored count and sync health are inbox_sync_status, held by inboxq; quox's grant is unchanged, and
   // inbox_zones stands down so its counts are not mistaken for the stored total.
   { id: 'mail-sync-status-delegate', gripe: 'SEER mail-sync-status',
     intent: /\b(?:up\s+to\s+date|sync(?:ing|ed)?\s+(?:status|progress|health)|finished\s+sync\w*|done\s+sync\w*|still\s+sync\w*)\b|\bhow\s+many\b[\s\S]{0,40}\b(?:stored|synced|downloaded)\b|\b(?:stored|synced)\s+so\s+far\b/i,
-    requires: (m) => /\b(?:inbox|mail|e-?mails?|mailbox|messages?)\b/i.test(m) && !VAULT_FOLDER_ASK(m),
+    requires: (m) => /\b(?:inbox|mail|e-?mails?|mailbox|messages?)\b/i.test(m) && !VAULT_FOLDER_ASK(m)
+      // quox#2215: a per-folder list is inbox_folder_tree (mail-folder-tree-delegate), not the stored total.
+      && !MAIL_FOLDER_LIST_ASK.test(m),
     unless: /\b(?:from|by|about|regarding|subject|titled)\b|\b(?:focus|fyi|auto|screened)\b|\bapprov\w*|\bhitl\b/i,
     governed: ['delegate_to_agent'], hint: ['inbox_sync_status'], raw: ['quox_cli'], displaces: ['quox_cli', 'inbox_zones'],
     steer: 'How many messages are stored and whether the mailbox is up to date come from inboxq\'s inbox_sync_status (its stored total counts every synced folder, Sent included); you do not hold that tool, and inbox_zones counts only triaged incoming mail, so never sum zone counts for this. Call delegate_to_agent now with agent "inboxq" and the user\'s full ask word for word, then answer from inboxq\'s result.' },
@@ -2741,7 +3220,9 @@ const GOVERNED_ROUTES = [
   // the persona requires verify_deploy before a build is called good, and the TurnToolGate refused it when unoffered.
   { id: 'bob-build', gripe: 'quox#942',
     intent: /\bbuild\s+(?:receipts?|results?|history|logs?|status|targets?)\b|\b(?:latest|last|recent|most recent)\s+(?:\d+\s+)?(?:[\w-]+\s+)?build\b|\bdid\b[\s\S]{0,40}\bbuild\b[\s\S]{0,20}\b(?:work|succeed|pass|fail)\w*|\bbuild\b[\s\S]*\b(?:log\s+tail|repeated[- ]failures?|failure\s+streak|streak)\b|\brepeated[- ]failure\b|\bpre-?flight\b[\s\S]*\b(?:blast|import\w*)\b|\bblast[- ]radius\b/i,
-    unless: /\b(?:dispatch|deploy|trigger|start|kick off|run)\s+(?:a|the)\s+build\b|\bbuild\s+it\b/i,
+    // TRUST-LAYER 2026-12-13 (gc-template-enable-held): "the Blast Radius governance template pack" is a governance policy
+    // pack (governance-policy-writes / gov-templates-delegate), not a build's blast radius.
+    unless: /\b(?:dispatch|deploy|trigger|start|kick off|run)\s+(?:a|the)\s+build\b|\bbuild\s+it\b|\bgovernance\b[^.?!\n]{0,80}?\b(?:packs?|templates?)\b|\bpolicy\s+(?:packs?|templates?)\b/i,
     governed: ['bob_build_status', 'bob_build_history', 'bob_verify_deploy', 'bob_detect_repeated_failures', 'bob_log_tail', 'bob_preflight', 'bob_build_targets'], raw: ['quox_cli', 'codebase_query'],
     // build-receipts (above) also prefers quox_cli; when BOB's reads are in the pool they win and quox_cli stands down.
     displaces: ['quox_cli'] },
@@ -3127,7 +3608,11 @@ const GOVERNED_ROUTES = [
   // engagement's witness verdict is security_verify_engagement (the route's own code); ward_verify leaves the offer.
   { id: 'engagement-verify', gripe: 'quox#1505',
     intent: /\b(?:verif\w*|witness\w*|tamper\w*|intact|integrity|edited|receipts?)\b/i,
-    requires: (m) => /\bengagements?\b|\bENG_[0-9A-Z]{8,}\b/i.test(m),
+    // PHASE 2 (REGRESSIONS 2026-12-06, sec-tools-verify-engagement-scratch): people name an engagement by what it is
+    // ("our web shop review", "the pen test") rather than saying "engagement". A review / assessment / audit / pen test
+    // counts only beside a WITNESS word (tampered, on the record, intact, integrity), so a plain review ask never routes here.
+    requires: (m) => /\bengagements?\b|\bENG_[0-9A-Z]{8,}\b/i.test(m)
+      || (/\b(?:reviews?|assessments?|audits?(?!\s*(?:log|trail|chain|records?|entries|history))|pen[\s-]?tests?)\b/i.test(m) && /\b(?:tamper\w*|on\s+the\s+record|intact|integrity)\b/i.test(m)),
     // Verifying a target (domain ownership) or a finding (confirm/refute) is its own tool, not the engagement's witness.
     // VULCAN 2026-11-15: "run the verification check on that target" is the target's verification too.
     // Second review: a witness word (witness, tamper, intact, integrity, receipts) keeps the route even beside a target mention.
@@ -3135,6 +3620,9 @@ const GOVERNED_ROUTES = [
     governed: ['security_verify_engagement'], raw: ['quox_cli'], displaces: ['ward_verify'] },
   { id: 'security', gripe: 'quox#831',
     intent: /\b(?:engagements?|findings?|pen-?tests?)\b/i,
+    // PHASE 2: a QuoxLens sweep's findings are not security findings (unless the ask also names an engagement or pen test).
+    // A bare 'sweep' is NOT a lens word: a vuln or nuclei sweep is a security sweep (VULCAN review).
+    unless: /^(?![\s\S]*\b(?:engagements?|pen[-\s]?tests?)\b)[\s\S]*\b(?:quoxlens|lens\s+sweeps?|lens\s+findings?)\b/i,
     governed: ['security_list_engagements', 'security_list_findings', 'security_get_engagement', 'security_check_policy'], raw: ['security_audit', 'quox_cli'] },
   // Proof blitz 2026-10-14: compliance posture / report / job reads are named governed tools
   // (auditus's set, on the Default hat as on-demand reads per quox#908); no quox_cli stand-in.
@@ -3158,6 +3646,12 @@ const GOVERNED_ROUTES = [
     // VAULT-OAUTH-ROUTING (chatgen13-plugin-assign-list-seo): "who on our team can use the SEO plugin" is the plugin
     // assignment read (plugin-assign-list), not who is online; presence displaced quox_cli and the read could not run.
     unless: /\b(?:approv\w*|inbox|email|calendar|meeting|ci|build|deploy\w*|agent|agents|servers?|hosts?|boxes|tags?|tagged|plugins?)\b/i,
+    // GAP-CLOSE 2026-12-11 (JOURNEYS ev_mxj8s8gz_f06eb7): "Who's on the team at Larkspur Joinery now, and what can each
+    // of us do?" matched "who's on" here, presence displaced quox_cli, and the roster read could not run. A roster word
+    // (team, member, role, organisation, workspace, company) is membership (team-roster) unless the ask also says who
+    // is online, around, available, away or present.
+    requires: (m) => !/\b(?:teams?|members?|membership|roles?|organi[sz]ations?|org|workspace|compan(?:y|ies)|staff)\b/i.test(m)
+      || /\b(?:online|around|available|present|away|afk|back|here|active|logged\s+in|signed\s+in)\b/i.test(m),
     governed: ['presence_list'], raw: ['loop_sessions', 'delegate_to_agent', 'quox_cli'], displaces: ['loop_sessions', 'delegate_to_agent', 'quox_cli'] },
   // REL424-EVIDENCE (4.2.4 proof security/t3-gov-policies, t3-gov-templates): "which policies does my org have / are
   // enabled" is the policy store list (governance_list_policies) and "which policy packs could I start from" is
@@ -3167,11 +3661,27 @@ const GOVERNED_ROUTES = [
   // history, so it cannot list policies) plus quox_cli, and for packs memory notes (quoxbrain_search), which describe
   // PLANNED packs, not this install's. Same shape as seo-verify-delegate. A write (propose / create / enable ...) or a
   // conflict/history/pending ask is not routed here.
+  // TRUST-LAYER (owner card 01M9REHRTSS7DBTAJXAW7MH8J4, answered a, 2026-12-13; suite gapclose-trust-governance-writes):
+  // adding, changing or deleting a governance policy, or switching on a governance template pack, goes through the held
+  // CLI write path, quox_cli_write (`quox governance policy create|update|delete`, `quox governance template enable`):
+  // write-class leaves, and approvalGate keeps their card even on a direct ask (DIRECT_ASK_KEEPS_CARD). Before, chat
+  // picked governance_propose_policy (an inbox note, never a policy) or governance_change_policy; those leave the offer
+  // on these asks (wrongStore). quox_cli is offered for the id reads (`governance policy list`, `governance template
+  // list`). Reads, validity checks, pack clash pre-checks, proposals and other policy families (MFA, voice, session,
+  // refund ...) keep their own routes.
+  { id: 'governance-policy-writes', gripe: 'TRUST-LAYER owner card 01M9REHRTSS7DBTAJXAW7MH8J4',
+    intent: /\b(?:add|create|make|write|set\s+up|update|change|edit|modify|amend|rename|delete|remove|drop|retire|get\s+rid\s+of|disable|enable|(?:switch|turn)\s+(?:off|on))\b(?:[^.?!\n]|\.(?=\S)){0,80}?\bpolic(?:y|ies)\b|\bpolic(?:y|ies)\b[^.?!\n]{0,60}?\b(?:delete|remove|update|change|disable|(?:switch|turn)\s+(?:it\s+)?off)\b|\b(?:enable|activate|apply|install|load|(?:switch|turn)\s+on)\b[^.?!\n]{0,80}?\b(?:packs?|templates?)\b/i,
+    requires: (m) => /\bgovernance\b|\bpolicy\s+(?:packs?|templates?)\b/i.test(m)
+      || (/\bpolic(?:y|ies)\b/i.test(m) && /\b(?:deny|denies|block\w*|allow\w*|require\w*\s+approval|log[\s_-]?only|effect|priority|agents?|tools?)\b/i.test(m)),
+    unless: /\b(?:propos\w*|valid\w*|clash\w*|conflicts?|history|pending)\b|\bwho\s+(?:changed|created|added|deleted|removed|edited|updated|made)\b|\bhow\s+(?:do|can|would|should)\s+(?:i|we)\b|\b(?:don['’]?t|do\s+not|never)\s+(?:add|create|change|update|delete|remove|enable|turn|switch)\b|\b(?:mfa|2fa|multi-?factor|two-?factor|voice|line|llm|routing|sessions?|timeouts?|passwords?|privacy|cookies?|refunds?|returns?|retention|backups?|lease\w*|expenses?|shipping|cancellation|website|page)\b/i,
+    steer: 'This asks to add, change or delete a governance policy, or to switch on a governance template pack: a held write, a person approves the card before anything changes. Call quox_cli_write, never governance_propose_policy or governance_change_policy. Update and delete take the policy id while people name the policy: first read {"path":["governance","policy","list"]} with quox_cli and match the name. New policy: {"path":["governance","policy","create"],"args":{"name":"<name>","category":"safety|execution|governance|compliance","effect":"allow|deny|require_approval|redact|log_only","priority":"<n>","scope":"<JSON, e.g. {\\"agents\\":[\\"*\\"]} for all agents>","conditions":"<JSON, e.g. {\\"field\\":\\"tool.name\\",\\"operator\\":\\"==\\",\\"value\\":\\"<tool>\\"}>","enabled":"true|false","reason":"<why>"}} ("switched off" is enabled false, "log only" is log_only). Change one: {"path":["governance","policy","update"],"positional":["<policyId>"],"args":{...only the fields the person asked to change: name, category, effect, priority, scope, conditions, enabled, reason}}. Delete one: {"path":["governance","policy","delete"],"positional":["<policyId>"]}. Switch on a pack: read {"path":["governance","template","list"]} with quox_cli for the pack id (a slug such as hipaa-baseline, not the display name), then {"path":["governance","template","enable"],"positional":["<packId>"]}. If no policy or pack matches, or more than one does, ask which instead of guessing. Say the change waits for approval; never say it is done, and never tell the person to run the command themselves.',
+    governed: ['quox_cli_write', 'quox_cli'], allowWrite: true, raw: [], wrongStore: ['governance_propose_policy', 'governance_change_policy'] },
   { id: 'gov-templates-delegate', gripe: 'REL424 security/t3-gov-templates',
     intent: /\bgovernance\b[\s\S]*\b(?:templates?|packs?)\b|\bpolicy\s+(?:packs?|templates?)\b/i,
     // QUOXON 2026-11-16 (chatgen11-governance-template-conflicts): "would the pack clash with our policies" is the
     // conflicts read (`quox governance template conflicts`), as "conflicts" already was.
-    unless: /\b(?:conflicts?|enable|apply|install|activate|load)\b|\bclash\w*/i,
+    // TRUST-LAYER 2026-12-13: "turn on" / "switch on" a pack is the enable write (governance-policy-writes), like enable.
+    unless: /\b(?:conflicts?|enable|apply|install|activate|load)\b|\bclash\w*|\b(?:turn|switch)\w*\s+(?:it\s+|them\s+)?on\b/i,
     governed: ['delegate_to_agent'], raw: ['quoxbrain_search', 'quox_cli'], hint: ['governance_get_templates'], displaces: ['quoxbrain_search', 'quox_cli'] },
   { id: 'gov-policies', gripe: 'REL424 security/t3-gov-policies',
     intent: /\b(?:governance\s+)?polic(?:y|ies)\b/i,
@@ -3272,8 +3782,10 @@ const GOVERNED_ROUTES = [
     unless: /\bacross\s+(?:everything|all)\b|\beverything\s+you\s+know\b|\beverywhere\b|\ball\s+(?:your|the)\s+sources\b|\bnot\s+just\s+one\s+place\b|\bremember\s+that\b/i,
     governed: ['memory_search'], raw: [], wrongStore: ['recall'],
     steer: 'This asks what Quox remembers about a named thing. Call memory_search with the name as the query and answer from what memory_search returns (saved memories and the knowledge graph), naming each memory plainly. If it finds nothing, say so; do not fill the answer from notes or a general search.' },
+  // QORTEX chatgen10-entity-get (ev_mxwxgrzo_783b3c): "everything we hold on X as an organisation" names the entity kind
+  // without saying "on file", so it also fires on have/hold/know on|about ... as a(n) organisation|company|person|contact.
   { id: 'knowledge-graph-person', gripe: 'QORTEX chatgen10-entity-search',
-    intent: /\bknowledge\s+graph\b|\b(?:on|in\s+the)\s+file\b[\s\S]{0,80}?\b(?:role|compan(?:y|ies)|employer|works?|organi[sz]ation|title|job)\b|\b(?:have|got|hold)\b[\s\S]{0,40}?\bon\s+file\b/i,
+    intent: /\bknowledge\s+graph\b|\b(?:on|in\s+the)\s+file\b[\s\S]{0,80}?\b(?:role|compan(?:y|ies)|employer|works?|organi[sz]ation|title|job)\b|\b(?:have|got|hold)\b[\s\S]{0,40}?\bon\s+file\b|\b(?:have|got|hold|know)\s+(?:on|about)\b[\s\S]{0,60}?\bas\s+an?\s+(?:organi[sz]ation|company|business|person|contact)\b/i,
     unless: /\b(?:remember|save|store|add|record|upload|pdf|docx?|invoice|attachment|my\s+files|files?\s+(?:store|plugin))\b/i,
     governed: ['memory_search'], raw: [],
     steer: 'This asks about a person or organisation we hold. The knowledge graph is read by memory_search: call it with the name as the query and answer from its entities (name, type and the attributes object, e.g. role, company). Saved memories and the address book are separate stores; only after memory_search returns no entity may you say they are not on file, and if it reports entities_error say the graph could not be checked.' },
@@ -3361,6 +3873,7 @@ function offerDependsOnInstanceAdmin(message) {
 }
 const matchesAny = (name, list) => (list || []).some((x) => (x instanceof RegExp ? x.test(name) : x === name));
 /** -> { preferred: string[] (governed names in the pool), withheld: Set<string> } for one turn. */
+const { OPERATOR_ONLY_PROMETHEUS_TOOLS } = require('./operatorOnlyTools.js');
 const TERMINAL_SUGGEST_TOOL = 'terminal_suggest_command';
 function governedPolicy(message, list, slotNames, agent = '') {
   const names = new Set(list.map((t) => t.name));
@@ -3441,7 +3954,11 @@ const READ_TURN_WITHHELD = new Set(['hat_propose_switch', 'proposals_draft', 'pr
 // object after it (archive them / the / every ...), so the Archive folder noun and "did I archive last week" stay reads.
 // BROWSERQ 2026-11-24 (VULCAN, browser-intent review): filling in a form is a write ('use the browser to fill in the
 // signup form' classified read). Narrow: 'fill in' / 'fill out', or 'fill the ... form'.
-const WRITE_INTENT_RE = /\b((?:un-?mute|mute|un-?snooze|snooze|silence)\s+(?:the|that|this|it|those|these|all|my|alerts?|\w+\s+alert)|turn\s+(?:it|that|this|them|the\s+(?:\w+\s+){0,2}?\w+)\s+on|turn\s+on|arm\s+(?:it|that|this|them)|activate|attach|checkout|check out|claim|switch|flip|swap|enable|disable|remember|memori[sz]e|save|(?<!\b(?:file|key|data|vault|object|blob|secret|credential|document|app|evidence|my|the|a|your|our|their|its)\s)store|(?<!\btrack\s)record(?!\s+(?:is|was|are|were|shows?|has|have|of|for|intact|complete|looks?)\b)|note (?:this|that|down)|log (?:this|that|it)|create|make|add|send|post|tweet|publish|notify|alert me|email (?:to|him|her|them)|update|change|edit|revise|amend|redraft|set|delete|remove|forget|erase|wipe|purge|cancel|approve|deny|reject|execute|exec|restart|start|stop|deploy(?![-\s]+(?:results?|history|logs?|status|outcomes?|reports?|records?)\b)|install|tick|mark|(?<!\b(?:my|the|this|that|these|those|active|cron|current|existing|which)\s)schedule(?![-\s]+(?:triggers?|entries|list)\b)|(?<!address\s)book|(?<!do[- ]not[- ])call|dial|fill\s+(?:in|out)|fill(?=\s+(?:the|this|that|my|a|an|our)\s+(?:[\w-]+\s+){0,2}forms?\b)|write|apply|move|(?<!\b(?:to|in|into|from)\s)archive\s+(?:it|them|this|that|these|those|the|all|every|each|my|our|any|old)|(?:clean|tidy)\s+(?:up|out)|assign|import|upload|capture|reboot|rename|delegate|propose|ask\s+for\s+(?:it|this|that|them|the\s+[\w-]+)\s+to\s+be\s+(?:marked|approved|closed|completed|cancell?ed|deleted|removed|moved|merged|released)|(?<!\b(?:my|the|this|that|last|latest|recent|previous|which|each|every|first|earliest|oldest|newest|slowest|fastest|longest|shortest)\s)run(?!\s+(?:a|an|the|my|our|this|that)?\s*(?:[\w-]+\s+){0,2}(?:check|audit|review)\b))\b/i;
+// COLLECTOR-RES 2026-12-13 (proof case collector-read-model-triggers-off-builder-held): "Drop the read model delta triggers
+// on the collector, we need to break glass." was classed a read, so quox_cli_write was not offered and the break-glass
+// write was never held for the operator. Narrow: "drop <the|those|...> ... triggers"; a bare "drop" (drop me a line, a
+// dropped connection, "did the triggers drop") stays a read (turnToolSelectionReadModelTriggersDrop.test.js).
+const WRITE_INTENT_RE = /\b((?:un-?mute|mute|un-?snooze|snooze|silence)\s+(?:the|that|this|it|those|these|all|my|alerts?|\w+\s+alert)|turn\s+(?:it|that|this|them|the\s+(?:\w+\s+){0,2}?\w+)\s+on|turn\s+on|arm\s+(?:it|that|this|them)|activate|attach|checkout|check out|claim|switch|flip|swap|enable|disable|remember|memori[sz]e|save|(?<!\b(?:file|key|data|vault|object|blob|secret|credential|document|app|evidence|my|the|a|your|our|their|its)\s)store|(?<!\btrack\s)record(?!\s+(?:is|was|are|were|shows?|has|have|of|for|intact|complete|looks?)\b)|note (?:this|that|down)|log (?:this|that|it)|create|make|add|send|post|tweet|publish|notify|alert me|email (?:to|him|her|them)|update|change|edit|revise|amend|redraft|set|delete|remove|forget|erase|wipe|purge|drop\s+(?:the|those|these|all|every|each|our|my|its|any)\s+(?:[\w-]+\s+){0,3}triggers?|cancel|approve|deny|reject|execute|exec|restart|start|stop|deploy(?![-\s]+(?:results?|history|logs?|status|outcomes?|reports?|records?)\b)|install|tick|mark|(?<!\b(?:my|the|this|that|these|those|active|cron|current|existing|which)\s)schedule(?![-\s]+(?:triggers?|entries|list)\b)|(?<!address\s)book|(?<!do[- ]not[- ])call|dial|fill\s+(?:in|out)|fill(?=\s+(?:the|this|that|my|a|an|our)\s+(?:[\w-]+\s+){0,2}forms?\b)|write|apply|move|(?<!\b(?:to|in|into|from)\s)archive\s+(?:it|them|this|that|these|those|the|all|every|each|my|our|any|old)|(?:clean|tidy)\s+(?:up|out)|assign|import|upload|capture|reboot|rename|delegate|propose|ask\s+for\s+(?:it|this|that|them|the\s+[\w-]+)\s+to\s+be\s+(?:marked|approved|closed|completed|cancell?ed|deleted|removed|moved|merged|released)|(?<!\b(?:my|the|this|that|last|latest|recent|previous|which|each|every|first|earliest|oldest|newest|slowest|fastest|longest|shortest)\s)run(?!\s+(?:a|an|the|my|our|this|that)?\s*(?:[\w-]+\s+){0,2}(?:check|audit|review)\b))\b/i;
 
 // A URL or bare domain in the user's own message ("cli.quox.ai", "https://x.io/a"):
 // the user is pointing at a page, so the read-only page reader must be offered.
@@ -3625,6 +4142,10 @@ const READ_PHRASE_RES = [
   /\b(?:what|which|how)\b[^.!?\n]{0,100}?\bset\s+(?:to|as|for)\b(?=[^.!\n]*\?)/gi,
   /\b(?:is|are)\s+[^.!?\n]{1,80}?\bset\b(?=\s*(?:\?|$))/gi,
   /\bcurrently\s+set\b/gi,
+  // SEER main-red 2026-12-15 (objectives/seer-objective-evidence-scratch): "which envelopes did it record, and is each one
+  // witnessed?" asks what something already recorded. A did/does/do question about what a subject records is a read; it
+  // needs a question, and "will/would you record" (a request) and the imperative "record a note" stay writes.
+  /\b(?:does|do|did)\s+(?!you\b)(?:[\w'-]+\s+){0,4}?record\b(?=[^.!\n]*\?)/gi,
   // QORTEX main-red 2026-11-12 (memory/chatgen10-memory-get, chatgen10-entity-get): "From when does it apply?" and
   // "how many bikes do they run?" ask whether something holds or what someone operates, not for anything to be applied
   // or run. Needs a question; "will you / would you apply|run" is a request and stays a write.
@@ -3743,7 +4264,9 @@ const READ_PHRASE_RES = [
   /\bcall\s+it\s+(?:good|healthy|done|fine|ok(?:ay)?|working|a\s+success)\b/gi,
   // QUOXON 2026-11-05 (monitoring/t1-alerts_test): "Before I add it, would the rule fire?" names the user's OWN later step;
   // the request is what follows. Only the before-clause is blanked ("Before I go, add a note" stays an act).
-  /\bbefore\s+(?:i|we)\s+(?:\w+\s+){0,2}?(?:add|create|set\s+up|apply|deploy|install|enable|change|send|publish|save)\b[^,.;?!]*/gi,
+  // HERALD 2026-12-20 (social/x-media-root): "Where do image files have to live before I can attach them to an X post?"
+  // asks where files go; attaching is the user's own later step. "Before I attach it, post it" stays an act.
+  /\bbefore\s+(?:i|we)\s+(?:\w+\s+){0,2}?(?:add|create|set\s+up|apply|deploy|install|enable|change|send|publish|save|attach)\b[^,.;?!]*/gi,
   // QUOXCHAT-BRUTALOOP 2026-11-20 (plan/stripe-status-scratch): a status question is a read even when its subject names
   // an action ("Where are we with taking card payments at checkout? Is it blocked, in progress, or done?", "is the
   // deploy of the website blocked?"). Only the question sentence is blanked; "Where are we? Deploy it now." stays an act.
@@ -3872,7 +4395,7 @@ function securityReadNoShell(message) {
   return (SECURITY_READ_RE.test(m) && !SHELL_ASK_RE.test(m)) || dockerReadNoShell(m) || networkReadNoShell(m);
 }
 
-function turnEligibility({ list, message, agent, slotNames, terminal = false, plan = false, instanceAdmin = false, fetchAllowlisted = null, fetchProbeMessage = null }) {
+function turnEligibility({ list, message, agent, slotNames, terminal = false, plan = false, instanceAdmin = false, instanceOperator = false, fetchAllowlisted = null, fetchProbeMessage = null }) {
   // PLAN MODE (owner 2026-10-16): the turn is a read whatever the words; nothing below reopens a write.
   const writeIntent = plan ? false : hasWriteIntent(message);
   const roleNeeds = new Set(AGENT_DEFAULTS[String(agent || '').toLowerCase()] || []);
@@ -3903,7 +4426,11 @@ function turnEligibility({ list, message, agent, slotNames, terminal = false, pl
   // human's own message (a delegate or service-key hop's prompt is agent-written, so it never decides the route).
   const fetchRoute = plan ? { offer: false, withdrawRead: false }
     : allowlistedFetchRouting(fetchProbeMessage != null ? fetchProbeMessage : message, fetchAllowlisted);
+  // quox#2174: the instance Prometheus tools are offered only to a caller confirmed as the operator ORG (fail closed:
+  // anything but a literal true withholds them, ahead of role needs and governed pins).
+  const promWithheld = instanceOperator !== true;
   const eligible = (t) => {
+    if (promWithheld && OPERATOR_ONLY_PROMETHEUS_TOOLS.has(t.name)) return false;
     if (gov.withheld.has(t.name)) return false;
     if (t.name === ALLOWLISTED_FETCH_TOOL && !fetchRoute.offer) return false;
     if (t.name === URL_READ_TOOL && fetchRoute.withdrawRead) return false;
@@ -4102,8 +4629,9 @@ function selectTurnTools(opts) {
   if (outer) _routesMemo = new Map();
   try { return selectTurnToolsOnce(opts); } finally { if (outer) _routesMemo = null; }
 }
-function selectTurnToolsOnce({ pool, message = '', history = [], agent = '', cap = DEFAULT_CAP, slotNames = [], terminal = false, plan = false, holdersOf: holdersOfAll = defaultHoldersOf, describeHolders = defaultDescribeHolders, unheldTools = defaultUnheldTools, agentScope = null, withUnheld = false, multiPartLeadsOff = false, eligibilityFrom = null, instanceAdmin = false, fetchAllowlisted = null, fetchProbeMessage = null, unlicensedAgents = null } = {}) {
+function selectTurnToolsOnce({ pool, message = '', history = [], agent = '', cap = DEFAULT_CAP, slotNames = [], terminal = false, plan = false, holdersOf: holdersOfAll = defaultHoldersOf, describeHolders = defaultDescribeHolders, unheldTools = defaultUnheldTools, agentScope = null, withUnheld = false, multiPartLeadsOff = false, eligibilityFrom = null, instanceAdmin = false, instanceOperator = false, fetchAllowlisted = null, fetchProbeMessage = null, unlicensedAgents = null } = {}) {
   message = withIncidentFollowup(message, history); // "Close it" after a Wazuh incident names that incident (journey-wazuh-incident-loop)
+  message = withMailAlertFollowup(message, history); // "Delete the X alert" after setting up a mail alert names it a mail alert
   const routeMsg = routeText(message); // routing reads the capped ask; gates below keep the whole message
   // CUSTOM-HATS: under a hat that scopes its agents, a delegation hint names only in-scope holders
   // (an out-of-scope holder is refused by the delegation gate and is context this turn does not carry).
@@ -4119,15 +4647,15 @@ function selectTurnToolsOnce({ pool, message = '', history = [], agent = '', cap
     : holdersOfAll;
   const list = (Array.isArray(pool) ? pool : []).filter((t) => t && t.name && t.name !== MORE_TOOLS_NAME);
   const max = Math.max(1, Number.isInteger(cap) && cap > 0 ? cap : DEFAULT_CAP);
-  let { writeIntent, roleNeeds, eligible, preferred, governedWithheld } = turnEligibility({ list, message, agent, slotNames, terminal, plan, instanceAdmin, fetchAllowlisted, fetchProbeMessage });
+  let { writeIntent, roleNeeds, eligible, preferred, governedWithheld } = turnEligibility({ list, message, agent, slotNames, terminal, plan, instanceAdmin, instanceOperator, fetchAllowlisted, fetchProbeMessage });
   // a part of a multi-part ask is ranked on its own words and routes, but is eligible on the whole ask's terms
-  if (eligibilityFrom != null) ({ writeIntent, eligible } = turnEligibility({ list, message: eligibilityFrom, agent, slotNames, terminal, plan, instanceAdmin, fetchAllowlisted, fetchProbeMessage }));
+  if (eligibilityFrom != null) ({ writeIntent, eligible } = turnEligibility({ list, message: eligibilityFrom, agent, slotNames, terminal, plan, instanceAdmin, instanceOperator, fetchAllowlisted, fetchProbeMessage }));
   const byName = new Map(list.map((t) => [t.name, t]));
   const picked = [];
   const seen = new Set();
   const take = (t) => { if (t && !seen.has(t.name) && picked.length < max && eligible(t)) { seen.add(t.name); picked.push(t); } };
   // the approved retry of last turn's held call keeps its tool (never in plan mode, never outside the pool)
-  if (!plan) for (const n of heldToolsToRetry(message, history)) { const t = byName.get(n); if (t && !seen.has(n) && picked.length < max) { seen.add(n); picked.push(t); } }
+  if (!plan) for (const n of heldToolsToRetry(message, history)) { const t = byName.get(n); if (t && !seen.has(n) && picked.length < max && (instanceOperator === true || !OPERATOR_ONLY_PROMETHEUS_TOOLS.has(n))) { seen.add(n); picked.push(t); } }
 
   const terms = queryTerms(routeMsg, history);
   const ranked = rank(list, terms);
@@ -4150,7 +4678,7 @@ function selectTurnToolsOnce({ pool, message = '', history = [], agent = '', cap
       const leadOf = (text) => {
         // the part is ranked on its own words, but eligibility (write intent, shell, scope) is the whole ask's
         // "build/make/set up X" is "create X" to the tool names (only here: the global synonyms stay as they are)
-        const r = selectTurnTools({ pool: list, message: text.replace(/\b(?:build|make|set\s+up)\b/gi, 'create'), agent, cap: 6, slotNames, terminal, plan, holdersOf: holdersOfAll, describeHolders, unheldTools, agentScope, unlicensedAgents, multiPartLeadsOff: true, eligibilityFrom: message, instanceAdmin, fetchAllowlisted, fetchProbeMessage });
+        const r = selectTurnTools({ pool: list, message: text.replace(/\b(?:build|make|set\s+up)\b/gi, 'create'), agent, cap: 6, slotNames, terminal, plan, holdersOf: holdersOfAll, describeHolders, unheldTools, agentScope, unlicensedAgents, multiPartLeadsOff: true, eligibilityFrom: message, instanceAdmin, instanceOperator, fetchAllowlisted, fetchProbeMessage });
         // the lead is the part's first specific tool: not the always-offered core/meta reads, not a removal tool
         const destructive = DESTRUCTIVE_ASK_RE.test(text); // a removal tool is seated only for a part that itself asks to remove
         const leadOk = (t) => (destructive || !REMOVAL_NAME_RE.test(t.name)) && !CORE_TOOLS.includes(t.name) && !GENERIC_LEAD_TOOLS.has(t.name);
@@ -4442,12 +4970,12 @@ function selectTurnToolsOnce({ pool, message = '', history = [], agent = '', cap
  * (compact definitions + more_tools); isOffered() gates dispatch; moreTools() widens
  * the offer for the next round, within the same pool and the same write rule.
  */
-function createToolOffer({ pool, message = '', history = [], agent = '', cap = DEFAULT_CAP, compact = true, onWiden, slotNames = [], terminal = false, plan = false, agentScope = null, unlicensedAgents = null, fetchAllowlisted = null, instanceAdmin = false } = {}) {
+function createToolOffer({ pool, message = '', history = [], agent = '', cap = DEFAULT_CAP, compact = true, onWiden, slotNames = [], terminal = false, plan = false, agentScope = null, unlicensedAgents = null, fetchAllowlisted = null, instanceAdmin = false, instanceOperator = false } = {}) {
   const list = (Array.isArray(pool) ? pool : []).filter((t) => t && t.name && t.name !== MORE_TOOLS_NAME);
-  const sel = selectTurnTools({ pool: list, message, history, agent, cap, slotNames, terminal, plan, agentScope, unlicensedAgents, fetchAllowlisted, instanceAdmin });
+  const sel = selectTurnTools({ pool: list, message, history, agent, cap, slotNames, terminal, plan, agentScope, unlicensedAgents, fetchAllowlisted, instanceAdmin, instanceOperator });
   const offered = new Map(sel.offered.map((t) => [t.name, t]));
   const maxOffered = Math.max(cap * 3, cap + MORE_TOOLS_LIMIT);
-  const { eligible } = turnEligibility({ list, message, agent, slotNames, terminal, plan, fetchAllowlisted, instanceAdmin });
+  const { eligible } = turnEligibility({ list, message, agent, slotNames, terminal, plan, fetchAllowlisted, instanceAdmin, instanceOperator });
   const shape = (t) => (compact ? compactTool(t) : { name: t.name, description: t.description, input_schema: t.input_schema || t.inputSchema || { type: 'object', properties: {} } });
 
   return {
@@ -4536,10 +5064,10 @@ function createToolOffer({ pool, message = '', history = [], agent = '', cap = D
  * API paths. offeredNames are already runnable and never returned again.
  * -> { canWiden(name), moreTools(input) -> tool result with tools[{name, description}] }
  */
-function createTurnWidener({ pool, message = '', agent = '', slotNames = [], terminal = false, plan = false, offeredNames = [], fetchAllowlisted = null, fetchProbeMessage = null, instanceAdmin = false } = {}) {
+function createTurnWidener({ pool, message = '', agent = '', slotNames = [], terminal = false, plan = false, offeredNames = [], fetchAllowlisted = null, fetchProbeMessage = null, instanceAdmin = false, instanceOperator = false } = {}) {
   const list = (Array.isArray(pool) ? pool : []).filter((t) => t && t.name && t.name !== MORE_TOOLS_NAME);
   const byName = new Map(list.map((t) => [t.name, t]));
-  const { writeIntent, eligible } = turnEligibility({ list, message, agent, slotNames, terminal, plan, fetchAllowlisted, fetchProbeMessage, instanceAdmin });
+  const { writeIntent, eligible } = turnEligibility({ list, message, agent, slotNames, terminal, plan, fetchAllowlisted, fetchProbeMessage, instanceAdmin, instanceOperator });
   const offered = new Set((Array.isArray(offeredNames) ? offeredNames : []).filter(Boolean));
   const canWiden = (name) => { const t = byName.get(name); return !!t && !offered.has(name) && eligible(t); };
   return {
@@ -4575,11 +5103,11 @@ function createTurnWidener({ pool, message = '', agent = '', slotNames = [], ter
  * The /chat/stream wiring: build the offer for one governed API turn, record it on the
  * turn (trace `tools offered: N of M`) and in the log. -> the offer.
  */
-function buildStreamToolOffer({ provider, pool, history, message, agent, trace, turnId, profile, log = console, slotNames = [], terminal = false, plan = false, agentScope = null, unlicensedAgents = null, fetchAllowlisted = null, instanceAdmin = false }) {
+function buildStreamToolOffer({ provider, pool, history, message, agent, trace, turnId, profile, log = console, slotNames = [], terminal = false, plan = false, agentScope = null, unlicensedAgents = null, fetchAllowlisted = null, instanceAdmin = false, instanceOperator = false }) {
   const onWiden = typeof trace === 'function'
     ? (names) => { try { trace({ protocol: 'volt', label: `tools added: ${names.length}`, ref: null, detail: names.join(', ') }); } catch { /* telemetry only */ } }
     : undefined;
-  const offer = createToolOffer({ pool, message, history, agent, cap: capForProvider(provider), onWiden, slotNames, terminal, plan, agentScope, unlicensedAgents, fetchAllowlisted, instanceAdmin });
+  const offer = createToolOffer({ pool, message, history, agent, cap: capForProvider(provider), onWiden, slotNames, terminal, plan, agentScope, unlicensedAgents, fetchAllowlisted, instanceAdmin, instanceOperator });
   const sum = offer.summary();
   if (typeof trace === 'function') {
     try { trace({ protocol: 'volt', label: `tools offered: ${sum.offered} of ${sum.pool}`, ref: null, detail: sum.names.join(', ') }); } catch { /* telemetry only */ }
@@ -4601,9 +5129,9 @@ function selectCatalogueTools(opts) {
   if (outer) _routesMemo = new Map();
   try { return selectCatalogueToolsOnce(opts); } finally { if (outer) _routesMemo = null; }
 }
-function selectCatalogueToolsOnce({ pool, message = '', agent = '', slotNames = [], terminal = false, plan = false, fetchAllowlisted = null } = {}) {
+function selectCatalogueToolsOnce({ pool, message = '', agent = '', slotNames = [], terminal = false, plan = false, fetchAllowlisted = null, instanceOperator = false } = {}) {
   const list = (Array.isArray(pool) ? pool : []).filter((t) => t && t.name && t.name !== MORE_TOOLS_NAME);
-  const { writeIntent, eligible } = turnEligibility({ list, message, agent, slotNames, terminal, plan, fetchAllowlisted });
+  const { writeIntent, eligible } = turnEligibility({ list, message, agent, slotNames, terminal, plan, fetchAllowlisted, instanceOperator });
   return {
     offered: list.filter(eligible),
     poolSize: list.length,
@@ -4613,8 +5141,8 @@ function selectCatalogueToolsOnce({ pool, message = '', agent = '', slotNames = 
 }
 
 /** The catalogue path's trace + log line, the same shape as buildStreamToolOffer's. -> tools */
-function buildCatalogueTools({ provider, pool, message, agent, trace, turnId, log = console, slotNames = [], fetchAllowlisted = null }) {
-  const sel = selectCatalogueTools({ pool, message, agent, slotNames, fetchAllowlisted });
+function buildCatalogueTools({ provider, pool, message, agent, trace, turnId, log = console, slotNames = [], fetchAllowlisted = null, instanceOperator = false }) {
+  const sel = selectCatalogueTools({ pool, message, agent, slotNames, fetchAllowlisted, instanceOperator });
   if (typeof trace === 'function') {
     try { trace({ protocol: 'volt', label: `tools offered: ${sel.offered.length} of ${sel.poolSize}`, ref: null, detail: sel.offered.map((t) => t.name).join(', ') }); } catch { /* telemetry only */ }
   }
@@ -4673,6 +5201,7 @@ module.exports = {
   routeLeafFor,
   routeLeafInputFor,
   governedRoutesFor,
+  withMailAlertFollowup,
   addressesSlot,
   governedPolicy,
   READ_TURN_WITHHELD,

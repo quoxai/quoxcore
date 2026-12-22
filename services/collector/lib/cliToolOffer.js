@@ -18,6 +18,7 @@ const {
   selectTurnTools, selectCatalogueTools, capForProvider,
   utteranceLeadLeaf,
 } = require('./turnToolSelection.js');
+const { OPERATOR_ONLY_PROMETHEUS_TOOLS } = require('./operatorOnlyTools.js');
 
 // An argument with a fixed set of values carries them: the API paths send the enum in the
 // schema, this path only had the name, so the model guessed (quoxlens_read action "list").
@@ -79,10 +80,10 @@ function readLeadIndexTool({ pool, message, plan, governedWithheld, listed }) {
  * offered: the D3 selection (what every API path offers this turn).
  * index: every other eligible tool (same eligibility rule as the API offer's more_tools).
  */
-function buildCliToolOffer({ provider = 'anthropic', pool, message = '', history = [], agent = '', trace, turnId, log = console, slotNames = [], terminal = false, plan = false, agentScope = null, unlicensedAgents = null, fetchAllowlisted = null, instanceAdmin = false } = {}) {
+function buildCliToolOffer({ provider = 'anthropic', pool, message = '', history = [], agent = '', trace, turnId, log = console, slotNames = [], terminal = false, plan = false, agentScope = null, unlicensedAgents = null, fetchAllowlisted = null, instanceAdmin = false, instanceOperator = false } = {}) {
   const list = Array.isArray(pool) ? pool : [];
-  const sel = selectTurnTools({ pool: list, message, history, agent, cap: capForProvider(provider), slotNames, terminal, plan, agentScope, unlicensedAgents, fetchAllowlisted, instanceAdmin });
-  const cat = selectCatalogueTools({ pool: list, message, agent, slotNames, terminal, plan, fetchAllowlisted });
+  const sel = selectTurnTools({ pool: list, message, history, agent, cap: capForProvider(provider), slotNames, terminal, plan, agentScope, unlicensedAgents, fetchAllowlisted, instanceAdmin, instanceOperator });
+  const cat = selectCatalogueTools({ pool: list, message, agent, slotNames, terminal, plan, fetchAllowlisted, instanceOperator });
   const offeredNames = new Set(sel.offered.map((t) => t.name));
   const index = cat.offered.filter((t) => !offeredNames.has(t.name));
   const lead = readLeadIndexTool({ pool: list, message, plan, governedWithheld: new Set(sel.governedWithheld || []), listed: new Set([...offeredNames, ...index.map((t) => t.name)]) });
@@ -104,23 +105,32 @@ function buildCliToolOffer({ provider = 'anthropic', pool, message = '', history
  */
 // Ambient unlicensed agents for one synchronous reach build (withUnlicensedAgents); an explicit param still wins.
 // VULCAN 2026-11-23: safe only while buildPresentedCliReach stays synchronous; if it ever awaits, pass the set explicitly.
+// quox#2174: the optional third arg scopes the hop's instance-operator answer the same way ({ instanceOperator }), so the
+// hop call site keeps its single reach call; only true offers the operator-only Prometheus tools.
 let _ambientUnlicensed = null;
-function withUnlicensedAgents(set, fn) {
+let _ambientInstanceOperator = false;
+function withUnlicensedAgents(set, fn, { instanceOperator } = {}) {
   const prev = _ambientUnlicensed;
+  const prevOp = _ambientInstanceOperator;
   _ambientUnlicensed = set || null;
-  try { return fn(); } finally { _ambientUnlicensed = prev; }
+  _ambientInstanceOperator = instanceOperator === true;
+  try {
+    try { return fn(); } finally { _ambientUnlicensed = prev; }
+  } finally { _ambientInstanceOperator = prevOp; }
 }
-function buildPresentedCliReach({ presented = [], authorizedPool = [], message = '', agent = '', provider = 'anthropic', slotNames = [], terminal = false, plan = false, fetchAllowlisted = null, fetchProbeMessage = null, instanceAdmin = false, unlicensedAgents = _ambientUnlicensed } = {}) {
+function buildPresentedCliReach({ presented = [], authorizedPool = [], message = '', agent = '', provider = 'anthropic', slotNames = [], terminal = false, plan = false, fetchAllowlisted = null, fetchProbeMessage = null, instanceAdmin = false, instanceOperator = _ambientInstanceOperator, unlicensedAgents = _ambientUnlicensed } = {}) {
   const pool = (Array.isArray(authorizedPool) ? authorizedPool : []).filter((t) => t && t.name);
   const shown = (Array.isArray(presented) ? presented : []).filter((t) => t && t.name);
   if (!pool.length) return { presented: shown, index: [], widen: null, routeSteer: '' };
-  const sel = selectTurnTools({ pool, message, agent, cap: capForProvider(provider), slotNames, terminal, plan, fetchAllowlisted, fetchProbeMessage, instanceAdmin, unlicensedAgents });
+  const sel = selectTurnTools({ pool, message, agent, cap: capForProvider(provider), slotNames, terminal, plan, fetchAllowlisted, fetchProbeMessage, instanceAdmin, instanceOperator, unlicensedAgents });
   // Proof run_mvriye2q (2026-10-28): a governed withhold (a route's wrongStore / raw for this ask) also leaves the
   // hat presentation this hop lists, or a presented sibling (quoxbrain_search on a cert read) stays listed and runnable.
   const governedWithheld = new Set(sel.governedWithheld || []);
   // A caller-dependent hint on a selected tool (turnToolSelection nonAdminHints) also rides its presented copy.
   const hinted = new Map(sel.offered.filter((t) => t.adminHint).map((t) => [t.name, t]));
-  const listed = shown.filter((t) => !governedWithheld.has(t.name)).map((t) => (hinted.has(t.name) ? { ...t, description: hinted.get(t.name).description, adminHint: hinted.get(t.name).adminHint } : t));
+  // quox#2174: the instance Prometheus tools leave the hat presentation too unless the caller is the operator org.
+  const promWithheld = instanceOperator !== true;
+  const listed = shown.filter((t) => !governedWithheld.has(t.name) && !(promWithheld && OPERATOR_ONLY_PROMETHEUS_TOOLS.has(t.name))).map((t) => (hinted.has(t.name) ? { ...t, description: hinted.get(t.name).description, adminHint: hinted.get(t.name).adminHint } : t));
   const have = new Set(listed.map((t) => t.name));
   const index = sel.offered.filter((t) => !have.has(t.name) && !governedWithheld.has(t.name));
   const lead = readLeadIndexTool({ pool, message, plan, governedWithheld, listed: new Set([...have, ...index.map((t) => t.name)]) });
@@ -128,7 +138,7 @@ function buildPresentedCliReach({ presented = [], authorizedPool = [], message =
   return {
     presented: listed,
     index,
-    widen: { pool, message, agent, slotNames, terminal, plan, fetchAllowlisted, fetchProbeMessage, instanceAdmin: instanceAdmin === true },
+    widen: { pool, message, agent, slotNames, terminal, plan, fetchAllowlisted, fetchProbeMessage, instanceAdmin: instanceAdmin === true, instanceOperator: instanceOperator === true },
     // QINTEL 1b: the route steer rides this hop too (it was built here and dropped, so no route steer reached /chat/claude).
     routeSteer: sel.routeSteer || '',
   };

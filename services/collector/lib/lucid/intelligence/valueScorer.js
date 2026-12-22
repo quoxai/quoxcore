@@ -24,7 +24,8 @@
  *     the deterministic insight engine from LUCID's classification of the source (contracts.js
  *     SAFETY_LEVELS);
  *   - an explicit `safety: true`;
- *   - incident urgency `now` (LUCID's top urgency, situation.js URGENCY_RANK);
+ *   - incident urgency `now` (LUCID's top urgency, situation.js URGENCY_RANK) in an incident area (systems,
+ *     security; insightEngine INCIDENT_AREAS) or with no area given;
  *   - `severity: 'critical'`;
  *   but a situation item of kind `security` (a finding) at urgency `now` only when its severity is
  *   critical, since "now" there comes from severity high alone.
@@ -49,6 +50,7 @@ const FEEDBACK_WEIGHT = { useful: 15, not_useful: -15, wrong: -30 };
 const FEEDBACK_WORDS = { useful: 'useful', not_useful: 'not useful', wrong: 'wrong' };
 
 const { SAFETY_LEVELS } = require('./contracts.js');
+const { INCIDENT_AREAS } = require('./insightEngine.js');
 
 const str = (v) => (typeof v === 'string' ? v : '');
 
@@ -62,6 +64,9 @@ function isIncident(x) {
   // A security finding (situation kind `security`) is "now" from its severity alone (high is "now" in
   // registry kinds/security.json): an incident for ranking only when critical.
   if (x.kind === 'security') return String((x.L3 && x.L3.state && x.L3.state.severity) || '').toLowerCase() === 'critical';
+  // "now" outside LUCID's incident areas (a session waiting on you, an urgent email, an approval) is pressing, not an
+  // incident: the same rule as insightEngine.sourceSafety, so the brief and the interruption budget agree.
+  if (x.area && !INCIDENT_AREAS.has(x.area)) return false;
   return true;
 }
 
@@ -94,6 +99,9 @@ const isConfirmed = (g) => !!(g && g.provenance && g.provenance.inference_status
  * @param {{goals?: object[], feedback?: string|object}} [ctx]
  * @returns {{score: number, safety: boolean, reasons: string[]}}
  */
+// A fixed sentence: chat quotes it word for word (VALUE_REASONS_RULE in ../agentTools.js), so keep it constant.
+const GUESS_REASON = 'The link to your goal is a guess, so the goal adds nothing yet.';
+
 function scoreInsight(insight, { goals = [], feedback } = {}) {
   const i = insight && typeof insight === 'object' ? insight : {};
   const reasons = [];
@@ -106,7 +114,7 @@ function scoreInsight(insight, { goals = [], feedback } = {}) {
   const linked = (Array.isArray(i.goal_ids) ? i.goal_ids : []).map((id) => byId.get(id)).filter(Boolean);
   const linkConfirmed = i.status === 'supported' && !!i.link && i.link.how === 'explicit';
   if (linked.length && !linkConfirmed) {
-    reasons.push('The link to your goal is a guess, so the goal adds nothing yet.');
+    reasons.push(GUESS_REASON);
   } else if (linked.length) {
     let best = null;
     for (const g of linked) {
@@ -151,4 +159,4 @@ function compareValue(a, b) {
   return ((b && b.score) || 0) - ((a && a.score) || 0);
 }
 
-module.exports = { scoreInsight, isIncident, isSafetyCritical, compareValue, verdictOf, SAFETY_FLOOR, PRIORITY_WEIGHT, FEEDBACK_WEIGHT };
+module.exports = { GUESS_REASON, scoreInsight, isIncident, isSafetyCritical, compareValue, verdictOf, SAFETY_FLOOR, PRIORITY_WEIGHT, FEEDBACK_WEIGHT };

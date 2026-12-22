@@ -26,9 +26,9 @@ function padHHMM(s) {
 
 /**
  * Validate a call-me change request. Returns { changes } or { error }.
- * Only `enabled`, `age_threshold_minutes`, `quiet_hours.{start,end}` and
- * `questions` (QUOX-VOICE-OUTBOUND P6: ring about `quox ask --call` cards) can be
- * changed here; every other policy field (destination, tier, retries) is left
+ * Only `enabled`, `age_threshold_minutes`, `quiet_hours.{start,end}`,
+ * `questions` (QUOX-VOICE-OUTBOUND P6: ring about `quox ask --call` cards) and
+ * `ring_now` (ring on the next check, no age wait) can be changed here; every other policy field (destination, tier, retries) is left
  * exactly as stored. Bad input is rejected, never clamped.
  */
 function parseCallMeChange(body) {
@@ -41,6 +41,10 @@ function parseCallMeChange(body) {
   if ('questions' in b) {
     if (typeof b.questions !== 'boolean') return { error: 'questions must be true or false' };
     changes.questions = b.questions;
+  }
+  if ('ring_now' in b) {
+    if (typeof b.ring_now !== 'boolean') return { error: 'ring_now must be true or false' };
+    changes.ring_now = b.ring_now;
   }
   if ('age_threshold_minutes' in b) {
     const n = b.age_threshold_minutes;
@@ -81,6 +85,7 @@ function registerApprovalsqRoutes(app, { getStore, auth, callMe }) {
         min_tier: p.min_tier,
         destination_configured: Boolean(p.destination_number),
         questions: p.questions,
+        ring_now: p.ring_now,
       };
     };
     app.get('/api/v1/approvalsq/call-me', auth(), licence, (req, res) => {

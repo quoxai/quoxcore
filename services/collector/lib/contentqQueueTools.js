@@ -146,6 +146,7 @@ const CONTENTQ_QUEUE_TOOLS = {
           orgId, actor: `agent.${String(ctx.agentId || 'agent').toLowerCase()}`,
           basis: grant ? 'grant' : 'approval', grantId: grant ? grant.id : undefined, approvalId: grant ? undefined : approvalId,
           approvedBy: grant ? null : (ctx.approverId || claimed.approver || null), expectedHash: gateInput.payload_sha256,
+          requestedBy: ctx.userId || null,
         });
         if (r.status !== 200) return refuse(r.body.error, r.body.message, { published: false, slot: slotSummary(store.getSlot(orgId, gateInput.slot_id)) });
         const s = r.body.slot;

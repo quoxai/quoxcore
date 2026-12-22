@@ -3,7 +3,7 @@
  * Collector routes under /api/v1/lens (services/collector/routes/quoxlens.js), mounted behind
  * requireServiceOrUserAuth + requirePluginEntitlement('quoxlens') (402 LICENSE_REQUIRED).
  *
- * 'lens.library.*': the org's OWN lens library (QINTEL phase 1, `quox lens add|library|edit`), served by the collector
+ * 'lens.library.*': the org's OWN lens library (QINTEL phase 1, `quox lens add|library|edit|remove`), served by the collector
  * at /api/v1/lens-library (services/collector/lib/lensLibrary/routes.js). Org and actor come from the signed-in
  * identity server-side; no org segment in the URL. Not behind the quoxlens entitlement.
  *
@@ -50,4 +50,5 @@ export const lens = {
   'lens.library.create': { method: 'POST', service: 'collector', path: () => LIB, tags: ['live-write'] },
   'lens.library.get': { method: 'GET', service: 'collector', path: ({ idOrName }) => `${LIB}/${encodeURIComponent(idOrName)}`, tags: ['live-safe'] },
   'lens.library.edit': { method: 'PATCH', service: 'collector', path: ({ idOrName }) => `${LIB}/${encodeURIComponent(idOrName)}`, tags: ['live-write'] },
+  'lens.library.remove': { method: 'DELETE', service: 'collector', path: ({ idOrName }) => `${LIB}/${encodeURIComponent(idOrName)}`, tags: ['live-write'] },
 };

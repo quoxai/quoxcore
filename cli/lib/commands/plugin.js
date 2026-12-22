@@ -109,7 +109,11 @@ export function registerPluginCommands(program, ctx) {
         governed: summary.governed ? 'yes' : 'no',
         entitled: summary.entitled ? 'yes' : 'no',
         band: summary.band || '(none)',
-        org_seats: summary.seats_allowed === null ? '(no band)' : `${summary.seats_used} of ${summary.seats_allowed} used`,
+        org_seats: summary.seats_allowed === null ? '(no band)' : `${summary.seats_used} of ${summary.seats_allowed} used${
+          // An org takes its seat on first use; a read never claims one. Without this, a buyer who just activated
+          // reads "0 of 1 used" and thinks the activation did not take.
+          summary.org_licensed === true && summary.org_id && !summary.seat_holders.includes(summary.org_id)
+            ? ', this org takes a seat on first use' : ''}`,
         org_id: summary.org_id || '(instance scoped)',
         org_licensed: summary.org_licensed === null ? '(unknown)' : summary.org_licensed ? 'yes' : 'no',
         entitlement_errors: summary.entitlement_errors.length

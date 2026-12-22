@@ -8,7 +8,7 @@
  * live tool family.
  *
  * Reads (quoxplan_roadmaps, quoxplan_brief, quoxplan_followups, quoxplan_streams,
- * quoxplan_search, quoxplan_stream_brief, quoxplan_notes) fetch
+ * quoxplan_search, quoxplan_stream_brief, quoxplan_notes, quoxplan_timeline) fetch
  * the QuoxPlan server directly (same URL/env var the collector's
  * /api/v1/quoxplan/* proxy uses — server.js ~:8406), with a 5s timeout and a
  * graceful error string on any failure (network, timeout, non-2xx, bad JSON)
@@ -354,6 +354,8 @@ async function matchRoadmapsByName(q, ctx) {
 // it can never reveal another org's roadmap). Only when the id is absent from that list is it called not-in-org; a list
 // read that fails leaves the 404 as it was, nothing invented.
 const ROADMAPS_IN_ORG_MAX = 20;
+// quoxplan_timeline: the row cap a chat answer needs; critical_path and finishes_last are always complete.
+const TIMELINE_MAX_ROWS = 120;
 async function roadmapReadFailure(err, roadmapId, ctx) {
   const out = { success: false, error: err.message };
   if (!/ returned 404\b/.test(String(err && err.message))) return out;
@@ -429,6 +431,81 @@ const QUOXPLAN_TOOLS = {
       } catch (err) {
         return roadmapReadFailure(err, roadmap_id, ctx);
       }
+    },
+  },
+
+  // QUOXPLAN-TERMINAL P18 (ev_mxo1n2z2_f14b4f): chat guessed the critical path from depends_on, and a rerun drew a
+  // roadmap it picked itself while `quox plan timeline` used the org default. This reads the server's schedule (the
+  // same computeSchedule the CLI Gantt draws) and, with no roadmap named, takes the CLI default: the first roadmap the
+  // org's list returns (quoxplan_roadmaps default_roadmap_id). A read: GETs only, org from ctx, never from args.
+  quoxplan_timeline: {
+    name: 'quoxplan_timeline',
+    description: 'The QuoxPlan roadmap schedule as the server computes it (the same data `quox plan timeline` draws as a Gantt; org-gated to the caller\'s organisation). '
+      + 'Use it for any question about the schedule, the order streams get done in, the critical path, what finishes last, how long the roadmap runs, or when a stream starts or ends. '
+      + 'Answer from the server, do NOT infer the schedule from depends_on, effort or priority yourself: use this tool\'s critical_path, finishes_last, finish_offset_days and per-stream start_offset_days / end_offset_days / on_critical_path. '
+      + 'Offsets are days from the roadmap start; PARKED streams are left out (parked_hidden counts them). '
+      + 'With no roadmap_id it uses the org default roadmap (default_roadmap_id from quoxplan_roadmaps, the one `quox plan timeline` uses): do not choose a roadmap yourself, say which roadmap you used, and name other_roadmaps so the person can ask about them.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        roadmap_id: { type: 'string', description: 'QuoxPlan roadmap id. Omit to use the org default roadmap (the CLI default). Ids are per organisation.' },
+        scope: { type: 'string', description: 'Optional division / department scope (assignee_scope), same as `quox plan timeline --scope`' },
+      },
+      required: [],
+    },
+    execute: async ({ roadmap_id, scope } = {}, ctx) => {
+      let roadmapId = roadmap_id ? String(roadmap_id) : '';
+      const defaulted = !roadmapId;
+      let others = null;
+      if (defaulted) {
+        try {
+          const data = await quoxplanGet('/api/v1/roadmaps', ctx);
+          const rows = Array.isArray(data && data.roadmaps) ? data.roadmaps : [];
+          if (!rows.length) return { success: false, error: 'There are no roadmaps in this organisation, so there is no schedule to read. Say so plainly.' };
+          roadmapId = rows[0].id;
+          others = rows.slice(1, ROADMAPS_IN_ORG_MAX + 1).map((r) => ({ id: r.id, name: r.name }));
+        } catch (err) {
+          return { success: false, error: err.message };
+        }
+      }
+      const query = scope ? `?scope=${encodeURIComponent(String(scope))}` : '';
+      let data;
+      try {
+        data = await quoxplanGet(`/api/v1/roadmaps/${encodeURIComponent(roadmapId)}/timeline${query}`, ctx);
+      } catch (err) {
+        return defaulted ? { success: false, error: err.message } : roadmapReadFailure(err, roadmapId, ctx);
+      }
+      const rows = Array.isArray(data && data.timeline) ? data.timeline : [];
+      const finish = rows.reduce((m, s) => Math.max(m, Number(s.end_offset_days) || 0), 0);
+      const streams = rows.slice(0, TIMELINE_MAX_ROWS).map((s) => {
+        const row = {
+          id: s.id, name: s.name, status: s.status,
+          start_offset_days: s.start_offset_days, end_offset_days: s.end_offset_days,
+          on_critical_path: !!s.on_critical_path,
+        };
+        if (Array.isArray(s.blocked_by) && s.blocked_by.length) row.blocked_by = s.blocked_by;
+        if (s.error) row.error = s.error;
+        return row;
+      });
+      const out = {
+        success: true,
+        roadmap_id: roadmapId,
+        roadmap_defaulted: defaulted,
+        scope: (data && data.scope) || null,
+        stream_count: rows.length,
+        parked_hidden: (data && data.parked_hidden) || 0,
+        finish_offset_days: finish,
+        // Server order is by start offset, so the critical path reads first to last.
+        critical_path: rows.filter((s) => s.on_critical_path).map((s) => s.id),
+        finishes_last: rows.length ? rows.filter((s) => (Number(s.end_offset_days) || 0) === finish).map((s) => s.id) : [],
+        streams,
+      };
+      if (rows.length > TIMELINE_MAX_ROWS) {
+        out.truncated = true;
+        out.returned = TIMELINE_MAX_ROWS;
+      }
+      if (others) out.other_roadmaps = others;
+      return out;
     },
   },
 

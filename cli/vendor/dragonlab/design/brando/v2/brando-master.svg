@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Brando — colour, frill and a Q iron</title>
+<g id="tail">
+<path id="tail-mass" d="M 428 353 Q 458 397 503 393 Q 537 390 537 355 Q 537 322 506 319 Q 482 318 480 340 L 495 346 Q 499 334 511 339 Q 524 347 518 363 Q 505 384 476 366 L 452 344 Z" fill="#ffae26"/>
+<path id="tail-q-cut" d="M 477 346 Q 479 324 505 326 Q 528 331 528 354 Q 526 380 501 380 Q 477 375 477 346 Z" fill="#080d19"/>
+<path id="tail-q-slash" d="M 511 360 L 549 398 L 533 408 L 500 373 Z" fill="#ff4e99"/>
+</g>
+<g id="far-wing">
+<path id="far-sail" d="M 426 304 L 485 193 L 480 241 L 507 235 L 490 272 L 504 298 L 469 295 L 456 332 Z" fill="#ff4e99"/>
+<path id="far-ribs" d="M 448 313 L 485 193 M 451 316 L 507 235 M 451 321 L 504 298" fill="none" stroke="#ffe25c" stroke-width="8"/>
+</g>
+<g id="body">
+<path id="torso" d="M 329 270 Q 378 239 425 270 Q 460 311 453 365 L 468 408 Q 428 439 350 422 L 314 380 Z" fill="#ff9e27"/>
+<path id="breast" d="M 350 284 L 399 279 Q 426 317 414 355 L 435 403 Q 393 419 366 392 Z" fill="#ffe269"/>
+<path id="breast-mark" d="M 367 312 L 389 327 L 411 310 L 407 330 L 387 345 L 368 332 Z" fill="#ec5c54"/>
+<path id="haunch" d="M 324 346 Q 359 346 359 377 L 346 401 L 363 424 L 310 437 L 283 420 L 311 391 Z" fill="#ef6456"/>
+<path id="far-foot" d="M 418 390 L 448 396 L 478 423 L 462 438 L 415 431 Z" fill="#e55a67"/>
+<path id="claws" d="M 294 416 L 307 415 L 316 436 L 301 438 Z M 321 420 L 334 418 L 342 434 L 327 438 Z M 448 419 L 460 417 L 474 434 L 459 438 Z" fill="#fff3bd"/>
+</g>
+<g id="near-wing">
+<path id="wing-gap" d="M 337 322 L 239 310 L 258 277 L 207 267 L 237 234 L 209 210 L 279 217 L 267 173 L 342 264 Z" fill="#080d19"/>
+<path id="wing-sail" d="M 334 311 L 254 300 L 272 270 L 224 263 L 252 233 L 229 220 L 294 230 L 286 199 L 335 271 Z" fill="#16cbd1"/>
+<path id="wing-ribs" d="M 331 308 L 286 199 M 332 311 L 224 263 M 333 315 L 254 300" fill="none" stroke="#ffed75" stroke-width="7"/>
+</g>
+<g id="neck">
+<path id="neck" d="M 350 212 L 408 211 L 427 277 L 383 300 L 339 272 Z" fill="#ffaf32"/>
+</g>
+<g id="frill">
+<path id="petal-0" d="M 441.11 164.51 L 496.00 175.00 L 453.92 187.69 L 429.00 175.00 Z" fill="#ff4e99"/>
+<path id="petal-1" d="M 438.16 196.47 L 480.46 233.00 L 437.67 222.95 L 422.44 199.50 Z" fill="#ffc83d"/>
+<path id="petal-2" d="M 419.64 222.67 L 438.00 275.46 L 405.97 245.36 L 404.50 217.44 Z" fill="#23d5db"/>
+<path id="petal-3" d="M 390.49 236.11 L 380.00 291.00 L 367.31 248.92 L 380.00 224.00 Z" fill="#ff4e99"/>
+<path id="petal-4" d="M 358.53 233.16 L 322.00 275.46 L 332.05 232.67 L 355.50 217.44 Z" fill="#ffc83d"/>
+<path id="petal-5" d="M 332.33 214.64 L 279.54 233.00 L 309.64 200.97 L 337.56 199.50 Z" fill="#23d5db"/>
+<path id="petal-6" d="M 318.89 185.49 L 264.00 175.00 L 306.08 162.31 L 331.00 175.00 Z" fill="#ff4e99"/>
+<path id="petal-7" d="M 321.84 153.53 L 279.54 117.00 L 322.33 127.05 L 337.56 150.50 Z" fill="#ffc83d"/>
+<path id="petal-8" d="M 340.36 127.33 L 322.00 74.54 L 354.03 104.64 L 355.50 132.56 Z" fill="#23d5db"/>
+<path id="petal-9" d="M 369.51 113.89 L 380.00 59.00 L 392.69 101.08 L 380.00 126.00 Z" fill="#ff4e99"/>
+<path id="petal-10" d="M 401.47 116.84 L 438.00 74.54 L 427.95 117.33 L 404.50 132.56 Z" fill="#ffc83d"/>
+<path id="petal-11" d="M 427.67 135.36 L 480.46 117.00 L 450.36 149.03 L 422.44 150.50 Z" fill="#23d5db"/>
+</g>
+<g id="head">
+<path id="left-horn" d="M 331 129 L 308 85 L 345 100 L 362 131 Z" fill="#ffec72"/>
+<path id="right-horn" d="M 401 129 L 439 79 L 427 128 L 413 147 Z" fill="#fff49a"/>
+<path id="skull" d="M 331 133 Q 380 101 423 136 L 436 180 Q 434 218 399 238 L 353 233 Q 320 213 320 171 Z" fill="#ffb52e"/>
+<path id="forehead" d="M 356 126 L 381 139 L 406 121 L 398 147 L 378 161 L 359 144 Z" fill="#ff4e99"/>
+<path id="muzzle" d="M 344 196 Q 379 181 411 199 L 424 220 Q 410 243 378 243 Q 344 239 331 220 Z" fill="#ffe27a"/>
+<path id="nostrils" d="M 347 207 L 357 205 L 354 214 Z M 396 205 L 406 208 L 399 215 Z" fill="#080d19"/>
+<path id="mouth" d="M 340 223 Q 376 244 418 216" fill="none" stroke="#080d19" stroke-width="6"/>
+<path id="brows" d="M 325 155 L 350 145 L 369 156 M 386 154 Q 408 139 426 153" fill="none" stroke="#b74959" stroke-width="8"/>
+</g>
+<g id="near-arm">
+<path id="arm-rim" d="M 337 302 Q 307 323 298 349 L 272 348" fill="none" stroke="#080d19" stroke-width="28"/>
+<path id="arm" d="M 337 302 Q 307 323 298 349 L 272 348" fill="none" stroke="#ffbc48" stroke-width="19"/>
+<path id="hand" d="M 275 335 L 292 346 L 284 365 L 258 363 L 248 346 Z" fill="#ffe184"/>
+</g>
+<g id="iron">
+<path id="iron-handle-gap" d="M 436 308 L 510 272 L 552 232" fill="none" stroke="#080d19" stroke-width="24"/>
+<path id="iron-handle" d="M 436 308 L 510 272 L 552 232" fill="none" stroke="#ffc96d" stroke-width="12"/>
+<path id="iron-ring-gap" d="M 521 216 C 521 162.67 599 162.67 599 216 C 599 269.33 521 269.33 521 216 Z" fill="#080d19"/>
+<path id="iron-slash-gap" d="M 565 220 L 599 250 L 581 267 L 550 236 Z" fill="#080d19"/>
+<path id="iron-ring" d="M 529 216 C 529 173.33440000000002 591 173.33440000000002 591 216 C 591 258.6656 529 258.6656 529 216 Z" fill="#fff181"/>
+<path id="iron-hole" d="M 542 216 C 542 190.6673 578 190.6673 578 216 C 578 241.3327 542 241.3327 542 216 Z" fill="#080d19"/>
+<path id="iron-slash" d="M 566 228 L 589 251 L 580 258 L 557 235 Z" fill="#fff181"/>
+</g>
+<g id="far-arm">
+<path id="far-arm" d="M 428 300 Q 451 321 480 294 L 501 280" fill="none" stroke="#ec6a60" stroke-width="20"/>
+<path id="far-hand" d="M 487 270 L 506 270 L 517 285 L 503 299 L 486 291 Z" fill="#ffe184"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" d="M 323 179 C 323 141.6676 369 141.6676 369 179 C 369 216.3324 323 216.3324 323 179 Z" fill="#080d19"/>
+<path id="far-eye-white" d="M 329 179 C 329 149.6674 363 149.6674 363 179 C 363 208.3326 329 208.3326 329 179 Z" fill="#ffffff"/>
+<path id="far-pupil" d="M 343 180 C 343 168.0003 353 168.0003 353 180 C 353 191.9997 343 191.9997 343 180 Z" fill="#080d19"/>
+<path id="near-eye-socket" d="M 380 177 C 380 137.001 432 137.001 432 177 C 432 216.999 380 216.999 380 177 Z" fill="#080d19"/>
+<path id="near-eye-white" d="M 386 177 C 386 145.0008 426 145.0008 426 177 C 426 208.9992 386 208.9992 386 177 Z" fill="#ffffff"/>
+<path id="near-pupil" d="M 403 178 C 403 166.0003 413 166.0003 413 178 C 413 189.9997 403 189.9997 403 178 Z" fill="#080d19"/>
+</g>
+</svg>

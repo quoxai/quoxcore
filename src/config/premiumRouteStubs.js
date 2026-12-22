@@ -717,7 +717,7 @@ const PREMIUM_PLUGIN_STUBS = [
                 icon: 'shield',
             },
         ],
-        priceDisplay: '$59',
+        priceDisplay: '$39',
         accentColor: '#06b6d4',
     },
     {
@@ -825,6 +825,59 @@ const PREMIUM_PLUGIN_STUBS = [
         accentColor: '#38bdf8',
     },
     {
+        pluginId: 'brandq',
+        paths: ['/brand'],
+        name: 'BrandQ',
+        tagline: 'Your brand profile, enforced on every draft.',
+        blurb: 'Brand facets and writing rules, layered by audience and channel, checked on every draft',
+        points: [
+            {
+                title: 'Brand profile',
+                body: 'Identity, voice and visual facets per brand, each value marked confirmed or guessed, with an audited revision history.',
+                icon: 'book-open',
+            },
+            {
+                title: 'Rules by layer',
+                body: 'The default pack, brand rules and per-channel or per-audience layers, with severity and origin for every rule.',
+                icon: 'layers',
+            },
+            {
+                title: 'Check',
+                body: 'Paste a draft and see pass or fail, with each hard and soft finding named by rule.',
+                icon: 'shield',
+            },
+        ],
+        // No priceDisplay: brandq pricing is provisional (src/config/plugins/brandq.json
+        // _pricingNote), so the button reads "Activate BrandQ" with no figure.
+        accentColor: '#f59e0b',
+    },
+    {
+        pluginId: 'contentq',
+        paths: ['/content/*'],
+        name: 'ContentQ',
+        tagline: 'Content in your brand voice, published only after a person approves it.',
+        blurb: 'Brand-checked drafts, structured briefs and a governed publish queue',
+        points: [
+            {
+                title: 'Drafts',
+                body: 'Every draft carries a brand receipt: passed, failed with the rules named, or not checked, which is never shown as a pass.',
+                icon: 'shield',
+            },
+            {
+                title: 'Queue',
+                body: 'One publish queue. A person approves the exact text, schedules it, or cancels it; an edit after approval drops it back to the queue.',
+                icon: 'shield',
+            },
+            {
+                title: 'SCRIBE and HERALD',
+                body: 'SCRIBE writes and explains receipts, HERALD queues for approval. Neither approves or publishes on its own.',
+                icon: 'shield',
+            },
+        ],
+        priceDisplay: 'Pricing to be announced',
+        accentColor: '#fb923c',
+    },
+    {
         pluginId: 'quoxlens',
         paths: ['/quoxlens'],
         name: 'QuoxLens',
@@ -873,7 +926,7 @@ const PREMIUM_PLUGIN_STUBS = [
                 icon: 'shield',
             },
         ],
-        priceDisplay: '$2',
+        priceDisplay: '$10',
         accentColor: '#0A66C2',
     },
     {
@@ -899,7 +952,7 @@ const PREMIUM_PLUGIN_STUBS = [
                 icon: 'shield',
             },
         ],
-        priceDisplay: '$2',
+        priceDisplay: '$10',
         accentColor: '#1877F2',
     },
     {
@@ -925,7 +978,7 @@ const PREMIUM_PLUGIN_STUBS = [
                 icon: 'shield',
             },
         ],
-        priceDisplay: '$2',
+        priceDisplay: '$10',
         accentColor: '#E4405F',
     },
     {
@@ -951,7 +1004,7 @@ const PREMIUM_PLUGIN_STUBS = [
                 icon: 'shield',
             },
         ],
-        priceDisplay: '$2',
+        priceDisplay: '$10',
         accentColor: '#FE2C55',
     },
     // X-PLUGIN P3: row is DORMANT until the x stripRegistry entry flips to
@@ -982,7 +1035,7 @@ const PREMIUM_PLUGIN_STUBS = [
                 icon: 'shield',
             },
         ],
-        priceDisplay: '$2',
+        priceDisplay: '$10',
         accentColor: '#E7E9EA',
     },
     {

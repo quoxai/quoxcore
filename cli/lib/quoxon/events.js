@@ -280,7 +280,7 @@ export function delegateInfo(ev) {
   if (ev.tool !== 'delegate_to_agent') return {};
   const id = ev.agent_id || (String(ev.summary || '').match(/\bagent_id=(\S+)/) || [])[1] || null;
   if (!id) return {};
-  return { agentId: id, agentName: ev.agent_name || id, ...(ev.task_gist ? { taskGist: ev.task_gist } : {}), ...(ev.dragon === true ? { dragon: true } : {}) };
+  return { agentId: id, agentName: ev.agent_name || id, ...(ev.task_gist ? { taskGist: ev.task_gist } : {}), ...(ev.dragon === true ? { dragon: true, ...(Number.isFinite(ev.dragonRows) ? { dragonRows: ev.dragonRows } : {}), ...(typeof ev.dragonStage === 'string' ? { stage: ev.dragonStage } : {}) } : {}) };
 }
 
 function upsertTool(s, ev, patch) {
@@ -362,7 +362,7 @@ function endTurn(s, status, now) {
     ...n, turn: null, pending, steering,
     // Only a confirmed-completed turn drains the queue; failed, interrupted or unconfirmed turns leave
     // the pending items visible for the human to send.
-    autoDrain: status === 'completed' && pending.length > 0
+    autoDrain: status === 'completed' && pending.length > 0 && !pending[0].held // a held item (kept across an org switch) only sends by hand
   };
 }
 
@@ -455,8 +455,9 @@ function reduceInner(s, a) {
       return { ...s, history: [...s.history, { id: nid(), kind: 'aocl', table: true, sum: s.lastAocl || null }] };
     case 'history.add': // restored turns (/resume): ordinary history items, plus their answers for /copy
       return { ...s, history: [...s.history, ...(a.items || []).map(i => ({ id: nid(), ...i }))], answers: [...(s.answers || []), ...(a.answers || [])].slice(-20) };
-    case 'history.reset': // /clear: a fresh screen; nothing on the server is touched
-      return s.turn ? s : { ...s, history: [], blocks: [], answers: [] };
+    case 'history.reset': // /clear: a fresh screen; nothing on the server is touched. keepSlot (org switch, quox#2310):
+      // the slot chat is not the old org's conversation, so it stays; only the turns go
+      return s.turn ? s : { ...s, history: a.keepSlot ? s.history.filter((it) => it.kind === 'slotmsg') : [], blocks: [], answers: [] };
     case 'ctx':
       return { ...s, ctx: { ...s.ctx, ...a.ctx } };
     case 'resume': { // QUOXON J2: open an existing conversation; its saved turns become the visible history
@@ -477,6 +478,22 @@ function reduceInner(s, a) {
       return { ...s, pending: s.pending.filter(p => p.id !== a.id) };
     case 'queue.shift':
       return { ...s, pending: s.pending.slice(1), autoDrain: false };
+    case 'queue.org': { // Codex review 2026-12-21 (P1): an org switch parks this org's queue and brings back the new org's, never auto-sent
+      const byOrg = { ...(s.pendingByOrg || {}) };
+      if (!a.from) { // VULCAN 2026-12-22: no current org id, so nothing to park under; keep this window's queue, append any parked one
+        const parked = (a.to && byOrg[a.to]) || [];
+        if (a.to) delete byOrg[a.to];
+        const n = { ...s, pending: [...s.pending.map(p => ({ ...p, held: true })), ...parked], pendingByOrg: byOrg, autoDrain: false };
+        const k = s.pending.length;
+        return k ? note(n, `${k} queued message${k === 1 ? '' : 's'} stayed in this window's queue, held: ${k === 1 ? 'it will' : 'they will'} not send on ${k === 1 ? 'its' : 'their'} own. Press Enter on an empty composer to send the next one.`, 'warn') : n;
+      }
+      byOrg[a.from] = s.pending;
+      const back = (a.to && byOrg[a.to]) || [];
+      if (a.to) delete byOrg[a.to];
+      const n = { ...s, pending: back, pendingByOrg: byOrg, autoDrain: false };
+      const k = s.pending.length;
+      return k ? note(n, `${k} queued message${k === 1 ? '' : 's'} stayed with ${a.fromName || a.from || 'the old org'}; ${k === 1 ? 'it comes' : 'they come'} back, unsent, when you switch back.`, 'warn') : n;
+    }
     case 'queue.pop': // Up pulls the last item back to the composer
       return { ...s, pending: s.pending.slice(0, -1) };
     case 'steer.add':
@@ -486,7 +503,7 @@ function reduceInner(s, a) {
       if (!item) return s;
       const n = note({ ...s, steering: s.steering.filter(x => x.id !== a.id), pending: [...s.pending, { id: item.id, text: item.text }] },
         a.reason || 'Steering is not available for this turn; queued instead.', 'warn');
-      return { ...n, autoDrain: !n.turn };
+      return { ...n, autoDrain: !n.turn && !n.pending[0]?.held };
     }
     case 'steer.failed': { // ambiguous or denied: never auto-queued; the text goes back to the draft (the app does that)
       if (!s.steering.some(x => x.id === a.id)) return s;

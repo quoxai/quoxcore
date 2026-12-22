@@ -43,6 +43,12 @@ const KUMA_EVENTS = Object.freeze({
 // Recalled from the 1.23.x source; not re-checked against a live instance in P7. It is kept OUT of the
 // frozen KUMA_EVENTS map (an existing test pins that map exactly) and lives in this one constant.
 const KUMA_BEATS_EVENT = 'getMonitorBeats';
+// NQ-KUMA-4 (quox#2217): add a notification channel. Kuma 1.23 server.js:
+//   socket.on("addNotification", async (notification, notificationID, callback) => { ... callback({ ok: true, msg: "Saved", id }) })
+// notificationID null = a new notification. Kept OUT of the frozen KUMA_EVENTS map (a test pins that map exactly).
+const KUMA_ADD_NOTIFICATION_EVENT = 'addNotification';
+const QUOX_HOOK_PATH_RE = /^\/api\/v1\/kuma\/hooks\/kh_[0-9a-f]{16}$/;
+const QUOX_HOOK_SECRET_RE = /^kks_[A-Za-z0-9_-]{16,128}$/;
 const BEAT_STATE = Object.freeze({ 0: 'down', 1: 'up', 2: 'pending', 3: 'maintenance' });
 const MAX_BEATS_PERIOD_HOURS = 24 * 366;
 
@@ -286,6 +292,26 @@ function normalizeNotifications(list) {
   }));
 }
 
+/**
+ * NQ-KUMA-4: the webhook notifications in a `notificationList` push, reduced to {id, name, active, isDefault, path}
+ * where path is ONLY the pathname of the webhook URL (no host, query or headers). Used to find a notification that
+ * already posts to a Quox hook; nothing else from `config` is read, kept or returned.
+ */
+function webhookPaths(list) {
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const n of list) {
+    if (!n || n.id == null) continue;
+    let path = null;
+    try {
+      const cfg = typeof n.config === 'string' ? JSON.parse(n.config) : (n.config || {});
+      if (cfg && cfg.type === 'webhook' && typeof cfg.webhookURL === 'string') path = new URL(cfg.webhookURL).pathname.replace(/\/+$/, '');
+    } catch { path = null; }
+    if (path) out.push({ id: Number(n.id), name: n.name == null ? null : String(n.name).slice(0, 80), active: n.active === undefined ? true : !!Number(n.active), isDefault: !!Number(n.isDefault ?? n.is_default ?? 0), path });
+  }
+  return out;
+}
+
 /** Active default notifications as Kuma's notificationIDList shape ({id: true}). */
 function defaultAlertIds(notifs) {
   const out = {};
@@ -480,18 +506,38 @@ function createKumaAdminClient(creds, opts = {}) {
           maintWaiters.push((l) => { clearTimeout(timer); resolve(l); });
         });
         // Kuma pushes `notificationList` during login; ids/names/flags only, config (secrets) dropped at once.
-        let notifs; const notifWaiters = [];
-        socket.on('notificationList', (l) => { notifs = normalizeNotifications(l); notifWaiters.splice(0).forEach((w) => w(notifs)); });
+        let notifs; const notifWaiters = []; let hookPaths = null;
+        socket.on('notificationList', (l) => { notifs = normalizeNotifications(l); hookPaths = webhookPaths(l); notifWaiters.splice(0).forEach((w) => w(notifs)); });
+        const webhookByPath = (p) => (hookPaths || []).find((n) => n.path === p) || null;
         const waitNotifs = () => new Promise((resolve) => {
           if (notifs !== undefined) { resolve(notifs); return; }
           const timer = setTimeout(() => resolve(null), Math.min(1500, Math.max(20, Math.floor(T.opMs / 4))));
           notifWaiters.push((n) => { clearTimeout(timer); resolve(n); });
         });
+        // NQ-KUMA-11: Kuma pushes `uptime` (monitorID, periodHours, ratio 0..1) for 24 and 720 after login
+        // (Monitor.sendStats in afterLogin). The board reads the 720h (30d) figure from here instead of
+        // pulling 30 days of heartbeats. Best effort: a value that has not arrived is unknown (null).
+        const uptimes = new Map(); const uptimeWaiters = [];
+        socket.on('uptime', (monitorID, period, value) => {
+          const n = Number(value);
+          if (!Number.isFinite(n)) return;
+          uptimes.set(`${monitorID}_${period}`, n);
+          uptimeWaiters.slice().forEach((w) => w());
+        });
+        const waitUptimes = (ids, period, ms) => new Promise((resolve) => {
+          const done = () => ids.every((id) => uptimes.has(`${id}_${period}`));
+          const read = () => Object.fromEntries(ids.map((id) => [id, uptimes.has(`${id}_${period}`) ? uptimes.get(`${id}_${period}`) : null]));
+          if (done()) { resolve(read()); return; }
+          let timer = null;
+          const w = () => { if (!done()) return; clearTimeout(timer); const i = uptimeWaiters.indexOf(w); if (i >= 0) uptimeWaiters.splice(i, 1); resolve(read()); };
+          timer = setTimeout(() => { const i = uptimeWaiters.indexOf(w); if (i >= 0) uptimeWaiters.splice(i, 1); resolve(read()); }, Math.max(0, ms));
+          uptimeWaiters.push(w);
+        });
         await waitConnect(socket);
         await login(socket);
         const profile = profileFromVersion(((await waitInfo()) || {}).version);
         if (!profile.known) console.warn('[uptimeKuma] server version unknown (no info.version after login); using the Kuma 1.x protocol profile');
-        return fn({ socket, waitList, waitNotifs, nextMaintList, profile, serverTime });
+        return fn({ socket, waitList, waitNotifs, nextMaintList, profile, serverTime, webhookByPath, waitUptimes });
       })();
       const guard = new Promise((_, reject) => {
         sessionTimer = setTimeout(() => reject(new KumaAdminError('timeout', `Uptime Kuma session exceeded ${T.sessionMs}ms`)), T.sessionMs);
@@ -618,6 +664,47 @@ function createKumaAdminClient(creds, opts = {}) {
       });
     },
 
+    /**
+     * NQ-KUMA-11: everything `quox kuma board` draws, in ONE session: per monitor the live state (as
+     * liveStatus), its last `limit` beats ({status, ping, time}, oldest first), avgPing over the beat
+     * window (`hours`), uptime24h from the beats, and uptime30d from Kuma's own pushed 720h figure
+     * (null when Kuma did not send it within `settleMs`). Read-only.
+     */
+    async boardWithMeta(opts = {}) {
+      const hours = validateBeatsPeriod(opts.hours == null ? 24 : opts.hours);
+      const limit = Math.max(1, Math.min(200, Number.isInteger(opts.limit) ? opts.limit : 50));
+      const settleMs = Number.isFinite(opts.settleMs) ? opts.settleMs : 2500;
+      return withSession(async ({ socket, waitList, profile, waitUptimes }) => {
+        const list = await waitList();
+        const mons = Object.values(list || {}).map(normalizeMonitor).filter(Boolean);
+        const out = [];
+        for (const m of mons) {
+          const beats = m.id == null ? [] : await fetchBeats(socket, validateMonitorId(m.id), hours);
+          const last = beats.length ? beats[beats.length - 1] : null;
+          let up = 0; let down = 0; let pingSum = 0; let pingN = 0;
+          for (const b of beats) {
+            if (b.status === 1) up += 1; else if (b.status === 0) down += 1;
+            if (b.ping != null && Number.isFinite(b.ping)) { pingSum += b.ping; pingN += 1; }
+          }
+          out.push({
+            id: m.id, name: m.name, type: m.type, target: m.target || targetOf(m.type, m.url, m.hostname, m.port), active: m.active,
+            status: m.active === false ? 'paused' : (last ? BEAT_STATE[last.status] : 'unknown'),
+            ping: last && last.ping != null ? last.ping : null,
+            avgPing: pingN ? Math.round(pingSum / pingN) : null,
+            message: last && last.msg ? last.msg : null,
+            time: last ? last.time : null,
+            uptime24h: up + down > 0 ? ((up / (up + down)) * 100).toFixed(2) : null,
+            uptime30d: null,
+            beats: beats.slice(-limit).map((b) => ({ status: b.status, ping: b.ping, time: b.time })),
+          });
+        }
+        const ids = out.map((m) => m.id).filter((id) => id != null);
+        const u30 = ids.length ? await waitUptimes(ids, 720, settleMs) : {};
+        for (const m of out) if (u30[m.id] != null) m.uptime30d = (u30[m.id] * 100).toFixed(2);
+        return { monitors: out, kumaVersion: profile.version, hours, limit };
+      });
+    },
+
     async getMonitor(id) {
       const mid = validateMonitorId(id);
       return withSession(async ({ socket, waitNotifs }) => {
@@ -659,6 +746,46 @@ function createKumaAdminClient(creds, opts = {}) {
           return { id: mid, name: cur.name ?? null, alerts: alertsOf({ notificationIDList: next }, notifs), changed: true, ...ackNote(profile, res) };
         }
         return { id: mid, name: cur.name ?? null, alerts: alertsOf({ notificationIDList: next }, notifs), changed: false };
+      });
+    },
+
+    /**
+     * NQ-KUMA-4 (quox#2217): register a Quox Kuma alert hook as a DEFAULT webhook notification (applyExisting false:
+     * existing monitors are attached one approval at a time with wireDefaultAlerts). Idempotent: a webhook already
+     * posting to this hook path is returned as {created:false} and mintSecret is never called. Otherwise mintSecret()
+     * supplies the hook secret JUST IN TIME; it goes to Kuma in the X-Quox-Kuma-Secret header the intake verifies and
+     * is never returned, logged or put in an error.
+     * @param {{name:string, url:string, hookPath:string, mintSecret:()=>Promise<string>|string}} p
+     */
+    async addQuoxHookNotification(p) {
+      const { name, url, hookPath, mintSecret } = p || {};
+      if (typeof hookPath !== 'string' || !QUOX_HOOK_PATH_RE.test(hookPath)) throw new KumaAdminError('invalid_input', 'hookPath must be /api/v1/kuma/hooks/<hook id>');
+      let u;
+      try { u = new URL(String(url || '')); } catch { u = null; }
+      if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password || u.search || u.hash || u.pathname !== hookPath) {
+        throw new KumaAdminError('invalid_input', 'url must be an http(s) URL whose path is the hook path, with no credentials or query');
+      }
+      if (typeof name !== 'string' || !name.trim() || name.length > 80) throw new KumaAdminError('invalid_input', 'name must be 1..80 characters');
+      if (typeof mintSecret !== 'function') throw new KumaAdminError('invalid_input', 'mintSecret is required');
+      return withSession(async ({ socket, profile, waitNotifs, webhookByPath }) => {
+        const notifs = await waitNotifs();
+        if (!notifs) throw new KumaAdminError('kuma_error', 'Uptime Kuma sent no notification list, so an existing Quox notification cannot be ruled out');
+        const have = webhookByPath(hookPath);
+        if (have) return { id: have.id, name: have.name, created: false, isDefault: have.isDefault, active: have.active };
+        let secret = await mintSecret();
+        if (typeof secret !== 'string' || !QUOX_HOOK_SECRET_RE.test(secret)) throw new KumaAdminError('invalid_input', 'the minted hook secret has the wrong shape');
+        const payload = {
+          name: name.trim(),
+          type: 'webhook',
+          isDefault: true,
+          applyExisting: false,
+          webhookURL: u.toString(),
+          webhookContentType: 'json',
+          webhookAdditionalHeaders: JSON.stringify({ 'X-Quox-Kuma-Secret': secret }),
+        };
+        secret = null;
+        const res = await ackOpN(socket, KUMA_ADD_NOTIFICATION_EVENT, [payload, null]);
+        return { id: res.id ?? null, name: payload.name, created: true, isDefault: true, ...ackNote(profile, res) };
       });
     },
 
@@ -808,6 +935,7 @@ module.exports = {
   KumaAdminError,
   KUMA_EVENTS,
   KUMA_BEATS_EVENT,
+  KUMA_ADD_NOTIFICATION_EVENT,
   normalizeBeat,
   MONITOR_TYPES,
   validateMonitorInput,

@@ -15,6 +15,21 @@
  *                                                      contradicting evidence lowers confidence a band; nothing is deleted
  *   predict <target> "<statement>" --due <iso> [--hypothesis <id>]
  *   resolve <prediction> --outcome right|wrong|cannot_determine --why
+ *   variables                                          the org's variable catalogue (name, type, unit, currency)
+ *   variable define <name> --type number|money|text|bool [--unit] [--currency]
+ *                                                      define a variable once for every target (never edited)
+ *   compare [--kind <kind>] [--vars a,b] [--json]      the matrix: rows = targets (your self row first), cols =
+ *                                                      variables, each cell the newest value with last-seen and source
+ *   source add <target> <url> --var <name> [--near <text>]
+ *                                                      watch a public page for one variable (the host must be on the
+ *                                                      org's trusted research list: quox research domains add <host>)
+ *   source list [--target <id>]                        the watched sources, with the last saved copy
+ *   source remove <source> --why                       stop watching (kept, marked removed)
+ *   refresh <target>                                   read every watched source now through the governed web reader:
+ *                                                      each value is recorded citing the research read, the page text
+ *                                                      is kept as a saved copy, a changed value is a change event
+ *   snapshot <id>                                      one saved copy: the page text that was read
+ *   changes [--target <id>]                            change events, newest first
  *   withdraw <kind> <id> --why                         undo an add (kind: target, state, hypothesis, evidence,
  *                                                      prediction): the record is kept and marked withdrawn, and no
  *                                                      longer shows or counts. Only whoever added it, or an org owner
@@ -31,7 +46,9 @@ import { QuoxError } from '../core/errors.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { announce, announceFailure } from '../core/announce.js';
 
-const KINDS = ['competitor', 'supplier', 'market', 'other'];
+// `self` is your own org (one per org), so compare has an "us" row.
+const KINDS = ['competitor', 'supplier', 'market', 'other', 'self'];
+const VALUE_TYPES = ['number', 'money', 'text', 'bool'];
 const BANDS = ['low', 'medium', 'high'];
 const STATUSES = ['open', 'supported', 'contradicted', 'retired'];
 const OUTCOMES = ['right', 'wrong', 'cannot_determine'];
@@ -127,13 +144,53 @@ function printModel(m) {
   }
 }
 
+// One matrix cell for the table: the value, and for numbers and money the difference from your own row.
+function cellText(c, v) {
+  if (!c) return '-';
+  let t = c.value === null || c.value === undefined ? String(c.raw ?? '') : (typeof c.value === 'boolean' ? (c.value ? 'yes' : 'no') : String(c.value));
+  if (typeof c.delta_vs_self === 'number' && (v.type === 'number' || v.type === 'money')) t += ` (${c.delta_vs_self > 0 ? '+' : ''}${c.delta_vs_self} vs us)`;
+  return t;
+}
+const varHeader = (v) => {
+  const what = [v.currency, v.unit].filter(Boolean).join(' ');
+  return what ? `${v.name} (${what})` : v.name;
+};
+
+export function printMatrix(data) {
+  const vars = data.variables || [];
+  const rows = data.rows || [];
+  if (!rows.length) { console.log('No watch targets to compare. Add one with quox intel add-target (use --kind self for your own org).'); return; }
+  if (!vars.length) { console.log('Nothing observed yet. Define a variable with quox intel variable define, then record values with quox intel observe.'); return; }
+  const keys = vars.map((_, i) => `v${i}`);
+  formatOutput({
+    columns: ['target', ...keys],
+    headers: ['Target', ...vars.map(varHeader)],
+    rows: rows.map((r) => {
+      const out = { target: `${r.target.name}${r.target.kind === 'self' ? ' (us)' : ''}` };
+      vars.forEach((v, i) => { out[keys[i]] = cellText(r.cells[v.name], v); });
+      return out;
+    }),
+  }, { raw: data });
+  if (!data.self_target_id) console.log('\nNo self row yet: add your own org with quox intel add-target --kind self --name <your name> to see differences.');
+  console.log('\nLast seen and source per cell:');
+  for (const r of rows) {
+    for (const v of vars) {
+      const c = r.cells[v.name];
+      if (!c) continue;
+      const src = (c.sources || []).map((e) => `${e.kind}:${e.ref}`).join(', ') || 'no source given';
+      console.log(`  ${r.target.name} · ${v.name}: ${cellText(c, v)}  seen ${day(c.observed_at)}  [${src}]`);
+    }
+  }
+}
+
 export function registerIntelCommands(program, ctx) {
   const { client, auth } = ctx;
   const vctx = { client, auth };
 
   const intel = program
     .command('intel')
-    .description('The intelligence model of what your org watches (competitors, suppliers, markets): tracked variables, hypotheses with evidence for and against, predictions');
+    .alias('rivals')
+    .description('QuoxRivals (also `quox rivals`): the intelligence model of what your org watches (competitors, suppliers, markets): tracked variables, hypotheses with evidence for and against, predictions');
 
   intel
     .command('targets')
@@ -307,6 +364,188 @@ export function registerIntelCommands(program, ctx) {
       const p = (data && data.prediction) || {};
       announce('quox', `prediction ${id} resolved`, { result: p.outcome || outcome });
       console.log(`Prediction ${id} resolved: ${p.outcome || outcome}.`);
+      return undefined;
+    });
+
+  intel
+    .command('variables')
+    .description('List your org\'s variable catalogue: each variable\'s type (number, money, text, bool), unit and currency')
+    .action(async () => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('intel.variables');
+      const data = await client.get(ep.path, { service: ep.service });
+      if (isJson(program)) return printJson(data);
+      const rows = (data && data.variables) || [];
+      formatOutput({
+        columns: ['id', 'name', 'type', 'unit', 'currency', 'created'],
+        headers: ['ID', 'Name', 'Type', 'Unit', 'Currency', 'Created'],
+        rows: rows.map((r) => ({ ...r, unit: r.unit || '', currency: r.currency || '', created: day(r.created_at) })),
+      }, { raw: rows, quietColumn: 'name', emptyMessage: 'No variables defined yet. Untyped observations compare as text; define one with quox intel variable define.' });
+      return undefined;
+    });
+
+  const variable = intel.command('variable').description('The org\'s variable catalogue: define a typed variable shared by every target');
+  variable
+    .command('define')
+    .description('Define a variable once for every target, with its type (number, money, text, bool), unit and, for money, currency. A definition is never edited')
+    .argument('<name>', 'the variable name, e.g. monthly_price')
+    .option('--type <type>', VALUE_TYPES.join(', '))
+    .option('--unit <unit>', 'what it counts or per what, e.g. devices or per month')
+    .option('--currency <code>', 'for money: a three-letter ISO code, e.g. USD')
+    .action(async (name, options) => {
+      const type = band(options.type, '--type', VALUE_TYPES);
+      if (!type) throw new QuoxError(`--type is required: one of ${VALUE_TYPES.join(', ')}`);
+      if (type === 'money' && !(typeof options.currency === 'string' && options.currency.trim())) throw new QuoxError('--currency is required for a money variable (e.g. USD)');
+      const body = { name, type };
+      if (typeof options.unit === 'string' && options.unit.trim()) body.unit = options.unit.trim();
+      if (typeof options.currency === 'string' && options.currency.trim()) body.currency = options.currency.trim().toUpperCase();
+      const data = await postTo(vctx, 'intel.variableDefine', null, body, `define variable ${name}`);
+      if (isJson(program)) return printJson(data);
+      const v = (data && data.variable) || {};
+      announce('quox', `variable ${v.name || name} defined`, { result: [v.type || type, v.currency, v.unit].filter(Boolean).join(' · ') });
+      console.log(`Defined ${v.name || name} as ${v.type || type}${v.currency ? ` in ${v.currency}` : ''}${v.unit ? ` (${v.unit})` : ''}.`);
+      return undefined;
+    });
+
+  intel
+    .command('compare')
+    .description('Compare your watch targets side by side: rows are targets (your own self row first), columns are variables, each cell the newest value with when it was last seen and its source')
+    .option('--kind <kind>', `only targets of this kind (your self row is always included): ${KINDS.join(', ')}`)
+    .option('--vars <names>', 'only these variables, comma separated, in this order')
+    .option('--json', 'print the matrix as JSON')
+    .action(async (options) => {
+      auth.requireAuth();
+      band(options.kind, '--kind', KINDS);
+      const query = {};
+      if (options.kind) query.kind = options.kind;
+      if (typeof options.vars === 'string') {
+        const names = options.vars.split(',').map((v) => v.trim()).filter(Boolean);
+        if (!names.length) throw new QuoxError('--vars needs at least one variable name');
+        query.vars = names.join(',');
+      }
+      const ep = resolveEndpoint('intel.compare');
+      const data = await client.get(ep.path, { service: ep.service, query });
+      if (options.json || isJson(program)) return printJson(data);
+      printMatrix(data || {});
+      return undefined;
+    });
+
+  const source = intel.command('source').description('Watched sources: public pages a target\'s value is read from on refresh');
+  source
+    .command('add')
+    .description('Watch a public page for one catalogued variable of a target. The host must be on your org\'s trusted research list (quox research domains add <host>)')
+    .argument('<target>', 'watch target id')
+    .argument('<url>', 'the public http(s) page, e.g. a pricing page')
+    .option('--var <name>', 'the catalogued variable the page gives (quox intel variables)')
+    .option('--near <text>', 'text on the page the value follows, e.g. "Monthly plan"')
+    .action(async (id, url, options) => {
+      const variable = need(options.var, '--var', 'the catalogued variable this page gives');
+      if (!/^https?:\/\//i.test(String(url || '').trim())) throw new QuoxError('<url> must be an http(s) url');
+      const body = { url: String(url).trim(), variable };
+      if (typeof options.near === 'string' && options.near.trim()) body.anchor = options.near.trim();
+      const data = await postTo(vctx, 'intel.sourceAdd', id, body, `watch ${body.url} on ${id}`);
+      if (isJson(program)) return printJson(data);
+      const s = (data && data.source) || {};
+      announce('quox', `source ${s.id || '?'} added`, { result: `${s.variable || variable} · ${s.url || body.url}` });
+      console.log(`Watching ${s.url || body.url} for ${s.variable || variable} on ${id} as ${s.id || '?'}. Read it now with quox intel refresh ${id}.`);
+      return undefined;
+    });
+  source
+    .command('list')
+    .description('List watched sources (all, or one target\'s), with when each was last read')
+    .option('--target <id>', 'only this watch target')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('intel.sources');
+      const data = await client.get(ep.path, { service: ep.service, query: options.target ? { target: String(options.target) } : {} });
+      if (isJson(program)) return printJson(data);
+      const rows = (data && data.sources) || [];
+      formatOutput({
+        columns: ['id', 'target_id', 'variable', 'url', 'anchor', 'last_read'],
+        headers: ['ID', 'Target', 'Variable', 'URL', 'Near', 'Last read'],
+        rows: rows.map((r) => ({ ...r, anchor: r.anchor || '', last_read: r.last_snapshot ? `${day(r.last_snapshot.fetched_at)} (${r.last_snapshot.id})` : 'never' })),
+      }, { raw: rows, quietColumn: 'id', emptyMessage: 'No watched sources. Add one with quox intel source add <target> <url> --var <name>.' });
+      return undefined;
+    });
+  source
+    .command('remove')
+    .description('Stop watching a source. It is kept, marked removed with your reason; its saved copies and values stay. Only whoever added it, or an org owner or admin')
+    .argument('<source>', 'source id (quox intel source list)')
+    .option('--why <text>', 'why you are removing it, kept with the removal')
+    .action(async (id, options) => {
+      const reason = need(options.why, '--why', 'it is kept with the removal');
+      const data = await postTo(vctx, 'intel.sourceRemove', id, { reason }, `remove source ${id}`);
+      if (isJson(program)) return printJson(data);
+      const r = (data && data.removal) || {};
+      announce('quox', `source ${id} removed`, { result: r.id || '?' });
+      console.log(`Stopped watching ${id} (${r.id || '?'}).`);
+      return undefined;
+    });
+
+  intel
+    .command('refresh')
+    .description('Read every watched source of a target now through the governed web reader: each value is recorded citing the research read, the page text is kept as a saved copy, and a changed value is recorded as a change event')
+    .argument('<target>', 'watch target id')
+    .action(async (id) => {
+      const data = await postTo(vctx, 'intel.refresh', id, {}, `refresh ${id}`);
+      if (isJson(program)) return printJson(data);
+      const results = (data && data.results) || [];
+      const c = (data && data.counts) || {};
+      if (!results.length) {
+        console.log(`No watched sources on ${id}, so nothing was read. Add one with quox intel source add ${id} <url> --var <name>.`);
+        return undefined;
+      }
+      for (const r of results) {
+        const where = `${r.variable} from ${r.url}`;
+        if (r.status === 'changed') console.log(`  changed    ${where}: ${r.previous_value} -> ${r.value}  [research_read:${r.research_read_id}, copy ${r.snapshot_id}, change ${r.change_id}]`);
+        else if (r.status === 'recorded' || r.status === 'unchanged') console.log(`  ${r.status.padEnd(10)} ${where}: ${r.value}  [research_read:${r.research_read_id}, copy ${r.snapshot_id}]`);
+        else if (r.status === 'not_found') console.log(`  not found  ${where}: ${r.reason} (page saved as ${r.snapshot_id})`);
+        else console.log(`  ${r.status.padEnd(10)} ${where}: ${r.reason || r.error}`);
+      }
+      const bad = (c.refused || 0) + (c.failed || 0);
+      const summary = ['recorded', 'unchanged', 'changed', 'not_found', 'refused', 'failed'].filter((k) => c[k]).map((k) => `${c[k]} ${k.replace('_', ' ')}`).join(', ');
+      if (bad) {
+        announceFailure('quox', `refresh ${id}`, new QuoxError(summary));
+        process.exitCode = 1;
+      } else {
+        announce('quox', `refreshed ${id}`, { result: summary });
+      }
+      return undefined;
+    });
+
+  intel
+    .command('snapshot')
+    .description('Show one saved copy: the page text the governed web reader returned for a refresh, with its research read and content hash')
+    .argument('<id>', 'snapshot id (from quox intel refresh or source list)')
+    .action(async (id) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('intel.snapshot', { id });
+      const data = await client.get(ep.path, { service: ep.service });
+      if (isJson(program)) return printJson(data);
+      const s = (data && data.snapshot) || {};
+      formatDetail({ id: s.id, url: s.url, final_url: s.final_url || '', title: s.title || '', fetched: day(s.fetched_at), research_read: s.research_read_id, content_hash: s.content_hash, truncated: s.truncated ? 'yes' : 'no' }, { title: 'Saved copy' });
+      console.log('');
+      if (s.content_pruned) {
+        console.log(`This copy's text was pruned: only the newest ${s.copies_kept || 'few'} versions of a source's page keep their text. The research read and content hash above still cite what was read.`);
+      } else console.log(s.content || '');
+      return undefined;
+    });
+
+  intel
+    .command('changes')
+    .description('List recorded value changes (a refresh that read a different value than before), newest first')
+    .option('--target <id>', 'only this watch target')
+    .action(async (options) => {
+      auth.requireAuth();
+      const ep = resolveEndpoint('intel.changes');
+      const data = await client.get(ep.path, { service: ep.service, query: options.target ? { target: String(options.target) } : {} });
+      if (isJson(program)) return printJson(data);
+      const rows = (data && data.changes) || [];
+      formatOutput({
+        columns: ['at', 'target_id', 'variable', 'from_value', 'to_value', 'snapshot_id'],
+        headers: ['When', 'Target', 'Variable', 'From', 'To', 'Saved copy'],
+        rows: rows.map((r) => ({ ...r, at: day(r.at), snapshot_id: r.snapshot_id || '' })),
+      }, { raw: rows, quietColumn: 'at', emptyMessage: 'No changes recorded yet.' });
       return undefined;
     });
 

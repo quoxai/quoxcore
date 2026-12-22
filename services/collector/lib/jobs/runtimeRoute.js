@@ -128,6 +128,8 @@ function createCollectorRuntimeHandler({
     const base = {
       success: true,
       generated_at: t,
+      // COLLECTOR-RES P1a: which process role answered (all, api or worker; lib/jobs/collectorRole.js).
+      role: (jobs.snapshot() || {}).role || 'all',
       state: boot.state,
       loop: { ...boot.loop, watchdog_p99_ms: wd.p99_lag_ms ?? null, watchdog_max_ms: wd.max_lag_ms ?? null },
       boot: boot.boot,
@@ -158,6 +160,9 @@ function createCollectorRuntimeHandler({
         degraded_reasons: boot.degraded_reasons || [],
         ...(readModel ? { read_model: operatorReadModel() } : {}),
         ...(typeof feedScheduler === 'function' ? { feed_scheduler: (() => { try { return feedScheduler() || null; } catch { return null; } })() } : {}),
+        // COLLECTOR-RES 2026-12-11: where collector-runtime.db's WAL checkpoint runs (worker thread or the main
+        // connection) and the last one reported. Operator view only (it describes the instance's disk, not an org).
+        ...(store && typeof store.checkpointing === 'function' ? { runtime_store: (() => { try { return store.checkpointing() || null; } catch { return null; } })() } : {}),
       });
     }
 

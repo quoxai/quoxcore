@@ -42,13 +42,17 @@ export function isUnavailable(err) {
 }
 
 /** Build the /contacts query string. Empty values are dropped. */
-export function buildListQuery({ q, status, limit = 200 } = {}) {
+export function buildListQuery({ q, status, limit = 200, offset } = {}) {
   const p = new URLSearchParams();
   if (q) p.set('q', q);
   if (status) p.set('status', status);
   if (limit) p.set('limit', String(limit));
+  if (offset) p.set('offset', String(offset));
   return p.toString();
 }
+
+/** The server caps a page (100 rows today); stop after this many pages so a runaway total cannot loop forever. */
+export const LIST_MAX_PAGES = 50;
 
 /** Same-origin URL of a contact's photo (human session only); `v` is the card's photo_v, which busts the browser cache on change. */
 export const PHOTO_MAX_BYTES = 2 * 1024 * 1024;
@@ -58,8 +62,21 @@ export function photoUrl(id, v) {
 }
 
 export const api = {
-  /** -> { contacts: Card[] } */
-  listContacts(params) { return call(`/contacts?${buildListQuery(params)}`); },
+  /**
+   * -> { contacts: Card[], total }. Pages with offset until it holds `total` rows, so the whole book shows,
+   * not just the server's first page. Stops on an empty page or after LIST_MAX_PAGES.
+   */
+  async listContacts(params = {}) {
+    const first = await call(`/contacts?${buildListQuery(params)}`);
+    const contacts = [...(first?.contacts || [])];
+    const total = Number.isInteger(first?.total) ? first.total : contacts.length;
+    for (let page = 1; page < LIST_MAX_PAGES && contacts.length < total; page++) {
+      const next = await call(`/contacts?${buildListQuery({ ...params, offset: contacts.length })}`);
+      if (!next?.contacts?.length) break;
+      contacts.push(...next.contacts);
+    }
+    return { ...first, contacts, total };
+  },
   /** -> { candidates: [Card & {confidence, match}], ambiguous, hint? } */
   search(q) { return call(`/search?q=${enc(q)}`); },
   /** -> { contact: Card } */

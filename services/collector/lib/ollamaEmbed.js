@@ -93,11 +93,28 @@ function resolveOllamaEmbedModel(orgId, requested) {
   return typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : DEFAULT_OLLAMA_EMBED_MODEL;
 }
 
+// Refusals that reached the egress / watch-only decision; each is one inference_calls row (outcome refused).
+const REFUSED_BEFORE_SEND = new Set(['blocked_egress', 'host_no_auto_route', 'host_protected', 'protected_list_unavailable']);
+
 async function resolveAndCheck(orgId, deps) {
   const vault = { resolveCredentials: deps.resolveCredentials || _vaultDeps.resolveCredentials, resolveCredentialById: deps.resolveCredentialById || _vaultDeps.resolveCredentialById };
   let cfg;
   try { cfg = await O.resolveOllamaConfig(orgId, vault); } catch { cfg = { ok: false, error: 'vault_unavailable' }; }
   if (!cfg.ok) return { ok: false, error: cfg.error };
+  // QLLAMA watch-only hosts: an embed is an automatic use of the org's host, so a no_auto_route host is refused, and
+  // so is a host on the protected-host list (lib/protectedHosts.js, action 'route'; an unreadable list or a name that
+  // cannot be resolved for the check refuses too). Nothing is sent in any of these cases.
+  const where = { host: cfg.host, origin: cfg.origin, credentialId: cfg.credentialId };
+  if (cfg.noAutoRoute === true) {
+    return { ok: false, error: 'host_no_auto_route', message: `Ollama at ${cfg.host} is marked no auto route, so it is not used automatically for embeddings; nothing was sent.`, ...where };
+  }
+  const prot = await require('./qllama/protectedCheck.js').checkProtected({ url: cfg.baseUrl, action: 'route', protectedHosts: deps.protectedHosts || _vaultDeps.protectedHosts || null });
+  if (!prot.ok && prot.error === 'host_protected') {
+    return { ok: false, error: 'host_protected', message: `Ollama at ${cfg.host} is a protected host (watch only by the owner's policy); nothing was sent.`, ...where };
+  }
+  if (!prot.ok) {
+    return { ok: false, error: 'protected_list_unavailable', message: 'The protected-host list could not be read (or the host name could not be resolved to check it), so nothing was sent.', ...where };
+  }
   try {
     await O.assertOllamaEgress(cfg.baseUrl, { allowPrivateOrigin: cfg.allowPrivateOrigin, ...(deps.egress || {}) });
   } catch (e) {
@@ -134,7 +151,7 @@ async function embedWithOllama(text, { orgId = null, model = null, timeoutMs = 1
   const call = { orgId, agentId: caller || null, kind: 'embed', provider: 'ollama', hostId: null, hostOrigin: null, model: null, queueWaitMs: null, latencyMs: null };
   const record = (outcome, extra = {}) => { try { recordInferenceCall({ ...call, outcome, ...extra }); } catch { /* never reaches the embed path */ } };
   if (!r.ok) {
-    if (r.error === 'blocked_egress') record('refused', { errorCode: 'blocked_egress', hostId: r.credentialId || null, hostOrigin: r.origin || null, model: resolveOllamaEmbedModel(orgId, model) });
+    if (REFUSED_BEFORE_SEND.has(r.error)) record('refused', { errorCode: r.error, hostId: r.credentialId || null, hostOrigin: r.origin || null, model: resolveOllamaEmbedModel(orgId, model) });
     return fail(r.error, null, r.message || '');
   }
   const ollamaModel = resolveOllamaEmbedModel(orgId, model);

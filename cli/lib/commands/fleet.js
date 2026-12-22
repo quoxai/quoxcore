@@ -425,12 +425,25 @@ export function parseInstallerCollectorUrl(script) {
  * whose message is plain English, never a raw status dump. `fetchImpl` is
  * injectable for tests.
  */
+// #2266: a loaded instance takes 10-23s to answer /install and the .sha256; wait 30s and retry once on a timeout.
+export const ENROL_FETCH_TIMEOUT_MS = 30000;
+
+/** GET `url` with a 30s timeout, retried once when (and only when) that timeout fires. TLS handling is fetch's own. */
+export async function fetchEnrolResource(url, fetchImpl = fetch) {
+  try {
+    return await fetchImpl(url, { signal: AbortSignal.timeout(ENROL_FETCH_TIMEOUT_MS) });
+  } catch (err) {
+    if (!err || (err.name !== 'TimeoutError' && err.name !== 'AbortError')) throw err;
+    return fetchImpl(url, { signal: AbortSignal.timeout(ENROL_FETCH_TIMEOUT_MS) });
+  }
+}
+
 export async function probeEnrolInstaller(base, fetchImpl = fetch) {
   const root = String(base).replace(/\/+$/, '');
   const url = `${root}/install`;
   let resp;
   try {
-    resp = await fetchImpl(url, { signal: AbortSignal.timeout(10000) });
+    resp = await fetchEnrolResource(url, fetchImpl);
   } catch (err) {
     throw new Error(
       `Could not reach ${url} (${err.message}). Check the Quox instance is running and reachable from this machine.`
@@ -783,6 +796,39 @@ export function describeGovernedResult(data) {
     return { ok, pending: false, text, error: raw.error || null };
   }
   return { ok: true, pending: false, text: raw == null ? '' : String(raw), error: null };
+}
+
+/**
+ * quox#2271: sha256 of an ssh_exec input as the approval gate fingerprints it (control fields stripped, keys
+ * sorted, JSON). `fleet enrol --resume` compares it with the approval's input_fingerprint, so an approval for
+ * another host or another command is refused.
+ */
+export function sshExecInputFingerprint(host, command) {
+  return createHash('sha256').update(JSON.stringify({ command, host })).digest('hex');
+}
+
+/**
+ * quox#2271: classify GET /api/v1/approvals/:id/result. `done` carries the approved step's stored output (as
+ * describeGovernedResult), `waiting` means no human decision or still executing, `refused` means it will never
+ * produce a usable result (denied, withdrawn, expired, failed, or outcome unknown).
+ */
+export function approvalOutcome(data) {
+  const status = data && data.status;
+  const hasResult = data && data.result !== null && data.result !== undefined;
+  if (status === 'approved' && hasResult) {
+    if (data.outcome_unknown) return { state: 'refused', reason: 'was approved but its outcome is unknown' };
+    return { state: 'done', described: describeGovernedResult({ result: data.result }) };
+  }
+  if (status === 'pending') return { state: 'waiting', reason: 'still waiting on a human decision' };
+  if (status === 'resuming' || status === 'approved') return { state: 'waiting', reason: 'approved and still executing' };
+  const reasons = {
+    denied: 'was denied',
+    withdrawn: 'was withdrawn',
+    expired: 'has expired',
+    expire_close_failed: 'has expired',
+    error: 'was approved but the step failed',
+  };
+  return { state: 'refused', reason: reasons[status] || `is in state ${status || 'unknown'}` };
 }
 
 /** Fail loudly with the pending-approval detail when a governed step is gated. */
@@ -1596,23 +1642,27 @@ export function registerFleetCommands(program, ctx) {
    * Launch a long step detached and poll its sentinel. Returns
    * { state: 'done'|'failed'|'timeout', exitCode, text }.
    */
-  async function runDetachedStep(hostId, { unit, command, orgOverride, attempts = 30, intervalMs = 10000 }) {
+  async function runDetachedStep(hostId, { unit, command, orgOverride, attempts = 30, intervalMs = 10000, onHeld = null }) {
     const { sentinel, log } = detachedPaths(unit);
+    // quox#2271: a caller may settle a held step itself (wait on the approval and return the step's output).
+    const settle = async (step, described) => {
+      if (!described.pending) return described;
+      if (onHeld) return onHeld(step, described);
+      throw approvalError(step, described);
+    };
 
-    const launch = describeGovernedResult(
+    const launch = await settle(`Launching ${unit}`, describeGovernedResult(
       await governedExec(hostId, buildDetachedRun({ unit, command, sentinel, log }), { orgOverride })
-    );
-    if (launch.pending) throw approvalError(`Launching ${unit}`, launch);
+    ));
     if (!launch.ok) {
       return { state: 'failed', exitCode: null, text: launch.error || launch.text, log };
     }
 
     for (let i = 0; i < attempts; i++) {
       await sleep(intervalMs);
-      const poll = describeGovernedResult(
+      const poll = await settle(`Polling ${unit}`, describeGovernedResult(
         await governedExec(hostId, buildSentinelPollCommand(sentinel), { orgOverride, timeout: 60000 })
-      );
-      if (poll.pending) throw approvalError(`Polling ${unit}`, poll);
+      ));
       const parsed = parseSentinel(poll.text);
       if (!parsed.done) continue;
       if (parsed.exitCode === 0) return { state: 'done', exitCode: 0, text: '', log };
@@ -1622,6 +1672,29 @@ export function registerFleetCommands(program, ctx) {
       return { state: 'failed', exitCode: parsed.exitCode, text: tail.text, log };
     }
     return { state: 'timeout', exitCode: null, text: '', log };
+  }
+
+  /** quox#2271: read an approval's status and stored output (GET /api/v1/approvals/:id/result, org scoped). */
+  async function readApprovalResult(approvalId, orgOverride) {
+    const ep = resolveEndpoint('v1.approvals.result', { id: approvalId });
+    const orgId = auth.getOrgId(orgOverride || process.env.QUOX_ORG_ID);
+    return client.get(ep.path, { service: ep.service, ...(orgId ? { query: { org_id: orgId } } : {}) });
+  }
+
+  /**
+   * quox#2271: wait up to waitSeconds for a held step's approval. Returns the step's output (as
+   * describeGovernedResult) once it is approved and has run, null when the wait runs out; throws when the
+   * approval is denied, withdrawn, expired or failed. It only reads: it never files or re-runs anything.
+   */
+  async function waitForApproval(approvalId, { orgOverride, waitSeconds, intervalMs = 5000 }) {
+    const attempts = Math.max(0, Math.ceil(((Number(waitSeconds) || 0) * 1000) / intervalMs));
+    for (let i = 0; i <= attempts; i++) {
+      const outcome = approvalOutcome(await readApprovalResult(approvalId, orgOverride));
+      if (outcome.state === 'done') return outcome.described;
+      if (outcome.state === 'refused') throw new Error(`Approval ${approvalId} ${outcome.reason}; nothing further was run.`);
+      if (i < attempts) await sleep(intervalMs);
+    }
+    return null;
   }
 
   fleet
@@ -1869,13 +1942,19 @@ export function registerFleetCommands(program, ctx) {
     .option('--arch <arch>', `target CPU: ${ENROL_ARCH.join('|')} (default: amd64)`)
     // NOTE: no --print flag. Printing is the default, and `--print` anywhere in argv is claimed by the
     // root headless-chat router (lib/quoxon/route.js), which would swallow this whole command.
-    .option('--run', 'run it on <host> through the governed exec path, as two governed steps: a one-time key pair on <host>, then the install (needs <host> already reachable by the Bastion; under an approval policy that is up to 2 approvals, key pair first, then install: approve each and re-run)')
+    .option('--run', 'run it on <host> through the governed exec path, as two governed steps: a one-time key pair on <host>, then the install (needs <host> already reachable by the Bastion). Under an approval policy that is up to 2 approvals, key pair first, then install: with --wait-approval <seconds> this one run waits for each decision and finishes; without it the run stops at the first hold and prints the --resume <approvalId> command that continues from the approved key pair')
     .option('--insecure-tls', 'opt in to skipping TLS verification when fetching the installer (self-signed certs). Off by default; prints a warning')
     .option('--exec-org <id>', 'org ID for the governed exec calls (with --run)')
     .option('--wait <seconds>', 'with --run: how long to wait for the host to show up', '120')
+    .option('--wait-approval <seconds>', 'with --run: how long to wait for each held step\'s approval before stopping (default 0: stop at the first hold)', '0')
+    .option('--resume <approvalId>', 'with --run: continue from an APPROVED key-pair approval (its stored output is used; no new key pair is asked for)')
     .action(async (hostId, options) => {
       auth.requireAuth();
       const errors = validateEnrolArgs(hostId, options);
+      if (options.resume !== undefined && !/^[A-Za-z0-9_-]{1,80}$/.test(String(options.resume).trim())) {
+        errors.push('--resume must be an approval id (letters, digits, - and _).');
+      }
+      if (options.resume !== undefined && !options.run) errors.push('--resume only applies with --run.');
       if (errors.length) throw new Error(errors.join('\n'));
 
       const host = String(hostId).trim();
@@ -1892,7 +1971,7 @@ export function registerFleetCommands(program, ctx) {
       //    into the command as BINARY_SHA256 (REL-423), so the host checks the binary it downloads.
       const binUrl = `${base}/download/quoxagent-${os}-${arch}.sha256`;
       let bin;
-      try { bin = await fetch(binUrl, { signal: AbortSignal.timeout(10000) }); }
+      try { bin = await fetchEnrolResource(binUrl, fetch); }
       catch (err) { throw new Error(`Could not reach ${binUrl} (${err.message}).`); }
       if (!bin.ok) {
         throw new Error(
@@ -1959,9 +2038,57 @@ export function registerFleetCommands(program, ctx) {
 
       // --run: the token never rides in a command (see ENROL_KEYGEN_COMMAND). First a one-time key pair on <host>,
       // then the token is minted and sealed to its public half; only the ciphertext travels in the governed exec.
-      say(printInfo, `Preparing a one-time enrol key on ${host}...`);
-      const keygen = describeGovernedResult(await governedExec(host, ENROL_KEYGEN_COMMAND, { orgOverride: options.execOrg }));
-      if (keygen.pending) throw approvalError('Preparing the one-time enrol key', keygen);
+      // quox#2271: under an approval policy each held step can be waited on in this same run (--wait-approval), or the
+      // run stops and names the exact --resume command, which takes the key pair from the APPROVED step's stored output.
+      const waitApproval = Math.max(0, Number.parseInt(options.waitApproval, 10) || 0);
+      const resumeCommand = (id) => `quox fleet enrol ${host} --run`
+        + (os !== 'linux' ? ` --os ${os}` : '') + (arch !== 'amd64' ? ` --arch ${arch}` : '')
+        + (insecureTls ? ' --insecure-tls' : '') + (options.execOrg ? ` --exec-org ${options.execOrg}` : '')
+        + ` --resume ${id} --wait-approval 900`;
+      let keygen;
+      if (options.resume) {
+        const id = String(options.resume).trim();
+        say(printInfo, `Resuming from key-pair approval ${id} for ${host}...`);
+        const data = await readApprovalResult(id, options.execOrg);
+        if (!data || data.tool !== 'ssh_exec') {
+          throw new Error(`Refusing to resume from approval ${id}: it is not a governed ssh_exec (tool ${(data && data.tool) || 'unknown'}).`);
+        }
+        if (!data.input_fingerprint) {
+          throw new Error(`Refusing to resume from approval ${id}: the instance did not return its input fingerprint, so it cannot be checked as the one-time key-pair step for ${host} (resume as the person who asked for it, or as an org admin).`);
+        }
+        if (data.input_fingerprint !== sshExecInputFingerprint(host, ENROL_KEYGEN_COMMAND)) {
+          throw new Error(`Refusing to resume from approval ${id}: it is not the one-time key-pair step for ${host} (a different host or command was approved).`);
+        }
+        const outcome = approvalOutcome(data);
+        if (outcome.state === 'refused') {
+          throw new Error(`Cannot resume from approval ${id}: it ${outcome.reason}. Start again with: quox fleet enrol ${host} --run`);
+        }
+        if (outcome.state === 'waiting') {
+          if (waitApproval <= 0) throw new Error(`Approval ${id} is ${outcome.reason}. Approve it, then run: ${resumeCommand(id)}`);
+          keygen = await waitForApproval(id, { orgOverride: options.execOrg, waitSeconds: waitApproval });
+          if (!keygen) throw new Error(`Approval ${id} has no result after ${waitApproval}s. Approve it, then run: ${resumeCommand(id)}`);
+        } else {
+          keygen = outcome.described;
+        }
+      } else {
+        say(printInfo, `Preparing a one-time enrol key on ${host}...`);
+        keygen = describeGovernedResult(await governedExec(host, ENROL_KEYGEN_COMMAND, { orgOverride: options.execOrg }));
+        if (keygen.pending && keygen.approvalId) {
+          const id = keygen.approvalId;
+          if (waitApproval <= 0) {
+            throw new Error(
+              `Preparing the one-time enrol key is waiting on human approval (approval ${id}). ${keygen.text}\n`
+              + `Approve it, then finish with: ${resumeCommand(id)}`
+            );
+          }
+          say(printInfo, `The one-time key pair is held for approval ${id}; waiting up to ${waitApproval}s for a decision...`);
+          const got = await waitForApproval(id, { orgOverride: options.execOrg, waitSeconds: waitApproval });
+          if (!got) throw new Error(`Preparing the one-time enrol key is still waiting on approval ${id} after ${waitApproval}s. Approve it, then finish with: ${resumeCommand(id)}`);
+          keygen = got;
+        } else if (keygen.pending) {
+          throw approvalError('Preparing the one-time enrol key', keygen);
+        }
+      }
       if (!keygen.ok) throw new Error(`Could not prepare the one-time enrol key on ${host} (it needs openssl and sudo): ${keygen.error || keygen.text}`);
       const { keyDir, publicKeyPem } = parseEnrolKeygen(keygen.text);
       // SDK-ENROL-LOWS: when the enrol stops after the key pair exists and before an install that can still run,
@@ -1995,6 +2122,21 @@ export function registerFleetCommands(program, ctx) {
           unit: 'quoxagent-enrol',
           command,
           orgOverride: options.execOrg,
+          // quox#2271: wait on a held install in this run; otherwise name the exact next step. Re-running the enrol
+          // would ask for a new key pair, while the approved install already runs with this one.
+          onHeld: async (step, described) => {
+            const id = described.approvalId;
+            if (!id) throw approvalError(step, described);
+            const nextStep = `Approve it: it runs on approval. Then check it with \`quox approvals result ${id}\``
+              + ` and \`quox fleet agents\` (${host} is listed once it heartbeats).`;
+            if (waitApproval > 0) {
+              say(printInfo, `${step} is held for approval ${id}; waiting up to ${waitApproval}s for a decision...`);
+              const got = await waitForApproval(id, { orgOverride: options.execOrg, waitSeconds: waitApproval });
+              if (got) return got;
+              throw new Error(`${step} is still waiting on human approval (approval ${id}) after ${waitApproval}s. ${nextStep}`);
+            }
+            throw new Error(`${step} is waiting on human approval (approval ${id}). ${described.text}\n${nextStep}`);
+          },
         });
       } catch (err) {
         // Waiting on approval: the approved install still needs the key, so it stays (the timer removes it otherwise).

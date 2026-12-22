@@ -4,6 +4,7 @@
  */
 import { bursts, burstLine } from './approvalBatch.js';
 import { subOf } from './slash/subcommands.js';
+import { shortRef } from '../core/shortRef.js';
 const clip = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, Math.max(0, n - 1))}…` : t; };
 const pad = (s, n) => { const t = clip(s, n); return t + ' '.repeat(Math.max(0, n - [...t].length)); };
 const ms = (v) => { const t = Date.parse(String(v ?? '').includes('T') || !v ? v : `${String(v).replace(' ', 'T')}Z`); return Number.isFinite(t) ? t : 0; };
@@ -156,7 +157,7 @@ export function inboxTable(items, now = Date.now(), cols = 100, max = 10, mutes 
     const un = isUnread(it); const mu = isMuted(it, mutes, now);
     const reps = un ? unreadItems(items).filter((x) => sameTitle(x, it)).length : 0;
     const title = titleOf(it); const shown = reps > 1 ? `${whatLine(title, Math.max(8, tw - 6))} (×${reps})` : whatLine(title, tw);
-    out.push({ text: `${un ? '●' : ' '} ${pad(nums ? nums[i] : i + 1, 3)}${pad(ageOf(it.created_at ?? it.createdAt, now), 6)}${pad(fromOf(it), 14)}${pad(shown, tw)} ${un ? 'unread' : (it.status || 'read')}${mu ? ' (muted)' : ''}`, tone: un && !mu ? 'accent' : 'dim' });
+    out.push({ text: `${un ? '●' : ' '} ${pad(nums ? nums[i] : i + 1, 3)}${pad(ageOf(it.created_at ?? it.createdAt, now), 6)}${pad(fromOf(it), 14)}${pad(shown, tw)} ${un ? 'unread' : (it.status || 'read')}${mu ? ' (muted)' : ''}${shortRef(it.id) ? ` · ref ${shortRef(it.id)}` : ''}`, tone: un && !mu ? 'accent' : 'dim' });
   });
   const un = unreadItems(items).filter((i) => !isMuted(i, mutes, now)).length;
   if (paging) out.push({ text: paging, tone: 'dim' });
@@ -232,7 +233,7 @@ export function inboxDetail(it, now = Date.now(), n = 0) {
   const body = bodyOf(it);
   const subject = p.subject || p.email_subject || '';
   const out = [{ text: `${it.title || it.kind || 'untitled'}`, tone: 'accent' },
-    { text: `from ${p.from || p.sender || p.from_email || fromOf(it)} · ${ageOf(it.created_at ?? it.createdAt, now)} ago · ${it.kind || 'item'} · ${it.priority || 'normal'} · ${it.status || '?'}`, tone: 'dim' }];
+    { text: `from ${p.from || p.sender || p.from_email || fromOf(it)} · ${ageOf(it.created_at ?? it.createdAt, now)} ago · ${it.kind || 'item'} · ${it.priority || 'normal'} · ${it.status || '?'}${shortRef(it.id) ? ` · ref ${shortRef(it.id)}` : ''}`, tone: 'dim' }];
   if (subject && subject !== it.title) out.push({ text: `subject: ${subject}`, tone: 'dim' });
   if (body) for (const l of String(body).split('\n')) out.push({ text: l, tone: 'text' });
   else out.push({ text: '(no body: this item carries only a title)', tone: 'dim' });

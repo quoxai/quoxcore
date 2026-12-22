@@ -15,12 +15,14 @@
 const NO_TOOLS_NOTE = '\n\n## This conversation\nNo tools are connected in this conversation. Do not claim to have searched, read, saved or changed anything. If the request needs a tool, say so plainly and suggest asking again from the dashboard or with `quox chat --no-stream`.';
 const genericPrompt = (name) => `You are ${name}, a QuoxCORE AI assistant. You help users with questions and tasks. Always identify yourself as ${name}.`;
 
-async function resolveStreamAgentContext({ agent, orgId, withTools = false }, { getAssistantPrompt, getToolsWithConnectors, log = console } = {}) {
+// effectiveBrand: the org brand the caller already resolved from the verified org (Brand Canon); null = fixed house voice.
+async function resolveStreamAgentContext({ agent, orgId, withTools = false, effectiveBrand = null }, { getAssistantPrompt, getToolsWithConnectors, log = console } = {}) {
   const name = String(agent || 'cipher').toUpperCase();
   let systemPrompt = genericPrompt(name);
   let tools = [];
   try {
-    const entity = typeof getAssistantPrompt === 'function' ? await getAssistantPrompt(String(agent || '').toLowerCase()) : null;
+    const id = String(agent || '').toLowerCase();
+    const entity = typeof getAssistantPrompt === 'function' ? await (effectiveBrand ? getAssistantPrompt(id, { effectiveBrand }) : getAssistantPrompt(id)) : null;
     if (typeof entity === 'string' && entity.trim()) systemPrompt = entity;
   } catch (e) {
     log.warn?.(`[ChatStream] entity prompt for '${agent}' failed, generic prompt used: ${e?.message}`);
@@ -56,15 +58,17 @@ function resolvePromptProfile(requested, provider) {
  * D3: the system prompt for one governed API turn. compact swaps in the entity's compact
  * prompt (falls back to the full one when there is none); the honesty note follows the
  * RESOLVED tool count; a tool turn adds the state-change rule and the more_tools hint.
+ * effectiveBrand (optional, already resolved by the caller; never resolved here) shapes the
+ * compact prompt's house voice; null keeps it byte-identical.
  */
-function buildTurnSystemPrompt({ agent, fullPrompt, profile = 'full', toolCount = 0, getCompactPrompt }) {
+function buildTurnSystemPrompt({ agent, fullPrompt, profile = 'full', toolCount = 0, getCompactPrompt, effectiveBrand = null }) {
   let base = String(fullPrompt || '');
   if (profile === 'compact') {
     let compact = null;
     try {
-      compact = typeof getCompactPrompt === 'function'
-        ? getCompactPrompt(String(agent || '').toLowerCase())
-        : require('./entityAssistantLoader.js').getAssistantPromptCompact(String(agent || '').toLowerCase());
+      const id = String(agent || '').toLowerCase();
+      const get = typeof getCompactPrompt === 'function' ? getCompactPrompt : require('./entityAssistantLoader.js').getAssistantPromptCompact;
+      compact = effectiveBrand ? get(id, { effectiveBrand }) : get(id);
     } catch { compact = null; }
     if (typeof compact === 'string' && compact.trim()) base = compact;
   }

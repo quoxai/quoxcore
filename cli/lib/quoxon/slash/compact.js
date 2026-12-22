@@ -88,3 +88,34 @@ export function contextFacts(c) {
     summaryText: c.summary_present ? `yes, ${c.compacted_turns ?? '?'} turns folded in${c.summary_at ? ` (${String(c.summary_at).slice(0, 16).replace('T', ' ')} UTC)` : ''}` : 'none yet (/compact)'
   };
 }
+
+/**
+ * /compact's argument: nothing = this conversation, show = the last summary, one other word = a slot to compact
+ * (another session, via the slot keeper). -> { kind: 'self' } | { kind: 'show' } | { kind: 'slot', slot } | { kind: 'usage' }.
+ */
+export function parseCompactArg(rest) {
+  const w = String(rest ?? '').trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return { kind: 'self' };
+  if (w.length === 1 && w[0].toLowerCase() === 'show') return { kind: 'show' };
+  if (w.length === 1 && !w[0].startsWith('-')) return { kind: 'slot', slot: w[0] };
+  return { kind: 'usage' };
+}
+export const COMPACT_USAGE = 'Usage: /compact (this conversation), /compact show, or /compact <slot> (the session holding that slot).';
+
+/**
+ * The answer to a slot compact request (api.slotControl: the same call as `quox slot control <slot> compact --wait`)
+ * -> [{ text, tone }]. Never says compacted unless the keeper answered done.
+ */
+export function slotCompactLines(slot, r, { waitS = 40 } = {}) {
+  if (!r || r.ok === false) {
+    const why = r?.message ? `: ${r.message}` : '';
+    if (r?.status === 403) return [{ text: `Not compacted: only a human org owner or admin can compact another session (HTTP 403${why}).`, tone: 'warn' }];
+    if (r?.status === 404) return [{ text: `Not compacted: no slot named ${slot} on this server (HTTP 404${why}). /slot list shows the slots.`, tone: 'warn' }];
+    return [{ text: `Not compacted: could not ask ${slot} (${r?.status ? `HTTP ${r.status}` : 'no answer'}${why}).`, tone: 'warn' }];
+  }
+  const id = r.controlId ? ` (control ${r.controlId})` : '';
+  if (r.timedOut || !r.row) return [{ text: `Asked ${slot} to compact${id}, but its keeper did not ack within ${waitS}s: the keeper may be down or the session not under tmux. quox slot control ${slot} status checks it.`, tone: 'warn' }];
+  const result = r.row.result || '(no result)';
+  if (r.row.status === 'done') return [{ text: `✔ ${slot}: ${result}`, tone: 'ok' }];
+  return [{ text: `${slot} did not compact (${r.row.status}): ${result}`, tone: 'warn' }];
+}

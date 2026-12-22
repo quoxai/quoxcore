@@ -50,6 +50,7 @@ let consecutiveFailures = 0
 let retryAt = 0
 let disabledForProcess = false
 let testBlockMs = 0
+let testForceInline = false
 
 const stats = { workerRequests: 0, inline: 0, fallbacks: 0, failures: 0, timeouts: 0, busyRejects: 0, starts: 0, restarts: 0, cacheHits: 0, cacheMisses: 0 }
 
@@ -212,7 +213,7 @@ export async function readBrain(op, args, opts = {}) {
   const inline = () => runBrainRead(op, args, { withVersion: cacheable, ifVersion: msg.ifVersion })
 
   let out
-  if (!poolUsable()) {
+  if (testForceInline || !poolUsable()) {
     stats.inline += 1
     out = inline()
   } else {
@@ -261,9 +262,12 @@ export function shutdownReadPool() {
 export function resetReadPool() {
   shutdownReadPool()
   graphCache.clear()
-  consecutiveFailures = 0; retryAt = 0; disabledForProcess = false; testBlockMs = 0
+  consecutiveFailures = 0; retryAt = 0; disabledForProcess = false; testBlockMs = 0; testForceInline = false
   for (const k of Object.keys(stats)) stats[k] = 0
 }
 
 /** Test hook: every pooled read blocks its worker this long first (simulates a slow disk). */
 export function _setReadPoolTestBlockMs(ms) { testBlockMs = Math.max(0, Number(ms) || 0) }
+
+/** Test hook: run every read inline on the main thread (a parity reference for the pooled path). */
+export function _setReadPoolForceInline(on) { testForceInline = Boolean(on) }

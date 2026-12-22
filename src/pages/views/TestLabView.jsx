@@ -553,10 +553,20 @@ function WitnessedRunHistory() {
   const [runs, setRuns] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  // quox#489: /volt/runs is the priced Decision Evidence product. A 402 is
+  // not an outage, so it gets its own honest state instead of the error copy.
+  const [licenceRequired, setLicenceRequired] = useState(false)
 
   const fetchRuns = useCallback(async () => {
     try {
       const res = await fetch('/collector/volt/runs?limit=50')
+      if (res.status === 402) {
+        setRuns([])
+        setError(null)
+        setLicenceRequired(true)
+        return
+      }
+      setLicenceRequired(false)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       const list = Array.isArray(data?.runs) ? data.runs : []
@@ -589,6 +599,11 @@ function WitnessedRunHistory() {
 
       {loading ? (
         <div className="test-log-loading">Loading witnessed runs…</div>
+      ) : licenceRequired ? (
+        <div className="test-log-empty">
+          <p>Witnessed run history needs the Decision Evidence licence.</p>
+          <p className="test-log-hint">Runs are still recorded on this instance; the history view is part of Decision Evidence.</p>
+        </div>
       ) : error ? (
         <div className="test-log-empty test-log-error">
           <p>Unable to load witnessed runs</p>

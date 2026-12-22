@@ -32,6 +32,7 @@ const DEFAULT_PATH = '/usr/local/bin:/usr/bin:/bin';
  *   hyperion-deck  `quox hyperion deck`  (cli/lib/commands/hyperion.js)
  *   plan-watch     `quox plan watch`     (cli/lib/commands/plan.js, the live plan board; there is no `plan tui`)
  *   fleet-watch    `quox fleet watch`    (cli/lib/commands/fleet.js)
+ *   qllama-deck    `quox llama deck`     (cli/lib/commands/llama.js, the live local model server board)
  * Null prototype and frozen arrays, so no inherited key ('__proto__',
  * 'constructor', 'toString') can ever resolve to an app.
  */
@@ -41,6 +42,7 @@ const WEB_APPS = Object.freeze(Object.assign(Object.create(null), {
   'hyperion-deck': Object.freeze(['hyperion', 'deck']),
   'plan-watch': Object.freeze(['plan', 'watch']),
   'fleet-watch': Object.freeze(['fleet', 'watch']),
+  'qllama-deck': Object.freeze(['llama', 'deck']),
 }));
 const DEFAULT_WEB_APP = 'quox';
 
@@ -88,7 +90,7 @@ function minimalPath(p) {
  * A service URL that is not given is left out (the sandbox reaches only the
  * collector and auth).
  */
-function buildWebPtySpawn({ cliPath, cwd, token, homeDir, user, urls = {}, publicUrl = null, baseEnv = process.env, appArgs = [] }) {
+function buildWebPtySpawn({ cliPath, cwd, token, homeDir, user, urls = {}, publicUrl = null, baseEnv = process.env, appArgs = [], orgId = null }) {
   const env = {
     PATH: minimalPath(baseEnv.PATH),
     HOME: homeDir,
@@ -99,6 +101,10 @@ function buildWebPtySpawn({ cliPath, cwd, token, homeDir, user, urls = {}, publi
     QUOX_WEB_PTY: '1',
     QUOX_NO_LAUNCHER: '1',
     QUOX_TOKEN: token || '',
+    // The person's own organisation (from their verified token), so org-scoped apps such as
+    // `quox lucid deck` work; the CLI reads it only when QUOX_WEB_PTY=1, and the server still
+    // locks the token to its own org. Omitted (never empty) when there is none.
+    QUOX_ORG_ID: typeof orgId === 'string' && orgId ? orgId : undefined,
     // A named server keeps bare `quox` out of first-run Getting started
     // (needsGettingStarted() is false when QUOX_URL is set).
     QUOX_URL: publicUrl || urls.collector,

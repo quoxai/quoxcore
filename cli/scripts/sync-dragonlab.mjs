@@ -2,19 +2,30 @@
 /**
  * Refresh cli/vendor/dragonlab from a dragonlab checkout.
  * Usage: node scripts/sync-dragonlab.mjs /path/to/dragonlab   (or: scripts/sync-dragonlab.sh /path)
- * Starts at integration/companions-v1/{lucid,hyperion,seer,sentinel,drago,cipher,vulcan,quoxperticus,janus,argus,archivist,architect,daedalus,roady,weaver,view}.mjs and follows every relative
+ * Starts at integration/companions-v1/<id>.mjs for every dragon in DRAGONS below (plus view.mjs) and follows every relative
  * './x' or '../x' string (static imports, dynamic import(), new URL(...)) so exactly the files
  * the runtime loader needs are copied, keeping the repo-relative layout. Test dirs are skipped.
+ * Refuses a checkout whose characters.mjs does not register every dragon below: the lab's own integration file can lag the
+ * bundled one (on design/visuals-lab-v1 it lists three), and a blind refresh would silently drop shipped companions. Reconcile
+ * the registry in the checkout first (cli/DRAGON-COMPANION.md, "Refreshing the art").
  */
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve, relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const src = resolve(process.argv[2] || process.env.QUOX_DRAGONLAB || '');
 if (!process.argv[2] && !process.env.QUOX_DRAGONLAB) { console.error('usage: sync-dragonlab.mjs <dragonlab checkout>'); process.exit(2); }
 const dest = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'dragonlab');
-const entry = ['lucid', 'hyperion', 'seer', 'sentinel', 'drago', 'cipher', 'vulcan', 'quoxperticus', 'janus', 'argus', 'archivist', 'architect', 'daedalus', 'roady', 'weaver', 'view'].map((n) => `integration/companions-v1/${n}.mjs`);
+/** Every dragon the TUI ships (the keys of the bundled characters.mjs CHARACTERS). */
+const DRAGONS = ['lucid', 'hyperion', 'seer', 'sentinel', 'drago', 'cipher', 'vulcan', 'quoxperticus', 'janus', 'argus', 'archivist', 'architect', 'daedalus', 'roady', 'weaver',
+  'dockeragent', 'keeper', 'horus', 'loop-q', 'gripe', 'oculus', 'praxis', 'auditus', 'scout', 'herald', 'scribe', 'brando', 'quartermaster', 'vigil', 'concierge', 'sesha', 'nucleus', 'regula', 'toolsmith', 'meshnet', 'scholar', 'arbiter', 'corey'];
+const registry = join(src, 'integration', 'companions-v1', 'characters.mjs');
+if (!existsSync(registry)) { console.error(`missing in checkout: integration/companions-v1/characters.mjs`); process.exit(1); }
+const registered = Object.keys((await import(pathToFileURL(registry).href)).CHARACTERS || {});
+const dropped = DRAGONS.filter((d) => !registered.includes(d));
+if (dropped.length) { console.error(`refusing: the checkout's characters.mjs does not register ${dropped.join(', ')}; syncing it would drop shipped companions`); process.exit(1); }
+const entry = [...DRAGONS, 'view'].map((n) => `integration/companions-v1/${n}.mjs`);
 const seen = new Set(), queue = [...entry];
 while (queue.length) {
   const rel = queue.pop();

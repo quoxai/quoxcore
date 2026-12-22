@@ -19,6 +19,8 @@
  * with `pending_approval` instead of applying immediately).
  */
 
+import crypto from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import { formatOutput, formatDetail, printSuccess, printWarning } from '../core/output.js';
 import { resolveOrgId, parseJSON, withTimeoutHint } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
@@ -211,7 +213,14 @@ export function registerGovernanceCommands(program, ctx) {
       if (options.conditions) body.conditions = parseJSON(options.conditions, '--conditions');
 
       const data = await client.post(resolveEndpoint('v1.policies.validate').path, { service: resolveEndpoint('v1.policies.validate').service, body });
-      formatDetail(data, { format: program.opts().output, title: 'Validation Result' });
+      const errors = Array.isArray(data.errors) ? data.errors : [];
+      if (program.opts().output === 'json' || errors.length === 0) {
+        formatDetail(data, { format: program.opts().output, title: 'Validation Result' });
+      } else {
+        // the detail table cuts long values at the column width, which hid the allowed values in each message
+        formatDetail({ valid: data.valid }, { format: program.opts().output, title: 'Validation Result' });
+        for (const e of errors) console.log(`  - ${e.field ? `${e.field}: ` : ''}${e.message ?? JSON.stringify(e)}`);
+      }
       if (data.valid === false && program.opts().output !== 'json') {
         printWarning('Validation failed.');
       }
@@ -468,6 +477,57 @@ export function registerGovernanceCommands(program, ctx) {
       if (data.has_more && data.next_before_seq != null && format !== 'quiet') {
         console.error(`next page: --before-seq ${data.next_before_seq}`);
       }
+    });
+
+  // GET /ward/keypair (TRUST-LAYER P1): the WARD signing key's PUBLIC half (key_id + SPKI PEM; the route never exposes
+  // the private key). --out writes a key set descriptor `quox trust keys build-set --keys <dir>` reads.
+  ward
+    .command('keypair')
+    .description('Show the WARD signing key\'s public half (key id + PEM); --out writes a key set descriptor for trust keys build-set')
+    .option('--out <file>', 'write a key set descriptor (public key, purposes ward-tip, volt-bundle, report) to this file')
+    .option('--not-before <time>', 'RFC 3339 UTC start of the key\'s window in the descriptor (required with --out: no tip signed before it will verify)')
+    .addHelpText('after', '\nExamples:\n  quox governance ward keypair\n  quox governance ward keypair --out keys/ward.json --not-before 2026-07-01T00:00:00Z')
+    .action(async (options) => {
+      if (options.out && !options.notBefore) {
+        throw new QuoxUserError('--out needs --not-before: the descriptor window must start before the first tip this key signed', {
+          exitCode: 2, next: 'Pass --not-before <RFC 3339 UTC time>: the time of the earliest tip signed by THIS key_id (quox governance ward tips).',
+        });
+      }
+      if (options.notBefore !== undefined && (!/Z$/.test(options.notBefore) || Number.isNaN(Date.parse(options.notBefore)))) {
+        throw new QuoxUserError(`--not-before ${JSON.stringify(options.notBefore)} is not an RFC 3339 UTC time`, {
+          exitCode: 2, next: 'Pass a UTC time ending in Z, e.g. 2026-07-01T00:00:00Z: the earliest tip signed by THIS key_id.',
+        });
+      }
+      auth.requireAuth();
+      const ep = resolveEndpoint('ward.keypair.get');
+      const data = await client.get(ep.path, { service: ep.service });
+      // An error body is not data.
+      if (!data || data.ok === false) {
+        throw new QuoxError(`quox governance ward keypair: the server did not return the key${data && data.error ? `: ${data.error}` : ''}`);
+      }
+      if (data.configured !== true || !data.public_key_pem) {
+        throw new QuoxError(`quox governance ward keypair: no WARD signing key is loaded on this collector${data.signer_mode ? ' (signer mode: the key lives in quox-signer)' : ''}, so there is no public key to show`);
+      }
+      let derived;
+      try {
+        derived = crypto.createPublicKey(data.public_key_pem).export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex').slice(0, 16);
+      } catch (err) {
+        throw new QuoxError(`quox governance ward keypair: the served public key does not parse: ${err.message}`);
+      }
+      if (data.key_id && data.key_id !== derived) {
+        throw new QuoxError(`quox governance ward keypair: the served key_id ${data.key_id} does not derive from its public key (${derived})`);
+      }
+      if (options.out) {
+        const descriptor = {
+          public_key_pem: data.public_key_pem, purposes: ['ward-tip', 'volt-bundle', 'report'], not_before: options.notBefore,
+          not_after: null, status: 'active', revoked_at: null, revocation_reason: null,
+        };
+        writeFileSync(options.out, `${JSON.stringify(descriptor, null, 2)}\n`);
+      }
+      if (program.opts().output === 'json') { console.log(JSON.stringify({ key_id: derived, public_key_pem: data.public_key_pem, ...(options.out ? { out: options.out } : {}) }, null, 2)); return; }
+      console.log(glyphLine('quox', 'governance ward keypair', { result: `key ${derived}`, status: 'ok' }));
+      console.log(data.public_key_pem.trimEnd());
+      if (options.out) console.log(`Wrote key set descriptor ${options.out} (ward-tip, volt-bundle, report; not_before ${options.notBefore}).`);
     });
 
   // POST /ward/verify-receipt (TRUST-LAYER, VULCAN for BROWSERQ): verify the WARD witness of ONE receipt.

@@ -1632,6 +1632,8 @@ async function hCleanupUndo(ctx, deps = {}) {
   return ok({ runId, status: undoStatus, moved, failed, skipped: skips.length, retryable: !fullyReversed, failures, skips });
 }
 
+const READER_PROPOSAL_KINDS = ['file', 'rezone', 'block'];
+
 async function hCreateProposal(ctx, deps) {
   const { accountId, kind, payload, createdVia } = ctx.body || {};
   if (!accountId || !kind) return bad('accountId and kind required');
@@ -1642,6 +1644,21 @@ async function hCreateProposal(ctx, deps) {
   }
   const account = store.getAccount(ctx.orgId, accountId);
   if (!account) return bad('account not found', 404);
+  // AQ-9E-17: a shared reader may PROPOSE a file, rezone or block (nothing changes until the owner
+  // approves). A reply draft would send from the owner's mailbox, and folder_create, rule and
+  // cleanup_apply change its structure, so those stay owner-only.
+  if (!READER_PROPOSAL_KINDS.includes(kind) && (!ctx.principal || ownership.ownerOf(account) !== ctx.principal)) {
+    return { status: 403, json: { error: 'owner_required', message: `only the mailbox owner can propose a ${kind}; a shared reader may propose ${READER_PROPOSAL_KINDS.join(', ')}` } };
+  }
+  // FND_01MAAHNB1X2897222QF86Y3CRP: every message a proposal names must be in THIS mailbox.
+  const p1 = payload || {};
+  if (p1.messageIds != null) {
+    if (!Array.isArray(p1.messageIds)) return bad('payload.messageIds must be an array');
+    for (const id of p1.messageIds) {
+      const m = store.getMessage(ctx.orgId, String(id));
+      if (!m || m.accountId !== account.id) return bad('message not found for this account', 404);
+    }
+  }
   // quox#1514: a reply DRAFT is validated up front (org-scoped message, recipient, body)
   // and mirrored to Approvals as a held email_send below, so nothing ever sends here.
   // A contentless kind=draft (no body/to/messageId) is the legacy decision-only marker:
@@ -2253,7 +2270,8 @@ async function executeFileProposal(orgId, proposal, deps) {
   }
   if (!targetFolder) throw new Error('target_folder_not_found');
 
-  const messages = messageIds.map((id) => store.getMessage(orgId, id)).filter(Boolean);
+  // FND_01MAAHNB1X2897222QF86Y3CRP: apply-time bind, never touch mail outside the proposal's mailbox.
+  const messages = messageIds.map((id) => store.getMessage(orgId, id)).filter((m) => m && m.accountId === proposal.accountId);
   if (messages.length === 0) throw new Error('no_messages_to_move');
 
   const cred = await resolveAccountCred(deps, orgId, account);
@@ -2293,7 +2311,8 @@ async function executeRezoneProposal(orgId, proposal) {
   const { messageIds, toZone } = proposal.payload || {};
   if (!Array.isArray(messageIds) || messageIds.length === 0) throw new Error('proposal_missing_message_ids');
   if (!toZone || !ZONES.includes(toZone)) throw new Error('proposal_invalid_zone');
-  const messages = messageIds.map((id) => store.getMessage(orgId, id)).filter(Boolean);
+  // FND_01MAAHNB1X2897222QF86Y3CRP: apply-time bind, never touch mail outside the proposal's mailbox.
+  const messages = messageIds.map((id) => store.getMessage(orgId, id)).filter((m) => m && m.accountId === proposal.accountId);
   if (messages.length === 0) throw new Error('no_messages_to_rezone');
   let rezoned = 0;
   for (const m of messages) {
@@ -3853,7 +3872,9 @@ for (const h of [
   hCreateWatch, hSetWatchActive, hDeleteWatch,
   // Resolving (approving) a proposal acts on the mailbox by another door, so it needs the
   // owner too, on top of the human-actor route gate (any org role). Readers can still list proposals.
-  hCreateProposal, hResolveProposal,
+  // AQ-9E-17: hCreateProposal is not listed: a reader may file a file/rezone/block proposal and
+  // the handler refuses every other kind to a non-owner itself.
+  hResolveProposal,
   hCreateFolder, hDeleteFolder,
   hCreateRule, hUpdateRule, hDeleteRule, hApplyRules,
   hEnableFiling, hDisableFiling,

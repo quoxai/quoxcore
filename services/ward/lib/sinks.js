@@ -22,6 +22,8 @@ import * as quoxVerifiedSink from './sinks/quox-verified.js';
 import { publishTipAndStore } from './tipPublish.js';
 import { resolveSinkCredential } from './sinkCredentials.js';
 import { getInstanceNumber } from './configResolver.js';
+import { readFileSync, existsSync } from 'node:fs';
+import { parseCertsFromPem, DEFAULT_CA_PATH } from './tsrVerify.js';
 
 // ── Registry ──
 const sinkRegistry = new Map();
@@ -142,6 +144,40 @@ export function getSinkTypes() {
   return Array.from(sinkRegistry.keys());
 }
 
+// FND_01M98N2X2H33XYVWVTVG0SDXSK (ARBITER LOW): an operator who SETS TSA_CA_CERT_PATH meant a CA bundle. A set
+// path that is missing, empty or holds no parseable certificate keeps the tsa sink OUT of the active set (never a
+// silently soft chain check): the error names the path, every refused activation is counted, and the state is
+// in WARD health (wardHooksStatus().tsaSink). Unset = the vendored FreeTSA CA (services/ward/config/tsa/).
+let _tsaDisabledCount = 0;
+let _tsaLastLoggedError = null;
+
+/** Check the CA bundle the tsa sink would verify against, now. @returns {{ok:boolean, ca_path:string, ca_source:string, error:string|null}} */
+function checkTsaCaBundle() {
+  const set = typeof process.env.TSA_CA_CERT_PATH === 'string' && process.env.TSA_CA_CERT_PATH.trim() !== '';
+  const caPath = set ? process.env.TSA_CA_CERT_PATH : DEFAULT_CA_PATH;
+  const ca_source = set ? 'env' : 'vendored';
+  if (!set) return { ok: true, ca_path: caPath, ca_source, error: null };
+  const bad = (why) => ({ ok: false, ca_path: caPath, ca_source, error: `tsa sink disabled: CA path invalid: TSA_CA_CERT_PATH=${caPath} ${why}` });
+  if (!existsSync(caPath)) return bad('is missing');
+  let pem;
+  try { pem = readFileSync(caPath, 'utf8'); } catch (err) { return bad(`cannot be read (${err.code || err.message})`); }
+  if (!pem.trim()) return bad('is empty');
+  let certs = [];
+  try { certs = parseCertsFromPem(pem); } catch { certs = []; }
+  if (certs.length === 0) return bad('holds no parseable certificate');
+  return { ok: true, ca_path: caPath, ca_source, error: null };
+}
+
+/** The tsa sink's activation state, evaluated now, plus how many activations were refused in this process. */
+export function getTsaSinkStatus() {
+  const disabledByFlag = process.env.WARD_TSA_DISABLED === '1';
+  const ca = checkTsaCaBundle();
+  return { active: !disabledByFlag && ca.ok, disabled_by_flag: disabledByFlag, ca_path: ca.ca_path, ca_source: ca.ca_source, error: ca.error, disabled_count: _tsaDisabledCount };
+}
+
+/** Test seam: forget the refused-activation count and the last logged error. */
+export function __resetTsaSinkStatus() { _tsaDisabledCount = 0; _tsaLastLoggedError = null; }
+
 /**
  * Get active sink configurations.
  * Returns array of { type, config } for sinks that are configured.
@@ -156,8 +192,16 @@ export function getSinkTypes() {
 export async function getActiveSinks() {
   const active = [];
 
-  // TSA: always on unless explicitly disabled
-  if (process.env.WARD_TSA_DISABLED !== '1') {
+  // TSA: always on unless explicitly disabled, or its SET CA path is invalid (FND_01M98N2X2H33XYVWVTVG0SDXSK).
+  const tsaCa = process.env.WARD_TSA_DISABLED !== '1' ? checkTsaCaBundle() : null;
+  if (tsaCa && !tsaCa.ok) {
+    _tsaDisabledCount++;
+    if (tsaCa.error !== _tsaLastLoggedError) {
+      console.error(`[WARD] ${tsaCa.error}; tips are not sent to the TSA until it is fixed or unset`);
+      _tsaLastLoggedError = tsaCa.error;
+    }
+  } else if (tsaCa) {
+    _tsaLastLoggedError = null;
     active.push({
       type: 'tsa',
       config: { tsa_url: process.env.WARD_TSA_URL || process.env.VOLT_TSA_URL || 'https://freetsa.org/tsr' }

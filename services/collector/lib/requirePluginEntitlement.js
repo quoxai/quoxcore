@@ -106,4 +106,69 @@ function createRequirePluginEntitlement({ isPluginLicensed, licenseVerdict, now 
   };
 }
 
-module.exports = { createRequirePluginEntitlement };
+/**
+ * quox#489: the service-key carve-out above is right for internal calls that act
+ * for nobody, and wrong for one that acts FOR an org. The chat tools
+ * (lib/complianceTools.js collectorGet/collectorPost) call the priced collector
+ * routes with the INTERNAL_SERVICE_KEY and name the chat turn's org as org_id,
+ * and those routes then serve that org. Behind requirePluginEntitlement alone a
+ * FREE org could list compliance jobs and reports, read VOLT runs and events
+ * and build evidence bundles just by asking Quox in chat.
+ *
+ * Mount this AFTER requirePluginEntitlement on a priced route. For a pure
+ * service caller (req.service, no req.user) it checks EVERY org the call names
+ * (query org_id, body org_id, X-Org-Id), so a licensed org in one place cannot
+ * launder an unlicensed one in another. A service call naming no org keeps the
+ * internal bypass: these routes answer an honest empty for it, never another
+ * org's data. User callers are requirePluginEntitlement's job and pass straight
+ * through. Same 402 body, same fail-closed rule, same 503 on an auth outage.
+ * The lapse read-only window is deliberately NOT applied here: a chat tool
+ * acting for a lapsed org gets the plain 402 (fail closed).
+ */
+function createRequireServiceOrgEntitlement({ isPluginLicensed, licenseVerdict }) {
+  if (typeof isPluginLicensed !== 'function') throw new TypeError('isPluginLicensed is required');
+
+  return function requireServiceOrgEntitlement(pluginId) {
+    if (!pluginId) throw new TypeError('pluginId is required');
+
+    return async function serviceOrgEntitlementGate(req, res, next) {
+      if (req.user || !req.service) return next();
+      const named = new Set();
+      const add = (v) => { if (v !== undefined && v !== null && String(v) !== '') named.add(String(v)); };
+      add(req.query && req.query.org_id);
+      add(req.body && typeof req.body === 'object' ? req.body.org_id : undefined);
+      add(req.headers && req.headers['x-org-id']);
+      // The plural org_ids (?org_ids=a,b, or body org_ids as a comma string or
+      // an array) is read by /api/brain/overview for a service caller, which
+      // serves every org it lists (VULCAN 2026-12-21). Each one is checked.
+      const addList = (v) => {
+        if (v === undefined || v === null) return;
+        for (const item of (Array.isArray(v) ? v : [v])) {
+          for (const id of String(item).split(',')) add(id.trim());
+        }
+      };
+      addList(req.query && req.query.org_ids);
+      addList(req.body && typeof req.body === 'object' ? req.body.org_ids : undefined);
+      for (const orgId of named) {
+        let licensed = false;
+        try {
+          if (typeof licenseVerdict === 'function') {
+            const v = await licenseVerdict(orgId, pluginId);
+            if (v && v.unavailable) {
+              return res.status(503).json({ error: 'LICENSE_CHECK_UNAVAILABLE', plugin: pluginId, retryable: true });
+            }
+            licensed = !!(v && v.licensed);
+          } else {
+            licensed = await isPluginLicensed(orgId, pluginId);
+          }
+        } catch (_) {
+          licensed = false; // fail closed
+        }
+        if (!licensed) return res.status(402).json({ error: 'LICENSE_REQUIRED', plugin: pluginId });
+      }
+      return next();
+    };
+  };
+}
+
+module.exports = { createRequirePluginEntitlement, createRequireServiceOrgEntitlement };

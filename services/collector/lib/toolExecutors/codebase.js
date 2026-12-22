@@ -6,11 +6,31 @@
  * Returns agent-friendly text with file:line citations.
  */
 
+const { makeTargetVisibility } = require('../nucleusTargetScope')
+
 const REPOBRAIN_API = (process.env.REPOBRAIN_URL || 'http://repobrain:3105') + '/api'
 // quox#836: the engine answers a quox-dashboard query in 8.5 to 11s on the dev
 // box, so the old 10s abort failed about half of all queries. 30s covers the
 // observed range with headroom; the CLI's own request timeout is 60s.
 const TIMEOUT_MS = 30000
+
+// FND_01MABBPMXG5K6AJ4WXSFYNMA22: RepoBrain is a licensed plugin. The
+// /api/v1/nucleus/* proxy refuses an org without the quox-nucleus licence;
+// this tool refuses it the same way (fail closed, same message), so chat and
+// POST tools execute cannot reach the engine around the proxy's gate.
+const NUCLEUS_PLUGIN_ID = 'quox-nucleus'
+const NUCLEUS_UNLICENSED = 'RepoBrain is not licensed for this organisation'
+let configuredLicenceCheck = null
+// Tests inject a checker; null restores the shared licence gate.
+function configureCodebaseLicence(fn) { configuredLicenceCheck = typeof fn === 'function' ? fn : null }
+async function nucleusLicensed(orgId) {
+  try {
+    const check = configuredLicenceCheck || require('../licenseGate.js').isPluginLicensed
+    return (await check(orgId, NUCLEUS_PLUGIN_ID)) === true
+  } catch {
+    return false // fail closed, like the proxy
+  }
+}
 
 /**
  * codebase_query — search the indexed codebase via RepoBrain
@@ -32,16 +52,55 @@ function closestTarget(guess, available) {
   return word.length === 1 ? word[0] : null
 }
 
-async function codebaseQuery(input, _retried = false) {
+// The engine's "unknown target" answer, with Available cut to what this org
+// may see, so a hidden target reads exactly like one that does not exist.
+function unknownTargetResult(input, ctx, target, available, isVisible, retried) {
+  const visible = available.filter(a => isVisible(a))
+  const near = !retried && closestTarget(target, visible)
+  if (near && near !== target) return codebaseQuery({ ...input, target: near }, ctx, true)
+  return { success: false, error: `Unknown codebase target "${target}". Available targets: ${visible.join(', ')}` }
+}
+
+/**
+ * quox#2090: ctx.orgId scopes targets (lib/nucleusTargetScope.js). No orgId
+ * fails closed for restricted and org-owned targets; shared legacy targets
+ * stay visible, as before.
+ */
+async function codebaseQuery(input, ctx = {}, _retried = false) {
   const question = input.question
   const target = input.target || 'quox-dashboard'
   const maxSnippets = Math.min(parseInt(input.max_snippets) || 4, 10)
+  const isVisible = makeTargetVisibility({ orgId: ctx && ctx.orgId })
+
+  // Licence first, before any engine call (a retry already passed it).
+  if (!_retried && !(await nucleusLicensed(ctx && ctx.orgId))) {
+    return { success: false, error: NUCLEUS_UNLICENSED }
+  }
 
   if (!question || typeof question !== 'string') {
     return { success: false, error: 'Missing required parameter: question' }
   }
 
   try {
+    if (!input.target && !isVisible(target)) {
+      // No target named and the default is hidden from this org: ask for
+      // one from the visible list rather than querying a hidden default.
+      const lr = await fetch(`${REPOBRAIN_API}/targets`, { method: 'GET', signal: AbortSignal.timeout(TIMEOUT_MS) })
+      if (!lr.ok) return { success: false, error: `RepoBrain returned ${lr.status}` }
+      const list = await lr.json()
+      const ids = (Array.isArray(list) ? list : []).map(t => t && t.target_id).filter(x => typeof x === 'string')
+      return { success: false, error: `Choose a target. Available targets: ${ids.filter(i => isVisible(i)).sort().join(', ')}` }
+    }
+    if (!isVisible(target)) {
+      // Never send a hidden target to the engine: answer from the visible
+      // target list, the same way an unknown target is answered.
+      const lr = await fetch(`${REPOBRAIN_API}/targets`, { method: 'GET', signal: AbortSignal.timeout(TIMEOUT_MS) })
+      if (!lr.ok) return { success: false, error: `RepoBrain returned ${lr.status}` }
+      const list = await lr.json()
+      const ids = (Array.isArray(list) ? list : []).map(t => t && t.target_id).filter(x => typeof x === 'string')
+      return unknownTargetResult(input, ctx, target, ids.filter(i => i !== target).sort(), isVisible, _retried)
+    }
+
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
 
@@ -60,11 +119,7 @@ async function codebaseQuery(input, _retried = false) {
     if (!res.ok) {
       const errText = await res.text().catch(() => '')
       const available = res.status === 400 ? parseUnknownTarget(errText) : null
-      if (available) {
-        const near = !_retried && closestTarget(target, available)
-        if (near && near !== target) return codebaseQuery({ ...input, target: near }, true)
-        return { success: false, error: `Unknown codebase target "${target}". Available targets: ${available.join(', ')}` }
-      }
+      if (available) return unknownTargetResult(input, ctx, target, available, isVisible, _retried)
       return {
         success: false,
         error: `RepoBrain returned ${res.status}: ${errText.substring(0, 200)}`,
@@ -129,4 +184,4 @@ async function codebaseQuery(input, _retried = false) {
   }
 }
 
-module.exports = { codebaseQuery }
+module.exports = { codebaseQuery, configureCodebaseLicence }

@@ -17,6 +17,8 @@ function StatusBadge({ status }) {
         verified: { color: '#059669', label: 'Verified' },
         verifying: { color: '#6366f1', label: 'Verifying' },
         degraded: { color: '#f59e0b', label: 'Degraded (incomplete)' },
+        // HYP-BACKUP-DEFERRED: aee.db skipped by the size guard, covered by the fresh verified weekly copy.
+        deferred: { color: '#0ea5e9', label: 'Deferred (aee.db in weekly copy)' },
         failed: { color: '#ef4444', label: 'Failed' },
         cancelled: { color: '#f59e0b', label: 'Cancelled' }
     }
@@ -38,8 +40,8 @@ function StatusBadge({ status }) {
  */
 function BackupCard({ backup, onDelete, onVerify, onRestore }) {
     const createdAt = new Date(backup.created_at).toLocaleString()
-    const isRestorable = ['completed', 'verified', 'degraded'].includes(backup.status)
-    const isVerifiable = backup.status === 'completed' || backup.status === 'degraded'
+    const isRestorable = ['completed', 'verified', 'degraded', 'deferred'].includes(backup.status)
+    const isVerifiable = backup.status === 'completed' || backup.status === 'degraded' || backup.status === 'deferred'
 
     return (
         <div className={`backup-card ${backup.status}`}>

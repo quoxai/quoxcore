@@ -21,6 +21,7 @@ const nodeCrypto = require('node:crypto');
 const { resolveModelSource, callSource, costUsdMicroFor, refusalMessage } = require('../contentModelSource.js');
 const { resolveBrandState } = require('../brandCanonClient.js');
 const defaultStore = require('./store.js');
+const PUBLISHED_SLOT_STATUSES = Object.freeze(['publishing', 'published', 'submitted']);
 const { composeBriefText } = require('./brief.js');
 
 const DEFAULT_MODEL = 'claude-sonnet-4-6';
@@ -481,12 +482,25 @@ function createContentDrafting(deps = {}) {
     return { status: 200, body: res };
   }
 
-  async function discard(id, { orgId, actor } = {}) {
+  async function discard(id, { orgId, actor, requestedBy, approvedBy, approvalId } = {}) {
     const cur = store.getDraft(orgId, id);
     if (!cur) return { status: 404, body: { error: 'draft_not_found', message: 'No draft with that id in this organisation.' } };
     if (cur.status === 'discarded') return { status: 200, body: { draft: cur } };
+    // A draft that has gone out (a slot of it is publishing, published or submitted) is not discarded by any caller:
+    // the same refusal the content_discard chat tool makes (lib/contentqDiscardTool.js), held here so the route holds it too.
+    const out = typeof store.listSlots === 'function'
+      ? store.listSlots(orgId, { draftId: id, limit: 100 }).find((s) => PUBLISHED_SLOT_STATUSES.includes(s.status))
+      : null;
+    if (out) {
+      return { status: 409, body: { error: 'draft_published', slot_id: out.id, slot_status: out.status, message: `That draft has already gone out (slot ${out.id} is ${out.status}), so it was not discarded.` } };
+    }
     const d = store.discardDraft(orgId, id);
-    await emit(orgId, actor, { draft_id: id, revision: d.revision, brand_id: d.brand_id, format: d.format, status: d.status }, `CONTENT_DRAFT_${id}`, 'quox.content.discard');
+    // Who asked and who approved, when the discard came through an approval card (content_discard), not only the agent.
+    const who = {};
+    if (str(requestedBy)) who.requested_by = str(requestedBy);
+    if (str(approvedBy)) who.approved_by = str(approvedBy);
+    if (str(approvalId)) who.approval_id = str(approvalId);
+    await emit(orgId, actor, { draft_id: id, revision: d.revision, brand_id: d.brand_id, format: d.format, status: d.status, ...who }, `CONTENT_DRAFT_${id}`, 'quox.content.discard');
     return { status: 200, body: { draft: d } };
   }
 

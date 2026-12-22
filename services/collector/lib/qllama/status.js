@@ -158,10 +158,20 @@ function createQllamaStatus({ hosts, fetchImpl = fetch, timeoutMs = PROBE_TIMEOU
       ...(want('ps') ? { loaded: null } : {}),
       ...(want('tags') ? { installed: null } : {}),
     };
+    // Watch-only flags (additive): only when the host source (or its list view) carries them; an old credential has neither.
+    const flag = (o, camel, snake) => (!o ? undefined : (typeof o[camel] === 'boolean' ? o[camel] : (typeof o[snake] === 'boolean' ? o[snake] : undefined)));
+    const flags = (src) => {
+      const readOnly = flag(src, 'readOnly', 'read_only') ?? flag(view, 'readOnly', 'read_only');
+      const noAutoRoute = flag(src, 'noAutoRoute', 'no_auto_route') ?? flag(view, 'noAutoRoute', 'no_auto_route');
+      if (readOnly !== undefined) base.read_only = readOnly;
+      if (noAutoRoute !== undefined) base.no_auto_route = noAutoRoute;
+    };
     if (!PROBED_ENGINES.has(view.engine)) {
+      flags(null);
       return { ...base, probed: false, reachable: null, ...empty, error: { code: 'engine_not_probed', message: `${view.engine} hosts are listed but not probed yet; only Ollama is measured` }, errors: {} };
     }
     const src = await hosts.getForOrg(view.id, orgId);
+    flags(src);
     if (!src) return { ...base, probed: false, reachable: false, ...empty, error: { code: 'host_unresolved', message: 'The vault did not return this host' }, errors: {} };
     if (src.blocked) return { ...base, probed: false, reachable: false, ...empty, error: { code: 'blocked_egress', message: src.blocked.message }, errors: {} };
 

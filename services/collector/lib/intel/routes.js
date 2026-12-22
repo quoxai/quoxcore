@@ -42,6 +42,102 @@ function fail(res, err) {
   return res.status(500).json({ error: 'intel_failed' });
 }
 
+// The shared caller rules (prelude) and the read/write wrappers, used by every intel mount. A handler may be async.
+function handlers(deps) {
+  const resolveOrg = deps.resolveCallerOrgId || realResolveCallerOrgId;
+  const liveMembership = deps.liveMembership || defaultLiveMembership;
+  const prelude = async (req, res) => {
+    if (!I.isReady()) { res.status(503).json({ error: 'storage_unavailable' }); return null; }
+    const ctx = ctxFrom(req, resolveOrg);
+    if (!ctx.actorKind) { res.status(401).json({ error: 'actor_required' }); return null; }
+    if (!ctx.orgId) { res.status(400).json({ error: 'org_context_required' }); return null; }
+    if (!(await personLiveGate(liveMembership, ctx, res))) return null;
+    return ctx;
+  };
+  const read = (fn) => async (req, res) => {
+    const ctx = await prelude(req, res);
+    if (!ctx) return undefined;
+    try { return res.json(await fn(ctx, req)); } catch (err) { return fail(res, err); }
+  };
+  const write = (fn, { status = 201 } = {}) => async (req, res) => {
+    const bad = forbiddenFields(req.body);
+    if (bad.length) return res.status(422).json({ error: 'producer_field_forbidden', message: 'the org and the actor are set by the platform', fields: bad });
+    const ctx = await prelude(req, res);
+    if (!ctx) return undefined;
+    try { return res.status(status).json(await fn({ ...ctx, verifiedRefs: new Set() }, req)); } catch (err) { return fail(res, err); }
+  };
+  return { prelude, read, write, resolveOrg, liveMembership };
+}
+const q = (v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+
+/**
+ * QINTEL-INTEL phase 1: the org's variable catalogue and the comparison matrix.
+ *   GET  /api/v1/intel/variables                  the catalogue (name, type, unit, currency)
+ *   POST /api/v1/intel/variables                  { name, type: number|money|text|bool, unit?, currency? }
+ *   GET  /api/v1/intel/compare ?kind=&vars=a,b    rows = targets (self first), cols = variables, a cell per pair
+ */
+function mountMatrix(app, deps = {}) {
+  const auth = deps.requireServiceOrUserAuth();
+  const { read, write } = handlers(deps);
+  const db = () => I.handle();
+  app.get(`${BASE}/variables`, auth, read((ctx) => ({ variables: I.listCatalogue(db(), ctx) })));
+  app.post(`${BASE}/variables`, auth, write((ctx, req) => ({ variable: I.defineVariable(db(), ctx, req.body || {}) })));
+  app.get(`${BASE}/compare`, auth, read((ctx, req) => {
+    const vars = q(req.query.vars);
+    return I.compare(db(), ctx, { kind: q(req.query.kind), vars: vars ? vars.split(',').map((v) => v.trim()).filter(Boolean) : undefined });
+  }));
+}
+
+/**
+ * QINTEL-INTEL phase 2: watched sources, on-demand refresh through the governed web reader, saved copies, changes.
+ *   GET  /api/v1/intel/sources ?target=           live watched sources (with the last saved copy)
+ *   POST /api/v1/intel/targets/:id/sources        { url, variable, anchor? }   the url must be on the org's trusted
+ *                                                 research list (422 not_on_trusted_list with the reason otherwise)
+ *   POST /api/v1/intel/sources/:id/remove         { reason }   the adder, or a person whose LIVE role is owner/admin
+ *   POST /api/v1/intel/targets/:id/refresh        read every live source now; one result per source (200)
+ *   GET  /api/v1/intel/snapshots/:id              one saved copy (the page text the reader returned)
+ *   GET  /api/v1/intel/changes ?target=           change events, newest first
+ * deps.getTrustedList(orgId) resolves the org's trusted research list (default: the RESEARCH_TRUSTED_DOMAINS setting,
+ * as web_read resolves it); deps.refreshDeps is passed to refreshTarget (tests).
+ */
+function defaultTrustedList(orgId) {
+  try {
+    const r = require('../configResolver.js').getSetting(orgId, 'RESEARCH_TRUSTED_DOMAINS');
+    return require('../researchProvenance.js').parseTrustedList(r && r.value);
+  } catch { return null; }
+}
+function mountSources(app, deps = {}) {
+  const S = require('./sources.js');
+  const auth = deps.requireServiceOrUserAuth();
+  const { read, write, resolveOrg, liveMembership } = handlers(deps);
+  const db = () => I.handle();
+  const trustedFor = (ctx) => (deps.getTrustedList || defaultTrustedList)(ctx.orgId);
+  app.get(`${BASE}/sources`, auth, read((ctx, req) => ({ sources: S.listSources(db(), ctx, { targetId: q(req.query.target) }) })));
+  app.post(`${BASE}/targets/:id/sources`, auth, write((ctx, req) => ({ source: S.addSource(db(), ctx, req.params.id, req.body || {}, { trusted: trustedFor(ctx) }) })));
+  app.post(`${BASE}/targets/:id/refresh`, auth, write((ctx, req) => S.refreshTarget(db(), ctx, req.params.id, { ...(deps.refreshDeps || {}), trusted: trustedFor(ctx) }), { status: 200 }));
+  app.get(`${BASE}/snapshots/:id`, auth, read((ctx, req) => ({ snapshot: S.getSnapshot(db(), ctx, req.params.id) })));
+  app.get(`${BASE}/changes`, auth, read((ctx, req) => ({ changes: S.listChanges(db(), ctx, { targetId: q(req.query.target) }) })));
+  // Remove: like withdraw, the person's LIVE role decides the owner/admin override; the body is reason only.
+  app.post(`${BASE}/sources/:id/remove`, auth, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const bad = forbiddenFields(body);
+    if (bad.length) return res.status(422).json({ error: 'producer_field_forbidden', message: 'the org and the actor are set by the platform', fields: bad });
+    const unknown = Object.keys(body).filter((k) => k !== 'reason');
+    if (unknown.length) return res.status(422).json({ error: 'unknown_field', message: 'a removal takes only a reason', fields: unknown });
+    if (!I.isReady()) return res.status(503).json({ error: 'storage_unavailable' });
+    const ctx = ctxFrom(req, resolveOrg);
+    if (!ctx.actorKind) return res.status(401).json({ error: 'actor_required' });
+    if (!ctx.orgId) return res.status(400).json({ error: 'org_context_required' });
+    if (ctx.actorKind === 'human') {
+      if (!ctx.userId) return res.status(401).json({ error: 'actor_required' });
+      const m = await liveMemberGate(liveMembership, ctx, res, (r) => !!r);
+      if (!m) return undefined;
+      ctx.role = m.role;
+    }
+    try { return res.status(201).json({ removal: S.removeSource(db(), ctx, req.params.id, { reason: body.reason }) }); } catch (err) { return fail(res, err); }
+  });
+}
+
 function mount(app, deps = {}) {
   const auth = deps.requireServiceOrUserAuth();
   const resolveOrg = deps.resolveCallerOrgId || realResolveCallerOrgId;
@@ -113,4 +209,4 @@ function mount(app, deps = {}) {
   }
 }
 
-module.exports = { BASE, mount };
+module.exports = { BASE, mount, mountMatrix, mountSources, handlers };

@@ -7,6 +7,7 @@
  * quox quoxchat delete <widgetId> --yes
  * quox quoxchat knowledge <widgetId>
  * quox quoxchat knowledge-add <widgetId> --question <q> --answer <a> [--category <c>] | --file <path>
+ * quox quoxchat knowledge-correct <widgetId> <conversationId> --answer <a> [--message <id>] [--question <q>]
  * quox quoxchat knowledge-remove <widgetId> <sourceId> --yes
  * quox quoxchat readiness <widgetId>
  * quox quoxchat golive <widgetId> [--acknowledge] [--acknowledge-high-severity] [--no-wait]
@@ -72,6 +73,9 @@ function collectRepeatable(value, previous = []) {
  * Never surfaces a raw error body; a server message is used only when it is a
  * human sentence (the plan-cap 402 carries one).
  */
+// Server- or visitor-supplied text printed to a terminal: control characters (escape sequences, newlines) become spaces.
+const termSafe = (v) => String(v ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ').trim();
+
 async function widgetCall(fn, { action }) {
   try {
     return await fn();
@@ -117,6 +121,15 @@ async function listAllWidgets(client, orgId) {
 }
 
 const ID_SHAPE = /^[A-Za-z0-9_-]{1,128}$/;
+
+// Reads all of stdin as text (a piped secret). A TTY gives nothing, so a secret is never typed into a visible prompt.
+async function readStdinText(stream) {
+  if (!stream || stream.isTTY) return '';
+  let s = '';
+  stream.setEncoding?.('utf8');
+  for await (const chunk of stream) s += chunk;
+  return s;
+}
 const quote = (v) => JSON.stringify(v.length > 80 ? `${v.slice(0, 80)}...` : v);
 
 /**
@@ -614,6 +627,69 @@ export function registerQuoxchatCommands(program, ctx) {
       console.log(`Next: when the knowledge is complete, check it can go live with: quox quoxchat readiness ${widgetId}`);
     });
 
+  // QCL-LEARN: "this answer would have been better". The correction is pinned into the widget's knowledge with the
+  // conversation and message it corrects (the same provenance LogsTab's "Improve this answer" sends); the auth service
+  // stamps corrected_by from the signed-in person, never from this body. The answer corrected defaults to the latest
+  // AI answer in the conversation, and the question to the visitor message just before it.
+  quoxchat
+    .command('knowledge-correct')
+    .description('Correct an AI answer from a QuoxChat conversation: pin a better answer into the widget\'s knowledge')
+    .argument('<widgetId>', 'widget ID')
+    .argument('<conversationId>', 'conversation ID (as quox quoxchat conversations lists it)')
+    .requiredOption('--answer <text>', 'the better answer the widget should give')
+    .option('--message <messageId>', 'the AI answer to correct (default: the latest AI answer in the conversation)')
+    .option('--question <text>', 'the question it answers (default: the visitor message just before that answer)')
+    .option('--json', 'print the result as JSON')
+    .action(async (widgetId, conversationId, options) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const answer = String(options.answer ?? '').trim();
+      if (!answer) {
+        throw new QuoxError(`A correction needs the better answer: quox quoxchat knowledge-correct ${widgetId} ${conversationId} --answer "Yes, we open until 8pm on Wednesdays."`, 2);
+      }
+
+      const msgEp = resolveEndpoint('quoxchat.conversations.messages.list', { orgId, widgetId, conversationId });
+      const data = await widgetCall(() => client.get(msgEp.path, { service: msgEp.service }), { action: 'read that conversation' });
+      const messages = sortByCreatedAt(data?.messages || (Array.isArray(data) ? data : []));
+      const answers = messages.filter((m) => m.role === 'assistant');
+      if (answers.length === 0) {
+        throw new QuoxError(`That conversation has no AI answer to correct, so nothing was added. See it with: quox quoxchat transcript ${widgetId} ${conversationId}`, 1);
+      }
+      let target;
+      if (options.message !== undefined) {
+        target = answers.find((m) => String(m.id) === String(options.message));
+        if (!target) {
+          // Conversation text is visitor- and model-written: strip control characters before it reaches the terminal.
+          const ids = answers.map((m) => `${termSafe(m.id)}: ${termSafe(m.content).slice(0, 60)}`).join('\n  ');
+          throw new QuoxError(`No AI answer ${termSafe(options.message)} in that conversation, so nothing was added. Its AI answers are:\n  ${ids}`, 2);
+        }
+      } else {
+        target = answers[answers.length - 1];
+      }
+
+      let question = String(options.question ?? '').trim();
+      if (!question) {
+        const before = messages.slice(0, messages.indexOf(target)).reverse().find((m) => m.role === 'user');
+        question = String(before?.content ?? '').trim();
+        if (!question) {
+          throw new QuoxError(`No visitor message comes before that answer, so say what it answers with --question "<the visitor's question>".`, 2);
+        }
+      }
+
+      const body = { question, answer, source_conversation_id: conversationId, source_message_id: String(target.id) };
+      const ep = resolveEndpoint('quoxchat.knowledge.qa.create', { orgId, widgetId });
+      const result = await widgetCall(() => client.post(ep.path, { service: ep.service, body }), { action: 'add knowledge to that widget' });
+      if (!result?.source_id) {
+        throw new QuoxError('The server answered but stored no correction, so nothing was added.', 1);
+      }
+      if (wantsJson(program, options)) {
+        console.log(JSON.stringify({ ...result, corrected_message_id: String(target.id), conversation_id: conversationId }, null, 2));
+        return;
+      }
+      printSuccess(`Pinned a correction for "${termSafe(question)}" (source ${termSafe(result.source_id)}, category ${termSafe(result.category || 'correction')}), correcting AI answer ${termSafe(target.id)}.`);
+      console.log(`Undo with: quox quoxchat knowledge-remove ${widgetId} ${termSafe(result.source_id)} --yes`);
+    });
+
   // VULCAN 11-23: the only quoxchat leaf that reads a local file. It is listed in cliFsLeaves.json and refused from chat
   // (quox_cli runs on the server, so a chat-carded upload would read a server file into an org's chatbot knowledge).
   quoxchat
@@ -1020,6 +1096,107 @@ export function registerQuoxchatCommands(program, ctx) {
       if (json) { console.log(JSON.stringify(widget, null, 2)); return; }
       printSuccess(`Privacy policy link for "${widget.name || widgetId}" set to ${u.href}.`);
       console.log(`Next: check it can go live with: quox quoxchat readiness ${widgetId}`);
+    });
+
+  // QUOXCHAT-EMAIL P4 (quox#2301): bot protection (CAPTCHA #127) was dashboard-only. Same widget PATCH the Actions tab
+  // sends: bot_protection inside embed_config (merged server-side), the secret top-level (write-only, encrypted at rest,
+  // read back only as captcha_secret_set). The secret comes from stdin, never argv, and is never printed.
+  quoxchat
+    .command('bot-protection')
+    .description('Show or set a widget\'s bot protection (captcha), which emailing a transcript to an address typed in chat requires')
+    .argument('<widgetId>', 'widget ID')
+    .addOption(new Option('--provider <provider>', 'captcha provider').choices(['turnstile', 'recaptcha_v3']))
+    .option('--site-key <key>', 'the public site key from your captcha provider')
+    .option('--secret-stdin', 'read the provider secret key from stdin (one line); it is stored encrypted and never shown')
+    .option('--guard <guard>', 'which visitor messages need a passing captcha: side_effecting (default) or all')
+    .option('--min-score <n>', 'reCAPTCHA v3 lowest passing score, 0 to 1 (default 0.5)')
+    .option('--off', 'turn bot protection off (keeps the provider, site key and stored secret)')
+    .action(async (widgetId, options) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const getEp = resolveEndpoint('quoxchat.widgets.get', { orgId, widgetId });
+      const json = program.opts().json || program.opts().output === 'json';
+      const setting = options.provider !== undefined || options.siteKey !== undefined || options.secretStdin
+        || options.guard !== undefined || options.minScore !== undefined;
+      if (options.off && setting) {
+        throw new QuoxError('--off turns bot protection off and takes no other setting. Run it on its own, or drop --off to change the setting.', 2);
+      }
+      if (options.guard !== undefined && !['side_effecting', 'all'].includes(options.guard)) {
+        throw new QuoxError(`--guard must be side_effecting or all (got ${JSON.stringify(String(options.guard))}).`, 2);
+      }
+      let minScore;
+      if (options.minScore !== undefined) {
+        minScore = Number(options.minScore);
+        if (String(options.minScore).trim() === '' || !Number.isFinite(minScore) || minScore < 0 || minScore > 1) {
+          throw new QuoxError(`--min-score must be a number from 0 to 1 (got ${JSON.stringify(String(options.minScore))}).`, 2);
+        }
+      }
+      if (setting && options.siteKey !== undefined && !String(options.siteKey).trim()) {
+        throw new QuoxError('--site-key cannot be empty.', 2);
+      }
+
+      const read = await widgetCall(() => client.get(getEp.path, { service: getEp.service }), { action: 'read that widget' });
+      const widget = read?.widget || read || {};
+      let cfg = widget.embed_config;
+      if (!cfg || typeof cfg !== 'object') { try { cfg = JSON.parse(widget.embed_config_json || '{}'); } catch { cfg = {}; } }
+      const current = (cfg && typeof cfg.bot_protection === 'object' && cfg.bot_protection) || {};
+      const secretSet = widget.captcha_secret_set === true;
+
+      if (!options.off && !setting) {
+        const shown = { enabled: current.enabled === true, provider: current.provider || null, site_key: current.site_key || null, guard: current.guard || null, min_score: Number.isFinite(current.min_score) ? current.min_score : null, secret_set: secretSet };
+        if (json) { console.log(JSON.stringify(shown, null, 2)); return; }
+        console.log(`Bot protection for "${widget.name || widgetId}": ${shown.enabled ? 'on' : 'off'}`);
+        if (shown.provider) console.log(`Provider:  ${shown.provider}`);
+        if (shown.site_key) console.log(`Site key:  ${shown.site_key}`);
+        if (shown.guard) console.log(`Guard:     ${shown.guard}`);
+        if (shown.min_score !== null) console.log(`Min score: ${shown.min_score}`);
+        console.log(`Secret:    ${secretSet ? 'set (never shown)' : 'not set'}`);
+        if (!shown.enabled) console.log(`Turn it on with: quox quoxchat bot-protection ${widgetId} --provider turnstile --site-key <key> --secret-stdin < secret-file`);
+        return;
+      }
+
+      let next;
+      let secret;
+      if (options.off) {
+        next = { ...current, enabled: false };
+      } else {
+        const provider = options.provider || current.provider;
+        if (!provider) throw new QuoxError('Name the captcha provider with --provider turnstile or --provider recaptcha_v3.', 2);
+        const siteKey = options.siteKey !== undefined ? String(options.siteKey).trim() : current.site_key;
+        if (!siteKey) throw new QuoxError('Give the public site key from your captcha provider with --site-key <key>.', 2);
+        if (options.secretStdin) {
+          secret = String(await readStdinText(ctx.stdin || process.stdin)).trim();
+          if (!secret) throw new QuoxError('No secret key came in on stdin. Pipe the provider secret in, for example: --secret-stdin < secret-file', 2);
+        } else if (!secretSet) {
+          throw new QuoxError('This widget has no captcha secret stored, and bot protection on without one blocks every protected message. Give it with --secret-stdin < secret-file.', 2);
+        } else if (current.provider && provider !== current.provider) {
+          // The stored secret was made for the old provider: kept, it would fail every verification.
+          throw new QuoxError(`The stored secret is for ${current.provider}, not ${provider}. Give the ${provider} secret with --secret-stdin < secret-file.`, 2);
+        }
+        next = {
+          enabled: true,
+          provider,
+          site_key: siteKey,
+          guard: options.guard || current.guard || 'side_effecting',
+          min_score: minScore !== undefined ? minScore : (Number.isFinite(current.min_score) ? current.min_score : 0.5),
+        };
+      }
+      const body = { embed_config: { bot_protection: next } };
+      if (secret !== undefined) body.captcha_secret = secret;
+      const ep = resolveEndpoint('quoxchat.widgets.update', { orgId, widgetId });
+      const data = await widgetCall(
+        () => client.patch(ep.path, { service: ep.service, body }),
+        { action: 'change that widget' },
+      );
+      const saved = data?.widget || data || {};
+      const savedSecret = saved.captcha_secret_set === true || (secret !== undefined) || secretSet;
+      if (json) { console.log(JSON.stringify({ ...next, secret_set: savedSecret }, null, 2)); return; }
+      if (next.enabled) {
+        printSuccess(`Bot protection on for "${saved.name || widget.name || widgetId}": ${next.provider}, guard ${next.guard}, secret ${savedSecret ? 'set' : 'not set'}.`);
+        console.log('The widget loads the captcha itself. Your captcha provider must allow the domains the widget runs on.');
+      } else {
+        printSuccess(`Bot protection off for "${saved.name || widget.name || widgetId}". Provider, site key and secret are kept.`);
+      }
     });
 
   quoxchat

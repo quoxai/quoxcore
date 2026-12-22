@@ -56,7 +56,8 @@ export const SUBCOMMANDS = {
     { value: 'log', desc: 'recent messages in the held slot' },
     { value: 'list', desc: 'the slots and who holds them', also: ['ls', 'help'] },
     { value: 'all', desc: 'every slot, with the full detail' },
-    { value: 'say', desc: 'say <slot> --at <time> <text>: file a message to send later (to send now, use /say)' }
+    { value: 'say', desc: 'say <slot> --at <time> <text>: file a message to send later (to send now, use /say)' },
+    { value: 'compact', desc: 'compact <slot>: compact the session holding that slot (owner or admin)' }
   ],
   hosts: [{ value: 'add', desc: 'print the one install command' }],
   whatsnew: [
@@ -68,6 +69,18 @@ export const SUBCOMMANDS = {
     { value: 'ask', desc: 'ask first (the default)' },
     { value: 'plan', desc: 'plan only: investigates and proposes, changes nothing' },
     { value: 'auto', hidden: 'planned, not built yet: /mode auto says so' }
+  ],
+  callmeforapprovals: [
+    { value: 'status', desc: 'is it on, the wait, quiet hours, and is the watcher alive' },
+    { value: 'on', desc: 'phone me about unanswered high-risk approvals' },
+    { value: 'off', desc: 'stop the calls' },
+    { value: 'set', desc: 'change the wait or quiet hours, keep on or off' },
+    { value: '--now', desc: 'ring on the next watcher pass, not after the wait' },
+    { value: '--after', desc: '<minutes> an approval waits before the call' },
+    { value: '--quiet', desc: 'HH:MM-HH:MM no calls in these hours' },
+    { value: '--no-now', desc: 'wait the usual time again' },
+    { value: '--questions', desc: 'also ring for question cards' },
+    { value: '--no-questions', desc: 'approvals only' }
   ],
   'tip-settings': [
     { value: 'off', desc: 'no tips' },
@@ -117,6 +130,10 @@ export const SUBCOMMANDS = {
     { value: 'off', desc: 'stop sending what this screen shows with each message' },
     { value: 'on', desc: 'send what this screen shows (2 KB max, secrets masked)' }
   ],
+  signal: [ // SIGNAL /signal: read only, the same reads as quox signal
+    { value: 'items', desc: 'the newest 10 items, numbered (items <stage> filters); /signal N opens one' },
+    { value: 'ideas', desc: 'the pending ideas drawn from items' }
+  ],
   compact: [{ value: 'show', desc: 'the last compaction summary, without running a new one' }],
   roster: [{ value: 'all', desc: 'include background work (again to hide it)' }],
   slots: [{ value: 'all', desc: 'list the free slots too' }],
@@ -151,7 +168,7 @@ export const SUBCOMMANDS = {
     { value: 'crew', desc: 'only the crew (QUOXON, VULCAN, SEER ...)', also: ['crews'] },
     { value: 'agents', desc: 'only sessions run by an agent, a loop or a supervisor', also: ['agent'] },
     { value: 'adhoc', desc: 'only the rest (ad hoc terminals and chats)', also: ['ad-hoc'] },
-    { value: 'stalls', desc: 'which sessions here are stuck: usage limit, a permission question, quiet while busy (read only)' },
+    { value: 'stalls', desc: 'which sessions here need you: usage limit, a permission question, unsent words; all lists idle and quiet too (read only)' },
     { value: 'peek', desc: 'peek <name>: its last 40 lines, read only, never types' },
     { value: 'connect', desc: 'connect <name>: go into it (asks first; Ctrl-b d comes back); wazuh finds WAZUH-AUDIT' },
     { value: 'attach', desc: 'attach <name>: the old word for connect' },

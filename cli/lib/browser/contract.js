@@ -38,7 +38,7 @@ export const CODE_EXIT = {
   auth_required: EXIT.AUTH,
   // 4: refused by role, licence, origin or egress
   not_licensed: EXIT.REFUSED, origin_not_allowed: EXIT.REFUSED, egress_denied: EXIT.REFUSED,
-  forbidden: EXIT.REFUSED, refused_by_policy: EXIT.REFUSED,
+  forbidden: EXIT.REFUSED, refused_by_policy: EXIT.REFUSED, human_required: EXIT.REFUSED,
   // 5
   not_found: EXIT.NOT_FOUND, session_not_found: EXIT.NOT_FOUND, run_not_found: EXIT.NOT_FOUND, unknown_capability: EXIT.NOT_FOUND,
   // 6
@@ -59,7 +59,7 @@ export const EXIT_CODE_TABLE = [
   { exit: 1, meaning: 'ran and failed (tool success:false)', codes: ['tool_failed', 'selector_not_found', 'login_not_confirmed', 'run_failed', 'run_cancelled'] },
   { exit: 2, meaning: 'bad usage, caught before any session exists', codes: ['bad_args', 'invalid_viewport', 'selector_required', 'viewport_not_supported', 'refs_not_available'] },
   { exit: 3, meaning: 'not signed in', codes: ['auth_required'] },
-  { exit: 4, meaning: 'refused: role, licence, origin not allowlisted, egress denied', codes: ['not_licensed', 'origin_not_allowed', 'egress_denied', 'forbidden', 'refused_by_policy'] },
+  { exit: 4, meaning: 'refused: role, licence, origin not allowlisted, egress denied, person-only route called with an agent token', codes: ['not_licensed', 'origin_not_allowed', 'egress_denied', 'forbidden', 'refused_by_policy', 'human_required'] },
   { exit: 5, meaning: 'session, run or capability not found', codes: ['not_found', 'session_not_found', 'run_not_found', 'unknown_capability'] },
   { exit: 6, meaning: 'conflict: session busy, session of another org, run already finished', codes: ['conflict', 'session_busy', 'run_finished'] },
   { exit: 7, meaning: 'network to the collector', codes: ['network'] },

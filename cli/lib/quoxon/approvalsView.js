@@ -5,6 +5,10 @@ import { inputFieldRows } from './inputFields.js';
 import { safeForeignText } from './foreignText.js';
 import { rowsText } from './slotFormat.js';
 import { commandOf, hostsOf, whereText, whoText, whyText, excerptOf, accessOf, clipVisible } from './approvalFacts.js';
+import { shortRef } from '../core/shortRef.js';
+
+/** quox#2308: ' · ref J7MCW9', the same short ref `quox ask` prints, or '' when the id is too short to carry one. */
+const refTail = (it) => { const r = shortRef(it?.id); return r ? ` · ref ${r}` : ''; };
 
 // quox ask: a decision request is an inbox item of kind question with payload.type 'decision'.
 /** The ONE rule for "a yes needs the step-up PIN": approval_context.risk high or a high_risk flag. `quox approvals approve` and the walkthrough both use it. */
@@ -24,7 +28,8 @@ export function decisionRow(it, n, { cols = 100, now = Date.now() } = {}) {
   const head = `  [${n}] ${p.session || approvalSourceLabel(it)} asks: ${cleanTitle(it)}`;
   const opts = p.options.map((o) => `(${o.key}) ${o.label}`).join(' ');
   const l = left(it, now);
-  const tail = [p.recommend ? `recommends ${p.recommend}` : null, l ? `${l.soon ? '⚠ ' : ''}${l.text}` : null, p.high_risk ? 'high risk' : null].filter(Boolean).join(' · ');
+  const ref = shortRef(it.id);
+  const tail = [p.recommend ? `recommends ${p.recommend}` : null, l ? `${l.soon ? '⚠ ' : ''}${l.text}` : null, p.high_risk ? 'high risk' : null, ref ? `ref ${ref}` : null].filter(Boolean).join(' · ');
   const body = `${head} ${opts}`;
   const room = cols - (tail ? tail.length + 3 : 0);
   const mid = body.length > room ? body.slice(0, Math.max(10, room - 1)) + '…' : body;
@@ -37,9 +42,10 @@ export function decisionDetail(it, n, { now = Date.now() } = {}) {
   const rows = [
     ['item', `[${n}] ${it.title || it.id}`],
     ['id', it.id],
+    ['ref', shortRef(it.id)],
     ['from', [p.session, p.profile && `profile ${p.profile}`, p.agent && `agent ${p.agent}`].filter(Boolean).join(', ')],
     ['why', p.why],
-    ...displayOptions(p).map((o, i) => [i === 0 ? 'options' : '', `${o.key === p.recommend ? '★ ' : ''}(${o.key}) ${o.label}${o.key === p.recommend ? `   ★ recommended by ${recommenderOf(p)}` : ''}${o.key === p.default ? '   default' : ''}`]),
+    ...displayOptions(p).map((o, i) => [i === 0 ? 'options' : '', `${o.key === p.recommend ? '★ ' : ''}(${o.key}) ${optionShown(o.label)}${o.key === p.recommend ? `   ★ recommended by ${recommenderOf(p)}` : ''}${o.key === p.default ? '   default' : ''}`]),
     ['expires', l ? `${l.soon ? '⚠ ' : ''}${l.text} (${it.due_at || p.expires_at})` : null],
     ['risk', p.high_risk ? 'high risk: answering needs your step-up PIN' : null],
   ].filter((r) => r[1]);
@@ -191,11 +197,14 @@ function plainRow(it, n, { cols, now }) {
     const one = cmd.text.replace(/\s*\n\s*/g, ' ; ');
     const head = `  [${n}] ${ageText(d.at, now).padStart(3)}  ${String(who).slice(0, 18).padEnd(18)}  ${d.tool || 'run'} `;
     const bg = startsBackgroundWork(cmd.text) ? ' · runs in background' : '';
-    const room = Math.max(24, cols - head.length - on.length - risk.length - priv.length - bg.length - 2);
-    return `${head}\`${clipVisible(one, room, n)}\`${on}${risk}${priv}${bg}`;
+    const ref = refTail(it);
+    const room = Math.max(24, cols - head.length - on.length - risk.length - priv.length - bg.length - ref.length - 2);
+    return `${head}\`${clipVisible(one, room, n)}\`${on}${risk}${priv}${bg}${ref}`;
   }
+  const ref = refTail(it); // quox#2308: the ref never gives way, the what does
   const line = `  [${n}] ${ageText(d.at, now).padStart(3)}  ${String(who).slice(0, 18).padEnd(18)}  ${what}${risk}${priv}`;
-  return line.length > cols ? line.slice(0, Math.max(10, cols - 1)) + '…' : line;
+  const room = cols - ref.length;
+  return (line.length > room ? line.slice(0, Math.max(10, room - 1)) + '…' : line) + ref;
 }
 
 const DETAIL_WIDTH = 90; // value column of /approvals N detail (the 10-col key gutter sits before it)
@@ -212,6 +221,7 @@ export function approvalDetail(it, n, { now = Date.now() } = {}) {
   const rows = [
     ['item', `[${n}] ${it.title || it.id}`],
     ['id', it.id],
+    ['ref', shortRef(it.id)],
     ['tool', d.tool], ['target', hostsOf(it).count > 1 ? null : d.target],
     ['command', cmdFull && cmdFull.kind === 'command' ? cmdFull.text : null],
     ['args', cmdFull && cmdFull.kind === 'command' ? null : (args == null ? null : typeof args === 'string' ? safeForeignText(args).slice(0, 300) : rowsText(inputFieldRows(args, DETAIL_WIDTH)).join('\n'))], // QUOXON-RENDER: labelled fields, never JSON
@@ -290,7 +300,11 @@ export function parseDecision(words, verb, { raw = null } = {}) {
  * Identity is the decision id, never a position. -> { lines, choices:[{key,label,word}], recommendKey, source }.
  */
 const isLabelled = (o) => o.label && String(o.label).toLowerCase() !== String(o.key).toLowerCase();
-const optWord = (o) => (isLabelled(o) ? o.label : `option ${o.key} (no label given)`);
+// DECISION-OPTION-CUT (finding db642c60903b): the auth server keeps only the first 120 characters of a label and cuts the
+// rest with no marker, so a label that long may end mid-word (120 is the cap, not proof of a cut). Say so wherever the option is shown or confirmed.
+export const OPTION_CUT_NOTE = '(may be cut by the server at 120 characters: ask the session for the rest before choosing it)';
+export const optionShown = (label) => { const l = String(label ?? ''); return l.length >= 120 ? `${l}… ${OPTION_CUT_NOTE}` : l; };
+const optWord = (o) => (isLabelled(o) ? optionShown(o.label) : `option ${o.key} (no label given)`);
 /** "Type 1: <label> · Type 2: <label>" plus s to skip, for a non-yes/no decision. */
 export function walkChoicesLine(it) {
   return it.payload.options.map(o => `Type ${o.key}: ${optWord(o)}`).join(' · ') + ' · Type s to skip';
@@ -427,7 +441,7 @@ export function walkCard(it, i, total, { cols = 0 } = {}) {
   const cmdFact = it.__approval ? commandOf(it) : null; // the same facts the single approval card shows (approvalFacts), here in full
   const whereFact = it.__approval ? whereText(it, { all: true }) : null;
   const lines = [
-    `${p.__approval ? 'Approval' : 'Decision'} ${i} of ${total} · ${who} asks`,
+    `${it.__approval ? 'Approval' : 'Decision'} ${i} of ${total} · ${who} asks`,
     ...hang('', cleanTitle(it), cols).map(l => l.slice(8)),
     ...hang('WHAT', what, cols),
     ...(cmdFact ? commandRows(cmdFact.kind === 'input' ? 'INPUT' : 'COMMAND', cmdFact.text, cols) : []),
@@ -462,9 +476,15 @@ export function walkReply(it, text) {
   if (f === '?' || /^(ask|why|explain|help)$/.test(f)) return { ask: true };
   if (/^(yes|yep|yeah|ok|okay)$/.test(f)) return yn ? { key: 'y', note: note() } : (notYesNo ? { notYesNo: true } : null);
   if (/^(no|nope)$/.test(f)) return yn ? { key: 'n', note: note() } : { notYesNo: true };
-  const t = raw.toLowerCase().replace(/[.!]+$/, '');
-  const hit = p.options.find(o => isLabelled(o) && t.startsWith(String(o.label).toLowerCase()));
-  return hit ? { key: hit.key, note: cleanNote(raw.slice(String(hit.label).length)) } : null;
+  // Codex review 2026-12-21 (P1): an exact label wins; otherwise exactly one label may start the text, ending at a word
+  // boundary. Two candidates is ambiguous and answers nothing ('Deploy later' never answers 'a: Deploy').
+  const bare = (s) => String(s).toLowerCase().replace(/[.!]+$/, '');
+  const t = bare(raw);
+  const labelled = p.options.filter(isLabelled);
+  const exact = labelled.filter(o => bare(o.label) === t);
+  if (exact.length) return exact.length === 1 ? { key: exact[0].key, note: '' } : null;
+  const lead = labelled.filter(o => { const l = String(o.label).toLowerCase(); return t.startsWith(l) && /^[\s,;:.!?]/.test(t.slice(l.length)); });
+  return lead.length === 1 ? { key: lead[0].key, note: cleanNote(raw.slice(String(lead[0].label).length)) } : null;
 }
 
 /** The end summary of a walkthrough. state = { answered:[{title,word}], skipped:[title], left:[title] } */

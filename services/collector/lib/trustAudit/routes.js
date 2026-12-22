@@ -25,7 +25,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { insertRun, listRuns, getRun, latestRunStart } = require('./store.js');
 const { runAudit } = require('./engine.js');
-const { buildChecks, FAIL_CLOSED_PIN } = require('./checks.js');
+const { buildChecks, buildEngineChecks, FAIL_CLOSED_PIN } = require('./checks.js');
 
 /** Per-org minimum interval between stored (WARD-witnessed) trust audit runs. */
 const TRUST_AUDIT_MIN_INTERVAL_MS = 60_000;
@@ -138,7 +138,7 @@ function createTrustAuditHandlers(deps) {
           score: audit.score,
           counts: audit.counts,
           results_sha256: resultsSha,
-          checks: (audit.results || []).map((r) => ({ id: r.id, phase: r.phase, status: r.status })),
+          checks: (audit.results || []).map((r) => ({ id: r.id, phase: r.phase, status: r.status, ...(r.scope ? { scope: r.scope } : {}) })),
         },
       });
       if (stored && stored.stored && stored.id) {
@@ -255,7 +255,7 @@ function mountTrustAuditRoutes(app, deps) {
       // TRUST-LAYER P2: the signer_boundary check (lib/trust/signerStatus.js through server.js).
       signerStatus: deps.signerStatus,
       now: () => Date.now(),
-    }),
+    }, { engineChecks: buildEngineChecks() }),
     resolveWardEntry: async (envelopeId) => {
       const ward = await getWard();
       if (!ward || typeof ward.getEntryBySource !== 'function') throw new Error('WARD service is not loaded');

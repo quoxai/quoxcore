@@ -26,7 +26,7 @@ export const SAFE_NAME = /^[A-Za-z0-9_-]{1,48}$/;
 export const unsafeNameLine = (name) => `"${name}" is not a session name here: use letters, digits, - and _ only. Nothing was done.`;
 import { PREFIX, resumeHintFor, programOf, bareName } from '../../core/governedSession.js';
 
-export const SESSIONS_VERB_USAGE = 'Usage: /sessions [all|refs|detailed] [streams|crew|agents|adhoc]  ·  /sessions stalls [minutes]  ·  /sessions peek|connect|kill <name>  (a session, an agent or a slot name; /session connect|peek <name> too)  ·  /sessions start <NAME> [--as <agent>] [--slot <slot>]  ·  /sessions restart <NAME>';
+export const SESSIONS_VERB_USAGE = 'Usage: /sessions [all|refs|detailed] [streams|crew|agents|adhoc]  ·  /sessions stalls [all] [minutes]  ·  /sessions peek|connect|kill <name>  (a session, an agent or a slot name; /session connect|peek <name> too)  ·  /sessions start <NAME> [--as <agent>] [--slot <slot>]  ·  /sessions restart <NAME>';
 const VERBS = new Set(['peek', 'attach', 'connect', 'kill', 'start', 'restart']);
 
 /** `/sessions <verb> <name>` -> { verb, name } ; bare/all/refs -> null (the list keeps its own path). */

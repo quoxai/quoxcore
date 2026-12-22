@@ -403,6 +403,9 @@ const AGENT_ALWAYS_PROPOSE_TOOLS = new Set(['proposals_request_decision', 'intel
   // NQ-KUMA P8: silencing monitors for planned work and posting/unpinning PUBLIC status-page notices.
   // Never in DIRECT_REQUEST_OK_TOOLS: a human asking in chat does not skip the card.
   'kuma_maintenance_open', 'kuma_maintenance_end', 'kuma_status_incident_publish', 'kuma_status_incident_resolve',
+  // NQ-KUMA-4 (quox#2217): registering a Quox alert hook in the org's Kuma rotates the hook secret into Kuma.
+  // Never in DIRECT_REQUEST_OK_TOOLS: a human asking in chat does not skip the card.
+  'kuma_hook_connect',
   // AQ-9H LADON P1a (owner S4, A18): a commitment confirm/done/drop asked for in chat files ONE card listing the
   // resolved ids; the approved resume applies them as the approving human (lib/commitments/tools.js). Never in
   // DIRECT_REQUEST_OK_TOOLS: the chat ask went to a model, the tap is the human's (done and dropped are terminal).
@@ -451,7 +454,16 @@ const AGENT_ALWAYS_PROPOSE_TOOLS = new Set(['proposals_request_decision', 'intel
   // CO-P4 (docs/CONTENTQ_P4_CONTRACT.md): an agent queueing content to publish files ONE card showing the exact text
   // and its frozen payload hash (lib/contentqQueueTools.js wraps withApprovalGate). Never in DIRECT_REQUEST_OK_TOOLS:
   // a person asking in chat still gets the card. The only no-card path is a ContentQ standing grant, consulted below.
-  'content_queue']);
+  'content_queue',
+  // CONTENT-OPS (VULCAN 2026-12-08, owner rule "no agent changes the brand; a person decides"): BRANDO's brand writes
+  // file ONE card showing the brand, facet path, value and the person's quoted words (lib/brandCanonTools.js wraps
+  // withApprovalGate). Never in DIRECT_REQUEST_OK_TOOLS: a person asking in chat still gets the card. They run on the
+  // caller's next turn (toolApprovalStore CALLER_SESSION_RESUME_TOOLS), because the brand routes need the caller's bearer.
+  'brand_record', 'brand_create',
+  // CONTENT-OPS (proof wp-co-content-discard): discarding a ContentQ draft files ONE card naming the draft id, brand,
+  // format and title (lib/contentqDiscardTool.js wraps withApprovalGate). Never in DIRECT_REQUEST_OK_TOOLS and no
+  // standing grant covers it: a person asking in chat still gets the card.
+  'content_discard']);
 
 // DENY-BY-DEFAULT org settings writes: an agent's settings_set files a human approval card (priority high),
 // bound to the exact key and value by the input fingerprint (a card approved for value A cannot release value
@@ -601,6 +613,16 @@ function isDestructiveForDirectRequest(toolName, input = {}) {
  * agent); their own message asks for THIS change (lib/quoxCli/directIntent.js); the input
  * validates (never-class leaves are refused before the gate). Otherwise: the card.
  */
+// TRUST-LAYER (owner card 01M9REHRTSS7DBTAJXAW7MH8J4, 2026-12-13): chat routes governance policy and template-pack writes
+// to quox_cli_write. A policy or pack changes what every agent in the org may do, and the native tools these asks used
+// never applied one without a person (propose-only creates, 4-eyes staged changes, pack enable human-only), so a direct
+// ask never releases these leaves: each one keeps its approval card for a verified human.
+// PRAXIS-GAPFILL (VULCAN 2026-12-13 on a2dbf205d): suspending or reactivating a member and revoking or resending an
+// invitation change who can get into the org, so a direct ask keeps the card here too (the route steers promise it).
+const DIRECT_ASK_KEEPS_CARD = new Set([
+  'governance policy create', 'governance policy update', 'governance policy delete', 'governance template enable',
+  'users disable', 'users enable', 'invites revoke', 'invites resend',
+]);
 function quoxCliDirectAuthorizes(input, ctx = {}) {
   const human = directRequestRegistry.isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId);
   if (!human || !ctx.userId || String(ctx.userId) !== human.userId) return null;
@@ -610,6 +632,7 @@ function quoxCliDirectAuthorizes(input, ctx = {}) {
   try {
     const plan = require('./quoxCliTools.js').planCall(input || {});
     if (!plan.ok || plan.cls.class === 'never') return null;
+    if (DIRECT_ASK_KEEPS_CARD.has(plan.built.leaf.path.map((p) => String(p).toLowerCase()).join(' '))) return null;
     if (!require('./quoxCli/directIntent.js').askMatchesLeaf(human.message, plan.built, plan.argv)) return null;
     if (!cliAskUnnegated(human.message, plan.built, plan.argv)) return null;
   } catch { return null; }
@@ -958,7 +981,125 @@ function ctxProvesHumanTurn(ctx = {}) {
     return !!(r && r.valid && r.payload && r.payload.sub && String(r.payload.sub) === String(ctx.userId));
   } catch { return false; }
 }
+/**
+ * Owner card 01M94P0V2SGEX58PC5RDFW8FEK (answered a, 2026-12-06), VULCAN design 2026-12-06 03:22Z. JOURNEYS
+ * mail/mail-watch-delete: "Delete the Stonebridge quotes <run> alert" asked in MAIN chat reaches inbox_watch_delete on
+ * the quox -> inboxq hop, and a delegated hop never rides the direct-ask release, so the person's own removal of their
+ * own alert was carded. On ONE such hop it runs with no card only when ALL hold (null keeps the card):
+ *  1. the server-minted invocation (ctx.delegationInvocation, never a body) is depth 1, unexpired, for this org, the
+ *     child inboxq, and this person (initiating_user_id === ctx.userId);
+ *  2. the parent's registry entry (by the invocation's conversation keys) is untainted, this person's, and quox's, and
+ *     the child's own entry, when it has one, is untainted and this person's;
+ *  3. the person's RAW turn text from the registry (never tool input or the model's restatement) has one sentence,
+ *     not a question, with an unnegated removal verb and "alert" or "watch", not retracted after;
+ *  4. that text names the target watch's label as a whole phrase (any case);
+ *  5. the watch exists, was created by this person, and sits on no mailbox or on one this person owns;
+ *  6. exactly ONE watch in the org carries that label (0 or 2+ holds, never a first match);
+ *  7. the release is witnessed with the watch id, label, owner and source turn.
+ * inbox_watch_delete ONLY: no other tool takes this path.
+ */
+// (d) the registry entries (org | conversation key | recorded-at) that already released one direct watch delete.
+const _watchDeleteConsumed = new Map();
+function delegatedWatchDeleteAuthorizes(input, ctx = {}) {
+  const inv = ctx.delegationInvocation;
+  if (!inv || typeof inv !== 'object') return null;
+  // LIVE 2026-12-07: the CLI tool route (POST /api/v1/tools/execute) carries the server-minted invocation but never sets
+  // _delegationDepth, so an absent field falls back to the invocation's own depth; a present one must still be exactly 1.
+  const hopDepth = ctx._delegationDepth == null ? Number(inv.depth) : Number(ctx._delegationDepth);
+  if (Number(inv.depth) !== 1 || hopDepth !== 1) return null;
+  if (!Array.isArray(inv.ancestor_chain) || inv.ancestor_chain.length !== 2) return null;
+  if (Number(inv.expires_at) && Date.now() > Number(inv.expires_at)) return null;
+  const agent = String(ctx.agentId || '').trim().toLowerCase();
+  if (agent !== 'inboxq' || String(inv.child_agent || '').toLowerCase() !== 'inboxq') return null;
+  if (String(inv.parent_agent || '').toLowerCase() !== 'quox') return null;
+  if (!ctx.orgId || String(inv.org_id || '') !== String(ctx.orgId)) return null;
+  const uid = inv.initiating_user_id ? String(inv.initiating_user_id) : '';
+  if (!uid || !ctx.userId || String(ctx.userId) !== uid) return null;
+  const parentKeys = Array.isArray(inv.conversation_keys) ? inv.conversation_keys.filter(Boolean).map(String) : [];
+  let parent = null; let parentKey = null;
+  for (const k of parentKeys) {
+    if (!directRequestRegistry.driverFor(k, ctx.orgId)) continue;
+    const e = directRequestRegistry.isDirectRequest(k, ctx.orgId);
+    if (!e) return null;
+    if (!parent) { parent = e; parentKey = k; }
+  }
+  if (!parent || parent.userId !== uid || (parent.agentId || 'quox') !== 'quox' || !parent.ask) return null;
+  // (d) one direct delete per ask: the registry entry (conversation key + the time the person's turn was recorded).
+  const consumeKey = `${ctx.orgId}|${parentKey}|${parent.at || ''}`;
+  if (!parent.at || _watchDeleteConsumed.has(consumeKey)) return null;
+  const childKey = String(ctx.conversationId || ctx.session_id || '');
+  if (!childKey) return null;
+  if (!parentKeys.includes(childKey) && directRequestRegistry.driverFor(childKey, ctx.orgId)) {
+    const child = directRequestRegistry.isDirectRequest(childKey, ctx.orgId);
+    if (!child || child.userId !== uid) return null;
+  }
+  const watchId = input && typeof input.watchId === 'string' ? input.watchId : '';
+  if (!watchId) return null;
+  let watch; let all; let account = null;
+  try {
+    const store = require('./inboxq/store.js');
+    watch = store.getWatch(ctx.orgId, watchId);
+    if (!watch || String(watch.createdBy || '') !== uid) return null;
+    if (watch.accountId) {
+      account = store.getAccount(ctx.orgId, watch.accountId);
+      if (!account || String(account.ownerUserId || '') !== uid) return null;
+    }
+    all = store.listWatches(ctx.orgId);
+  } catch { return null; }
+  // (a) VULCAN: a blank or very short label could match almost any ask.
+  const label = String(watch.label || '').trim();
+  if (label.length < 3) return null;
+  const want = label.toLowerCase();
+  const sameLabel = all.filter((w) => String(w.label || '').trim().toLowerCase() === want);
+  if (sameLabel.length !== 1 || sameLabel[0].id !== watch.id) return null;
+  // (b) VULCAN: the label sits right beside "alert"/"watch" in a sentence that itself asks for the removal
+  // (unnegated, not a question, not retracted), never just anywhere in the ask.
+  // VULCAN round 2: bind per CLAUSE, not per sentence, so "keep the X alert but delete the Y alert", "delete Y, not X"
+  // and "delete Y and leave X alone" never release X: every clause that names a watch beside the noun must itself ask
+  // for the removal. "Delete the Y alert and the X alert" then holds X (a card), the safe side.
+  const nouns = ['alert', 'watch'];
+  let clauses;
+  try {
+    if (!nouns.some((noun) => destructiveAskNames(parent.ask, { verb: 'delete', noun }))) return null;
+    clauses = String(parent.ask).split(/(?<=[.!?;,])\s+|\s+(?=\b(?:but|and|or|not|except|keep|leave|then|while|whereas)\b)/i).filter(Boolean);
+  } catch { return null; }
+  const isRemoval = (clause) => { try { return nouns.some((noun) => destructiveAskNames(clause, { verb: 'delete', noun })); } catch { return false; } };
+  const besideNoun = (lab) => {
+    const e = lab.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const re = new RegExp(`(?<![A-Za-z0-9_])${e}(?:\\s+(?:mail|e-?mail|inbox))?\\s+(?:alert|watch)\\b|\\b(?:alert|watch)\\s+(?:called|named|labell?ed|titled|for)\\s+["'\u2018\u201c]?${e}(?![A-Za-z0-9_])`, 'i');
+    const hits = clauses.filter((c) => re.test(c));
+    return hits.length > 0 && hits.every(isRemoval);
+  };
+  if (!besideNoun(label)) return null;
+  // (c) VULCAN: when another of the person's watches is also named that way and is longer or contains this label,
+  // the person most likely meant that one: the longest match wins, anything else keeps the card.
+  for (const w of all) {
+    if (w.id === watch.id || String(w.createdBy || '') !== uid) continue;
+    const other = String(w.label || '').trim();
+    if (other.length < 3 || !besideNoun(other)) continue;
+    if (other.length >= label.length || other.toLowerCase().includes(want)) return null;
+  }
+  if (typeof ctx.emitEnvelope === 'function') {
+    try {
+      ctx.emitEnvelope({ intent: 'quox.approval.direct_ask_via_delegation', payload: {
+        tool: 'inbox_watch_delete', parent_agent: 'quox', child_agent: 'inboxq', invocation_id: inv.invocation_id || null,
+        turn_id: inv.turn_id || null, human: uid, conversation: childKey, watch_id: watch.id, watch_label: watch.label,
+        watch_owner: uid, watch_account_id: watch.accountId || null } });
+    } catch { /* evidence never blocks */ }
+  }
+  _watchDeleteConsumed.set(consumeKey, Date.now());
+  if (_watchDeleteConsumed.size > 500) {
+    const cutoff = Date.now() - (directRequestRegistry.TTL_MS || 30 * 60 * 1000);
+    for (const [k, t] of _watchDeleteConsumed) if (t < cutoff) _watchDeleteConsumed.delete(k);
+  }
+  return { userId: uid, orgId: ctx.orgId, agentId: agent, ask: parent.ask };
+}
+
 function destructiveDirectAuthorizes(toolName, input, ctx = {}) {
+  if (toolName === 'inbox_watch_delete' && ctx && ctx.delegationInvocation) {
+    const viaHop = delegatedWatchDeleteAuthorizes(input, ctx);
+    if (viaHop) return viaHop;
+  }
   const human = directRequestRegistry.isDirectRequest(ctx.conversationId || ctx.session_id, ctx.orgId);
   if (!human || !human.ask) return null;
   const floor = directHumanFloor(ctx, human);
@@ -1212,6 +1353,16 @@ function buildAgentGateProposal(toolName, input, ctx) {
   // CO-P4: the exact text to be published, where, when, the frozen payload hash and why it asks.
   if (toolName === 'content_queue') {
     return require('./contentq/queue.js').describeQueueProposal(input, ctx);
+  }
+
+  // CONTENT-OPS: the brand, each facet path and value, and the person's quoted words (or the new brand's name and domains).
+  if (toolName === 'brand_record' || toolName === 'brand_create') {
+    return require('./brandCanonTools.js').describeBrandProposal(toolName, input, ctx);
+  }
+
+  // CONTENT-OPS: the draft id, brand, format and title or first line of the draft to discard, and that discard is soft.
+  if (toolName === 'content_discard') {
+    return require('./contentq/queue.js').describeDiscardProposal(input, ctx);
   }
 
   // QUOXON-ASK lane J: the exact command line, what the leaf does and who it runs as,
@@ -1557,7 +1708,16 @@ function buildAgentGateProposal(toolName, input, ctx) {
     const hostNames = input.host_names && typeof input.host_names === 'object' && !Array.isArray(input.host_names) ? input.host_names : null;
     const host = multiHosts ? `${multiHosts.length} hosts: ${multiHosts.join(', ')}` : (input.host || (input.credential_id ? `(credential ${input.credential_id})` : 'unknown host'));
     const command = String(input.command || '');
-    const preview = command.length > 1200 ? command.slice(0, 1200) + '…' : command;
+    // quox#2263 follow-up: the approver sees every line; only a storage cap applies, and past it the body says so.
+    const SSH_BODY_CAP = 64 * 1024;
+    // VULCAN 66421: redacted like method.command (the fingerprint still binds the raw input, not this display text)
+    const shown = require('./contentRedactor.js').redactSensitive(command);
+    const preview = shown.length > SSH_BODY_CAP ? shown.slice(0, SSH_BODY_CAP) : shown;
+    // VULCAN 66421: the fence is one backtick longer than the longest run inside, so the command can never close it
+    const fence = '`'.repeat(Math.max(3, ...((preview.match(/`+/g) || []).map((r) => r.length + 1))));
+    const cutLine = command.length > SSH_BODY_CAP
+      ? `**Command truncated:** only the first ${SSH_BODY_CAP} of ${command.length} characters are shown here. Deny this and ask for a shorter command.\n\n`
+      : '';
     const via = toolName === 'remote_ssh' ? 'direct SSH via a vault key' : 'bastion SSH';
     const _ts = Number(input.timeout_seconds);
     const timeoutLine = Number.isInteger(_ts) && _ts > 0
@@ -1565,7 +1725,7 @@ function buildAgentGateProposal(toolName, input, ctx) {
       : '';
     const title = `${agentLabel} proposes: run a shell command on ${host}`;
     const bodyMd = `**${agentLabel}** proposes to run a shell command on ${multiHosts ? `**${multiHosts.length} target${multiHosts.length === 1 ? '' : 's'}**:\n\n${(hostNames ? Object.entries(hostNames).sort((a, b) => (a[1] + a[0]).localeCompare(b[1] + b[0])).map(([n, id]) => `- \`${n} \u2192 ${id}\``) : multiHosts.map((h) => `- \`${h}\``)).join('\n')}\n\n${hostNames && Object.keys(hostNames).length > multiHosts.length ? `(${Object.keys(hostNames).length} names collapsed to ${multiHosts.length} target${multiHosts.length === 1 ? '' : 's'}) ` : ''}the SAME command on each, in ONE call` : `\`${host}\``} (${via}).\n\n` +
-      `**Command:**\n\n\`\`\`\n${preview || '(empty)'}\n\`\`\`\n\n` +
+      `**Command:**\n\n${fence}\n${preview || '(empty)'}\n${fence}\n\n` + cutLine +
       // quoxbastion#40: timeout_seconds is fingerprinted, so the approver sees it. Absent = line absent.
       (timeoutLine ? `**Time limit:** ${timeoutLine}.\n\n` : '') +
       `This command is NOT on the read-only allowlist, so it is held for approval. ` +
@@ -1617,6 +1777,28 @@ function buildAgentGateProposal(toolName, input, ctx) {
     const out = { targetId: tl ? tl.label : String(mon.name || 'new monitor'), reason: verb, title, bodyMd, risk: prod ? `${risk} (production-looking target)` : risk };
     if (tl) out.what = { action: `${verb} Uptime Kuma monitor`, target: tl.label, summary: `${verb} ${tl.label}${prod ? ' [PRODUCTION-LOOKING]' : ''}` };
     return out;
+  }
+
+  // NQ-KUMA-4: registering a Quox alert hook in Uptime Kuma. The card names the hook and the exact URL Kuma will
+  // post to, and says the secret is rotated into Kuma. The secret itself never exists at proposal time.
+  if (toolName === 'kuma_hook_connect') {
+    const k = (ctx && ctx._kuma) || {};
+    const esc = (v) => escapeCalendarQMarkdown(String(v == null ? '' : v).slice(0, 300));
+    const by = ctx && ctx.requestedBy ? ` Requested by ${esc(ctx.requestedBy)}.` : '';
+    // hook_id and collector_url were validated in lib/uptimeKuma/kumaHookConnect.js (kh_ + hex; a bare http(s) origin),
+    // so they print verbatim inside code spans; anything else is reduced to a safe character set first.
+    const plain = (v) => String(v == null ? '' : v).replace(/[^A-Za-z0-9_.:/[\]-]/g, '').slice(0, 300);
+    const hookId = plain(input.hook_id);
+    const url = `${plain(input.collector_url)}/api/v1/kuma/hooks/${hookId}`;
+    const title = `${agentLabel} proposes: connect Quox alert hook ${hookId} to Uptime Kuma`;
+    const bodyMd = `**${agentLabel}** proposes to **add a webhook notification** \`${esc(input.name)}\` in Uptime Kuma for alert hook \`${hookId}\`.\n\n` +
+      `Risk: **${k.risk || 'MEDIUM'}**.${by}\n\n` +
+      `- Kuma will POST alerts to \`${url}\`${input.allow_http ? ' (plain http on the LAN)' : ''}\n` +
+      `- default enabled for new monitors; existing monitors are not changed (attach with wire-alerts)\n` +
+      `- if Kuma already posts to this hook nothing changes; otherwise the hook secret is rotated into Kuma and the one shown at create stops working\n\n` +
+      `Confirm this proposal to apply the change, or deny it to reject the proposal.`;
+    return { targetId: hookId || 'hook', reason: 'connect hook', title, bodyMd,
+      what: { action: 'connect Quox alert hook to Uptime Kuma', target: hookId, summary: `Kuma webhook to ${url}` } };
   }
 
   // NQ-KUMA P8: maintenance windows and public status-page notices. The card shows the exact window

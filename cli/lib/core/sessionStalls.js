@@ -238,14 +238,23 @@ export function gatherStalls({ quietMin = QUIET_DEFAULT, only = null } = {}, ove
 
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
+/**
+ * The SESSION REASON FOR DETAIL NEXT table. FOR is the row's `age` when a caller worked out a better one (Quoxon ages a
+ * permission row from when the prompt appeared, CLI-QUOXON-13), else tmux's last screen change. The CLI rows carry no
+ * `age`, so its table is unchanged.
+ */
+export function stallTableLines(rows) {
+  const cols = [['SESSION', 'REASON', 'FOR', 'DETAIL', 'NEXT'], ...rows.map((s) => [s.name, s.reason, s.age ?? (s.idle_s == null ? '?' : formatAge(s.idle_s)), s.detail, s.next])];
+  const w = [0, 1, 2, 3].map((i) => Math.max(...cols.map((c) => c[i].length)));
+  return cols.map((c) => `  ${c.slice(0, 4).map((x, i) => x.padEnd(w[i])).join('  ')}  ${c[4]}`);
+}
+
 /** The human lines for a gathered result (no trailing newline). */
 export function stallReportLines(res) {
   const head = res.stalled.length ? `${res.stalled.length} stalled of ${res.checked}` : 'none stalled';
   const out = [`Ⓠ QUOX │ sessions stalls │ ${head} · ${res.host}`];
   if (res.stalled.length) {
-    const cols = [['SESSION', 'REASON', 'FOR', 'DETAIL', 'NEXT'], ...res.stalled.map((s) => [s.name, s.reason, s.idle_s == null ? '?' : formatAge(s.idle_s), s.detail, s.next])];
-    const w = [0, 1, 2, 3].map((i) => Math.max(...cols.map((c) => c[i].length)));
-    for (const c of cols) out.push(`  ${c.slice(0, 4).map((x, i) => x.padEnd(w[i])).join('  ')}  ${c[4]}`);
+    out.push(...stallTableLines(res.stalled));
   } else if (!res.checked && !res.unreadable.length) {
     out.push('No quox sessions are running on this host.');
   } else {

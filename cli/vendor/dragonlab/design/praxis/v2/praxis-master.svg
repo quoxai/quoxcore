@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Praxis — the compass-frilled proposal dragon</title>
+<g id="tail">
+<path id="tail-mass" fill="#2368a5" d="M 343 364 C 303 402 240 423 193 407 C 160 396 152 374 159 352 C 166 330 188 321 202 332 C 215 342 211 358 196 357 L 203 374 C 235 370 244 345 225 324 C 201 296 168 307 152 328 C 140 359 144 399 178 416 C 230 451 311 432 371 398 Z"/>
+<path id="tail-ridge" fill="none" stroke="#f3d34f" stroke-width="8" d="M 334 386 C 281 427 218 432 181 403 C 149 380 150 344 179 329 C 199 318 221 339 207 357"/>
+<path id="tail-point" fill="#f9d943" d="M 200 356 L 173 333 L 174 354 L 161 365 L 190 368 L 201 382 Z"/>
+<path id="tail-point-facet" fill="#fff1a4" d="M 173 333 L 190 368 L 200 356 Z"/>
+<path id="tail-chevrons" fill="none" stroke="#f6d64b" stroke-width="5" d="M 284 399 L 296 406 L 283 416 M 254 408 L 266 414 L 254 423"/>
+</g>
+<g id="far-wing">
+<path id="far-wing-sail" fill="#173d68" d="M 443 311 Q 506 246 580 151 L 566 218 L 609 210 L 575 250 L 597 263 L 553 280 L 550 311 L 505 304 L 471 339 Z"/>
+<path id="far-wing-fold" fill="none" stroke="#cfaa28" stroke-width="8" d="M 470 319 Q 523 253 577 159 M 524 256 L 601 214 M 512 279 L 587 263"/>
+</g>
+<g id="body">
+<path id="body-mass" fill="#2874b9" d="M 337 261 Q 378 236 420 256 Q 457 289 463 346 L 482 404 Q 469 435 427 440 L 330 429 Q 304 409 309 379 L 321 309 Z"/>
+<path id="chest" fill="#cfaa28" d="M 374 268 L 409 271 Q 434 303 433 345 L 449 402 Q 416 425 383 407 Q 365 374 373 334 Z"/>
+<path id="chest-plates" fill="none" stroke="#cfaa28" stroke-width="8" d="M 374 314 Q 404 325 431 314 M 374 341 Q 409 353 434 339 M 375 372 Q 411 386 441 371"/>
+<path id="near-leg" fill="#3c91d0" d="M 324 345 Q 349 335 368 353 Q 381 374 364 395 L 371 418 Q 342 437 293 426 L 282 414 Q 299 395 320 392 Z"/>
+<path id="near-toes" fill="#f3d34f" d="M 288 410 L 301 409 L 303 427 L 288 423 Z M 316 415 L 331 414 L 333 433 L 316 430 Z"/>
+<path id="far-foot" fill="#205487" d="M 432 397 L 459 388 L 488 411 L 477 429 L 434 431 Z"/>
+<path id="far-claws" fill="#f3d34f" d="M 460 409 L 471 407 L 484 422 L 477 431 L 463 424 Z"/>
+</g>
+<g id="near-wing">
+<path id="near-wing-gap" fill="#080d19" d="M 333 337 Q 270 315 251 275 Q 237 254 203 259 L 212 223 L 180 214 L 195 185 L 174 146 Q 264 187 311 266 L 349 307 Z"/>
+<path id="near-wing-sail" fill="#1b4d82" d="M 330 325 Q 279 307 261 269 Q 245 247 218 248 L 227 215 L 197 208 L 211 184 L 188 159 Q 263 197 302 269 L 340 307 Z"/>
+<path id="near-wing-panel" fill="#348cc9" d="M 330 315 Q 277 223 191 164 Q 219 194 213 214 Q 280 241 330 315 Z"/>
+<path id="near-wing-fold" fill="none" stroke="#f3d34f" stroke-width="8" d="M 332 316 Q 280 220 192 164 M 321 308 Q 270 239 201 211 M 320 316 Q 273 272 223 249"/>
+</g>
+<g id="neck">
+<path id="neck-mass" fill="#3d88c9" d="M 351 211 L 426 211 Q 409 248 420 279 Q 384 303 350 273 Q 363 239 351 211 Z"/>
+<path id="throat" fill="#f3d34f" d="M 384 220 L 412 219 Q 405 248 416 275 L 391 284 Z"/>
+</g>
+<g id="frill">
+<path id="frill-petal-0" fill="#1b5290" d="M 390 151 L 368.52 70.83 Q 390.00 47.00 411.48 70.83 Z"/>
+<path id="frill-ray-0" fill="none" stroke="#cfaa28" stroke-width="7" d="M 390.00 108.00 L 390.00 54.00"/>
+<path id="frill-petal-1" fill="#dfb932" d="M 390 151 L 411.48 70.83 Q 442.00 60.93 448.69 92.31 Z"/>
+<path id="frill-ray-1" fill="none" stroke="#cfaa28" stroke-width="7" d="M 411.50 113.76 L 438.50 67.00"/>
+<path id="frill-petal-2" fill="#1b5290" d="M 390 151 L 448.69 92.31 Q 480.07 99.00 470.17 129.52 Z"/>
+<path id="frill-ray-2" fill="none" stroke="#cfaa28" stroke-width="7" d="M 427.24 129.50 L 474.00 102.50"/>
+<path id="frill-petal-3" fill="#dfb932" d="M 390 151 L 470.17 129.52 Q 494.00 151.00 470.17 172.48 Z"/>
+<path id="frill-ray-3" fill="none" stroke="#cfaa28" stroke-width="7" d="M 433.00 151.00 L 487.00 151.00"/>
+<path id="frill-petal-4" fill="#1b5290" d="M 390 151 L 470.17 172.48 Q 480.07 203.00 448.69 209.69 Z"/>
+<path id="frill-ray-4" fill="none" stroke="#cfaa28" stroke-width="7" d="M 427.24 172.50 L 474.00 199.50"/>
+<path id="frill-petal-5" fill="#dfb932" d="M 390 151 L 448.69 209.69 Q 442.00 241.07 411.48 231.17 Z"/>
+<path id="frill-ray-5" fill="none" stroke="#cfaa28" stroke-width="7" d="M 411.50 188.24 L 438.50 235.00"/>
+<path id="frill-petal-6" fill="#1b5290" d="M 390 151 L 411.48 231.17 Q 390.00 255.00 368.52 231.17 Z"/>
+<path id="frill-ray-6" fill="none" stroke="#cfaa28" stroke-width="7" d="M 390.00 194.00 L 390.00 248.00"/>
+<path id="frill-petal-7" fill="#dfb932" d="M 390 151 L 368.52 231.17 Q 338.00 241.07 331.31 209.69 Z"/>
+<path id="frill-ray-7" fill="none" stroke="#cfaa28" stroke-width="7" d="M 368.50 188.24 L 341.50 235.00"/>
+<path id="frill-petal-8" fill="#1b5290" d="M 390 151 L 331.31 209.69 Q 299.93 203.00 309.83 172.48 Z"/>
+<path id="frill-ray-8" fill="none" stroke="#cfaa28" stroke-width="7" d="M 352.76 172.50 L 306.00 199.50"/>
+<path id="frill-petal-9" fill="#dfb932" d="M 390 151 L 309.83 172.48 Q 286.00 151.00 309.83 129.52 Z"/>
+<path id="frill-ray-9" fill="none" stroke="#cfaa28" stroke-width="7" d="M 347.00 151.00 L 293.00 151.00"/>
+<path id="frill-petal-10" fill="#1b5290" d="M 390 151 L 309.83 129.52 Q 299.93 99.00 331.31 92.31 Z"/>
+<path id="frill-ray-10" fill="none" stroke="#cfaa28" stroke-width="7" d="M 352.76 129.50 L 306.00 102.50"/>
+<path id="frill-petal-11" fill="#dfb932" d="M 390 151 L 331.31 92.31 Q 338.00 60.93 368.52 70.83 Z"/>
+<path id="frill-ray-11" fill="none" stroke="#cfaa28" stroke-width="7" d="M 368.50 113.76 L 341.50 67.00"/>
+</g>
+<g id="left-arm">
+<path id="left-forearm" fill="#489bd8" d="M 335 281 Q 317 274 305 295 L 285 332 Q 283 351 306 353 L 337 338 L 352 326 L 342 312 L 320 328 L 319 318 L 340 300 Z"/>
+<path id="left-fingers" fill="#f3d34f" d="M 333 321 L 347 310 L 354 315 L 345 330 L 334 337 Z"/>
+</g>
+<g id="proposal">
+<path id="proposal-edge" fill="#173e67" d="M 500 227 L 557 227 L 578 248 L 578 311 L 500 311 Z"/>
+<path id="proposal-sheet" fill="#f6efd1" d="M 506 233 L 554 233 L 572 250 L 572 305 L 506 305 Z"/>
+<path id="proposal-fold" fill="#d3e7ed" d="M 554 233 L 554 251 L 572 251 Z"/>
+<path id="proposal-fold-seam" fill="none" stroke="#080d19" stroke-width="5" d="M 554 235 L 554 251 L 570 251"/>
+<path id="proposal-lines" fill="none" stroke="#080d19" stroke-width="6" d="M 516 262 L 561 262 M 516 276 L 561 276 M 516 291 L 548 291"/>
+</g>
+<g id="right-arm">
+<path id="right-forearm" fill="#3c92ce" d="M 425 282 Q 443 270 455 294 Q 471 316 499 308 L 512 319 Q 478 341 451 324 L 429 311 Z"/>
+<path id="presenting-hand" fill="#77b9e3" d="M 492 310 L 506 300 L 516 290 L 525 293 L 519 307 L 541 303 L 545 310 L 526 325 L 505 325 Z"/>
+<path id="presenting-claws" fill="#f3d34f" d="M 515 291 L 524 286 L 530 291 L 523 299 Z M 536 304 L 546 300 L 551 306 L 543 313 Z"/>
+</g>
+<g id="head">
+<path id="compass-north" fill="#cfaa28" d="M 371 102 L 390 25 L 410 103 L 390 117 Z"/>
+<path id="north-facet" fill="#f3d34f" d="M 390 25 L 390 112 L 410 103 Z"/>
+<path id="compass-west" fill="#cfaa28" d="M 340 133 L 256 151 L 340 171 L 356 151 Z"/>
+<path id="west-facet" fill="#f3d34f" d="M 256 151 L 347 151 L 340 171 Z"/>
+<path id="compass-east" fill="#cfaa28" d="M 441 132 L 524 151 L 442 172 L 426 151 Z"/>
+<path id="east-facet" fill="#f3d34f" d="M 524 151 L 436 151 L 442 172 Z"/>
+<path id="compass-south" fill="#cfaa28" d="M 371 201 L 390 278 L 410 201 L 390 185 Z"/>
+<path id="south-facet" fill="#f3d34f" d="M 390 191 L 390 278 L 410 201 Z"/>
+<path id="skull" fill="#4c9ad4" d="M 344 117 Q 364 96 393 103 Q 429 101 444 129 L 446 166 Q 456 181 440 196 L 412 216 Q 387 224 363 206 Q 340 196 334 169 Q 329 139 344 117 Z"/>
+<path id="temple" fill="#89c8e9" d="M 343 136 Q 351 119 367 117 L 380 131 Q 354 147 356 170 L 369 194 L 352 189 Q 335 166 343 136 Z"/>
+<path id="bridge" fill="#9bd6ed" d="M 390 127 L 401 131 L 404 170 L 417 184 L 402 194 L 388 177 Z"/>
+<path id="muzzle" fill="#80c3e7" d="M 367 185 Q 386 176 402 181 L 418 176 Q 439 176 446 190 Q 449 205 429 212 L 398 215 L 375 205 Z"/>
+<path id="nostril" fill="#143455" d="M 425 183 L 439 185 L 440 192 L 430 194 Z"/>
+<path id="mouth" fill="none" stroke="#080d19" stroke-width="7" d="M 382 201 Q 404 209 430 200"/>
+<path id="left-brow" fill="none" stroke="#b6e1f0" stroke-width="9" d="M 344 141 Q 360 125 380 140"/>
+<path id="right-brow" fill="none" stroke="#b6e1f0" stroke-width="9" d="M 406 140 Q 425 125 440 139"/>
+</g>
+<g id="eyes">
+<path id="left-eye-socket" fill="#080d19" d="M 344 148 Q 361 137 382 150 L 383 169 Q 368 184 350 171 Z"/>
+<path id="left-eye-white" fill="#f7f4fa" d="M 351 150 Q 363 143 375 152 L 376 165 Q 366 176 355 166 Z"/>
+<path id="left-pupil" fill="#080d19" d="M 367 149 Q 375 151 373 164 Q 369 172 363 164 Q 361 153 367 149 Z"/>
+<path id="right-eye-socket" fill="#080d19" d="M 406 150 Q 423 136 441 147 L 442 168 Q 427 183 411 171 Z"/>
+<path id="right-eye-white" fill="#f7f4fa" d="M 413 152 Q 424 143 434 150 L 435 164 Q 426 175 416 166 Z"/>
+<path id="right-pupil" fill="#080d19" d="M 422 149 Q 430 148 430 161 Q 426 172 420 165 Q 417 156 422 149 Z"/>
+</g>
+
+</svg>

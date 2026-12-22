@@ -16,6 +16,8 @@
  */
 
 import { safeForeignText } from './foreignText.js';
+import { textGate } from './events.js';
+import { maskForRelay } from './relayMask.js';
 
 export const LANE_POLL_MS = 15000;
 export const LANE_POLL_MAX_MS = 120000;
@@ -78,6 +80,61 @@ export function oculusMention(text) {
   return m ? m[1].trim() : null;
 }
 
+/**
+ * quox#2222: read one OCULUS chat stream into its reply, ONCE. The server mirrors every legacy `chunk` as a
+ * `text.delta`, and may close with a chunk or a done.full_response carrying the whole text; appending all of them
+ * showed every answer twice glued together. The main lane's gate (events.js textGate) decides which pieces are new.
+ * -> { text, conversationId, errors }
+ */
+export async function readOculusReply(stream, { onConversation = () => {}, onError = () => {} } = {}) {
+  let text = ''; let gate = null; let conversationId = null; const errors = [];
+  for await (const ev of stream) {
+    if (!ev || typeof ev !== 'object') continue;
+    const convo = ev.conversation_id || (ev.type === 'done' ? ev.session_id : null);
+    if (convo && (ev.type === 'turn.started' || ev.type === 'done' || ev.type === 'turn.finished')) { conversationId = convo; onConversation(convo); }
+    if (ev.type === 'turn.started' || ev.type === 'chunk' || ev.type === 'text.delta') {
+      const g = textGate(gate, ev); gate = g.st;
+      if (g.append) text += String(ev.content);
+    } else if (ev.type === 'done' && !text && ev.full_response) text = String(ev.full_response);
+    else if (ev.type === 'error') { const m = oneLine(ev.error || 'stream error'); errors.push(m); onError(m); }
+  }
+  return { text, conversationId, errors };
+}
+
+/**
+ * quox#2222: `/oculus ask <question>`, one governed turn on a fresh conversation, with no lane: the window prints the
+ * answer once. A failure is one plain line and is never retried. -> { ok: true, text } | { ok: false, line }
+ */
+export async function askOculusOnce(api, question, { turnId = () => `oc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}` } = {}) {
+  if (!api?.oculusAsk) return { ok: false, line: 'Asking OCULUS is not available in this mode. In a terminal: quox oculus ask "<question>"' };
+  try {
+    const r = await readOculusReply(api.oculusAsk({ turnId: turnId(), message: String(question), conversationId: null }));
+    if (plain(r.text)) return { ok: true, text: safeForeignText(r.text).trim() };
+    return { ok: false, line: r.errors.length ? `OCULUS error: ${r.errors[r.errors.length - 1]}` : 'OCULUS gave no answer. Nothing was retried.' };
+  } catch (e) {
+    return { ok: false, line: refusalLine(e) || `OCULUS ask failed: ${errText(e)}. Nothing was retried.` };
+  }
+}
+
+/** quox#2222: the one line `/oculus on` prints. */
+export const OCULUS_FWD_ON = 'OCULUS on: each exchange here is shared with the OCULUS session in the oculus slot, which may be relayed to your Discord/Telegram (secret shapes are masked first). Typing stays here; /oculus off stops it.';
+/** Shares not delivered in a row before /oculus on turns itself off. */
+export const OCULUS_FWD_MAX_FAILS = 3;
+const SHARE_ASKED_MAX = 400;
+const SHARE_ANSWER_MAX = 800;
+const cut = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+
+/**
+ * quox#2222: what `/oculus on` posts to the oculus slot for one finished exchange: who asked, what, and the start of the
+ * answer, as plain text. The slot is a log for OCULUS to read, not a transcript: long text is cut and says so.
+ */
+export function oculusShareText({ who = null, asked = '', answer = '', interrupted = false } = {}) {
+  const q = plain(maskForRelay(asked)); const a = plain(maskForRelay(answer)); // VULCAN: the slot may be relayed off the box
+  const head = `${plain(who) || 'the owner'} asked: ${cut(q, SHARE_ASKED_MAX)}`;
+  const tail = a ? `Quox answered: ${cut(a, SHARE_ANSWER_MAX)}` : (interrupted ? 'Interrupted before an answer.' : 'No answer text.');
+  return `[shared by /oculus on] ${head} | ${tail}`;
+}
+
 export function createOculusLane({ api, session = () => null, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, turnId = () => `oc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, onChange = () => {} } = {}) {
   const st = {
     open: false, focused: false, header: heldSlotHeader(null), lines: [], conversationId: null,
@@ -106,14 +163,11 @@ export function createOculusLane({ api, session = () => null, now = Date.now, se
     changed();
     let text = '';
     try {
-      for await (const ev of api.oculusAsk({ turnId: turnId(), message, conversationId: st.conversationId, ...(auto ? { auto: true } : {}) })) {
-        if (!ev || typeof ev !== 'object') continue;
-        const convo = ev.conversation_id || (ev.type === 'done' ? ev.session_id : null);
-        if (convo && (ev.type === 'turn.started' || ev.type === 'done' || ev.type === 'turn.finished')) st.conversationId = convo;
-        if ((ev.type === 'chunk' || ev.type === 'text.delta') && ev.content) text += String(ev.content);
-        else if (ev.type === 'done' && !text && ev.full_response) text = String(ev.full_response);
-        else if (ev.type === 'error') line(`OCULUS error: ${oneLine(ev.error || 'stream error')}`, 'warn');
-      }
+      const r = await readOculusReply(api.oculusAsk({ turnId: turnId(), message, conversationId: st.conversationId, ...(auto ? { auto: true } : {}) }), {
+        onConversation: (id) => { st.conversationId = id; },
+        onError: (msg) => line(`OCULUS error: ${msg}`, 'warn')
+      });
+      text = r.text;
       if (plain(text)) { // owner bug 2026-11-17: the reply keeps its markdown (md) so app.js wraps and renders it like the main lane; text stays the plain one-line form
         const md = safeForeignText(text).trim();
         line(`OCULUS: ${plain(text)}`, 'ok', { md: /^(?:[-*+]\s|\d+[.)]\s|#|```|~~~|>|\|)/.test(md) ? `OCULUS:\n\n${md}` : `OCULUS: ${md}` });

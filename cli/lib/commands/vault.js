@@ -485,6 +485,249 @@ export function makeVaultUpdateAction({ client, auth }, program) {
   };
 }
 
+// ── vault copy-from helpers (VAULT-OAUTH) ───────────────────────────────────
+
+/**
+ * Turn a refused copy-from into what the person needs to read. The HTTP status is checked first:
+ * no status means the request never reached Quox, so the body (if any) is not data.
+ */
+export function explainCopyFromError(err, sourceId, orgId) {
+  const status = err?.status;
+  if (!status) return { status: null, error: 'request_failed', message: err?.message || 'The request did not reach Quox.' };
+  const body = err.body && typeof err.body === 'object' ? err.body : {};
+  const code = body.error || err.code || 'api_error';
+  const serverMessage = (typeof body.message === 'string' && body.message) || err.message || `Quox refused the request (status ${status}).`;
+  const out = { status, error: code, message: serverMessage };
+  if (status === 404) {
+    out.message = `Credential ${sourceId} was not found.`;
+    out.hint = 'Find the id to copy with: quox vault cross-org --type <type>';
+  } else if (status === 400 && code === 'same_org') {
+    out.message = `Credential ${sourceId} is already in this org (${orgId}). copy-from copies from a different org you belong to.`;
+    out.hint = 'Switch to the org you want the copy in (quox org switch <org>), then run this again.';
+  } else if (status === 403) {
+    out.message = 'You need permission to manage secrets in both orgs: the one the credential is in, and the one you are copying it into.';
+  }
+  return out;
+}
+
+function copyFromOutputFormat(program) {
+  const o = program.opts();
+  if (o.json || o.output === 'json') return 'json';
+  return 'text';
+}
+
+/** Only these fields of the new row ever print. The server sends no secret; this is belt and braces. */
+function copyFromPublicView(row) {
+  if (!row || typeof row !== 'object') return null;
+  return {
+    id: row.id ?? null,
+    org_id: row.org_id ?? null,
+    integration_type: row.integration_type ?? null,
+    label: row.label ?? null,
+    is_default: Boolean(row.is_default),
+    created_at: row.created_at ?? null,
+  };
+}
+
+function reportCopyFromError(info, fmt) {
+  process.exitCode = 1;
+  if (fmt === 'json') { console.log(JSON.stringify({ ok: false, ...info }, null, 2)); return; }
+  console.error(chalk.red(info.message));
+  if (info.hint) console.error(chalk.dim(info.hint));
+}
+
+/**
+ * `quox vault copy-from <sourceCredentialId>`: copy a credential from another org the caller belongs to into the
+ * active org (or global --org). POST /api/orgs/:orgId/vault/copy-from/:id, 201 with the new row, never the secret.
+ * deps (tests): isTTY() and askConfirm(message).
+ */
+export function registerVaultCopyFromCommand(vault, ctx, program, deps = {}) {
+  const { client, auth } = ctx;
+  const isTTY = deps.isTTY || (() => Boolean(process.stdin.isTTY));
+  const askConfirm = deps.askConfirm || (async (message) => {
+    const { confirmInteractive } = await import('../core/confirm.js');
+    return confirmInteractive(message);
+  });
+
+  return vault
+    .command('copy-from')
+    .description('Copy a credential from another org you belong to into this org (the value is never shown; find the id with vault cross-org)')
+    .argument('<sourceCredentialId>', 'id of the credential to copy (from quox vault cross-org)')
+    .option('--label <text>', 'label for the copy (default: the source label)')
+    .option('--default', 'make the copy the default for its type in this org')
+    .option('--no-default', 'do not make the copy the default (omit both and the server decides: default only if this org has none)')
+    .option('--yes', 'confirm the copy without asking (needed with no terminal)')
+    .action(async (sourceId, options) => {
+      auth.requireAuth();
+      const fmt = copyFromOutputFormat(program);
+      const orgId = resolveOrgId(auth, program);
+
+      if (!options.yes && program.opts().yes !== true) {
+        if (!isTTY()) {
+          reportCopyFromError({
+            status: null,
+            error: 'confirmation_required',
+            message: `Copying ${sourceId} into org ${orgId} lets that org use it. Run again with --yes to confirm: quox vault copy-from ${sourceId} --yes`,
+          }, fmt);
+          return;
+        }
+        const ok = await askConfirm(`Copy credential ${sourceId} into org ${orgId}? Agents in that org will be able to use it.`);
+        if (!ok) { printInfo('Cancelled.'); return; }
+      }
+
+      const body = {};
+      if (typeof options.label === 'string' && options.label.trim()) body.label = options.label.trim();
+      if (options.default === true) body.makeDefault = true;
+      else if (options.default === false) body.makeDefault = false;
+
+      const ep = resolveEndpoint('vault.copy-from', { orgId, id: sourceId });
+      let row;
+      try {
+        row = await client.post(ep.path, { service: ep.service, body });
+      } catch (err) {
+        reportCopyFromError(explainCopyFromError(err, sourceId, orgId), fmt);
+        return;
+      }
+
+      const view = copyFromPublicView(row);
+      if (fmt === 'json') {
+        console.log(JSON.stringify({ ok: true, source_credential_id: sourceId, credential: view }, null, 2));
+        return;
+      }
+      const label = view?.label || sourceId;
+      const type = view?.integration_type || 'credential';
+      const target = view?.org_id || orgId;
+      const dflt = view?.is_default ? ', set as the default' : '';
+      console.log(chalk.green(`✔ Copied ${label} (${type}) into org ${target} as ${view?.id || 'a new credential'}${dflt}. The secret itself was never shown.`));
+    });
+}
+
+// ── vault copy --to-org (HERALD-2149, quoxai/quox#2149) ─────────────────────
+
+const ORG_ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
+
+/**
+ * Resolve --to-org to an org id. A 26-char id passes straight through (the server decides membership);
+ * anything else is matched against the caller's OWN org list by id, slug, then exact name, so a slug
+ * of an org the caller is not in resolves to nothing and nothing is sent.
+ */
+export async function resolveTargetOrg(client, input) {
+  const want = String(input || '').trim();
+  if (!want) return null;
+  if (ORG_ULID.test(want)) return want;
+  const ep = resolveEndpoint('orgs.list');
+  const list = await client.get(ep.path, { service: ep.service });
+  const orgs = Array.isArray(list) ? list : (list?.organizations || list?.orgs || list?.data || []);
+  const hit = orgs.find((o) => o.id === want)
+    || orgs.find((o) => o.slug === want)
+    || orgs.find((o) => String(o.name || '').toLowerCase() === want.toLowerCase());
+  return hit ? hit.id : null;
+}
+
+/** The copy's refusal in plain words. Built on copy-from's explainer; only the wording differs. */
+export function explainCopyToOrgError(err, credId, targetOrgId) {
+  const out = explainCopyFromError(err, credId, targetOrgId);
+  if (out.status === 404) {
+    out.message = `Credential ${credId} was not found.`;
+    out.hint = 'Find the id to copy with: quox vault list (in the org it is in), or quox vault cross-org --type <type>';
+  } else if (out.status === 400 && out.error === 'same_org') {
+    out.message = `Credential ${credId} is already in org ${targetOrgId}. Pass a different org to --to-org.`;
+    delete out.hint;
+  } else if (out.status === 403) {
+    out.message = 'You must be an owner or admin of both orgs (the one the credential is in, and the one you are copying it into) to copy a credential.';
+    delete out.hint;
+  }
+  return out;
+}
+
+/** Only these four fields of the new row ever print: id, name, type, target org. Never a value or preview. */
+function copyToOrgPublicView(row) {
+  if (!row || typeof row !== 'object') return null;
+  return {
+    id: row.id ?? null,
+    name: row.label ?? null,
+    type: row.integration_type ?? null,
+    org_id: row.org_id ?? null,
+  };
+}
+
+/**
+ * `quox vault copy <credId> --to-org <orgIdOrSlug>`: copy a credential into another org, whatever org is
+ * active. POST /api/orgs/<target>/vault/copy-from/<credId> (the copy-from route): secrets.write (owner or
+ * admin) is checked server side in BOTH orgs, the copy is WARD-witnessed there, and no secret comes back.
+ * deps (tests): isTTY() and askConfirm(message).
+ */
+export function registerVaultCopyCommand(vault, ctx, program, deps = {}) {
+  const { client, auth } = ctx;
+  const isTTY = deps.isTTY || (() => Boolean(process.stdin.isTTY));
+  const askConfirm = deps.askConfirm || (async (message) => {
+    const { confirmInteractive } = await import('../core/confirm.js');
+    return confirmInteractive(message);
+  });
+
+  return vault
+    .command('copy')
+    .description('Copy a credential into another org (you must be an owner or admin of both; the value is never shown)')
+    .argument('<credId>', 'id of the credential to copy (from quox vault list)')
+    .requiredOption('--to-org <orgIdOrSlug>', 'org to copy it into: its id or slug (from quox org list)')
+    .option('--label <text>', 'label for the copy (default: the source label)')
+    .option('--default', 'make the copy the default for its type in the target org')
+    .option('--no-default', 'do not make the copy the default (omit both and the server decides: default only if that org has none)')
+    .option('--yes', 'confirm the copy without asking (needed with no terminal)')
+    .action(async (credId, options) => {
+      auth.requireAuth();
+      const fmt = copyFromOutputFormat(program);
+
+      const targetOrgId = await resolveTargetOrg(client, options.toOrg);
+      if (!targetOrgId) {
+        reportCopyFromError({
+          status: null,
+          error: 'unknown_org',
+          message: `You are not in an org with the id or slug '${options.toOrg}'.`,
+          hint: 'Run `quox org list` and pass its id or slug to --to-org.',
+        }, fmt);
+        return;
+      }
+
+      if (!options.yes && program.opts().yes !== true) {
+        if (!isTTY()) {
+          reportCopyFromError({
+            status: null,
+            error: 'confirmation_required',
+            message: `Copying ${credId} into org ${targetOrgId} lets that org use it. Run again with --yes to confirm: quox vault copy ${credId} --to-org ${options.toOrg} --yes`,
+          }, fmt);
+          return;
+        }
+        const ok = await askConfirm(`Copy credential ${credId} into org ${targetOrgId}? Agents in that org will be able to use it.`);
+        if (!ok) { printInfo('Cancelled.'); return; }
+      }
+
+      const body = {};
+      if (typeof options.label === 'string' && options.label.trim()) body.label = options.label.trim();
+      if (options.default === true) body.makeDefault = true;
+      else if (options.default === false) body.makeDefault = false;
+
+      const ep = resolveEndpoint('vault.copy-from', { orgId: targetOrgId, id: credId });
+      let row;
+      try {
+        row = await client.post(ep.path, { service: ep.service, body });
+      } catch (err) {
+        reportCopyFromError(explainCopyToOrgError(err, credId, targetOrgId), fmt);
+        return;
+      }
+
+      const view = copyToOrgPublicView(row);
+      if (fmt === 'json') {
+        console.log(JSON.stringify({ ok: true, source_credential_id: credId, credential: view }, null, 2));
+        return;
+      }
+      const name = view?.name || credId;
+      const type = view?.type || 'credential';
+      const target = view?.org_id || targetOrgId;
+      console.log(chalk.green(`✔ Copied ${name} (${type}) into org ${target} as ${view?.id || 'a new credential'}. The secret itself was never shown.`));
+    });
+}
+
 export function makeVaultDeleteAction({ client, auth }, program) {
   return async (id, options) => {
     auth.requireAuth();
@@ -1361,6 +1604,26 @@ export function registerVaultCommands(program, ctx) {
       }, { format: program.opts().output, emptyMessage: 'No leases found.' });
     });
 
+  // VAULT-OAUTH V2: one lease by id, so an agent that asked can see where its request stands.
+  lease
+    .command('status')
+    .description('Show one lease and where it stands (pending, active until, denied, revoked, expired)')
+    .argument('<leaseId>', 'lease ID')
+    .action(async (leaseId) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('vault.leases.show', { orgId, leaseId });
+      const result = await client.get(ep.path, { service: ep.service });
+      if (program.opts().output !== 'json') {
+        const where = {
+          pending: 'waiting for a person to approve or deny it',
+          active: result.expires_at ? `active until ${result.expires_at}` : 'active',
+        }[result.status] || result.status;
+        printInfo(`lease ${leaseId}: ${where}`);
+      }
+      formatDetail(result, { format: program.opts().output });
+    });
+
   lease
     .command('approve')
     .description('Approve a pending lease with a duration')
@@ -1503,6 +1766,19 @@ export function registerVaultCommands(program, ctx) {
       }, { format: program.opts().output, emptyMessage: `No ${options.type} credentials found in any of your orgs.` });
     });
 
+  // ── vault copy-from (VAULT-OAUTH) ───────────────────────────────────────────
+  //
+  // POST /api/orgs/:orgId/vault/copy-from/:id: copy a credential that cross-org
+  // found into the active org. secrets.write in both orgs, never the secret.
+
+  registerVaultCopyFromCommand(vault, ctx, program);
+
+  // ── vault copy --to-org (HERALD-2149) ───────────────────────────────────────
+  //
+  // The push shape of copy-from: same route, same gate, the target named explicitly.
+
+  registerVaultCopyCommand(vault, ctx, program);
+
   // ── vault health ────────────────────────────────────────────────────────────
   //
   // VAULT-INTEG P6: GET /internal/vault-health. This is a SERVICE-KEY-gated
@@ -1523,14 +1799,23 @@ export function registerVaultCommands(program, ctx) {
       // #914: the internal route accepts only the service key, so an owner's `vault health` was a 401
       // "invalid service key". Automation (QUOX_SERVICE_KEY) keeps that route; a signed-in person reads
       // the same numbers from their org's vault stats.
-      if (process.env.QUOX_SERVICE_KEY) {
+      // quox#2205: an explicit -p means that profile's signed-in user, even with a (stale) key in the shell;
+      // and a refused key falls back to org stats when a user session is stored.
+      if (process.env.QUOX_SERVICE_KEY && !program.opts().profile) {
         const ep = resolveEndpoint('vault.health', {});
-        const data = await client.get(ep.path, {
-          service: ep.service,
-          query: options.orgId ? { org_id: options.orgId } : undefined,
-        });
-        formatDetail(data, { format: program.opts().output, title: 'QuoxVault Health' });
-        return;
+        try {
+          const data = await client.get(ep.path, {
+            service: ep.service,
+            query: options.orgId ? { org_id: options.orgId } : undefined,
+          });
+          formatDetail(data, { format: program.opts().output, title: 'QuoxVault Health' });
+          return;
+        } catch (err) {
+          let signedIn = false;
+          try { signedIn = auth.isLoggedIn() && !!auth.getTokens()?.access_token; } catch { signedIn = false; }
+          if (!(err?.status === 401 || err?.status === 403) || !signedIn) throw err;
+          printWarning(`The service key was refused (${err.status}) by the internal vault-health route; showing your org vault stats instead.`);
+        }
       }
       auth.requireAuth();
       const orgId = resolveOrgId(auth, program);

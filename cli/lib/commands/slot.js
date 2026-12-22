@@ -26,11 +26,12 @@ import { QuoxApiError, QuoxNetworkError } from '../core/errors.js';
 import { resolveOrgId } from './helpers.js';
 import { parseBroadcastArgs, broadcastSummary, deliveryLine, parseAckArgs } from '../quoxon/slash/broadcast.js';
 import { claudeSessionInfo, procStartTime, resolveMyAttach, readSlotState } from './agentAttach.js';
-import { runKeeper, keeperDir, makeProcessProbe, sameProcess, BOOT_WINDOW_MS } from '../core/slotKeeper.js';
+import { runKeeper, keeperDir, makeProcessProbe, sameProcess, BOOT_WINDOW_MS, readCompactState } from '../core/slotKeeper.js';
 import { loadConfig } from '../core/config.js';
 import { createAuth } from '../core/auth.js';
 import { createClient } from '../core/client.js';
 import { RUN_BAD_RE } from '../quoxon/hiddenChars.js';
+import { runPreflight } from '../core/runPreflight.js';
 import { safeForeignText, safeForeignLine } from '../quoxon/foreignText.js';
 import slotStructure from '../quoxon/slotStructure.cjs';
 import chalk from 'chalk';
@@ -147,6 +148,45 @@ function defaultStopKeeper(name) {
 // Only ever spawn a keeper from the real quox binary. Under a test runner
 // process.argv[1] is the runner's worker entry, and spawning it as
 // `slot keep` launched a crashing stray process (seen 2026-10-03).
+// DEVSUITE-SLOTS-22: the last autocompact action a slot's keeper logged on THIS machine
+// (~/.quox/keepers/<slot>.log). null = no log here; kind 'none' = a log with no autocompact line yet.
+export function lastAutocompactAction(name, dir = keeperDir()) {
+  if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(name) || name.includes('..')) return null;
+  let text;
+  try { text = readFileSync(join(dir, `${name}.log`), 'utf-8'); } catch { return null; }
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const m = /^(\S+) \[[^\]]*\] autocompact(:|\s+FAILED:)\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const at = m[1];
+    const rest = m[3];
+    if (m[2] !== ':') return { kind: 'failed', at, text: `failed: ${rest}` };
+    if (rest.startsWith('auto-compacted ')) return { kind: 'compacted', at, text: rest.replace(/^auto-compacted /, 'compacted ') };
+    const w = /^waiting \((.*)\)$/.exec(rest);
+    if (w) return { kind: 'waiting', at, text: `waiting: ${w[1]}` };
+    return { kind: 'note', at, text: rest };
+  }
+  return { kind: 'none', at: null, text: 'no autocompact action logged' };
+}
+
+// DEVSUITE-SLOTS-22: token counts as 170000 or 170k; durations as 30m, 2h, 300s or plain milliseconds.
+function parseTokensFlag(flag, v) {
+  const m = /^(\d+)(k)?$/i.exec(String(v).trim());
+  if (!m) throw new Error(`${flag} must be a whole number of tokens, e.g. 170000 or 170k`);
+  return Number(m[1]) * (m[2] ? 1000 : 1);
+}
+function parseDurationFlag(flag, v) {
+  const m = /^(\d+)(ms|s|m|h)?$/i.exec(String(v).trim());
+  if (!m) throw new Error(`${flag} must be a duration such as 30m, 2h or 300s`);
+  const mult = { ms: 1, s: 1000, m: 60000, h: 3600000 }[(m[2] || 'ms').toLowerCase()];
+  return Number(m[1]) * mult;
+}
+function fmtDurMs(ms) {
+  if (ms % 3600000 === 0) return `${ms / 3600000}h`;
+  if (ms % 60000 === 0) return `${ms / 60000}m`;
+  return `${Math.round(ms / 1000)}s`;
+}
+
 export function isQuoxEntry(argv1) {
   return /(^|[\\/])quox(\.js)?$/.test(String(argv1 || ''));
 }
@@ -372,8 +412,30 @@ function toRow(slot) {
 const SAY_PROVISION_ATTEMPTS = 6;
 const SAY_PROVISION_DELAY_MS = 2500;
 
-const CONTROL_WAIT_MS = 40000;
-const CONTROL_WAIT_STEP_MS = 2000;
+export const CONTROL_WAIT_MS = 40000;
+export const CONTROL_WAIT_STEP_MS = 2000;
+
+/**
+ * The `quox slot control <slot> <command> [--wait]` call, shared with the TUI (/compact <slot>, /slot compact <slot>).
+ * POSTs the control request (the server decides authority: human org owner/admin only), then with wait polls the
+ * control row until the keeper answers or CONTROL_WAIT_MS passes. Errors from the POST are thrown as the client threw them.
+ * -> { controlId, row } (row = the keeper's { status, result }, or null when not waited) | { controlId, row: null, timedOut: true }.
+ */
+export async function requestSlotControl({ client, name, command, orgId, wait = false, onRequested = null,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), waitMs = CONTROL_WAIT_MS, stepMs = CONTROL_WAIT_STEP_MS }) {
+  const ep = resolveEndpoint('v1.slots.control', { name });
+  const data = await client.post(ep.path, { service: ep.service, body: { command, org_id: orgId } });
+  const controlId = data?.control_id;
+  if (onRequested) onRequested(controlId);
+  if (!wait) return { controlId, row: null };
+  const get = resolveEndpoint('v1.slots.control.get', { name, id: controlId });
+  for (let waited = 0; waited < waitMs; waited += stepMs) {
+    await sleep(stepMs);
+    const row = await client.get(get.path, { service: get.service, query: { org_id: orgId } });
+    if (row && row.status && row.status !== 'pending') return { controlId, row };
+  }
+  return { controlId, row: null, timedOut: true };
+}
 
 // quox#757/#733: how long `slot wait` keeps retrying 401/403 after the first
 // consecutive auth failure before treating it as real.
@@ -816,23 +878,162 @@ export function registerSlotCommands(program, ctx) {
     .action(async (name, command, options) => {
       auth.requireAuth();
       const orgId = resolveOrgId(auth, program);
-      const ep = resolveEndpoint('v1.slots.control', { name });
-      const data = await client.post(ep.path, {
-        service: ep.service,
-        body: { command, org_id: orgId },
+      const r = await requestSlotControl({
+        client, name, command, orgId, sleep, wait: command === 'status' || !!options.wait,
+        onRequested: (id) => printEvent(events.updated('quox', `slot ${name} control ${command}`, id, 'requested')),
       });
-      printEvent(events.updated('quox', `slot ${name} control ${command}`, data.control_id, 'requested'));
-      if (command !== 'status' && !options.wait) return;
-      const get = resolveEndpoint('v1.slots.control.get', { name, id: data.control_id });
-      for (let waited = 0; waited < CONTROL_WAIT_MS; waited += CONTROL_WAIT_STEP_MS) {
-        await sleep(CONTROL_WAIT_STEP_MS);
-        const row = await client.get(get.path, { service: get.service, query: { org_id: orgId } });
-        if (row && row.status && row.status !== 'pending') {
-          console.log(`${row.status}: ${row.result || '(no result)'}`);
+      if (r.row) { console.log(`${r.row.status}: ${r.row.result || '(no result)'}`); return; }
+      if (r.timedOut) printWarning(`requested, no answer yet after ${CONTROL_WAIT_MS / 1000}s (control ${r.controlId}); the keeper may be down or the session not under tmux`);
+    });
+
+  // SLOT-AUTOCOMPACT (owner 2026-12-14): the owner policy for keeper autocompact. The server decides authority
+  // (human org owner/admin only; agents refused); the keeper holding the slot does the compacting.
+  slot
+    .command('autocompact')
+    .description('Owner policy: the slot keeper compacts its own session once idle past the --at context line (owner/admin only). `set` tunes the other settings, `status` shows every setting per slot with its source')
+    .argument('[slot]', 'slot name, `set` to tune settings, or `status` to show the policy (every slot; `status <slot>` for one)')
+    .argument('[state]', 'on | off (after `set`: the slot name)')
+    .option('--all', 'apply to every slot in the org (a slot\'s own rule overrides it)')
+    .option('--at <tokens>', 'compact once the session is at or past this many tokens (default 170000; 180k accepted)')
+    .option('--warn <tokens>', 'with set: the warn line, under --at (default 140k)')
+    .option('--idle <rule>', 'with set: what counts as idle (prompt-empty)')
+    .option('--handover <mode>', 'with set: snapshot (need a quox-compact snapshot first, the default) or none')
+    .option('--resume <on|off>', 'with set: send the resume message after compacting (default on)')
+    .option('--cooldown <duration>', 'with set: least time between autocompacts, 5m to 6h (default 30m)')
+    .option('--force-at <tokens|off>', 'with set: hard ceiling; past it a session busy 10+ min is compacted anyway, never over an unsent draft (default off)')
+    .action(async (target, state, options) => {
+      auth.requireAuth();
+      const orgId = resolveOrgId(auth, program);
+      const fmtK = (n) => `${Math.round(Number(n) / 1000)}k`;
+      const settingFlags = ['warn', 'idle', 'handover', 'resume', 'cooldown', 'forceAt'].filter((k) => options[k] !== undefined);
+      // `status` alone or with --all is every slot; `status <slot>` is that slot and the org row (live 2026-12-21 the
+      // help's "use --all" form errored "give on or off").
+      if (target === 'status') {
+        const ep = resolveEndpoint('v1.slots.autocompact');
+        const data = await client.get(ep.path, { service: ep.service, query: { org_id: orgId } });
+        const only = options.all ? undefined : state;
+        // DEVSUITE-SLOTS-22: every setting per slot with its source, plus the keeper's last action on this machine.
+        if (data && Array.isArray(data.effective)) {
+          if (only !== undefined && !data.effective.some((e) => e.slot === only)) throw new Error(`no slot named ${only} in this org (quox slot list shows them)`);
+          const effective = data.effective.filter((e) => only === undefined || e.slot === '*' || e.slot === only)
+            .map((e) => ({ ...e, last_action: e.slot === '*' ? null : lastAutocompactAction(e.slot) }));
+          if (program.opts().output === 'json') { formatDetail({ ...data, effective }, { format: 'json' }); return; }
+          const cell = (e, k, v) => `${v} (${(e.sources && e.sources[k]) || '?'})`;
+          formatOutput(effective.map((e) => ({
+            SLOT: e.slot === '*' ? '(all slots)' : e.slot,
+            AUTOCOMPACT: cell(e, 'on', e.on ? 'on' : 'off'),
+            AT: cell(e, 'at', fmtK(e.at)),
+            WARN: cell(e, 'warn_at', fmtK(e.warn_at)),
+            IDLE: cell(e, 'idle_rule', e.idle_rule),
+            HANDOVER: cell(e, 'handover', e.handover),
+            RESUME: cell(e, 'resume', e.resume ? 'on' : 'off'),
+            COOLDOWN: cell(e, 'cooldown_ms', fmtDurMs(e.cooldown_ms)),
+            FORCE_AT: cell(e, 'force_at', e.force_at ? fmtK(e.force_at) : 'off'),
+            LAST_ACTION: e.slot === '*' ? '' : e.last_action ? `${e.last_action.text}${e.last_action.at ? ` (${e.last_action.at})` : ''}` : 'no keeper log here',
+          })), {
+            format: program.opts().output,
+            columns: ['SLOT', 'AUTOCOMPACT', 'AT', 'WARN', 'IDLE', 'HANDOVER', 'RESUME', 'COOLDOWN', 'FORCE_AT', 'LAST_ACTION'],
+          });
           return;
         }
+        if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+        const rules = Array.isArray(data?.rules) ? data.rules : [];
+        formatOutput(rules.map((r) => ({
+          SLOT: r.slot === '*' ? '(all slots)' : r.slot, AUTOCOMPACT: r.on ? 'on' : 'off', AT: fmtK(r.at),
+          SET_BY: r.updated_by || '', SET_AT: r.updated_at || '',
+        })), {
+          format: program.opts().output,
+          columns: ['SLOT', 'AUTOCOMPACT', 'AT', 'SET_BY', 'SET_AT'],
+          emptyMessage: `Autocompact is off for every slot (default line ${fmtK(data?.default_at ?? 170000)} tokens when turned on).`,
+        });
+        return;
       }
-      printWarning(`requested, no answer yet after ${CONTROL_WAIT_MS / 1000}s (control ${data.control_id}); the keeper may be down or the session not under tmux`);
+      // DEVSUITE-SLOTS-22: `set <slot|--all> --warn ... --force-at ...` writes settings without touching on|off.
+      if (target === 'set') {
+        let setSlot = state;
+        if (options.all && setSlot !== undefined) throw new Error('with --all, name no slot: quox slot autocompact set --all [settings]');
+        if (!options.all && !setSlot) throw new Error('name a slot or --all: quox slot autocompact set <slot|--all> [settings]');
+        if (options.all) setSlot = undefined;
+        if (!settingFlags.length && options.at === undefined) {
+          throw new Error('give at least one setting: --at, --warn, --idle, --handover, --resume, --cooldown or --force-at');
+        }
+        const body = { org_id: orgId, ...(setSlot ? { slot: setSlot } : { all: true }) };
+        if (options.at !== undefined) body.at = parseTokensFlag('--at', options.at);
+        if (options.warn !== undefined) body.warn_at = parseTokensFlag('--warn', options.warn);
+        if (options.idle !== undefined) {
+          if (options.idle !== 'prompt-empty') throw new Error('--idle must be prompt-empty');
+          body.idle_rule = options.idle;
+        }
+        if (options.handover !== undefined) {
+          if (options.handover !== 'snapshot' && options.handover !== 'none') throw new Error('--handover must be snapshot or none');
+          body.handover = options.handover;
+        }
+        if (options.resume !== undefined) {
+          if (options.resume !== 'on' && options.resume !== 'off') throw new Error('--resume must be on or off');
+          body.resume = options.resume === 'on';
+        }
+        if (options.cooldown !== undefined) body.cooldown_ms = parseDurationFlag('--cooldown', options.cooldown);
+        if (options.forceAt !== undefined) {
+          if (String(options.forceAt).trim().toLowerCase() === 'off') body.force_at = 'off';
+          else body.force_at = parseTokensFlag('--force-at', options.forceAt);
+        }
+        const ep = resolveEndpoint('v1.slots.autocompact.set');
+        const data = await client.put(ep.path, { service: ep.service, body });
+        const changed = Object.keys(body).filter((k) => !['org_id', 'slot', 'all'].includes(k));
+        printEvent(events.updated('quox', `slot autocompact ${setSlot ? `slot ${setSlot}` : 'all slots'}`, `set ${changed.join(', ')}`, 'set'));
+        if (program.opts().output === 'json') formatDetail(data, { format: 'json' });
+        return;
+      }
+      if (settingFlags.length) throw new Error('settings other than --at go through set: quox slot autocompact set <slot|--all> [settings]');
+      let slotName = target;
+      let onOff = state;
+      if (options.all) {
+        if (state !== undefined) throw new Error('with --all, give only on or off (no slot name)');
+        slotName = undefined;
+        onOff = target;
+      }
+      if (onOff !== 'on' && onOff !== 'off') throw new Error('give on or off: quox slot autocompact <slot|--all> on|off [--at <tokens>]');
+      let at;
+      if (options.at !== undefined) {
+        const m = /^(\d+)(k)?$/i.exec(String(options.at).trim());
+        if (!m) throw new Error('--at must be a whole number of tokens, e.g. 170000 or 170k');
+        at = Number(m[1]) * (m[2] ? 1000 : 1);
+      }
+      const ep = resolveEndpoint('v1.slots.autocompact.set');
+      const body = { on: onOff === 'on', org_id: orgId, ...(slotName ? { slot: slotName } : { all: true }), ...(at !== undefined ? { at } : {}) };
+      const data = await client.put(ep.path, { service: ep.service, body });
+      const rule = data?.rule || {};
+      const who = slotName ? `slot ${slotName}` : 'all slots';
+      printEvent(events.updated('quox', `slot autocompact ${who}`, rule.on ? `on at ${fmtK(rule.at)} tokens` : 'off', 'set'));
+      if (program.opts().output === 'json') formatDetail(data, { format: 'json' });
+    });
+
+  // DEVSUITE-SLOTS-22 compact requests (owner order 2026-12-20): the session holding a slot asks the owner, by ONE
+  // y/n approval card, to compact it. The server decides who may file (only the slot's holder, one open request
+  // per slot) and, on a human yes, runs the same compact as `slot control <slot> compact`.
+  slot
+    .command('compact-request')
+    .description('Ask the owner (one y/n approval card) to compact the session holding this slot; only that slot\'s holder may ask, one open request per slot')
+    .argument('<slot>', 'slot name (your own held slot)')
+    .requiredOption('--reason <text>', 'why the session should be compacted now (shown on the card)')
+    .option('--session <s>', 'session name holding the slot (default: $QUOX_STREAM)')
+    .action(async (name, options) => {
+      const reason = String(options.reason || '').trim();
+      if (!reason) throw new Error('--reason must say why the session should be compacted');
+      auth.requireAuth();
+      const holderSession = resolveSession(options, name, 'unnamed');
+      // The context tokens this Claude session is at, as quox-compact recorded them (a number; the server shows it).
+      let tokens;
+      try {
+        const me = deps.claudeSessionInfo();
+        const st = me && me.pid ? (deps.readCompactState || readCompactState)(me.pid) : null;
+        if (st && Number.isInteger(st.tokens) && st.tokens >= 0) tokens = st.tokens;
+      } catch { /* no count: the card says "not reported" */ }
+      const ep = resolveEndpoint('v1.slots.compact-request', { name });
+      const body = { holder_session: holderSession, reason, org_id: resolveOrgId(auth, program), ...(tokens !== undefined ? { tokens } : {}) };
+      const data = await client.post(ep.path, { service: ep.service, ...attachAuthFor(name), body });
+      if (program.opts().output === 'json') { formatDetail(data, { format: 'json' }); return; }
+      printEvent(events.updated('quox', `slot ${name} compact-request`, `approval card ${data?.item_id || '?'} filed for the owner`, 'requested'));
     });
 
   slot
@@ -1062,6 +1263,11 @@ export function registerSlotCommands(program, ctx) {
         if (!run.trim()) throw new Error('--run is empty');
         if (run.length > 2000) throw new Error('--run too long (max 2000 characters)');
         if (RUN_BAD_RE.test(run)) throw new Error('--run must be one command on one line, without control, bidi or zero-width characters');
+        // CLI-QUOXON-13: the receiver runs it from ITS cwd: refuse what only works from here, make a relative script absolute
+        const pf = runPreflight(run, deps.cwd ? deps.cwd() : process.cwd(), deps.runPreflightDeps || {});
+        if (!pf.ok) throw new Error(`--run not sent: ${pf.error}`);
+        if (pf.cmd.length > 2000) throw new Error('--run too long (max 2000 characters)');
+        options.run = pf.cmd;
       }
       // QUOXIDENTITY AS-21: --at files a plain say for later; a run request or a room post is only ever sent now.
       let sendAt = null;
@@ -1607,6 +1813,9 @@ export function registerSlotCommands(program, ctx) {
       const co = resolveEndpoint('v1.slots.checkout', { name });
       const pend = resolveEndpoint('v1.slots.control.pending', { name });
       const tmuxPane = validTmuxPane(options.tmuxPane) ? options.tmuxPane : (validTmuxPane(process.env.TMUX_PANE) ? process.env.TMUX_PANE : null);
+      // SLOT-AUTOCOMPACT: the slot's rule arrives with every pending poll; the keeper reads the latest.
+      let autocompact = null;
+      const sayEp = resolveEndpoint('v1.slots.say', { name });
       const res = await runKeeper({
         name, session, claude: me, probe: deps.probe,
         // KEEPER-REEXEC: track the installed build; on a change start a successor with the SAME
@@ -1623,8 +1832,17 @@ export function registerSlotCommands(program, ctx) {
         tmuxPane,
         pollControl: async () => {
           const data = await client.get(pend.path, { service: pend.service, query: { holder_session: session, org_id: orgId } });
+          autocompact = data && data.autocompact && typeof data.autocompact === 'object' ? data.autocompact : null;
+          // DEVSUITE-SLOTS-22: the full rule (cooldown, handover, resume, force_at) when the server sends it.
+          if (data && data.autocompact_rule && typeof data.autocompact_rule === 'object') autocompact = data.autocompact_rule;
           return data.pending || [];
         },
+        autocompactPolicy: () => autocompact,
+        // One visible slot line per autocompact, posted as the holder session.
+        announce: (text) => client.post(sayEp.path, {
+          service: sayEp.service,
+          body: { text, from: session, holder_session: session, org_id: orgId, idempotency_key: randomUUID() },
+        }),
         ackControl: (id, status, result) => {
           const ack = resolveEndpoint('v1.slots.control.ack', { name, id });
           return client.post(ack.path, { service: ack.service, body: { holder_session: session, org_id: orgId, status, result } });

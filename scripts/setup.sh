@@ -479,9 +479,12 @@ if [ "$QUOX_IMAGES" = "prebuilt" ]; then
     PULL_START=$(date +%s)
     PULL_MAX="${QUOX_PULL_ATTEMPTS:-3}"
     PULL_TRY=1
+    # OPERATION-STRIPE: the pull prints nothing until it ends; a heartbeat counts ready images meanwhile.
     while :; do
+        declare -F progress_start >/dev/null && progress_start "downloading images" "$IMG_BASE" $IMAGE_SERVICES
         COMPOSE_FILE="$IMG_BASE" docker compose pull $IMAGE_SERVICES 2>&1 | tee -a "$BUILD_LOG" | tail -3
         PULL_RC=${PIPESTATUS[0]}
+        declare -F progress_stop >/dev/null && progress_stop
         [ "$PULL_RC" -eq 0 ] && break
         if [ "$PULL_TRY" -lt "$PULL_MAX" ] && tail -200 "$BUILD_LOG" | grep -qE "$TRANSIENT_RE"; then
             PULL_TRY=$((PULL_TRY + 1))
@@ -515,8 +518,10 @@ if [ "$PULLED" -ne 1 ]; then
 fi
 while :; do
     if [ "$PULLED" -eq 1 ]; then BUILD_RC=0; break; fi
+    declare -F progress_start >/dev/null && progress_start "building images" ""
     DOCKER_GID="$DOCKER_GID" docker compose build 2>&1 | tee -a "$BUILD_LOG" | tail -3
     BUILD_RC=${PIPESTATUS[0]}
+    declare -F progress_stop >/dev/null && progress_stop
     [ "$BUILD_RC" -eq 0 ] && break
     if [ "$BUILD_TRY" -lt "$BUILD_MAX" ] && is_transient_build_failure "$BUILD_LOG"; then
         BUILD_TRY=$((BUILD_TRY + 1))
@@ -703,7 +708,8 @@ else
     if [ "$NO_CLI" != true ] && [ "$CLI_FAILED" -eq 0 ]; then
         echo "  Or from this terminal: quox -p local setup"
         echo ""
-        echo -e "  Next: ${BOLD}quox -p local setup license link${NC}  (link this install to your Quox licence)"
+        echo "  Bought a plugin? Activate it with the key file from your licence email:"
+        echo -e "  Next: ${BOLD}quox -p local setup license activate --key-file quox-license.json${NC}"
     fi
     echo "  Then confirm Web Terminal and Quox CLI health in Verify before"
     echo "  treating the install as fully ready."

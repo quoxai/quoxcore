@@ -2328,7 +2328,7 @@ function normalizeNotify(notify) {
 
 function createWatch({ orgId, accountId = null, label, match, createdBy = null, notify }) {
   if (!orgId) throw new Error('createWatch requires orgId');
-  if (!label) throw new Error('createWatch requires label');
+  if (!label || !String(label).trim()) throw new Error('createWatch requires label');
   if (!match || typeof match !== 'object') throw new Error('createWatch requires a match object');
   const db = getDb();
   const id = generateId('inbwatch');

@@ -18,7 +18,18 @@ const AOCL_MS_RE = /(\d+(?:\.\d+)?)\s*ms\b/;
 const OFFER_RE = /^tools offered: (\d+) of (\d+)/;
 const MAX_TOOLS = 20;
 
-function createTurnTiming({ t0 = Date.now(), now = Date.now } = {}) {
+// quox#2157: `phases` (optional) is the route's lib/turnPhases.js recorder; summary() then carries its
+// per-step timings as pre_phases [{ name, ms }] (names and numbers only), so a stall names its step.
+function prePhases(phases) {
+  try {
+    if (!phases || typeof phases.phases !== 'function') return null;
+    const list = phases.phases();
+    if (!Array.isArray(list) || list.length === 0) return null;
+    return list.map(([name, ms]) => ({ name: String(name), ms: Number(ms) || 0 }));
+  } catch { return null; }
+}
+
+function createTurnTiming({ t0 = Date.now(), now = Date.now, phases = null } = {}) {
   const marks = {};
   const fields = {};
   let aoclPre = 0;
@@ -95,16 +106,19 @@ function createTurnTiming({ t0 = Date.now(), now = Date.now } = {}) {
     out.pre_answer_tool_ms = preTools.reduce((a, t) => a + t.ms, 0);
     out.tool_calls = toolCount;
     out.total_ms = at();
+    const pre = prePhases(phases);
+    if (pre) out.pre_phases = pre;
     return out;
   }
 
   function logLine(turnId) {
     const s = summary();
     const parts = Object.entries(s)
-      .filter(([k]) => k !== 'pre_answer_tools')
+      .filter(([k]) => k !== 'pre_answer_tools' && k !== 'pre_phases')
       .map(([k, v]) => `${k}=${v === null ? 'n/a' : v}`);
     const tools = s.pre_answer_tools.map((t) => `${t.tool}:${t.ms}`).join(',');
-    return `[TurnTiming] turn=${turnId || '-'} phase=summary ${parts.join(' ')}${tools ? ` pre_answer=${tools}` : ''}`;
+    const pre = Array.isArray(s.pre_phases) ? s.pre_phases.map((p) => `${p.name}:${p.ms}`).join(',') : '';
+    return `[TurnTiming] turn=${turnId || '-'} phase=summary ${parts.join(' ')}${tools ? ` pre_answer=${tools}` : ''}${pre ? ` pre_phases=${pre}` : ''}`;
   }
 
   return { observe, mark, set, summary, logLine };

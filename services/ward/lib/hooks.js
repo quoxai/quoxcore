@@ -12,7 +12,6 @@
  *   // Then call wardHookAEE(envelope) after each AEE persistence
  */
 
-import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { payloadHash } from './crypto.js';
 import { initWardStore, closeWardStore, flushPendingEntries, discardPendingEntries, getAppendQueueStats } from './store.js';
@@ -20,6 +19,7 @@ import { configure, enable, disable, isEnabled, witness, witnessAEE, witnessAOCL
 import { createTip, buildTip, signAndInsertTip, shouldCreateTip, witnessTipInMetaChain } from './tips.js';
 import { voltBundleDigest } from './voltDigest.js';
 import { ensureKeypair } from './signing.js';
+import { ensureKeyDir } from './keyDir.js';
 import { getDb } from './store.js';
 import { publishTipAndStore, stopTipPublishBackfill, startTipPublishBackfill, getTipPublishBackfillStatus } from './tipPublish.js';
 
@@ -28,6 +28,11 @@ let metaChainId = null;
 let tipInterval = 100;
 let keypair = null;
 let initialized = false;
+// COLLECTOR-RES P1c: whether THIS process arms WARD's background writers (the tip publish backfill, lib/tipPublish.js,
+// and the source-counts rollup backfill, lib/store.js). The collector passes armsBackgroundJobs(role): the api role
+// initialises WARD for request-path witnesses (a receipt route commits its own durable entry) but arms neither, so
+// ward.db has one background writer, the worker. Default true: a single process ('all') and the worker run them.
+let backgroundWriters = true;
 // QUOXTRUST FND_..SQJP: count runtime witness FAILURES (the catch blocks below) so a witnessing
 // subsystem that is up but silently failing individual witness writes is VISIBLE on /health,
 // instead of the "catch that returns null and only console.warns" swallowing it. Surfaced via
@@ -88,7 +93,8 @@ export function initWardHooks(opts) {
   if (initialized) return;
 
   try {
-    initWardStore(opts.dbPath);
+    backgroundWriters = opts.backgroundWriters !== false;
+    initWardStore(opts.dbPath, { autoBackfill: backgroundWriters });
     configure({ issuerId: opts.issuerId || 'ward:collector' });
     setChainHashVersionResolver(typeof opts.chainHashVersion === 'function' ? opts.chainHashVersion : null);
     hookChainId = opts.chainId;
@@ -106,7 +112,7 @@ export function initWardHooks(opts) {
       // Load or generate signing keypair if paths provided
       try {
         // Ensure key directory exists
-        mkdirSync(dirname(opts.keyPubPath), { recursive: true });
+        ensureKeyDir(dirname(opts.keyPubPath)); // never recursive mkdir: it can spin (FND_01M9AC70EB5T7968J8H6DRJ4N4)
         keypair = ensureKeypair(opts.keyPubPath, opts.keyPrivPath);
         console.log(`[WARD] Signing keypair loaded — keyId=${keypair.keyId}`);
       } catch (err) {
@@ -117,7 +123,7 @@ export function initWardHooks(opts) {
 
     enable();
     initialized = true;
-    console.log(`[WARD] Hooks initialised — chain=${hookChainId}${metaChainId ? ` meta=${metaChainId}` : ''}${keypair ? ' signing=enabled' : ''}`);
+    console.log(`[WARD] Hooks initialised — chain=${hookChainId}${metaChainId ? ` meta=${metaChainId}` : ''}${keypair ? ' signing=enabled' : ''}${backgroundWriters ? '' : ' background-writers=off'}`);
   } catch (err) {
     console.error('[WARD] Failed to initialise hooks:', err.message);
   }
@@ -134,6 +140,7 @@ export function closeWardHooks() {
     closeWardStore();
     setChainHashVersionResolver(null);
     initialized = false;
+    backgroundWriters = true;
     keypair = null;
     metaChainId = null;
     hookChainId = null;
@@ -154,9 +161,19 @@ export function closeWardHooks() {
  */
 export function startWardTipPublishBackfill(opts = {}) {
   if (!initialized) return null;
+  if (!backgroundWriters) {
+    console.log('[WARD] tip publish backfill not armed: this process does not run WARD background writers (COLLECTOR-RES P1c, api role)');
+    return null;
+  }
   return startTipPublishBackfill(opts);
 }
+/** COLLECTOR-RES P1c: true when this process arms WARD's background writers (false before init and in the api role). */
+export function armsBackgroundWriters() {
+  return initialized && backgroundWriters;
+}
 export { getTipPublishBackfillStatus };
+// FND_01M98N2X2H33XYVWVTVG0SDXSK: the tsa sink activation state (a SET but invalid TSA_CA_CERT_PATH disables it).
+export { getTsaSinkStatus } from './sinks.js';
 
 /**
  * Check if WARD hooks are active.
@@ -180,7 +197,7 @@ export function getHookKeypair() {
     const paths = localKeyPaths;
     localKeyPaths = null;
     try {
-      mkdirSync(dirname(paths.pub), { recursive: true });
+      ensureKeyDir(dirname(paths.pub));
       keypair = ensureKeypair(paths.pub, paths.priv);
       console.log(`[WARD] trust.signer_mode=local: signing keypair loaded, keyId=${keypair.keyId}`);
     } catch (err) {

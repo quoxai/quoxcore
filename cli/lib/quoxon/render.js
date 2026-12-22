@@ -32,7 +32,7 @@ import { parseAsk, keysLabel, askText } from './ask.js';
 import { parseAsideNote } from './asideView.js';
 import { formatSlotBody, inlineable, codeRows, GUTTER } from './slotFormat.js';
 import { inputFieldRows } from './inputFields.js';
-import { clipVisible, CMD_CARD_MAX } from './approvalFacts.js';
+import { clipVisible, CMD_CARD_MAX, isCutText } from './approvalFacts.js';
 import { scriptRows, runCardFooter, runWaitingNote, runSenderLine, ownerRouteRow, inertRunCmd } from './slotRun.js';
 import { BACKGROUND_NOTE } from './backgroundWork.js';
 import { termRows } from './term.js';
@@ -1013,7 +1013,7 @@ export function approvalsIndicator(a) {
   if (sn > 0) {
     const base = approvalsIndicator({ ...a, runs: { ...a.runs, server: 0 } });
     const rr = `run request${sn === 1 ? '' : 's'} waiting`;
-    const st = Number(a.runs.open) > 0 ? `${sn} more ${rr}` : `⏳ ${sn} ${rr} · /waiting`;
+    const st = Number(a.runs.open) > 0 ? `${sn} more ${rr}` : `⏳ ${sn} ${rr} · /run 1 to open`; // quox#2102: the bar names the next action
     if (!base || base.text === '✔ nothing waiting') return { text: st, role: 'warn' };
     return { text: `${base.text} · ${st}`, role: 'warn' };
   }
@@ -1033,7 +1033,10 @@ export function approvalsIndicator(a) {
   const rq = a.runs && (Number(a.runs.queued) > 0 || Number(a.runs.held) > 0) ? a.runs : null;
   if (rq) {
     const nq = Number(rq.queued) || 0, nh = Number(rq.held) || 0;
-    const parts = [nq ? `${nq} run request${nq === 1 ? '' : 's'} queued${rq.who ? ` (${rq.who})` : ''}` : null, nh ? `${nh} run request${nh === 1 ? '' : 's'} held: other org${rq.heldWho ? ` (${rq.heldWho})` : ''}` : null].filter(Boolean);
+    // quox#2102: a held one names the org it is held for and the exact /org that opens it, when the org is known
+    const ho = rq.heldOrg && (rq.heldOrg.slug || rq.heldOrg.name) ? rq.heldOrg : null;
+    const heldT = ho ? `${nh} run request${nh === 1 ? '' : 's'} held for ${ho.name || ho.slug}${rq.heldWho ? ` (${rq.heldWho})` : ''}: /org ${ho.slug || ho.name}` : `${nh} run request${nh === 1 ? '' : 's'} held: other org${rq.heldWho ? ` (${rq.heldWho})` : ''}`;
+    const parts = [nq ? `${nq} run request${nq === 1 ? '' : 's'} queued${rq.who ? ` (${rq.who})` : ''}` : null, nh ? heldT : null].filter(Boolean);
     const rt = `▶ ${parts.join(' · ')} · /waiting`;
     const base = approvalsIndicator({ ...a, runs: null });
     if (!base || base.text === '✔ nothing waiting') return { text: rt, role: 'warn' };
@@ -1317,7 +1320,36 @@ export function BatchCard({ model, cols, armed, motionE = null }) {
   return h(NeedsYouCard, { cols, title: model.title, rows: [], block, notes: model.notes, footer, arming: armed ? null : (e == null ? h(Text, { color: c('dim') }, '  arming…') : null), motionE: e });
 }
 
-export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE = null, confirm = false, position = null, signedOut = false }) {
+/** The command block rows of an approval card (the exact command or tool input, verbatim). */
+function approvalCommandBlock(card, cols) {
+  const f = card.facts || null;
+  if (!f || card.undescribable || !f.command) return [];
+  return [[{ t: f.command.kind === 'input' ? 'input:' : 'command:', role: 'label' }], ...(f.command.kind === 'input' && f.command.fields && typeof f.command.fields === 'object' // QUOXON-RENDER: labelled fields, never raw JSON hard-wrapped
+    ? inputFieldRows(f.command.fields, cols - 4 - GUTTER.length, { clip: f.command.clipFields ? (s) => clipVisible(s, CMD_CARD_MAX) : null }).map((r) => [{ t: GUTTER, role: 'label' }, ...r])
+    : codeRows(f.command.shown.split('\n'), cols - 4))];
+}
+/** Rows of an approval card that are not the command block: rules, title, the fact rows, notes, arming, footer. */
+const CARD_FRAME_ROWS = 16;
+/**
+ * quox#2263 (HIGH): what part of the command a card would hide from its approver. `lines`: command rows past the room the
+ * card has (null room = no limit). `clipped`: the card has no whole command and shows only a summary the server or the
+ * describer already cut off (a trailing … or [truncated]). `hidden`: either, so the card must offer v before y.
+ */
+export function approvalHidden(card, { room = null, cols = 100 } = {}) {
+  if (!card) return { lines: 0, clipped: false, cap: Infinity, hidden: false };
+  const total = approvalCommandBlock(card, cols).length;
+  const cap = room == null ? Infinity : Math.max(4, room - CARD_FRAME_ROWS);
+  const lines = Math.max(0, total - cap);
+  const cut = (v) => typeof v === 'string' && /(?:…|\[truncated\])\s*$/.test(v);
+  const cmd = card.facts?.command;
+  // quox#2263 follow-up: a command text that is itself cut is clipped too, even when it fits the card
+  const clipped = cmd ? (cmd.truncated === true || (cmd.kind === 'command' && isCutText(cmd.text))) : (card.commandTruncated === true || cut(card.target) || cut(card.what));
+  return { lines, clipped, cap, hidden: lines > 0 || clipped };
+}
+/** The hidden part in words, for the label and the footer. */
+export const hiddenWords = (hid) => (hid.lines ? `${hid.lines} line${hid.lines === 1 ? '' : 's'} hidden` : 'cut off');
+
+export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE = null, confirm = false, position = null, signedOut = false, room = null }) {
   const when = card.askedAt ? String(card.askedAt).replace('T', ' ').slice(0, 16) + ' UTC' : null;
   const rows = card.undescribable ? [['what', card.what], ['from', card.askedBy || card.origin], ['asked', when], ['org', org]].filter(r => r[1]) : [
     ['what', card.what && card.what !== card.tool ? card.what : null], ['tool', card.tool], ['target', card.target], ['scope', card.scope], ['risk', card.risk], ['from', card.foreign ? card.origin : null], ['org', card.plan && (card.plan.orgName || card.plan.orgId) ? orgLabel(card.plan.orgName, card.plan.orgId) : org]
@@ -1328,13 +1360,13 @@ export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE
   }
   if (card.privileged) rows.push(['grants', `PRIVILEGED: ${[card.tool, card.target].filter(Boolean).join(' ')}`]);
   // APPROVAL-WWWH: what exactly (verbatim), where, who, why, when, read-only or write. The command is a block: never word-wrapped.
-  const f = card.facts || null; const block = [];
+  const f = card.facts || null;
+  const hid = approvalHidden(card, { room, cols });
+  const block = approvalCommandBlock(card, cols).slice(0, hid.cap);
+  if (hid.lines) block.push([{ t: `(${hiddenWords(hid)})${card.fullSeen ? (card.fullUnknown ? ', Quox has only a cut-off summary of this command (printed above)' : ', the full command is printed above') : ' · v shows all of it'}`, role: 'warn', bold: true }]);
   if (f && !card.undescribable) {
     if (f.where && /^\d+ (hosts|targets):/.test(f.where)) { for (const k of ['target', 'what']) { const i = rows.findIndex(r => r[0] === k && (k === 'target' || String(r[1]).includes(f.hostList[1]))); if (i >= 0) rows.splice(i, 1); } }
     if (f.background) { const i = rows.findIndex(r => r[0] === 'what'); const note = BACKGROUND_NOTE[0].toUpperCase() + BACKGROUND_NOTE.slice(1); if (i >= 0) rows[i] = ['what', `${rows[i][1]}. ${note}`]; else rows.unshift(['what', note]); }
-    if (f.command) { block.push([{ t: f.command.kind === 'input' ? 'input:' : 'command:', role: 'label' }]); block.push(...(f.command.kind === 'input' && f.command.fields && typeof f.command.fields === 'object' // QUOXON-RENDER: labelled fields, never raw JSON hard-wrapped
-      ? inputFieldRows(f.command.fields, cols - 4 - GUTTER.length, { clip: f.command.clipFields ? (s) => clipVisible(s, CMD_CARD_MAX) : null }).map((r) => [{ t: GUTTER, role: 'label' }, ...r])
-      : codeRows(f.command.shown.split('\n'), cols - 4))); }
     for (const r of [['where', f.where], ['who', f.who], ['why', f.why], ['asked', [f.asked && (f.askedRich ? f.asked : `"${f.asked}"`), f.when].filter(Boolean).join(' · ') || null], ['class', f.access]]) if (r[1]) rows.push(r);
   }
   const e = motionE;
@@ -1349,9 +1381,11 @@ export function ApprovalCard({ card, org, cols, armed, draftHint = null, motionE
       : draftHint === 'reason' ? askText('Why deny it?', { keys: 'type a reason · Enter denies · Esc goes back to y/n' })
       : draftHint === 'focus' ? askText('Approve it?', { keys: 'y approve · n deny · card focused (Esc returns to your draft)' }) // RESTORE-TUI: every y/n goes through askText (same text)
       : draftHint === 'draft' ? askText('Approve it?', { keys: 'y/n answer once your draft is empty · Tab to answer the approval card (your draft is kept)' })
+        : hid.hidden && !card.fullSeen ? `▶ ${card.destructive ? 'Delete' : 'Approve'} it? v see the full command first (${hiddenWords(hid)}) · n deny · c chat · Tab later · /approvals all` // quox#2263: never y on lines the approver has not seen
+        : hid.hidden && card.fullUnknown ? '▶ Quox does not have the whole command, so it cannot be approved here. n deny · c chat · Tab later · /approvals all'
         : card.destructive ? '▶ Delete it? y then type the name · n deny · c chat · Tab later · /approvals all'
           : '▶ Approve it? y approve · n deny · c chat · Tab later · /approvals all';
-  return h(NeedsYouCard, { cols, title, rows, block, lead: card.destructive ? `DELETES ${card.destructive.label}` : null, notes: [...(f && f.askedNone ? ['nothing in your request asks for this'] : []), ...(card.undescribable && !confirm ? ['Quox could not describe this action'] : []), ...(position && position.others > 0 ? [`other sessions: ${position.others} waiting · /approvals`] : [])], footer, arming: armed ? null : arming, motionE: e });
+  return h(NeedsYouCard, { cols, title, rows, block, lead: card.destructive ? `DELETES ${card.destructive.label}` : null, notes: [...(f && f.askedNone ? ['nothing in your request asks for this'] : []), ...(card.undescribable && !confirm ? ['Quox could not describe this action'] : []), ...(hid.clipped ? [`the command is cut off: the rest is not on this card${card.fullSeen ? ' (everything Quox has is printed above)' : ', v shows everything Quox has'}`] : []), ...(position && position.others > 0 ? [`other sessions: ${position.others} waiting · /approvals`] : [])], footer, arming: armed ? null : arming, motionE: e });
 }
 
 /** Columns the status line's Q takes: 2 for the Braille glyph, 1 for the Ⓠ fallback (2 where Ambiguous is wide). */

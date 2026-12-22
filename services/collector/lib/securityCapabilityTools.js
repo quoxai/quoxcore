@@ -450,47 +450,47 @@ const CAPABILITY_TOOLS = {
       type: 'object',
       properties: {
         engagement_id: { type: 'string' },
-        target: { type: 'string', description: 'The in-scope repo target value (see gap note: must be a local path on the scan host, not a bare URL)' },
+        target: { type: 'string', description: 'The in-scope repo target: a plain https:// git URL (cloned on the scan host, then scanned)' },
       },
       required: ['engagement_id', 'target'],
     },
-    // GAP (honest, not solved here): gitleaks' `--source` expects a local
-    // filesystem path to an already-cloned repo, it does not clone a remote
-    // URL itself. `repo`-typed security_targets store whatever value the
-    // caller verified (typically a URL). Until something clones the target
-    // onto the scan host first, this tool will genuinely fail against a
-    // URL-valued target with gitleaks' own honest error, not a fabricated
-    // scan. Solving that needs either a clone-then-scan step on the scan
-    // host or a multi-command executor contract, both out of this file's
-    // scope this pass.
-    cli: { binary: 'gitleaks', arg_template: ['detect', '--source', '{target}', '--no-banner', '--report-format', 'json', '--report-path', '-'], output_format: 'json' },
+    // QUOX-SECURITY-COVERAGE P3: gitleaks' --source only takes a local path, so the executor clones the https repo
+    // target onto the scan host first (cli.clone_source, securityCliExecutor.js) and gitleaks scans the clone, full
+    // history. Any other target shape is refused before a command is built. --exit-code 0: leaks found are a result
+    // to parse, not a failed command.
+    cli: { binary: 'gitleaks', clone_source: 'target', arg_template: ['detect', '--source', '{target}', '--no-banner', '--exit-code', '0', '--report-format', 'json', '--report-path', '-'], output_format: 'json' },
     parameters: { target: { type: 'string', required: true } },
   },
 
   sectest_scan_image: {
     name: 'sectest_scan_image',
-    description: 'Repository CVE scanning (trivy repo) for a verified, in-scope repo target. Requires an engagement whose risk_ceiling is discovery or above.',
+    description: 'CVE scanning with trivy for a verified, in-scope target: a repo target (an https git URL) runs trivy repo, a cloud_account target holding a registry image reference runs trivy image against the remote registry. Requires an engagement whose risk_ceiling is discovery or above.',
     capabilityRisk: 'discovery',
     category: 'DevSecOps',
     input_schema: {
       type: 'object',
       properties: {
         engagement_id: { type: 'string' },
-        target: { type: 'string', description: 'The in-scope repo URL to scan (trivy clones it itself)' },
+        target: { type: 'string', description: 'The in-scope target value: an https git URL (repo target) or a registry image reference such as ghcr.io/org/app:1.2 (cloud_account target)' },
       },
       required: ['engagement_id', 'target'],
     },
-    // Unlike gitleaks above, trivy's `repo` subcommand clones a git URL
-    // itself, so a repo-typed target's stored URL value works directly here,
-    // no gap for that case. The partial gap: a `cloud_account`-typed target
-    // (e.g. a registry image reference) needs `trivy image`, a different
-    // subcommand, not `trivy repo` — this tool's single fixed arg_template
-    // only covers the repo shape. Per-target-type subcommand routing does
-    // not exist in this generic 1:1 cli-block executor and isn't added here
-    // (same class of gap as gitleaks' clone step); a cloud_account target
-    // run through this tool today would get an honest trivy error against a
-    // malformed invocation, not a fabricated scan.
-    cli: { binary: 'trivy', arg_template: ['repo', '{target}', '--format', 'json', '--quiet'], output_format: 'json' },
+    // QUOX-SECURITY-COVERAGE P3: the subcommand follows the verified target's stored type. trivy repo also accepts
+    // a local path, so a repo target must be a plain https URL (else "/" would scan the scan host's own disk).
+    // trivy image is pinned to --image-src remote so it never reads the scan host's docker daemon or a tarball.
+    cli: {
+      binary: 'trivy',
+      arg_template: ['repo', '{target}', '--format', 'json', '--quiet'],
+      validate: { target: 'https_url' },
+      output_format: 'json',
+      target_types: ['repo', 'cloud_account'],
+      routes: {
+        cloud_account: {
+          arg_template: ['image', '--image-src', 'remote', '{target}', '--format', 'json', '--quiet'],
+          validate: { target: 'image_ref' },
+        },
+      },
+    },
     parameters: { target: { type: 'string', required: true } },
   },
 };
@@ -541,13 +541,17 @@ function checkPolicyForCall(name, input, ctx) {
     return { denied: true, response: { success: false, allowed: false, requiresApproval: decision.requiresApproval, error: decision.reason } };
   }
 
-  return { toolDef, engagement_id, target };
+  // The command a tool builds can depend on the target's stored type (scan_image: repo vs registry image).
+  const row = requireDb().prepare(
+    'SELECT type FROM security_targets WHERE engagement_id = ? AND org_id = ? AND value = ?'
+  ).get(engagement_id, ctx.orgId, target);
+  return { toolDef, engagement_id, target, targetType: row ? row.type : undefined };
 }
 
 async function executeSecurityCapabilityTool(name, input, ctx) {
   const checked = checkPolicyForCall(name, input, ctx);
   if (checked.denied) return checked.response;
-  const { toolDef, engagement_id, target } = checked;
+  const { toolDef, engagement_id, target, targetType } = checked;
 
   if (!_deps.scanHost) {
     return {
@@ -565,8 +569,15 @@ async function executeSecurityCapabilityTool(name, input, ctx) {
     ctx, _deps.callBastion,
     makeEngagementMintFn({ engagementId: engagement_id, target, capabilityRisk: toolDef.capabilityRisk }),
   );
-  const result = await executeCliTool(toolDef, cliInput, { callBastion, host: _deps.scanHost });
-  return { allowed: true, ...result };
+  let result;
+  try {
+    result = await executeCliTool(toolDef, cliInput, { callBastion, host: _deps.scanHost, targetType });
+  } catch (err) {
+    // A target the executor refuses to build a command for (argument-injection guard, non-https clone source) is a
+    // plain refusal: nothing reached the scan host, and the tool still answers instead of throwing.
+    return { allowed: true, success: false, tool: toolDef.name, error: err.message };
+  }
+  return { allowed: true, ...securityScanJobs.withoutRunnerHost(result) };
 }
 
 /**
@@ -592,7 +603,7 @@ async function executeSecurityCapabilityTool(name, input, ctx) {
 async function executeSecurityCapabilityToolAsync(name, input, ctx) {
   const checked = checkPolicyForCall(name, input, ctx);
   if (checked.denied) return checked.response;
-  const { toolDef, engagement_id, target } = checked;
+  const { toolDef, engagement_id, target, targetType } = checked;
 
   const scheduleId = input && input.schedule_id ? input.schedule_id : null;
   const createdBy = (input && input.created_by)
@@ -606,7 +617,7 @@ async function executeSecurityCapabilityToolAsync(name, input, ctx) {
   // QUOXTRUST #626 (A): carry the engagement context into the background run so
   // the grant is minted AT EXECUTION TIME (freshness bound to when the scan
   // actually runs, not when it was queued), bound to the exact command + host.
-  const backgroundPromise = runCapabilityJobInBackground(job.id, toolDef, target, ctx, engagement_id);
+  const backgroundPromise = runCapabilityJobInBackground(job.id, toolDef, target, ctx, engagement_id, targetType);
 
   return { allowed: true, success: true, job_id: job.id, status: 'queued', _backgroundPromise: backgroundPromise };
 }
@@ -669,7 +680,7 @@ async function runScheduleDiffAndAlert({ job, deps = {} }) {
   }
 }
 
-async function runCapabilityJobInBackground(jobId, toolDef, target, ctx = {}, engagementId) {
+async function runCapabilityJobInBackground(jobId, toolDef, target, ctx = {}, engagementId, targetType) {
   const db = requireDb();
   securityScanJobs.markRunning(jobId, { db });
 
@@ -688,7 +699,7 @@ async function runCapabilityJobInBackground(jobId, toolDef, target, ctx = {}, en
       ctx, _deps.callBastion,
       makeEngagementMintFn({ engagementId, target, capabilityRisk: toolDef.capabilityRisk }),
     );
-    const result = await executeCliTool(toolDef, cliInput, { callBastion, host: _deps.scanHost, timeoutMs: ASYNC_JOB_TIMEOUT_MS });
+    const result = await executeCliTool(toolDef, cliInput, { callBastion, host: _deps.scanHost, timeoutMs: ASYNC_JOB_TIMEOUT_MS, targetType });
     let job;
     if (result.success) {
       job = securityScanJobs.markSucceeded(jobId, result, { db });

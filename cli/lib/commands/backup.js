@@ -40,10 +40,14 @@ export function registerBackupCommands(program, ctx) {
       const items = data.items || data.backups || data;
       // Name leads (ids are for scripting: --json, -q). A failed row says why, clipped.
       const clip = (t, n = 60) => { const x = String(t).replace(/\s+/g, ' ').trim(); return x.length > n ? `${x.slice(0, n - 1)}…` : x; };
-      const rows = (Array.isArray(items) ? items : []).map((b) => ({
-        ...b,
-        status: b.status === 'failed' && b.error_message ? `failed: ${clip(b.error_message)}` : b.status,
-      }));
+      // HYP-BACKUP-DEFERRED: a deferred row (aee.db in the fresh verified weekly copy) says why too;
+      // `quox backup get <id>` shows the full reason (weekly copy path, sha256, ts).
+      const rowStatus = (b) => {
+        if (b.status === 'failed' && b.error_message) return `failed: ${clip(b.error_message)}`;
+        if (b.status === 'deferred' && b.error_message) return `deferred: ${clip(String(b.error_message).replace(/^DEFERRED:\s*/, ''))}`;
+        return b.status;
+      };
+      const rows = (Array.isArray(items) ? items : []).map((b) => ({ ...b, status: rowStatus(b) }));
       formatOutput({
         // fleet #392: backups has name/backup_type/archive_size_bytes.
         columns: ['name', 'backup_type', 'archive_size_bytes', 'status', 'created_at', 'id'],

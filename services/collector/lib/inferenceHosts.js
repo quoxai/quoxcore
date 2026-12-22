@@ -29,6 +29,7 @@
 const { parseOllamaBase, assertOllamaEgress } = require('./ollamaProvider.js');
 const { classifyIp, normaliseOrigin } = require('./quoxchatCompatLlm.js');
 const net = require('node:net');
+const protectedHostsLib = require('./protectedHosts.js');
 
 const HOST_TYPES = Object.freeze(['ollama', 'lmstudio', 'vllm']);
 // Only vLLM has a secret field (api_key); the other two have none in the registry.
@@ -72,19 +73,45 @@ function hostView(id, type, label, fields) {
     engine: type,
     base_url: originOf(f.base_url),
     default_model: typeof f.default_model === 'string' && f.default_model.trim() ? f.default_model.trim().slice(0, 120) : null,
+    // PROTECTED-HOSTS: watch-only flags. A credential stored before the flags existed reads false.
+    read_only: f.read_only === true,
+    no_auto_route: f.no_auto_route === true,
   };
+}
+
+/** The protected-host check context for a base URL: a literal IP goes in ip, a name in hostname. */
+function protectedCtxOf(baseUrl) {
+  const p = parseOllamaBase(baseUrl);
+  if (!p.ok) return {};
+  let host = '';
+  try { host = new URL(p.origin).hostname.replace(/^\[|\]$/g, ''); } catch { return {}; }
+  return net.isIP(host) ? { ip: host } : { hostname: host };
 }
 
 /**
  * @param {object} deps
- * @param {{ list(orgId, token), create(orgId, token, payload), remove(orgId, token, id) }} deps.vault
+ * @param {{ list(orgId, token), create(orgId, token, payload), update(orgId, token, id, payload), remove(orgId, token, id) }} deps.vault
  * @param {(id: string, orgId: string) => Promise<object|null>} deps.resolveCredentialById
  * @param {object} [deps.egress] passed to assertOllamaEgress (resolver/classify/isLoopback; tests only)
  * @param {(orgId: string) => Promise<Array<{id, integration_type, label}>>} [deps.listHostRefs]
  *   QLLAMA-AWARE: the service-side listing (auth POST /api/setup/internal/inference-hosts, credential-scoped
  *   service key, metadata only). Only listForService uses it; without it listForService fails closed.
  */
-function createInferenceHosts({ vault, resolveCredentialById, egress = {}, listHostRefs } = {}) {
+function createInferenceHosts({ vault, resolveCredentialById, egress = {}, listHostRefs, protectedHosts = protectedHostsLib } = {}) {
+  /**
+   * PROTECTED-HOSTS: ask the one list (DNS-resolving). -> true on a protected match, false when clear.
+   * An unreadable list or an unresolvable name throws 503 protected_check_failed (fail closed).
+   */
+  async function isProtected(baseUrl, action) {
+    try {
+      await protectedHosts.assertNotProtectedResolved(protectedCtxOf(baseUrl), action);
+      return false;
+    } catch (e) {
+      if (e && e.code === 'protected_host') return true;
+      throw new InferenceHostError('protected_check_failed', `The host could not be checked against the protected-host list, so it was refused: ${e && e.message ? e.message : e}`, 503);
+    }
+  }
+
   async function hostRows(orgId, token) {
     const rows = await vault.list(orgId, token);
     return (Array.isArray(rows) ? rows : []).filter((r) => r && isHostType(r.integration_type) && (!r.org_id || r.org_id === orgId));
@@ -150,6 +177,13 @@ function createInferenceHosts({ vault, resolveCredentialById, egress = {}, listH
       // allowance; the vault's private-origin gate decides whether the caller may grant it.
       ...(isLiteralPrivate(parsed.origin) ? { allow_private_origin: parsed.origin } : {}),
     };
+    // PROTECTED-HOSTS: a protected match does not refuse the register (status reads stay allowed), it keeps the
+    // host watch-only; an unchecked host is refused (isProtected throws 503).
+    await isProtected(parsed.baseUrl, 'register');
+    // Every NEW host is watch-only until an org admin lifts it (QLLAMA agreed default); a protected host can
+    // never have the flags lifted (setFlags).
+    credentials.read_only = true;
+    credentials.no_auto_route = true;
     const confirm = normaliseOrigin(i.confirmPrivateOrigin || i.confirm_private_origin);
     const created = await vault.create(orgId, token, {
       integration_type: engine,
@@ -171,6 +205,32 @@ function createInferenceHosts({ vault, resolveCredentialById, egress = {}, listH
     return !!(await vault.remove(orgId, token, id));
   }
 
+  /**
+   * PROTECTED-HOSTS: set or clear the watch-only flags on the caller org's host. Setting a flag true is always
+   * allowed; clearing one on a protected host is refused 403 before any vault write, and fails closed (503) when
+   * the list cannot be checked. The auth PUT needs the full credentials object, so it is re-sent with the flags
+   * changed. -> the updated host view.
+   */
+  async function setFlags(id, orgId, token, { readOnly, noAutoRoute } = {}) {
+    requireOrg(orgId);
+    requireSession(token);
+    const row = id ? (await hostRows(orgId, token)).find((r) => r.id === id) : null;
+    if (!row) throw new InferenceHostError('not_found', 'No such local inference host in this org', 404);
+    const c = await resolveCredentialById(id, orgId);
+    if (!c || !isHostType(c.provider)) throw new InferenceHostError('not_found', 'No such local inference host in this org', 404);
+    const fields = c.fields && typeof c.fields === 'object' ? { ...c.fields } : {};
+    if (readOnly === false || noAutoRoute === false) {
+      if (await isProtected(fields.base_url, 'write')) {
+        throw new InferenceHostError('protected_host', 'This host is on the protected-host list: the owner allows only status reads, so its watch-only flags cannot be lifted', 403);
+      }
+    }
+    if (typeof readOnly === 'boolean') fields.read_only = readOnly;
+    if (typeof noAutoRoute === 'boolean') fields.no_auto_route = noAutoRoute;
+    const label = typeof row.label === 'string' ? row.label : (typeof c.label === 'string' ? c.label : '');
+    await vault.update(orgId, token, id, { integration_type: c.provider, label, credentials: fields }, { asFlagsRoute: true });
+    return hostView(id, c.provider, label, fields);
+  }
+
   /** Chat-time: -> source | source with `blocked` | null. Never throws for a vault miss. */
   async function getForOrg(id, orgId) {
     if (!orgId || !id) return null;
@@ -188,6 +248,8 @@ function createInferenceHosts({ vault, resolveCredentialById, egress = {}, listH
       authToken: tokenField && typeof f[tokenField] === 'string' && f[tokenField] ? f[tokenField] : null,
       defaultChatModel: typeof f.default_model === 'string' && f.default_model.trim() ? f.default_model.trim().slice(0, 120) : null,
       dataResidencyTag: 'local',
+      readOnly: f.read_only === true,
+      noAutoRoute: f.no_auto_route === true,
     };
     try {
       await assertOllamaEgress(parsed.baseUrl, { allowPrivateOrigin: normaliseOrigin(f.allow_private_origin), ...egress });
@@ -197,17 +259,18 @@ function createInferenceHosts({ vault, resolveCredentialById, egress = {}, listH
     return source;
   }
 
-  return { listForOrg, listForService, register, deleteForOrg, getForOrg };
+  return { listForOrg, listForService, register, deleteForOrg, getForOrg, setFlags };
 }
 
 /** The auth vault REST client (caller's bearer), same shape as lib/proxmoxOnboard.js createVaultClient. */
-function createAuthVaultClient({ authBaseUrl, fetchImpl = fetch, timeoutMs = 10000 } = {}) {
-  async function call(method, path, token, body) {
+function createAuthVaultClient({ authBaseUrl, fetchImpl = fetch, timeoutMs = 10000, serviceKey } = {}) {
+  // quox#2293: extraHeaders carries X-Service-Key on the flags write only (auth refuses a watch-only lift without it).
+  async function call(method, path, token, body, extraHeaders = {}) {
     let resp;
     try {
       resp = await fetchImpl(`${authBaseUrl}${path}`, {
         method,
-        headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}), ...extraHeaders },
         body: body ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -235,6 +298,12 @@ function createAuthVaultClient({ authBaseUrl, fetchImpl = fetch, timeoutMs = 100
     async create(orgId, token, payload) {
       const r = await call('POST', orgPath(orgId), token, payload);
       if (!r.ok) throw fail('The vault refused the host', r);
+      return r.data;
+    },
+    async update(orgId, token, id, payload, { asFlagsRoute = false } = {}) {
+      const extra = asFlagsRoute && typeof serviceKey === 'string' && serviceKey ? { 'X-Service-Key': serviceKey } : {};
+      const r = await call('PUT', `${orgPath(orgId)}/${encodeURIComponent(id)}`, token, payload, extra);
+      if (!r.ok) throw fail('The vault refused the update', r);
       return r.data;
     },
     async remove(orgId, token, id) {

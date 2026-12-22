@@ -62,10 +62,10 @@ async function load(ctx, subject, deps) {
   const P = deps.P;
   const now = typeof deps.now === 'function' ? deps.now() : Date.now();
   const db = deps.proposalsDb();
-  const total = P.countProposals(db, ctx, {});
+  const total = P.countProposals(db, ctx, { now });
   const rows = [];
   for (let off = 0; off < Math.min(total, MAX_PROPOSALS); off += PAGE) {
-    const page = P.listProposals(db, ctx, { limit: PAGE, offset: off });
+    const page = P.listProposals(db, ctx, { now, limit: PAGE, offset: off });
     rows.push(...page);
     if (page.length < PAGE) break;
   }

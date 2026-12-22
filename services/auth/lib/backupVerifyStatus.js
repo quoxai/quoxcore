@@ -15,12 +15,13 @@ export function integrityFailedMessage(expected, actual) {
 }
 
 /**
- * @param {{hashValid: boolean, hasManifestHash: boolean, complete: boolean, priorStatus?: string}} p
+ * @param {{hashValid: boolean, hasManifestHash: boolean, complete: boolean, priorStatus?: string, incompleteStatus?: string}} p
+ *   incompleteStatus: what an intact but incomplete archive stays ('deferred' for a deferred run, HYP-BACKUP-DEFERRED)
  * @returns {string} next backups.status
  */
-export function verifiedStatus({ hashValid, hasManifestHash, complete, priorStatus }) {
+export function verifiedStatus({ hashValid, hasManifestHash, complete, priorStatus, incompleteStatus }) {
   if (hasManifestHash && !hashValid) return 'failed';
-  if (!complete) return 'degraded';
+  if (!complete) return incompleteStatus === 'deferred' ? 'deferred' : 'degraded';
   if (!hasManifestHash) {
     // Cannot verify: keep what we had. 'verified'/'verifying' are not a safe prior.
     return priorStatus && !['verified', 'verifying', 'pending', 'running'].includes(priorStatus) ? priorStatus : 'completed';

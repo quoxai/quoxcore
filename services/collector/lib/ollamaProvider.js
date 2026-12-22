@@ -201,6 +201,8 @@ async function resolveOllamaConfig(orgId, { resolveCredentials, resolveCredentia
     allowPrivateOrigin: normaliseOrigin(fields.allow_private_origin),
     // QUOXON: per-model option overrides (lib/modelOptions.js), object or JSON string.
     modelOptions: fields.model_options || null,
+    // QLLAMA watch-only hosts: a host marked no_auto_route is never used automatically (only when named).
+    ...(typeof fields.no_auto_route === 'boolean' ? { noAutoRoute: fields.no_auto_route } : {}),
   };
 }
 
@@ -212,12 +214,31 @@ function configErrorText(error) {
   return `The stored Ollama URL is not usable (${error}). Reconnect with /connect ollama http://<host>:11434.`;
 }
 
+const NOT_SENT = 'The turn was not sent, and it was not sent to a cloud provider either.';
+
+/**
+ * QLLAMA watch-only hosts: may a turn go to this host? A host marked no_auto_route is used only when the person named
+ * it (named); a host on the protected-host list never (naming does not lift protection). An unreadable list, or a
+ * host name that cannot be resolved for the check, refuses. -> null | { ok:false, error, message }
+ */
+async function watchOnlyRefusal(cfg, { named = false, protectedHosts = null } = {}) {
+  if (!named && cfg.noAutoRoute === true) {
+    return { ok: false, error: 'host_no_auto_route', message: `Ollama at ${cfg.host} is marked no auto route, so Quox does not use it unless you name it. ${NOT_SENT}` };
+  }
+  const r = await require('./qllama/protectedCheck.js').checkProtected({ url: cfg.baseUrl, action: 'route', protectedHosts });
+  if (r.ok) return null;
+  if (r.error === 'host_protected') return { ok: false, error: 'host_protected', message: `Ollama at ${cfg.host} is a protected host (watch only by the owner's policy). ${NOT_SENT}` };
+  if (r.error === 'protected_host_unresolvable') return { ok: false, error: 'protected_host_unresolvable', message: `The name of ${cfg.host} could not be resolved, so it could not be checked against the protected-host list. ${NOT_SENT}` };
+  return { ok: false, error: 'protected_list_unavailable', message: `The protected-host list could not be read. ${NOT_SENT} Try again.` };
+}
+
 /**
  * Everything the stream route needs before turn.started, in one call. Never throws.
  * hostId (QLLAMA P7 router): run on that org Ollama credential instead of the org default.
- * -> { ok:true, baseUrl, chatUrl, host, model, modelSource } | { ok:false, error, message }
+ * named: the person named this host (lifts no_auto_route only). Every host, named or not, faces the protected check.
+ * -> { ok:true, baseUrl, chatUrl, host, model, modelSource, noAutoRoute } | { ok:false, error, message }
  */
-async function prepareOllamaTurn({ orgId, requestedModel, hostId = null }, deps = {}) {
+async function prepareOllamaTurn({ orgId, requestedModel, hostId = null, named = false }, deps = {}) {
   let cfg;
   try { cfg = await resolveOllamaConfig(orgId, deps, hostId); } catch { cfg = { ok: false, error: 'vault_unavailable' }; }
   if (!cfg.ok) return { ok: false, error: cfg.error, message: configErrorText(cfg.error) };
@@ -226,6 +247,9 @@ async function prepareOllamaTurn({ orgId, requestedModel, hostId = null }, deps 
   } catch (e) {
     return { ok: false, error: 'blocked_egress', message: `Ollama at ${cfg.host} is not allowed: ${e.message}` };
   }
+  // QLLAMA watch-only (VULCAN): before anything is fetched from the host.
+  const watch = await watchOnlyRefusal(cfg, { named: named === true, protectedHosts: deps.protectedHosts || null });
+  if (watch) return watch;
   let pick = pickOllamaModel({ requested: requestedModel, defaultModel: cfg.defaultModel });
   if (!pick.model) {
     let models;
@@ -236,7 +260,8 @@ async function prepareOllamaTurn({ orgId, requestedModel, hostId = null }, deps 
   }
   // QUOXON: per-model request options (thinking, keep_alive, ...) for the model that will run.
   const modelTurn = require('./modelOptions.js').modelTurnOptions(PROVIDER_ID, pick.model, cfg.modelOptions);
-  return { ok: true, baseUrl: cfg.baseUrl, chatUrl: ollamaChatUrl(cfg.baseUrl), host: cfg.host, model: pick.model, modelSource: pick.source, modelTurn, credentialId: cfg.credentialId || null };
+  return { ok: true, baseUrl: cfg.baseUrl, chatUrl: ollamaChatUrl(cfg.baseUrl), host: cfg.host, model: pick.model, modelSource: pick.source, modelTurn, credentialId: cfg.credentialId || null,
+    noAutoRoute: cfg.noAutoRoute === true };
 }
 
 /**

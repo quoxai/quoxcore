@@ -89,8 +89,20 @@ function wordsJoined(s) {
   if (parts.length < 2) return false;
   return parts.every((p) => /^[A-Za-z]{3,}$/.test(p) || /^\d{1,4}$/.test(p)) && parts.filter((p) => /^[A-Za-z]{3,}$/.test(p)).length >= 2;
 }
+// A Quox id (BDL_VR_QXC_<uuid>_<ms>_<tag>, AEE_RCPT_<ulid>_...) is a name, never a key: an upper-case prefix of 2 to 6
+// letter parts, then only UUID, ULID, plain-number or short one-case parts, at least one of them a UUID, ULID or
+// 13-digit ms stamp. A random mixed-case run never fits, so a key behind a prefix stays hidden (SEER-BLITZB 2026-12-16).
+const ID_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ID_ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+function quoxIdLike(s) {
+  const m = /^(?:[A-Z]{2,6}_)+/.exec(s);
+  if (!m) return false;
+  const parts = s.slice(m[0].length).split('_');
+  if (!parts.every((p) => ID_UUID.test(p) || ID_ULID.test(p) || /^\d{1,16}$/.test(p) || /^[a-z0-9]{1,12}$/.test(p) || /^[A-Z0-9]{1,12}$/.test(p))) return false;
+  return parts.some((p) => ID_UUID.test(p) || ID_ULID.test(p) || /^\d{13}$/.test(p));
+}
 function keyLike(s, min) {
-  return s.length >= min && /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s) && entropy(s) >= 4.3 && !wordsJoined(s);
+  return s.length >= min && /[A-Z]/.test(s) && /[a-z]/.test(s) && /\d/.test(s) && entropy(s) >= 4.3 && !wordsJoined(s) && !quoxIdLike(s);
 }
 function inUrl(text, offset, m) {
   return m.startsWith('/') || /(?:https?:\/\/|www\.)\S*$/i.test(text.slice(Math.max(0, offset - 200), offset));

@@ -906,6 +906,30 @@ function mountWardRoutes(router, opts = {}) {
     }
   });
 
+  // GET /ward/tips/tsa-receipts?limit=: READ ONLY (FND_01M98N2X2H33XYVWVTVG0SDXSK). Per visible chain, how many
+  // tips hold a stored TSA reply that does not anchor them (a PKIStatus rejection, or an imprint that is not the
+  // tip hash), why, and since when (first/last tip_seq + created_at), over the newest `limit` tips of each chain.
+  // Single flight: the scan reads stored replies, so a second call while one runs is a 409.
+  let tsaReceiptScanRunning = false;
+  router.get('/ward/tips/tsa-receipts', async (req, res) => {
+    try {
+      const ward = await getWard();
+      if (req.service === true && actingUserOf(req) && !scopeOrgOf(req)) return refuseNoOrg(res);
+      const limit = ward.parseScanLimit(req.query.limit);
+      if (limit === null) return res.status(400).json({ ok: false, error: 'limit must be a whole number of 1 or more' });
+      if (tsaReceiptScanRunning) return res.status(409).json({ ok: false, error: 'A TSA receipt scan is already running.' });
+      tsaReceiptScanRunning = true;
+      try {
+        const r = ward.scanStoredTsaReceipts({ db: ward.getDb(), chainFilter: inScope(req), limitPerChain: limit });
+        res.json({ ok: true, ...r });
+      } finally {
+        tsaReceiptScanRunning = false;
+      }
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   // GET /ward/tips/:tipId/ots: the stored (pending) .ots proof of one tip, base64, with the hash it commits to.
   router.get('/ward/tips/:tipId/ots', async (req, res) => {
     try {

@@ -57,7 +57,9 @@ function isAllowedHeredoc(command) {
 // single-quoted JSON only; no --args-stdin or --input beside it.
 const TEXT_ARG_KEYS = ['task', 'message', 'note', 'text', 'title', 'query', 'body', 'description', 'markdown', 'content', 'prompt', 'question', 'comment', 'source_quote',
   // QINTEL 2026-11-24 (ev_mwuufbg7_28f1ee): the intel and lens write tools carry the person's words in these keys.
-  'statement', 'reason', 'why', 'falsifier', 'excerpt', 'value', 'name', 'notes'];
+  'statement', 'reason', 'why', 'falsifier', 'excerpt', 'value', 'name', 'notes',
+  // CONTENT-OPS 2026-12-07 (wp-co-content-draft): content_draft and content_brief carry the person's words in these keys.
+  'brief', 'ingredient', 'topic'];
 // QINTEL quox#1949 (ev_mwtcjbxj_e78e89): the person's text is sometimes one level down (quoxlens_panel and
 // quoxlens_apply take it as artifact.content), so --text-arg may also name <parent>.<text key> for an allowlisted parent.
 // One level only; the leaf is still a non-privileged text key.

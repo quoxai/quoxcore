@@ -39,17 +39,22 @@ export function reconcileInterruptedVerifies(db, { now = Date.now(), staleAfterM
     const v = parseJson(row.verification_json);
     // A degraded marker (manifest.degraded, or an INCOMPLETE error_message) means required
     // components are missing: a reconcile must never upgrade such a backup to 'completed'.
-    const degradedMarker = parseJson(row.manifest_json)?.degraded === true
+    const manifest = parseJson(row.manifest_json);
+    // HYP-BACKUP-DEFERRED: a deferred run (aee.db in the fresh weekly copy) is incomplete too, and
+    // keeps its own status: manifest.deferred, or a DEFERRED error_message.
+    const deferredMarker = manifest?.deferred === true || String(row.error_message || '').startsWith('DEFERRED');
+    const degradedMarker = manifest?.degraded === true || deferredMarker
       || String(row.error_message || '').startsWith('INCOMPLETE');
+    const incomplete = deferredMarker ? 'deferred' : 'degraded';
     let status;
     let message = null;
     if (v && typeof v === 'object' && 'valid' in v) {
       if (v.valid === false && v.integrityFailed === true) status = 'failed'; // hash mismatch: never 'completed'
       else if (v.valid === true && v.complete === true) status = 'verified';
-      else if (v.valid === true && v.complete === false) status = 'degraded';
-      else status = degradedMarker ? 'degraded' : 'completed';
+      else if (v.valid === true && v.complete === false) status = incomplete;
+      else status = degradedMarker ? incomplete : 'completed';
     } else if (degradedMarker) {
-      status = 'degraded'; // keep the existing error_message
+      status = incomplete; // keep the existing error_message
     } else {
       status = 'completed';
       message = VERIFY_INTERRUPTED_MESSAGE;

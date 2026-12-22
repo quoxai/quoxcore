@@ -47,4 +47,11 @@ const dashboardConvSql = `SELECT COUNT(*) AS conversations,
   FROM ${SUMMARY_TABLE} INDEXED BY idx_cs_org_family_last WHERE org_id = ? AND family IN (${FAMILIES.map((f) => `'${f}'`).join(', ')})
     AND last_ts >= ? AND dash_excluded = 0`;
 
-module.exports = { conversationSql, listSql, intentCountsSql, previewSql, dashboardConvSql };
+// GET /aee/stats: the statsOrgScoped numbers from one row per corr instead of every envelope of the org. A summary
+// row's count is every strict-org row of its corr, corr is never NULL (statsOrgScoped's NOT LIKE drops NULL corrs
+// too), and dash_excluded marks the FLEET_/AUDIT_ corrs statsOrgScoped leaves out. A seek on the primary key
+// (org_id, corr). bind (orgId).
+const statsSql = `SELECT COALESCE(SUM(count), 0) AS total, COUNT(*) AS conversations, MIN(first_ts) AS oldest, MAX(last_ts) AS newest
+  FROM ${SUMMARY_TABLE} WHERE org_id = ? AND dash_excluded = 0`;
+
+module.exports = { conversationSql, listSql, intentCountsSql, previewSql, dashboardConvSql, statsSql };

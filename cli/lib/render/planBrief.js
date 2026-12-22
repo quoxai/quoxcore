@@ -29,6 +29,8 @@ export const STATUS_GLYPH = {
   // ✔, not ◆: COMPLETE used to share ◆ with BLOCKED, so the only difference
   // between "done" and "stuck" was red vs dim. Distinct shape now.
   COMPLETE: { glyph: '✔', color: chalk.dim, word: 'complete' },
+  // QUOXPLAN-TERMINAL P13: set aside on purpose, never open work.
+  PARKED: { glyph: '⏸', color: chalk.blue, word: 'parked' },
 };
 
 export function statusGlyph(status) {
@@ -157,6 +159,7 @@ const BAR_ORDER = [
   ['DECISION_NEEDED', '█', chalk.magenta],
   ['BLOCKED', '█', chalk.red],
   ['NOT_STARTED', '░', chalk.dim],
+  ['PARKED', '░', chalk.blue],
 ];
 
 /** Stacked status bar (largest-remainder allocation so cells always sum to `cells`). */
@@ -223,7 +226,8 @@ export function renderBrief(brief, opts = {}) {
   const barW = Math.max(10, Math.min(30, width - 30));
   lines.push(fit([['  streams  ', chalk.dim], ...statusBar(byStatus, barW), ['  '], [String(totals.streams ?? 0), chalk.bold], [' streams']], width));
   const legend = [];
-  for (const k of ['COMPLETE', 'IN_PROGRESS', 'BLOCKED', 'DECISION_NEEDED', 'NOT_STARTED']) {
+  for (const k of ['COMPLETE', 'IN_PROGRESS', 'BLOCKED', 'DECISION_NEEDED', 'NOT_STARTED', 'PARKED']) {
+    if (k === 'PARKED' && !byStatus.PARKED) continue;
     const g = statusGlyph(k);
     legend.push([g.glyph, g.color.bold], [` ${byStatus[k] || 0} ${g.word}`], ['   ']);
   }
@@ -360,6 +364,12 @@ export function renderBrief(brief, opts = {}) {
     lines.push(fit(segs, width));
   } else {
     lines.push(fit([['  STALE', chalk.green.bold], ['  none, every in-progress stream moved in the last 14 days', chalk.green]], width));
+  }
+
+  // parked (QUOXPLAN-TERMINAL P13): a count only, apart from open work
+  const parked = b.parked || { count: 0 };
+  if (parked.count > 0) {
+    lines.push(fit([['  PARKED', chalk.blue.bold], ['  '], [String(parked.count), chalk.bold], [` stream${parked.count === 1 ? '' : 's'} set aside on purpose, not open work  `], ['quox plan report', chalk.cyan]], width));
   }
 
   lines.push(fit([['  next  ', chalk.dim], ['quox plan show <id>', chalk.cyan], ['  ·  ', chalk.dim], ['quox plan focus --all', chalk.cyan], ['  ·  ', chalk.dim], ['quox plan watch', chalk.cyan]], width));

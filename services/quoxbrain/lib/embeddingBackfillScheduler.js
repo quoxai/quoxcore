@@ -26,7 +26,8 @@ import { backfillEmbeddings as backfillEmbeddingsDefault } from './embeddingBack
 // dep keeps its historical name (getOrgIdsWithMissingEmbeddings) for test
 // compatibility, but the default is the wider query.
 import { getEmbeddingProviderCached } from './embeddingStatus.js'
-import { getOrgIdsNeedingEmbeddingWork as getOrgIdsNeedingEmbeddingWorkDefault, markEmbedOrgAttempted as markEmbedOrgAttemptedDefault } from './vaultStore.js'
+import { markEmbedOrgAttempted as markEmbedOrgAttemptedDefault, recordEmbedDiscovery } from './vaultStore.js'
+import { readOnce } from './backfillReader.js'
 import { getInstanceSetting } from './configResolver.js'
 import { trackActivity } from './eventLoopWatchdog.js'
 
@@ -41,6 +42,24 @@ export const DEFAULT_INTERVAL_MS = 15 * 60 * 1000
 // Max distinct orgs discovered/processed per tick, bounds total tick work
 // alongside each org's own batch cap (embeddingBackfill's own `limit`).
 export const DEFAULT_MAX_ORGS_PER_TICK = 10
+
+// QORTEX-VNEXT 2026-12-06 (live: 'event loop blocked ~114538ms; jobs:
+// embed-backfill'): discovery (vaultStore.getOrgIdsNeedingEmbeddingWork, full
+// index scans of note_chunks and chunk_embeddings) runs on a backfill read
+// worker, never on the main thread.
+// A full discovery reads every entry of two indexes and, on a cold 3.3 GB
+// brain.db sharing a ~1 MB/s disk with the boot warm, took over the old 120 s
+// read timeout (live 2026-12-06), so it never finished and never recorded its
+// result. It runs off the loop with a longer budget; a full result is recorded
+// under its work signal and reused while the signal is unchanged.
+const DISCOVERY_TIMEOUT_MS = 15 * 60 * 1000
+const getOrgIdsNeedingEmbeddingWorkDefault = async (limit, currentModel) => {
+  const out = await readOnce('discoverOrgs', { limit, currentModel }, { label: 'embed-backfill', timeoutMs: DISCOVERY_TIMEOUT_MS })
+  if (!out.cached) {
+    try { recordEmbedDiscovery(out.signal, out.all) } catch (err) { console.error(`[EmbedBackfill] discovery record not written: ${err.message}`) }
+  }
+  return out.orgIds
+}
 
 /**
  * Starts the embedding backfill scheduler. Dark by default: no timers are
@@ -171,12 +190,16 @@ export async function startEmbeddingBackfillScheduler(deps = {}) {
     }
 
     let orgIds
+    let currentModel = null
     try {
-      let currentModel = null
       try { currentModel = await getCurrentModel() } catch { currentModel = null }
-      orgIds = getOrgIdsWithMissingEmbeddings(maxOrgs, currentModel)
+      orgIds = await getOrgIdsWithMissingEmbeddings(maxOrgs, currentModel)
     } catch (err) {
-      console.error(`[EmbedBackfill] failed to discover orgs with missing embeddings: ${err.message}`)
+      // A failed (or timed-out) discovery is a failure, not "nothing to do":
+      // count it and back off like a zero-progress tick (scheduler triad).
+      consecutiveStalledTicks += 1
+      backoffTicksRemaining = Math.min(consecutiveStalledTicks, backoffTicksCap)
+      console.error(`[EmbedBackfill] tick failed: could not discover orgs with missing embeddings (${consecutiveStalledTicks} consecutive failed or zero-progress tick(s), backing off ${backoffTicksRemaining} tick(s)): ${err.message}`)
       return
     }
 
@@ -190,6 +213,8 @@ export async function startEmbeddingBackfillScheduler(deps = {}) {
     let totalSkipped = 0
     let totalHealed = 0
     let failed = 0
+    let visited = 0
+    let idleOrgs = 0
     for (const orgId of orgIds) {
       // Per-org backoff: an org that failed outright on a recent tick is
       // not worth retrying immediately — skip it until its cooldown expires.
@@ -201,7 +226,10 @@ export async function startEmbeddingBackfillScheduler(deps = {}) {
       try {
         // 082: record the visit up front so discovery rotates even when the org fails.
         try { markEmbedOrgAttempted(orgId) } catch (err) { console.error(`[EmbedBackfill] could not record attempt for org=${orgId}: ${err.message}`) }
-        const result = await backfillEmbeddings(orgId, { limit: batchCap }, deps)
+        visited += 1
+        // The live model lets backfillEmbeddings answer an unchanged org idle (durable record, migration 044).
+        const result = await backfillEmbeddings(orgId, { limit: batchCap, ...(currentModel ? { currentModel } : {}) }, deps)
+        if (result.idle) idleOrgs += 1
         totalEmbedded += result.embedded
         totalSkipped += result.skipped
         totalHealed += result.healed || 0
@@ -236,6 +264,13 @@ export async function startEmbeddingBackfillScheduler(deps = {}) {
     // the trigger for the whole-tick zero-progress backoff above: a tick
     // that made real progress resets it, a stalled one grows it.
     const madeProgress = totalEmbedded > 0 || totalHealed > 0
+    // QORTEX-VNEXT 2026-12-06: every visited org reported idle (nothing it can
+    // select, recorded durably) is "caught up", not a stall: no warning, no backoff.
+    if (!madeProgress && failed === 0 && visited > 0 && idleOrgs === visited) {
+      consecutiveStalledTicks = 0
+      console.log(`[EmbedBackfill] tick complete: ${orgIds.length} org(s), nothing new to embed (${idleOrgs} idle)`)
+      return
+    }
     if (madeProgress) {
       consecutiveStalledTicks = 0
     } else {

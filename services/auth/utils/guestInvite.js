@@ -34,6 +34,13 @@ export function ensureGuestInviteSchema(db) {
     if (!cols.includes('target_scope_id')) {
         db.exec(`ALTER TABLE invites ADD COLUMN target_scope_id TEXT`);
     }
+    // capability_grants itself comes from migrations/149-capability-grants.sql.
+    // A pre-existing table without org_id (hand-built legacy shape) gets the
+    // column so the org-scoped grant insert in the accept flows can land.
+    const grantCols = db.prepare(`PRAGMA table_info(capability_grants)`).all().map(c => c.name);
+    if (grantCols.length > 0 && !grantCols.includes('org_id')) {
+        db.exec(`ALTER TABLE capability_grants ADD COLUMN org_id TEXT`);
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -122,6 +129,11 @@ export function acceptGuestInvite(db, { token, userId }) {
     if (!invite)                   throw new Error('invite not found');
     if (!isGuestInvite(invite))    throw new Error('invite_type is not a guest type');
     if (invite.status !== 'pending') throw new Error(`invite already ${invite.status}`);
+    // GAP-CLOSE: every other accept path refuses an expired invite; this one never looked.
+    if (invite.expires_at && new Date(invite.expires_at) < new Date()) {
+        db.prepare(`UPDATE invites SET status = 'expired' WHERE id = ? AND status = 'pending'`).run(invite.id);
+        throw new Error('invite expired');
+    }
 
     const user = db.prepare(`SELECT id, primary_email FROM users WHERE id = ?`).get(userId);
     if (!user) throw new Error('user not found');
@@ -137,8 +149,12 @@ export function acceptGuestInvite(db, { token, userId }) {
     const tx = db.transaction(() => {
         // Membership (or revive)
         const existing = db.prepare(
-            `SELECT id, preferences_json FROM org_memberships WHERE org_id = ? AND user_id = ?`,
+            `SELECT id, status, preferences_json FROM org_memberships WHERE org_id = ? AND user_id = ?`,
         ).get(invite.org_id, userId);
+        // GAP-CLOSE: a suspended member cannot re-activate themselves through a guest invite.
+        if (existing && existing.status === 'suspended') {
+            throw new Error('membership suspended in this org');
+        }
         if (existing) {
             const merged = { ...JSON.parse(existing.preferences_json || '{}'), ...prefs };
             db.prepare(`
@@ -155,12 +171,16 @@ export function acceptGuestInvite(db, { token, userId }) {
             `).run(ulid(), invite.org_id, userId, JSON.stringify(prefs));
         }
 
-        // Capability grant scoped to the target (idempotent).
+        // Capability grant scoped to the target, in the invite's org.
+        // ON CONFLICT DO NOTHING keeps a re-accept idempotent (UNIQUE on
+        // org/principal/capability/scope) without OR IGNORE's habit of also
+        // swallowing NOT NULL / CHECK failures.
         db.prepare(`
-            INSERT OR IGNORE INTO capability_grants
-                (id, principal_type, principal_id, capability, scope_id, granted_by)
-            VALUES (?, 'user', ?, 'assistant.use', ?, ?)
-        `).run(ulid(), userId, invite.target_scope_id, invite.invited_by);
+            INSERT INTO capability_grants
+                (id, org_id, principal_type, principal_id, capability, scope_id, granted_by)
+            VALUES (?, ?, 'user', ?, 'assistant.use', ?, ?)
+            ON CONFLICT DO NOTHING
+        `).run(ulid(), invite.org_id, userId, invite.target_scope_id, invite.invited_by);
 
         // Mark invite accepted
         db.prepare(`
@@ -172,6 +192,7 @@ export function acceptGuestInvite(db, { token, userId }) {
 
     return {
         userId,
+        inviteId:      invite.id,
         orgId:         invite.org_id,
         targetScopeId: invite.target_scope_id,
         inviteType:    invite.invite_type,

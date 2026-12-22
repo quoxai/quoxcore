@@ -66,7 +66,9 @@ const BENCH_ID_MAX = 64;
 const WORKLOAD_MAX = 16;
 const BENCH_STATUS = { ...FIT_STATUS, model_does_not_fit: 409, bench_in_progress: 409, cloud_model_refused: 403, model_not_allowlisted: 403,
   policy_unavailable: 503, model_not_installed: 404, invalid_workload: 400, invalid_keep_alive: 400, model_required: 400,
-  qllama_lifecycle_unavailable: 503 };
+  qllama_lifecycle_unavailable: 503,
+  // Watch-only hosts (lib/qllama/lifecycle.js writeGuard): refused by policy 403, the list or a name check unavailable 503.
+  host_watch_only: 403, host_protected: 403, protected_list_unavailable: 503, protected_host_unresolvable: 503 };
 
 /**
  * since as ms: a relative window ('30m', '1h', '24h', '7d', '2w') back from now, or an ISO time. -> number, null when

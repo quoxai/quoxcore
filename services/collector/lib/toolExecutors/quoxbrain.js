@@ -40,6 +40,14 @@ function searchTimeoutMs() {
   const v = Number(process.env.QUOXBRAIN_SEARCH_TIMEOUT_MS);
   return v > 0 ? v : 12000;
 }
+// QORTEX-VNEXT (live 2026-12-07, ev_mxdferao_394554): every /brain/search call sends the brain its budget as
+// body.deadlineMs, so the brain's keyword leg ends early enough for its honest partial answer to arrive before
+// the abort above (it used to land at 15.5 s, after chat had said the brain was unavailable). 1500 ms is held
+// back for the network round trip, the brain's pre-search setup (settings, embed prefetch) and the body read.
+const SEARCH_DEADLINE_MARGIN_MS = 1500;
+function searchDeadlineMs() {
+  return Math.max(250, searchTimeoutMs() - SEARCH_DEADLINE_MARGIN_MS);
+}
 // BRAIN2-V3 A3: per-hit snippet budget (~80 tokens at ~4 chars/token). The
 // brain's FTS snippet is ~64 tokens; dense-only hits carry up to 240 chars.
 const SNIPPET_MAX_CHARS = 320;
@@ -48,6 +56,11 @@ const READ_MAX_CHARS = 20000;
 const NOTHING_RELEVANT_MSG = 'Nothing relevant in the knowledge brain for this question.';
 // QUOXON 2026-11-07 (ev_mw6e3t2a_338ab2): the model fell back to notes and never said the brain had not answered.
 // The failure text now tells it to; the chat paths also append a deterministic line (brainCitationTrace).
+// QORTEX-VNEXT (VULCAN review): quoxbrain's /brain/search keyword leg runs on a read pool with a deadline. These
+// degraded codes mean it stalled or was refused, on any retrieval mode, so the results are PARTIAL, never "none".
+const KEYWORD_DEGRADED_CODES = new Set(['sparse_timeout', 'sparse_busy', 'snippets_timeout', 'snippets_busy']);
+const KEYWORD_PARTIAL_RULE = 'The knowledge brain\'s keyword results were unavailable (busy or timed out), so these results are partial. Say the results are partial; never say nothing was found or that something does not exist because it is missing here. Suggest retrying shortly.';
+const KEYWORD_PARTIAL_EMPTY_MSG = 'The knowledge brain\'s keyword search was unavailable (busy or timed out), so this search is partial: no results came back, but that does not prove it is not on record. Say the results are partial and suggest retrying shortly; never say nothing was found.';
 const UNAVAILABLE_MSG = 'Knowledge brain unavailable, proceeding without it. If you answer from another source (notes, files, memory), say plainly in your answer that the knowledge brain did not answer, for example: "The knowledge brain didn\'t answer in time, so this is from your notes."';
 
 // ============================================================================
@@ -133,7 +146,8 @@ function emitBrainUnavailableAudit(ctx, orgId, reason) {
 // default org, i.e. another tenant's brain).
 const NO_ORG_MSG = 'No organisation context for this call, so the knowledge brain was not queried.';
 
-async function quoxbrainSearch(input, ctx) {
+// meta (optional): receives { degraded } from a 2xx body so the tool wrapper can carry it; the return stays a string.
+async function quoxbrainSearch(input, ctx, meta) {
   if (!ctx?.orgId) return NO_ORG_MSG;
   const query = input?.query;
   const limit = Math.min(parseInt(input?.limit) || 5, 20);
@@ -162,7 +176,7 @@ async function quoxbrainSearch(input, ctx) {
   const vaultIds = Array.isArray(input?.vaultIds) && input.vaultIds.length > 0 ? input.vaultIds : undefined;
   // Agent path: allow quoxbrain's agent query-embed maximum so a slow embed
   // under load still lands hybrid instead of silently serving word-match only.
-  const searchBody = { query, limit, includeText: true, embedTimeoutMs: 4000 };
+  const searchBody = { query, limit, includeText: true, embedTimeoutMs: 4000, deadlineMs: searchDeadlineMs() };
   if (scopes) searchBody.scopes = scopes;
   if (sources) searchBody.sources = sources;
   if (vaultIds) searchBody.vaultIds = vaultIds;
@@ -233,13 +247,15 @@ async function quoxbrainSearch(input, ctx) {
   let resultCount = 0;
   try {
     const data = await res.json();
+    if (meta && typeof meta === 'object' && data.degraded) meta.degraded = data.degraded;
+    const keywordDegraded = KEYWORD_DEGRADED_CODES.has(data.degraded);
     // BRAIN2-W2 2: honour quoxbrain's abstention. insufficient=true means the
     // hits are not relevant to the question: the model is told so plainly and
     // NO refs/handles are registered, so nothing irrelevant becomes citable.
     const insufficient = data.insufficient === true || data.relevance?.insufficient === true;
     if (insufficient) {
       registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'empty', refs: [], searchOutcome: 'ok' });
-      return NOTHING_RELEVANT_MSG;
+      return keywordDegraded ? KEYWORD_PARTIAL_EMPTY_MSG : NOTHING_RELEVANT_MSG;
     }
     // quox#1560: internal ops incident notes never feed an answer unless the user asks about ops.
     const results = withholdOpsIncidents(query, data.results || []).kept;
@@ -251,6 +267,7 @@ async function quoxbrainSearch(input, ctx) {
       // searched and found nothing" apart from "this turn never searched".
       // refs:[] with a real status is a no-op for the LLM-facing string.
       registerRetrieval(corrKey, { orgId, userId, agentId: ctx?.agentId, status: 'empty', refs: [], searchOutcome: 'ok' });
+      if (keywordDegraded) return KEYWORD_PARTIAL_EMPTY_MSG;
       return `No knowledge brain results found for: "${query}"`;
     }
 
@@ -291,7 +308,9 @@ async function quoxbrainSearch(input, ctx) {
     // Codex cycle 4: a degraded search must say so to the agent, not only in
     // the API body (partial dense coverage, or a keyword-only fallback).
     const cov = data.denseCoverage;
-    if (cov && cov.status === 'partial') {
+    if (keywordDegraded) {
+      lines.push('Note: keyword results were unavailable (busy or timed out), so these results are partial; a missing result does not prove absence. Say the results are partial.');
+    } else if (cov && cov.status === 'partial') {
       const pct = Number.isFinite(cov.fraction) ? `${Math.round(cov.fraction * 100)}%` : 'part';
       lines.push(`Note: semantic search covered only ${pct} of this brain this time; older knowledge may be missing from these results.`);
     } else if (data.retrieval === 'fts' && data.degraded) {
@@ -890,7 +909,7 @@ async function brainProvenance(input, ctx, { fetchImpl = fetch } = {}) {
     try {
       const res = await fetchImpl(`${brainBase()}/brain/search`, {
         method: 'POST', headers, signal: controller.signal,
-        body: JSON.stringify({ query, limit: 20, kinds, includeText: true, embedTimeoutMs: 4000 }),
+        body: JSON.stringify({ query, limit: 20, kinds, includeText: true, embedTimeoutMs: 4000, deadlineMs: searchDeadlineMs() }),
       });
       if (!res || !res.ok) throw new Error(res ? `http_${res.status}` : 'fetch_failed');
       const data = await res.json();
@@ -983,7 +1002,7 @@ async function brainWhy(input, ctx, { fetchImpl = fetch } = {}) {
           'X-Quox-Source': 'agent',
           ...(ctx.userId ? { 'X-User-Id': ctx.userId } : {}),
         },
-        body: JSON.stringify({ query, limit: 10, explain: true, noteId, embedTimeoutMs: 4000 }),
+        body: JSON.stringify({ query, limit: 10, explain: true, noteId, embedTimeoutMs: 4000, deadlineMs: searchDeadlineMs() }),
         signal: controller.signal,
       });
     } catch (err) {
@@ -1001,4 +1020,4 @@ async function brainWhy(input, ctx, { fetchImpl = fetch } = {}) {
   }
 }
 
-module.exports = { quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainFirst, brainProvenance, explainSentence, setAuditFn, UNAVAILABLE_MSG, NOTHING_RELEVANT_MSG, _searchTimeoutMsForTest: searchTimeoutMs };
+module.exports = { KEYWORD_DEGRADED_CODES, KEYWORD_PARTIAL_RULE, quoxbrainSearch, quoxbrainRead, brainSuggestions, brainBrief, brainContext, brainCheck, brainWhy, brainFirst, brainProvenance, explainSentence, setAuditFn, UNAVAILABLE_MSG, NOTHING_RELEVANT_MSG, _searchTimeoutMsForTest: searchTimeoutMs };

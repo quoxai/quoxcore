@@ -14,6 +14,12 @@
  *   GET  /api/v1/reports/:id    { report, cite_resolution }: the stored report exactly as written, plus each cited
  *                               source resolved at the cited revision against its store as it stands now
  *
+ *   GET  /api/v1/reports/:id/render   ?format=html|pdf (default html): the report in the QuoxSecurity/QuoxSEO report
+ *                               look (lib/reports/render.js); pdf is an attachment <id>.pdf, a render failure is 502
+ *   POST /api/v1/reports/:id/deliver  {} only: a PERSON emails the report as a PDF to their own verified account
+ *                               address (from the token). No recipient is accepted, so a report cannot be sent anywhere
+ *                               else; agents and the service key are 403. Nothing is sent unless the PDF rendered.
+ *
  * The org comes from resolveCallerOrgId (the verified token), the actor kind from the credential class. Generating
  * only reads its sources, so persons (live, active members) and agents may both generate. A body carries kind and
  * subject only: org, generator, sections or any other field is 422. Another org's report or subject is 404.
@@ -25,6 +31,7 @@ const A = require('./adapters.js');
 const K = require('./kinds/index.js');
 const { ctxFrom, personLiveGate, defaultLiveMembership } = require('../proposals/routes.js');
 const { resolveCallerOrgId: realResolveCallerOrgId } = require('../callerOrgScope.js');
+const RN = require('./render.js');
 
 const BASE = '/api/v1/reports';
 const BODY_KEYS = new Set(['kind', 'subject']);
@@ -126,6 +133,11 @@ function mount(app, deps = {}) {
     quoxplanGet: deps.quoxplanGet || ((p, ctx) => require('../quoxplanTools.js').quoxplanGet(p, ctx)),
   };
 
+  // QINTEL-R5 render and deliver. Real defaults are required lazily (tests inject all three, never a live network).
+  const renderPdf = deps.renderPdf || ((html, opts) => require('../securityReport.js').renderSecurityReportPdf(html, opts));
+  const sendNotification = deps.sendNotification || ((input) => require('../notificationService.js').sendNotification(input));
+  const audit = typeof deps.audit === 'function' ? deps.audit : null;
+
   const prelude = (req, res) => {
     if (!R.isReady()) { res.status(503).json({ error: 'storage_unavailable' }); return null; }
     const ctx = ctxFrom(req, resolveOrg);
@@ -172,6 +184,133 @@ function mount(app, deps = {}) {
       const cite_resolution = await resolveCites(report, ctx, { P, resolveNoteRevision, ...kindDeps });
       return res.json({ report, cite_resolution });
     } catch (err) { return fail(res, err); }
+  });
+
+  // The PDF bytes for an HTML page, or null: a throw, a non-Buffer or a body that is not a PDF is a render failure.
+  const pdfFor = async (html, ctx) => {
+    try {
+      const buf = await renderPdf(html, { orgId: ctx.orgId, footerLabel: PDF_FOOTER });
+      if (!Buffer.isBuffer(buf) || buf.length < 5 || buf.subarray(0, 5).toString() !== '%PDF-') return null;
+      return buf;
+    } catch (err) {
+      console.error('[Reports] PDF render failed:', err && err.message);
+      return null;
+    }
+  };
+  // The PDF footer: these reports are not QuoxSEO's and are not WARD-signed, so they say what they are.
+  const PDF_FOOTER = 'QuoxReports, every line cites the record it came from';
+  const RENDER_FAILED = { error: 'render_failed', message: 'the PDF could not be rendered; try again' };
+  // A person may deliver DELIVER_MAX reports per hour (VULCAN 12-08: a loop to yourself would otherwise burn SMTP).
+  // Per collector process and per (org, user); a restart resets it, which only ever errs towards one more email.
+  const DELIVER_MAX = 5;
+  const DELIVER_WINDOW_MS = 3600000;
+  const deliveries = new Map();
+  const deliverAllowed = (ctx) => {
+    const key = `${ctx.orgId}\u0000${ctx.userId}`;
+    const now = Date.now();
+    const recent = (deliveries.get(key) || []).filter((t) => now - t < DELIVER_WINDOW_MS);
+    if (recent.length >= DELIVER_MAX) { deliveries.set(key, recent); return false; }
+    recent.push(now);
+    deliveries.set(key, recent);
+    return true;
+  };
+
+  app.get(`${BASE}/:id/render`, auth, async (req, res) => {
+    const ctx = prelude(req, res);
+    if (!ctx) return undefined;
+    if (!(await personLiveGate(liveMembership, ctx, res))) return undefined;
+    const format = req.query && req.query.format !== undefined ? String(req.query.format) : 'html';
+    if (format !== 'html' && format !== 'pdf') return res.status(400).json({ error: 'invalid_input', message: 'format must be html or pdf' });
+    let html;
+    let report;
+    try {
+      report = R.getReport(R.handle(), ctx, req.params.id);
+      const cite_resolution = await resolveCites(report, ctx, { P, resolveNoteRevision, ...kindDeps });
+      html = RN.buildReportHtml(report, { citeResolution: cite_resolution });
+    } catch (err) { return fail(res, err); }
+    if (format === 'html') {
+      res.set('Content-Type', 'text/html; charset=utf-8');
+      // Defence in depth (VULCAN 12-08): the page is served from the collector origin, so it may run nothing at all.
+      res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:");
+      res.set('X-Content-Type-Options', 'nosniff');
+      return res.send(html);
+    }
+    const pdf = await pdfFor(html, ctx);
+    if (!pdf) return res.status(502).json(RENDER_FAILED);
+    res.set('Content-Type', 'application/pdf');
+    res.set('Content-Disposition', `attachment; filename="${report.id}.pdf"`);
+    return res.send(pdf);
+  });
+
+  app.post(`${BASE}/:id/deliver`, auth, async (req, res) => {
+    // v1 takes no fields at all: in particular no recipient, so this can only ever mail the caller themselves.
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const bad = Object.keys(body);
+    if (bad.length) return res.status(422).json({ error: 'field_forbidden', message: 'a deliver request carries no fields: the report goes to your own account email only', fields: bad });
+    const ctx = prelude(req, res);
+    if (!ctx) return undefined;
+    if (ctx.actorKind !== 'human' || !ctx.userId) return res.status(403).json({ error: 'person_only', message: 'only a signed-in person can email a report, and only to their own address' });
+    if (!(await personLiveGate(liveMembership, ctx, res))) return undefined;
+    if (!deliverAllowed(ctx)) return res.status(429).json({ error: 'rate_limited', message: `you can email yourself ${DELIVER_MAX} reports an hour; try again later` });
+    let report;
+    let html;
+    try {
+      report = R.getReport(R.handle(), ctx, req.params.id);
+      let cite_resolution = null;
+      try { cite_resolution = await resolveCites(report, ctx, { P, resolveNoteRevision, ...kindDeps }); } catch { cite_resolution = null; }
+      html = RN.buildReportHtml(report, { citeResolution: cite_resolution || undefined });
+    } catch (err) { return fail(res, err); }
+    const email = req.user && typeof req.user.email === 'string' ? req.user.email.trim() : '';
+    if (!email || !email.includes('@')) return res.status(400).json({ error: 'recipient_unknown', message: 'your account has no verified email address to send the report to' });
+
+    const record = (payload) => {
+      if (!audit) return;
+      try {
+        audit({
+          type: 'event',
+          from: `human.${ctx.userId}`,
+          to: 'audit.ops',
+          intent: 'quox.reports.deliver',
+          corr: `REPORTS_${Date.now()}`,
+          org_id: ctx.orgId,
+          payload: { report_id: report.id, kind: report.kind, org_id: ctx.orgId, recipient: email, ...payload },
+        });
+      } catch (err) {
+        console.warn('[Reports deliver] AEE emission failed (non-fatal):', err && err.message);
+      }
+    };
+
+    const pdf = await pdfFor(html, ctx);
+    if (!pdf) {
+      record({ delivered: false, error: 'render_failed' });
+      return res.status(502).json(RENDER_FAILED);
+    }
+    const title = RN.kindTitle(report.kind);
+    let result;
+    try {
+      result = await sendNotification({
+        channel: 'email',
+        recipient: email,
+        title: `QuoxReports: ${title} (${report.id})`,
+        message: `${title} ${report.id}, generated ${report.generated_at}. The full report is attached as a PDF.`,
+        html: RN.buildReportEmailHtml(report),
+        priority: 'normal',
+        orgId: ctx.orgId,
+        attachments: [{ filename: `${report.id}.pdf`, content: pdf, contentType: 'application/pdf' }],
+      });
+    } catch (err) {
+      result = { success: false, error: err && err.message ? err.message : 'send failed' };
+    }
+    if (!result || result.success !== true) {
+      const message = result && result.held
+        ? 'held by do-not-disturb, not sent now'
+        : String((result && (result.error || result.message)) || 'the email was not sent');
+      record({ delivered: false, error: 'delivery_failed', pdf_bytes: pdf.length });
+      return res.status(502).json({ error: 'delivery_failed', message });
+    }
+    const messageId = result.messageId || result.message_id;
+    record({ delivered: true, pdf_bytes: pdf.length });
+    return res.json({ delivered: true, report_id: report.id, recipient: email, pdf_bytes: pdf.length, ...(messageId ? { message_id: messageId } : {}) });
   });
 }
 

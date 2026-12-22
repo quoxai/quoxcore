@@ -404,7 +404,7 @@ function setSessionStatus(db, { orgId, host, name, pids = [], fields = {}, now =
 
 module.exports = {
   reportSessions, listSessions, listRestorePoints, validateReportBody, MAX_PER_REPORT, PRUNE_AFTER_MS, RESTORE_KEEP_MS,
-  setSessionStatus, validateStatusBody, inertText, STATUS_TEXT_MAX, STATUS_STAGE_MAX,
+  setSessionStatus, validateStatusBody, inertText, parseStatus, STATUS_TEXT_MAX, STATUS_STAGE_MAX,
   registeringPrincipal, principalsOf, setByLabel, authorizeStatusWrite,
   residentHostOf, holderOf, authorizeDelegatedStatusWrite, DELEGATION_SET, residentMark, holderOk,
 };

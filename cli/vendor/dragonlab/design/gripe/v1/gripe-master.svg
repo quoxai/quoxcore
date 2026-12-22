@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Gripe — thoroughly unimpressed</title>
+<g id="tail">
+  <path id="tail-mass" fill="#444444" d="M 337 357 C 295 391 220 411 165 387 C 135 375 132 349 152 332 L 134 326 L 113 361 L 128 359 C 121 382 146 413 187 421 C 246 432 302 420 365 397 Z"/>
+  <path id="tail-ridge" fill="none" stroke="#808080" stroke-width="8" d="M 154 383 C 192 413 269 409 327 380"/>
+</g>
+<g id="far-wing">
+  <path id="far-wing-sail" fill="#363636" d="M 384 275 Q 374 173 307 95 Q 308 133 269 149 Q 309 163 291 190 Q 339 192 325 224 Q 366 229 369 278 Z"/>
+  <path id="far-wing-rib" fill="none" stroke="#6a6a6a" stroke-width="8" d="M 375 263 Q 355 155 308 99 M 355 220 Q 323 167 271 150"/>
+</g>
+<g id="body">
+  <path id="body-mass" fill="#555555" d="M 300 262 Q 316 225 368 228 Q 418 234 438 281 L 460 358 Q 480 392 449 419 Q 398 442 328 420 Q 287 407 282 366 Q 274 310 300 262 Z"/>
+  <path id="chest" fill="#888888" d="M 362 263 Q 410 250 425 297 L 450 370 Q 450 399 416 412 L 367 398 Q 377 369 364 335 Z"/>
+  <path id="chest-lines" fill="none" stroke="#575757" stroke-width="9" d="M 370 319 Q 402 329 429 315 M 373 347 Q 407 360 439 344 M 371 376 Q 410 388 447 373"/>
+  <path id="near-leg" fill="#686868" d="M 304 339 Q 333 318 358 339 Q 372 360 362 385 L 371 413 Q 356 432 289 424 L 271 413 Q 283 391 303 383 Z"/>
+  <path id="near-leg-rim" fill="none" stroke="#9b9b9b" stroke-width="8" d="M 305 349 Q 330 329 350 346 Q 365 363 353 380"/>
+  <path id="near-toes" fill="#cccccc" d="M 277 407 L 291 407 L 292 422 L 275 419 Z M 306 410 L 322 409 L 323 427 L 304 424 Z"/>
+  <path id="far-toe" fill="#adadad" d="M 437 408 L 464 398 L 475 410 L 455 421 L 434 421 Z"/>
+</g>
+<g id="near-wing">
+  <path id="wing-shadow" fill="#080d19" d="M 319 321 Q 245 314 218 278 Q 210 252 171 259 Q 184 225 153 195 Q 191 177 171 128 Q 263 155 308 225 L 339 272 Z"/>
+  <path id="wing-sail" fill="#454545" d="M 317 307 Q 253 306 224 273 Q 217 249 183 252 Q 196 223 164 196 Q 202 178 183 141 Q 261 165 300 228 L 330 272 Z"/>
+  <path id="wing-panel" fill="#626262" d="M 317 294 Q 279 205 185 144 Q 216 181 207 203 Q 263 208 317 294 Z"/>
+  <path id="wing-ribs" fill="none" stroke="#999999" stroke-width="9" d="M 322 293 Q 269 187 185 142 M 311 285 Q 251 207 167 197 M 310 295 Q 252 244 188 251"/>
+</g>
+<g id="neck">
+  <path id="neck-mass" fill="#646464" d="M 333 173 L 431 177 Q 453 212 449 242 L 431 284 Q 388 298 348 265 Q 354 225 333 173 Z"/>
+  <path id="throat" fill="#929292" d="M 413 207 L 450 224 Q 453 251 427 279 L 403 274 Q 411 249 413 207 Z"/>
+</g>
+<g id="forearm">
+  <path id="forearm-shadow" fill="#080d19" d="M 420 281 Q 445 276 457 298 Q 478 310 511 293 L 524 318 Q 486 345 444 326 L 413 304 Z"/>
+  <path id="forearm-scale" fill="#898989" d="M 421 289 Q 442 280 450 303 Q 478 320 512 300 L 518 315 Q 483 337 449 323 L 422 307 Z"/>
+</g>
+<g id="wrist">
+  <path id="flick-palm" fill="#a3a3a3" d="M 503 304 L 523 296 L 535 284 L 549 286 L 539 302 L 559 297 L 569 303 L 551 318 L 527 322 L 506 317 Z"/>
+  <path id="flick-claws" fill="#e0e0e0" d="M 536 283 L 550 281 L 550 290 L 543 292 Z M 555 298 L 567 293 L 576 300 L 567 307 Z"/>
+</g>
+<g id="head">
+  <path id="far-horn" fill="#b7b7b7" d="M 343 155 Q 303 143 306 92 Q 322 119 360 121 L 369 155 Z"/>
+  <path id="near-horn" fill="#dddddd" d="M 401 143 Q 363 121 374 65 Q 386 98 423 109 L 438 145 Z"/>
+  <path id="ear" fill="#626262" d="M 354 156 L 304 152 L 324 181 L 353 188 Z"/>
+  <path id="skull" fill="#777777" d="M 341 139 Q 373 117 418 123 Q 466 128 480 157 L 489 181 Q 525 179 554 194 Q 575 209 566 234 Q 559 254 534 257 L 475 247 Q 450 260 417 246 L 363 221 Q 336 204 329 178 Z"/>
+  <path id="temple" fill="#969696" d="M 340 155 Q 364 133 392 134 L 401 154 Q 383 170 380 189 L 398 223 L 372 215 Q 347 199 340 172 Z"/>
+  <path id="muzzle" fill="#a4a4a4" d="M 466 189 Q 502 184 535 191 Q 560 193 566 215 L 561 238 L 542 249 L 493 240 Q 464 232 447 212 Z"/>
+  <path id="drooping-jowl" fill="#717171" d="M 456 223 Q 481 239 522 237 Q 546 238 560 225 Q 558 255 540 268 Q 509 272 470 251 Z"/>
+  <path id="frown" fill="none" stroke="#080d19" stroke-width="10" d="M 465 232 Q 495 222 524 230 Q 545 236 555 246"/>
+  <path id="nostril" fill="#080d19" d="M 538 202 Q 552 201 557 209 L 551 215 L 537 211 Z"/>
+  <path id="scrunch" fill="none" stroke="#5c5c5c" stroke-width="8" d="M 512 194 L 505 207 M 523 194 L 519 205"/>
+  <path id="heavy-brow" fill="#454545" d="M 377 168 Q 392 154 416 159 L 478 167 L 472 180 L 412 172 L 383 179 Z"/>
+  <path id="raised-brow" fill="none" stroke="#d4d4d4" stroke-width="11" d="M 400 153 Q 431 132 465 153"/>
+</g>
+<g id="eyes">
+  <path id="near-eye-socket" fill="#080d19" d="M 382 171 L 477 179 L 461 211 Q 429 216 401 201 Z"/>
+  <path id="near-eye-white" fill="#f1f1f1" d="M 392 175 L 469 182 L 456 205 Q 427 209 404 197 Z"/>
+  <path id="near-pupil" fill="#080d19" d="M 441 179 L 455 180 L 452 203 L 438 202 Z"/>
+</g>
+<g id="slip">
+  <path id="slip-border" fill="#575757" d="M 594 301 L 643 309 L 631 369 L 581 361 Z"/>
+  <path id="slip-paper" fill="#c9c9c9" d="M 600 307 L 637 313 L 627 363 L 589 356 Z"/>
+  <path id="slip-lines" fill="none" stroke="#575757" stroke-width="7" d="M 605 320 L 626 323 M 602 334 L 622 338 M 600 348 L 615 351"/>
+</g>
+</svg>

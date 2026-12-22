@@ -8,6 +8,8 @@
  * connected. Nothing here is summarised by a model.
  */
 
+const { envelopePayloadFromRow } = require('../utils/fieldEncryption.js');
+
 const toMs = (v) => {
   if (v == null || v === '') return null;
   if (typeof v === 'number') return v;
@@ -146,18 +148,33 @@ function agentActivity(db, { orgId, sinceMs, scanCap = 20000 }) {
 
 const TURN_ERRORS = ['quox.chat.stream_error', 'quox.chat.error', 'quox.chat.cli_error'];
 
-/** Failed chat turns: the error envelopes every chat path writes (org scoped; envelopes carry no user). */
-function failedTurns(db, { orgId, sinceMs, limit = 50 }) {
+/**
+ * Failed chat turns: the error envelopes every chat path writes (org scoped; envelopes carry no user).
+ * -> { items, unreadable }: a row whose payload cannot be decrypted or parsed still shows as a failed turn,
+ * titled "(reason unreadable)", and is COUNTED, never read as an empty reason (VULCAN note on 5f503f467).
+ */
+function readFailedTurns(db, { orgId, sinceMs, limit = 50 }) {
   const rows = db.prepare(
-    `SELECT id, ts, "from" AS f, payload FROM envelopes WHERE intent IN (${TURN_ERRORS.map(() => '?').join(',')}) AND ts >= ? AND org_id = ? ORDER BY ts DESC LIMIT ?`
+    // SELECT * (not a column list): payload is encrypted at rest and new rows keep the body only in raw (AEE
+    // retention plan step 1), so envelopePayloadFromRow needs payload + raw; * also works on tables without raw.
+    `SELECT *, "from" AS f FROM envelopes WHERE intent IN (${TURN_ERRORS.map(() => '?').join(',')}) AND ts >= ? AND org_id = ? ORDER BY ts DESC LIMIT ?`
   ).all(...TURN_ERRORS, new Date(sinceMs).toISOString(), orgId, limit);
-  return rows.map((r) => {
+  let unreadable = 0;
+  const items = rows.map((r) => {
     let p = {};
-    try { p = JSON.parse(r.payload || '{}') || {}; } catch { p = {}; }
+    let bad = false;
+    try { p = envelopePayloadFromRow(r) || {}; } catch { p = {}; bad = true; unreadable += 1; }
     const who = typeof r.f === 'string' && r.f.startsWith('agent.') ? r.f.slice(6) : 'an agent';
+    if (bad) return { kind: 'turn_failed', title: clip(`A turn by ${who} failed (reason unreadable)`), source: 'turns', ts: isoOf(r.ts), ref: r.id, reason_unreadable: true };
     const why = clip(p.error || '', 80);
     return { kind: 'turn_failed', title: clip(`A turn by ${who} failed${why ? `: ${why}` : ''}`), source: 'turns', ts: isoOf(r.ts), ref: r.id };
   });
+  return { items, unreadable };
+}
+
+/** Failed chat turns as a plain item list (see readFailedTurns for the unreadable count). */
+function failedTurns(db, q) {
+  return readFailedTurns(db, q).items;
 }
 
 function withTimeout(p, ms) {
@@ -195,10 +212,14 @@ async function buildAwayDigest({ orgId, userId, sinceMs, now = Date.now(), reade
     if (v.blind) extra.push(...v.blind);
     if (v.activity) activity = v.activity;
     if (v.standing) standing = v.standing;
-    sources.push({ id, ok: true, count: got.length });
+    // A reader that counts rows it could not decrypt or parse says so: on its source entry and in blind, so a
+    // failure never looks like an empty (VULCAN note on 5f503f467).
+    const unreadable = Number.isInteger(v.unreadable) && v.unreadable > 0 ? v.unreadable : 0;
+    if (unreadable) extra.push({ source: id, reason: `${unreadable} unreadable row(s)` });
+    sources.push(unreadable ? { id, ok: true, count: got.length, unreadable } : { id, ok: true, count: got.length });
   });
   items.sort((a, b) => (toMs(b.ts) || 0) - (toMs(a.ts) || 0));
   return { since: new Date(sinceMs).toISOString(), until: new Date(now).toISOString(), items, activity, standing, blind: [...blind, ...extra], sources };
 }
 
-module.exports = { buildAwayDigest, httpReason, isBackgroundExecution, mapApprovals, mapObjectives, mapExecutions, mapSituation, mapDecisions, agentActivity, failedTurns, toMs };
+module.exports = { buildAwayDigest, httpReason, isBackgroundExecution, mapApprovals, mapObjectives, mapExecutions, mapSituation, mapDecisions, agentActivity, failedTurns, readFailedTurns, toMs };

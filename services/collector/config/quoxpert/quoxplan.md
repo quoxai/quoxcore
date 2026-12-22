@@ -41,6 +41,7 @@ quox plan roadmap create --org <orgId> --id <roadmapId> --title <title> [--descr
 ## Agents (the quoxplan_* tools)
 
 - `quoxplan_roadmaps`, roadmaps with status-count breakdowns.
+- `quoxplan_timeline`, the server schedule and critical path (same data as `quox plan timeline`; org default roadmap when none is named). Use it for schedule, order, critical path and finishes-last questions; never infer the schedule from depends_on.
 - `quoxplan_streams`, streams in one roadmap (`lens=focus|tier|all`).
 - `quoxplan_stream_brief`, the orientation tool: header, phase progress,
   latest notes, plan excerpt, dependencies/dependents, recent events. Reach

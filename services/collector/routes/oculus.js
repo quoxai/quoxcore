@@ -122,6 +122,10 @@ function needsOwnerRows(items) {
   return out;
 }
 
+// quox#2222 (owner 2026-12-14): an older session hook still posts every Claude Code Notification as waiting, including
+// "Claude Code login successful" after /login. A finished notice is not a stall (the CLI twin: lucid.js isFinishedNotice).
+const FINISHED_NOTICE = /\blog(?:in|ged in)\s+(?:was\s+)?successful(?:ly)?\b|\blogged in successfully\b/i;
+
 function stallRows(situation) {
   const s = situation && situation.situation ? situation.situation : situation;
   const out = [];
@@ -129,6 +133,7 @@ function stallRows(situation) {
     const ref = String(it.ref || it.subject || '');
     const at = toMs(it.since);
     if (!ref.startsWith('session:') || !Number.isFinite(at)) continue;
+    if (FINISHED_NOTICE.test(String((it.L1 && it.L1.what) || it.ask || ''))) continue;
     out.push(row('stall', `stall:${ref}:${at}`, at, it.L0 || it.summary || ref, (it.L1 && it.L1.what) || it.summary || '', 'lucid', ref));
   }
   const stale = s && s.cannot_see && Array.isArray(s.cannot_see.stale) ? s.cannot_see.stale : [];
@@ -274,4 +279,4 @@ function createOculusRouter({ deps, listSlots, runRequests } = {}) {
   return router;
 }
 
-module.exports = { createOculusRouter, _callerOf: callerOf, _decodeCursor: decodeCursor, _encodeCursor: encodeCursor };
+module.exports = { createOculusRouter, _callerOf: callerOf, _decodeCursor: decodeCursor, _encodeCursor: encodeCursor, _stallRows: stallRows };

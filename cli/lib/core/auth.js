@@ -513,7 +513,11 @@ export function createAuth(config) {
     getOrgId(overrideOrg) {
       if (overrideOrg) return overrideOrg;
       const auth = config.getAuth();
-      return auth?.org_id || null;
+      if (auth?.org_id) return auth.org_id;
+      // A browser terminal (/cli) signs the CLI in with QUOX_TOKEN and no stored profile; its server
+      // passes the person's own org as QUOX_ORG_ID. Honoured only there (QUOX_WEB_PTY=1).
+      if (process.env.QUOX_WEB_PTY === '1' && process.env.QUOX_ORG_ID) return process.env.QUOX_ORG_ID;
+      return null;
     },
   };
 }

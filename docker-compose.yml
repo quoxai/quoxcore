@@ -241,6 +241,7 @@ services:
   # Collector - Chat streaming & fleet management
   # ===========================================
   collector:
+    &collector-service
     build:
       context: .
       dockerfile: services/collector/Dockerfile
@@ -267,7 +268,7 @@ services:
     # AGENT-AUTH stream). Flip COLLECTOR_AUTH_ENFORCE=enforce to fail-closed.
     ports:
       - "${COLLECTOR_PORT:-9848}:9848"
-    environment:
+    environment: &collector-env
       - QUOX_HOST_HOME=${QUOX_HOST_HOME:-/opt/quoxcore}
       - NODE_ENV=${NODE_ENV:-production}
       - QUOX_STEP_UP_ENFORCE=${QUOX_STEP_UP_ENFORCE:-1}
@@ -542,6 +543,50 @@ services:
       # DEVSUITE-TERMINAL P8: so the Quox CLI running in quox-webterm can reach this collector (and nothing else)
       - quox-webterm-net
       # TRUST-LAYER P2: reaches quox-signer (profile "signer") when trust.signer_mode=signer. Harmless otherwise.
+      - quox-signer-net
+
+  # ===========================================
+  # collector-worker - the collector's background jobs in their own process (COLLECTOR-RES P1b)
+  # ===========================================
+  # The same image and code as the collector, booted with QUOX_COLLECTOR_ROLE=worker (services/collector/
+  # collector-worker-role.conf, an env_file; not *.env, the pre-commit hook refuses those): it owns every background job armed through collectorJobs.wrap in server.js, while an
+  # api-role collector arms none of them (lib/jobs/collectorRole.js). OPT-IN until the cutover: without the
+  # collector-worker profile nothing here starts, and the collector keeps role all (one process, today's behaviour).
+  # The cutover (HYPERION zero-downtime deploys) sets the collector's role to api and drops this profile in the SAME
+  # change, so no release runs the jobs twice. Differences from the collector, each deliberate:
+  #   - no published port: /health is reachable on the compose network only (other services need no route here);
+  #   - no qlarity-key volume: that key is minted by the collector and read by qlarity, exactly two mounts
+  #     (services/collector/test/qlarityServiceKey.test.js); the worker's own mint lands in its image-local dir;
+  #   - no webterm socket or webterm network: the worker serves no /cli;
+  #   - restart: on-failure:10 (VULCAN condition on the role split): a worker that fails at boot restarts with
+  #     docker's backoff and stops after 10, instead of looping forever on a mis-set role or a bad migration;
+  #   - default CPU weight: under contention the request-serving collector (2048) wins.
+  # Everything else (build, env, data volumes, auth dependency, healthcheck, init, host groups) is the collector's,
+  # merged in from the &collector-service anchor so the two cannot drift apart silently.
+  collector-worker:
+    <<: *collector-service
+    container_name: quox-collector-worker
+    profiles: ["collector-worker"]
+    restart: on-failure:10
+    cpu_shares: 1024
+    ports: []
+    environment: *collector-env
+    env_file:
+      - ./services/collector/collector-worker-role.conf
+    volumes:
+      - collector-data:/var/lib/quox
+      - collector-claude:/home/quox/.claude
+      - ${SSH_KEYS_PATH:-./ssh-keys}:/tmp/ssh-keys:ro
+      - ./src/config/entities/tools:/app/entity-tools:ro
+      - ./src/config/entities/assistants:/app/entity-assistants:ro
+      - ./src/config/personas:/app/src/config/personas:ro
+      - ${QUOXMCP_DEPLOY_PATH:-/opt/quoxcore/quoxmcp/deploy}:/app/quoxmcp-deploy:ro
+      - ${QUOXMCP_PATH:-/opt/quoxcore/quoxmcp}:/app/quoxmcp:ro
+      - ./services/ward:/app/ward:ro
+      - ./cli:/app/cli:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - quox-network
       - quox-signer-net
 
   # ===========================================

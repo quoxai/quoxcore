@@ -57,11 +57,32 @@ export function cleanRunWhy(text) {
 }
 
 /**
+ * CLI-QUOXON-13: the server's expiry (the org's run_request_ttl_min) wins when the request carries one (expires_at on a
+ * run request row, run_expires_at on a message), measured on this window's clock; an already past one is expired now.
+ * Without one (or an unreadable one) the ask lasts RUN_TTL_MS.
+ */
+export function runExpiresAt(m, now = Date.now(), wallNow = Date.now()) {
+  const at = Date.parse(m?.run_expires_at ?? m?.expires_at ?? '');
+  return Number.isFinite(at) ? now + Math.max(0, at - wallNow) : now + RUN_TTL_MS;
+}
+
+/**
+ * CLI-QUOXON-13: how long a run request lasts, in words, for an "expired while it waited" note. An owner-routed one
+ * (a slot no person holds) lasts as long as the org setting says (`quox approvals run-ttl`, 15 minutes unless an org
+ * admin changed it); one sent to a slot a person holds lasts 10 minutes.
+ */
+export function runLastsNote(rq) {
+  return rq && rq.ownerRouted
+    ? 'run requests to a slot nobody holds last as long as this org sets with quox approvals run-ttl, 15 minutes by default'
+    : 'run requests last 10 minutes';
+}
+
+/**
  * -> null (no run request) | { id, slot, cmd, why, who, runnable, refuse, danger, editable, expiresAt }.
  * recorded (QUOXON RUN-REQUEST): this window can record the decision on the server (api.slotRunDecide), so the
  * request may be edited (e) and its result goes back to the sender. Without it the card is the original y/N/c.
  */
-export function runRequest(m, { orgId = null, now = Date.now(), recorded = false, readScript = null } = {}) {
+export function runRequest(m, { orgId = null, now = Date.now(), wallNow = Date.now(), recorded = false, readScript = null } = {}) {
   if (!m || m.run === undefined || m.run === null || m.run === '') return null;
   const cmd = String(m.run);
   const who = String(m.from || m.author_identity || 'someone').replace(/\s*\(.*$/, '').trim() || 'someone';
@@ -73,7 +94,7 @@ export function runRequest(m, { orgId = null, now = Date.now(), recorded = false
   const sc = refuse ? { script: null, danger: null } : runScriptCheck(cmd, readScript, runDanger(cmd));
   // interactive (owner 2026-11-11): the sender marked it as needing a terminal (`--interactive`), so the card recommends r.
   // needsTerminal (RUN-TTY 2026-11-14): the sender marked it --needs-terminal (it prompts), so y runs it here, not in the background.
-  return { id: m.id || null, slot: m.slot_name || null, fromSlot: m.from_slot || null, sender: m.author_identity ? String(m.author_identity) : null, cmd, why: cleanRunWhy(m.text).trim(), who, runnable: !refuse, refuse, danger: sc.danger, ...(sc.script ? { script: sc.script } : {}), editable: Boolean(recorded && !refuse && m.id && m.slot_name), interactive: m.run_interactive === true, needsTerminal: m.run_needs_terminal === true, fromOrg: m.org_id || null, ...(otherOrg ? { otherOrg: true } : {}), expiresAt: now + RUN_TTL_MS };
+  return { id: m.id || null, slot: m.slot_name || null, fromSlot: m.from_slot || null, sender: m.author_identity ? String(m.author_identity) : null, cmd, why: cleanRunWhy(m.text).trim(), who, runnable: !refuse, refuse, danger: sc.danger, ...(sc.script ? { script: sc.script } : {}), editable: Boolean(recorded && !refuse && m.id && m.slot_name), interactive: m.run_interactive === true, needsTerminal: m.run_needs_terminal === true, fromOrg: m.org_id || null, ...(otherOrg ? { otherOrg: true } : {}), expiresAt: runExpiresAt(m, now, wallNow) };
 }
 
 // QUOXON RUN-REQUEST, scripts (live gap 2026-11-11): `bash <file>` showed only that line, so a script was approved
@@ -328,6 +349,16 @@ export function runCardFooter(run) {
   if (!run.editable) return '▶ Run it? y yes · n no · c chat';
   if (run.interactive) return `▶ ${run.who} says it needs your terminal (a password or a prompt). Run it? r here, interactive (recommended) · y in background · n no ·${e} c chat`;
   return `▶ Run it? y in background · r here, interactive · n no ·${e} c chat`;
+}
+
+/**
+ * CLI-QUOXON-13: the keys a run request card takes, for the headers that name them (the ANSWERING marker, the
+ * /waiting open line, the footer tally). A needs-terminal request takes only run here or n, so its header never
+ * says y/r/n (the owner pressed y on a y/r/n header, was re-prompted, and declined). -> 'run here / n' | 'run/n' | 'y/r/n'.
+ */
+export function runCardKeys(rq) {
+  if (rq?.editable && rq?.needsTerminal) return 'run here / n';
+  return rq?.danger ? 'run/n' : 'y/r/n';
 }
 
 /**

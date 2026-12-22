@@ -15,6 +15,11 @@ import { hasValidScopedServiceKey } from '../utils/scopedServiceKey.js';
 class SqliteStore {
     constructor(options = {}) {
         this.windowMs = options.windowMs || 60000;
+        // quox#2256: the limiter's own namespace, stored in the endpoint
+        // column. Without it every limiter keyed by req.ip shared one row
+        // whenever window_start coincided, so API traffic filled the login
+        // failure bucket.
+        this.name = options.name || '*';
         this.db = null;
     }
 
@@ -38,21 +43,21 @@ class SqliteStore {
                 UPDATE rate_limits
                 SET request_count = request_count + 1
                 WHERE key = ? AND endpoint = ? AND window_start = ?
-            `).run(key, '*', windowStart);
+            `).run(key, this.name, windowStart);
 
             if (result.changes === 0) {
                 // Create new record
                 this.db.prepare(`
                     INSERT INTO rate_limits (id, key, endpoint, window_start, request_count)
                     VALUES (?, ?, ?, ?, 1)
-                `).run(generateId(), key, '*', windowStart);
+                `).run(generateId(), key, this.name, windowStart);
             }
 
             // Get current count
             const row = this.db.prepare(`
                 SELECT request_count FROM rate_limits
                 WHERE key = ? AND endpoint = ? AND window_start = ?
-            `).get(key, '*', windowStart);
+            `).get(key, this.name, windowStart);
 
             const resetTime = new Date(new Date(windowStart).getTime() + this.windowMs);
 
@@ -84,7 +89,7 @@ class SqliteStore {
                 UPDATE rate_limits
                 SET request_count = MAX(request_count - 1, 0)
                 WHERE key = ? AND endpoint = ? AND window_start = ?
-            `).run(key, '*', windowStart);
+            `).run(key, this.name, windowStart);
         } catch (err) {
             console.error('Rate limit decrement error:', err.message);
         }
@@ -96,8 +101,8 @@ class SqliteStore {
     async resetKey(key) {
         this.init();
         this.db.prepare(`
-            DELETE FROM rate_limits WHERE key = ?
-        `).run(key);
+            DELETE FROM rate_limits WHERE key = ? AND endpoint = ?
+        `).run(key, this.name);
     }
 
     /**
@@ -121,6 +126,7 @@ class SqliteStore {
  */
 function createLimiter(options = {}) {
     const {
+        name,                  // required: this limiter's own store namespace
         windowMs = 60 * 1000,  // 1 minute
         max = 100,             // 100 requests per window
         message = 'Too many requests, please try again later',
@@ -129,7 +135,11 @@ function createLimiter(options = {}) {
         skipFailedRequests = false
     } = options;
 
-    const store = new SqliteStore({ windowMs });
+    if (!name || typeof name !== 'string') {
+        throw new Error('createLimiter: a unique `name` is required so limiters do not share rate_limits rows (quox#2256)');
+    }
+
+    const store = new SqliteStore({ windowMs, name });
 
     return rateLimit({
         windowMs,
@@ -179,6 +189,7 @@ const envInt = (key, fallback) => {
 export { createLimiter };
 
 export const authLimiter = createLimiter({
+    name: 'authLimiter',
     windowMs: envInt('RATE_LIMIT_AUTH_WINDOW_MS', 15 * 60 * 1000),  // default 15 minutes
     max: envInt('RATE_LIMIT_AUTH_MAX', 15),
     message: 'Too many authentication attempts, please try again later',
@@ -187,10 +198,23 @@ export const authLimiter = createLimiter({
 });
 
 /**
+ * GAP-CLOSE: an org admin sending a member the password-reset email.
+ * 3 per hour per (org, member), so a member's inbox cannot be flooded.
+ */
+export const memberPasswordResetLimiter = createLimiter({
+    name: 'memberPasswordResetLimiter',
+    windowMs: 60 * 60 * 1000,  // 1 hour
+    max: 3,
+    message: 'Too many password reset emails for this member',
+    keyGenerator: (req) => `member-reset:${req.params?.orgId || ''}:${req.params?.userId || ''}`
+});
+
+/**
  * Password reset limiter
  * 3 requests per hour per email
  */
 export const passwordResetLimiter = createLimiter({
+    name: 'passwordResetLimiter',
     windowMs: 60 * 60 * 1000,  // 1 hour
     max: 3,
     message: 'Too many password reset requests',
@@ -202,6 +226,7 @@ export const passwordResetLimiter = createLimiter({
  * 5 requests per hour per user
  */
 export const emailVerifyLimiter = createLimiter({
+    name: 'emailVerifyLimiter',
     windowMs: 60 * 60 * 1000,
     max: 5,
     message: 'Too many verification requests',
@@ -213,6 +238,7 @@ export const emailVerifyLimiter = createLimiter({
  * 5 attempts per 5 minutes
  */
 export const mfaLimiter = createLimiter({
+    name: 'mfaLimiter',
     windowMs: 5 * 60 * 1000,
     max: 5,
     message: 'Too many MFA attempts, please try again later',
@@ -225,6 +251,7 @@ export const mfaLimiter = createLimiter({
  * Configurable via RATE_LIMIT_API_MAX / RATE_LIMIT_API_WINDOW_MS
  */
 export const apiLimiter = createLimiter({
+    name: 'apiLimiter',
     windowMs: envInt('RATE_LIMIT_API_WINDOW_MS', 60 * 1000),  // default 1 minute
     max: envInt('RATE_LIMIT_API_MAX', 300),
     message: 'Rate limit exceeded'
@@ -235,6 +262,7 @@ export const apiLimiter = createLimiter({
  * Configurable via RATE_LIMIT_INVITE_MAX / RATE_LIMIT_INVITE_WINDOW_MS
  */
 export const inviteLimiter = createLimiter({
+    name: 'inviteLimiter',
     windowMs: envInt('RATE_LIMIT_INVITE_WINDOW_MS', 60 * 60 * 1000),  // default 1 hour
     max: envInt('RATE_LIMIT_INVITE_MAX', 20),
     message: 'Too many invites sent, please try again later'
@@ -245,6 +273,7 @@ export const inviteLimiter = createLimiter({
  * 10 orgs per day per user (dev default; should be tier-based — free vs enterprise)
  */
 export const orgCreationLimiter = createLimiter({
+    name: 'orgCreationLimiter',
     windowMs: 24 * 60 * 60 * 1000,
     max: 10,
     message: 'Too many organizations created, please try again tomorrow'
@@ -255,6 +284,7 @@ export const orgCreationLimiter = createLimiter({
  * 1 export per hour per user
  */
 export const dataExportLimiter = createLimiter({
+    name: 'dataExportLimiter',
     windowMs: 60 * 60 * 1000,  // 1 hour
     max: 1,
     message: 'Data export limit reached. You can request another export in 1 hour.',
@@ -266,6 +296,7 @@ export const dataExportLimiter = createLimiter({
  * 5 test emails per hour per user to prevent abuse
  */
 export const emailTestLimiter = createLimiter({
+    name: 'emailTestLimiter',
     windowMs: 60 * 60 * 1000,  // 1 hour
     max: 5,
     message: 'Too many test email requests, please try again later',
@@ -277,6 +308,7 @@ export const emailTestLimiter = createLimiter({
 // SMTP relay unbounded. Bounds bulk abuse while leaving the legitimate per-user alert
 // path (alertService -> coreCommsService.sendEmail) comfortable headroom.
 export const sendEmailLimiter = createLimiter({
+    name: 'sendEmailLimiter',
     windowMs: 60 * 60 * 1000,  // 1 hour
     max: 60,
     message: 'Too many email send requests, please try again later',
@@ -316,6 +348,7 @@ export default {
     createLimiter,
     authLimiter,
     passwordResetLimiter,
+    memberPasswordResetLimiter,
     emailVerifyLimiter,
     mfaLimiter,
     apiLimiter,

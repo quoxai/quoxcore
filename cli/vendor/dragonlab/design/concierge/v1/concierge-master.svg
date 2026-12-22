@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+<title>Concierge — the golden welcome</title>
+<g id="tail">
+<path id="ribbon-tail" fill="#197e81" d="M 374 363 Q 310 431 232 430 Q 149 430 129 379 Q 108 324 160 302 Q 204 285 222 317 Q 236 345 213 363 Q 242 310 185 311 Q 143 315 147 354 Q 151 403 218 408 Q 294 415 354 350 Z"/>
+<path id="tail-gold" fill="none" stroke="#e6bd70" stroke-width="7" d="M 361 376 Q 289 437 211 419 Q 130 401 135 352 Q 139 313 177 307 Q 208 304 217 329"/>
+<path id="tail-leaf" fill="#edcf92" d="M 213 332 Q 237 322 247 297 Q 250 335 224 351 L 210 350 Z"/>
+<path id="leaf-vein" fill="none" stroke="#478a88" stroke-width="4" d="M 218 345 L 241 308"/>
+</g>
+<g id="far-wing">
+<path id="far-sail" fill="#24636f" d="M 419 289 Q 459 173 546 93 Q 535 148 579 173 L 617 158 Q 595 197 641 218 Q 596 229 596 273 Q 553 252 526 307 L 477 342 Z"/>
+<path id="far-panel" fill="#3b9d9a" d="M 430 291 Q 473 181 546 93 Q 530 185 583 221 Q 543 217 520 288 L 478 324 Z"/>
+<path id="far-ribs" fill="none" stroke="#cbb373" stroke-width="7" d="M 430 291 Q 477 180 546 93 M 434 296 Q 494 206 617 158 M 439 303 Q 519 236 641 218 M 447 307 Q 521 270 596 273"/>
+<path id="far-inlay" fill="#94c7b3" d="M 533 201 Q 565 194 574 213 Q 553 239 533 201 Z"/>
+<path id="far-inlay-cut" fill="#24636f" d="M 548 208 Q 561 205 563 214 Q 554 224 548 208 Z"/>
+</g>
+<g id="body">
+<path id="torso" fill="#e2dfc6" d="M 356 262 Q 394 240 430 266 Q 461 302 453 351 L 466 401 Q 437 433 384 431 L 343 412 Q 325 380 339 326 Z"/>
+<path id="vest" fill="#197a7b" d="M 357 278 L 377 294 L 403 277 L 428 284 L 417 354 L 436 397 Q 400 417 366 393 L 349 350 Z"/>
+<path id="breast" fill="#fff0cd" d="M 378 295 L 397 293 Q 416 328 402 358 L 412 390 Q 391 403 379 382 Q 365 346 378 316 Z"/>
+<path id="breast-cuts" fill="none" stroke="#c7ac73" stroke-width="5" d="M 375 327 Q 392 336 408 326 M 375 351 Q 391 362 404 352 M 380 374 L 407 377"/>
+<path id="near-haunch" fill="#c4d1bb" d="M 346 348 Q 380 342 382 372 L 370 402 L 387 425 L 333 441 L 303 424 L 335 398 Z"/>
+<path id="far-foot" fill="#9ebbaa" d="M 426 387 L 448 389 L 475 422 L 463 439 L 415 432 Z"/>
+<path id="near-claws" fill="#ecca83" d="M 315 419 L 329 416 L 335 438 L 321 440 Z M 341 421 L 355 418 L 362 436 L 347 441 Z"/>
+<path id="far-claws" fill="#e4c27d" d="M 445 419 L 458 417 L 472 434 L 458 440 Z"/>
+</g>
+<g id="near-wing">
+<path id="near-wing-gap" fill="#080d19" d="M 361 295 Q 281 251 241 115 Q 226 160 193 170 L 157 157 Q 173 192 133 222 Q 181 220 186 266 Q 225 247 253 299 L 302 346 L 365 332 Z"/>
+<path id="near-sail" fill="#126975" d="M 356 299 Q 285 252 241 129 Q 229 174 199 181 L 174 173 Q 185 200 153 217 Q 193 225 197 251 Q 233 240 263 294 L 306 333 L 355 321 Z"/>
+<path id="near-panel" fill="#27a7a1" d="M 347 305 Q 278 237 241 129 Q 251 216 204 226 Q 246 225 280 289 L 314 320 Z"/>
+<path id="near-ribs" fill="none" stroke="#e0be74" stroke-width="7" d="M 351 311 Q 282 233 241 129 M 350 312 Q 261 225 174 173 M 350 316 Q 256 256 153 217 M 350 320 Q 281 278 197 251"/>
+<path id="near-inlay" fill="#b0d9c2" d="M 244 224 Q 270 207 285 233 Q 266 251 244 224 Z"/>
+<path id="near-inlay-cut" fill="#126975" d="M 256 226 Q 267 218 274 232 Q 265 239 256 226 Z"/>
+<path id="wing-scroll" fill="none" stroke="#eed298" stroke-width="5" d="M 279 295 Q 258 278 253 264 Q 245 246 233 253 Q 222 260 235 271"/>
+</g>
+<g id="neck">
+<path id="neck" fill="#eae6c9" d="M 352 207 L 408 203 Q 392 235 418 267 L 396 290 L 352 270 Q 365 244 352 207 Z"/>
+<path id="neck-shadow" fill="#b0c7b4" d="M 352 211 L 368 219 Q 380 249 365 269 L 352 270 Q 365 244 352 211 Z"/>
+<path id="necklace" fill="none" stroke="#e0b564" stroke-width="9" d="M 350 260 Q 380 283 411 257"/>
+<path id="pendant" fill="#e6bf75" d="M 380 274 L 391 286 L 381 301 L 371 287 Z"/>
+<path id="pendant-core" fill="#6c709f" d="M 380 281 L 385 287 L 381 294 L 376 287 Z"/>
+</g>
+<g id="head">
+<path id="far-horn" fill="#c6ae70" d="M 339 136 Q 286 123 282 86 Q 281 65 303 53 Q 288 77 308 93 L 356 111 Z"/>
+<path id="near-horn" fill="#f3d398" d="M 399 124 Q 442 93 462 48 Q 478 73 456 101 Q 439 124 413 145 Z"/>
+<path id="horn-light" fill="none" stroke="#fff0c1" stroke-width="5" d="M 411 126 Q 455 95 463 62"/>
+<path id="skull" fill="#eee4c5" d="M 330 139 Q 369 115 412 138 L 427 175 Q 428 209 393 230 L 351 225 Q 315 204 317 173 Z"/>
+<path id="forehead-scroll" fill="#c8b171" d="M 353 134 Q 375 121 391 139 Q 379 135 378 146 L 368 148 Q 367 135 353 134 Z"/>
+<path id="far-cheek" fill="#6ea69b" d="M 325 158 L 295 142 L 302 169 L 287 185 L 321 197 Z"/>
+<path id="near-cheek" fill="#6ea69b" d="M 417 156 L 456 131 L 445 163 L 466 177 L 430 197 L 433 216 L 407 217 Z"/>
+<path id="cheek-curls" fill="none" stroke="#dbb76e" stroke-width="5" d="M 429 164 L 449 144 M 433 181 Q 454 171 456 179 M 315 171 L 300 154"/>
+<path id="muzzle" fill="#fff0d4" d="M 347 195 Q 374 182 405 197 L 421 216 Q 407 241 377 240 Q 343 237 331 217 Z"/>
+<path id="mouth" fill="none" stroke="#080d19" stroke-width="5" d="M 339 218 Q 376 242 414 212"/>
+<path id="nostrils" fill="#080d19" d="M 349 207 L 359 204 L 356 213 Z M 395 203 L 405 207 L 399 214 Z"/>
+<path id="far-brow" fill="none" stroke="#5c827d" stroke-width="7" d="M 326 155 Q 345 140 365 153"/>
+<path id="near-brow" fill="none" stroke="#5c827d" stroke-width="7" d="M 383 151 Q 406 137 424 151"/>
+<path id="chin" fill="#d7ba7a" d="M 365 239 L 379 258 L 397 237 Z"/>
+</g>
+<g id="far-arm">
+<path id="far-arm" fill="none" stroke="#c8d5bd" stroke-width="20" d="M 425 304 Q 453 332 474 347 L 496 343"/>
+<path id="far-hand" fill="#f2e8c8" d="M 488 332 L 501 324 L 510 333 L 507 348 L 489 359 L 477 347 Z"/>
+<path id="far-fingers" fill="none" stroke="#a6b8a3" stroke-width="4" d="M 491 338 L 501 340 M 490 345 L 500 347"/>
+</g>
+<g id="near-arm">
+<path id="near-arm-gap" fill="none" stroke="#080d19" stroke-width="28" d="M 348 304 Q 310 323 292 345 L 270 340"/>
+<path id="near-arm" fill="none" stroke="#e4e8c9" stroke-width="19" d="M 348 304 Q 310 323 292 345 L 270 340"/>
+<path id="near-hand" fill="#fff0cf" d="M 272 329 L 268 316 L 258 316 L 256 334 L 243 328 L 236 338 L 252 354 L 269 359 L 283 348 Z"/>
+<path id="near-fingers" fill="none" stroke="#8aaf9f" stroke-width="4" d="M 255 331 L 258 342 M 266 330 L 267 343"/>
+<path id="wrist-cuff" fill="none" stroke="#dfb867" stroke-width="7" d="M 283 333 L 278 351"/>
+</g>
+<g id="eyes">
+<path id="far-eye-socket" fill="#080d19" d="M 323 174 Q 326 153 345 153 Q 364 155 370 175 L 363 193 Q 343 201 326 188 Z"/>
+<path id="far-eye-white" fill="#ffffff" d="M 330 174 Q 332 161 346 161 Q 359 162 363 176 L 358 187 Q 344 194 333 183 Z"/>
+<path id="far-pupil" fill="#080d19" d="M 343 169 Q 351 168 351 177 Q 351 187 345 188 Q 339 181 343 169 Z"/>
+<path id="near-eye-socket" fill="#080d19" d="M 379 172 Q 382 151 403 150 Q 423 152 430 173 L 423 193 Q 402 204 383 188 Z"/>
+<path id="near-eye-white" fill="#ffffff" d="M 386 173 Q 389 158 403 158 Q 418 160 423 175 L 417 187 Q 403 197 389 183 Z"/>
+<path id="near-pupil" fill="#080d19" d="M 401 166 Q 409 165 409 176 Q 409 189 403 189 Q 396 182 401 166 Z"/>
+</g>
+</svg>

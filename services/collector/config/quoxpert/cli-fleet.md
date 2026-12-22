@@ -149,6 +149,13 @@ quox vm templates   # Golden templates you can clone from (read only)
 - MikroTik RouterOS read-only views via NETWATCH (health, DHCP, VPN, inventory)
 
 ```
+quox router config set   # Set this org's router connection; it is tested on the router before it is saved (org admin only)
+    --host <host>   # router address (hostname or IP)
+    --port <n>   # router REST port (default: "443")
+    --no-ssl   # use plain HTTP instead of HTTPS
+    --user <name>   # router login user
+    --password-stdin   # read the router password from stdin, one line
+quox router config show   # Show this org's router host, port and user (read only; never the password)
 quox router conflicts   # IP address conflicts seen by the router, ARP vs DHCP leases (read only)
 quox router free-ip   # Spare pool addresses for static assignment; reserves nothing (read only)
     --count <n>   # how many addresses (1-20) (default: "3")
@@ -156,8 +163,11 @@ quox router free-ip   # Spare pool addresses for static assignment; reserves not
 quox router health   # Router CPU, memory, temperature and uptime (read only)
 quox router inventory   # MikroTik routers and the devices connected to them (read only)
 quox router leases   # DHCP leases: which devices hold an address (read only)
+quox router pin clear   # Remove this org's router TLS pin (falls back to the instance pin, if any); org admin only
+quox router pin set <sha256>   # Pin this org's router to one certificate SHA-256 (from `quox router trust --show`, checked on the router first); org admin only
+quox router pin show   # Show this org's router TLS pin and which pin is in effect: the org pin, the instance MIKROTIK_TLS_PIN, the instance CA bundle, or none (read only)
 quox router pools   # DHCP pool usage: size, used, free (read only)
-quox router trust   # Show the router's current TLS fingerprint, sending no credentials (never pins; you set MIKROTIK_TLS_PIN yourself)
+quox router trust   # Show the router's current TLS fingerprint, sending no credentials (never pins; pin it with `quox router pin set`)
     --show   # print the fingerprint the router's HTTPS endpoint presents now
 quox router vpn   # VPN tunnel health, WireGuard and IPsec (read only)
 quox router wireguard   # WireGuard peers and whether each is connected (read only)

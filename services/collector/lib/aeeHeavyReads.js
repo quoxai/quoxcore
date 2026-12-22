@@ -105,6 +105,7 @@ function createAeeHeavyReads({
   groupedByCorrSql,
   summarySql,
   listSql = null,
+  statsSql = null, // GET /aee/stats scan statement (statsOrgScoped); bind (orgId)
   decryptRow,
   computeBreakdown = () => null,
   computeSeverity = () => null,
@@ -383,8 +384,32 @@ function createAeeHeavyReads({
     }, decorate).then((r) => ({ ...r, source }));
   }
 
+  // GET /aee/stats. The scan (statsOrgScoped) walks every envelope of the org and passed the old 10 s probe timeout
+  // on a large org (500, live 2026-12-21); a READY org in mode 'on' reads one summary row per corr instead.
+  function stats({ orgId }) {
+    const decorate = (v, stale, at) => ({ ...v, stale, as_of: new Date(at).toISOString() });
+    if (!orgId) {
+      return Promise.resolve({ status: 200, body: decorate({ total_envelopes: 0, conversations: 0, oldest_ts: null, newest_ts: null }, false, now()), source: 'none' });
+    }
+    const { source, shadow } = sourceFor(orgId);
+    const key = `stats:${orgId}:${source}`;
+    const shape = (r) => ({ total_envelopes: r?.total || 0, conversations: r?.conversations || 0, oldest_ts: r?.oldest || null, newest_ts: r?.newest || null });
+    const probe = async (sql) => {
+      const [r] = await runProbeBatch(dbPath, [{ sql, params: [orgId], mode: 'get' }], { lane: 'aee-stats', timeoutMs: probeTimeoutMs });
+      return shape(r);
+    };
+    return serve(key, orgId, async () => {
+      const v = await probe(source === 'rm' ? readModel.sql.statsSql : statsSql);
+      if (shadow) {
+        runShadow('stats', orgId, v, () => probe(readModel.sql.statsSql), (a, b) => (JSON.stringify(a) === JSON.stringify(b)
+          ? null : `scan=${JSON.stringify(a)} rm=${JSON.stringify(b)}`));
+      }
+      return v;
+    }, decorate).then((r) => ({ ...r, source }));
+  }
+
   return {
-    conversationsPage, conversationsList, dashboardSummary,
+    conversationsPage, conversationsList, dashboardSummary, stats,
     _inflight: () => total, _size: () => entries.size, _keys: () => [...entries.keys()], _shadowRuns: () => Promise.all(shadowRuns),
   };
 }

@@ -5400,8 +5400,10 @@ export const INTEGRATION_TYPES = {
     },
     // HYPERION-NEXT P13 S1 (quoxbastion#50): an org's OWN QuoxBastion, bound with `quox fleet bastion set --credential <id>`.
     // Modelled on proxmox. Format-only BY DESIGN: a generic vault test would fetch with no pin; the governed check is
-    // `quox fleet bastion test` (P13 S2), which pins the certificate. Not lanAllowed: a private address needs the
-    // instance egress exception, like an org Proxmox. The token is never shown, logged or echoed in an error.
+    // `quox fleet bastion test` (P13 S2), which pins the certificate. Not lanAllowed: a private base_url is admitted
+    // only by bastionBaseUrlCheck (services/integrationHealthService.js), exactly when the org egress policy the
+    // collector's bastion client enforces on every call would admit it (the instance infra CIDRs need an exception
+    // for that org + host:port). The token is never shown, logged or echoed in an error.
     bastion: {
         id: 'bastion',
         name: 'QuoxBastion',

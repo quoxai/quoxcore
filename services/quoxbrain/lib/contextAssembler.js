@@ -46,7 +46,7 @@
 
 import * as store from './vaultStore.js'
 import { filterCitable } from './citationGuard.js'
-import { embedQueryCached, embedTextsDetailed } from './embeddingClient.js'
+import { embedQueryCached, embedTextsDetailed, weakExtraMsDefault } from './embeddingClient.js'
 import { getSetting } from './configResolver.js'
 import { computeRelevance, rerankVetoHolds } from './relevance.js'
 import { maybeRerank } from './rerank.js'
@@ -281,8 +281,10 @@ export function searchChunksWithQuota(searchFn, org_id, user_id, args, limit, ma
   const rawLimit = quotaRawLimit(limit)
   // CORTEX-BENCH: snippets only for the pool that survives (see fillChunkSnippets).
   const defer = searchFn === store.searchChunks
-  const raw = searchFn(org_id, user_id, { ...args, limit: rawLimit, offset: 0, maxLimit: 500, ...(defer ? { deferSnippets: true } : {}) })
-  const pool = capPerNote(raw, max).slice(0, limit)
+  // QORTEX-VNEXT F2: notes metadata only for the rows the quota keeps (see store.fillNoteMeta).
+  const raw = searchFn(org_id, user_id, { ...args, limit: rawLimit, offset: 0, maxLimit: 500, ...(defer ? { deferSnippets: true, deferNoteMeta: true } : {}) })
+  let pool = capPerNote(raw, max).slice(0, limit)
+  if (defer) pool = store.fillNoteMeta(pool, { org_id, user_id })
   if (raw && raw.sparsePath) Object.defineProperty(pool, 'sparsePath', { value: raw.sparsePath, enumerable: false })
   if (!defer) return pool
   // QORTEX-VNEXT P1: callers that read full chunk text (assembleContext) skip
@@ -300,11 +302,95 @@ export function searchChunksWithQuota(searchFn, org_id, user_id, args, limit, ma
 // and the collector implant (2500ms) got nothing. With a deadline, a read still queued or running when it
 // passes is abandoned (the pool replaces a hung worker) and the caller serves without sparse passages.
 async function sparseCandidatesOffThread(org_id, user_id, args, limit, timeoutMs) {
-  const search = { ...args, limit: quotaRawLimit(limit), offset: 0, maxLimit: 500, deferSnippets: true }
+  const deadlineAt = timeoutMs ? Date.now() + timeoutMs : null
+  const search = { ...args, limit: quotaRawLimit(limit), offset: 0, maxLimit: 500, deferSnippets: true, deferNoteMeta: true }
   const { rows, sparsePath } = await readBrain('searchChunks', { org_id, user_id, search }, timeoutMs ? { _timeoutMs: timeoutMs } : {})
-  const pool = capPerNote(rows, PER_NOTE_QUOTA).slice(0, limit)
+  let pool = capPerNote(rows, PER_NOTE_QUOTA).slice(0, limit)
+  // QORTEX-VNEXT F2: notes metadata for the survivors, on the pool, inside the same deadline (a timeout
+  // rejects readTimeout, which the caller already serves as sparse_timeout).
+  if (pool.some((r) => r && r.noteMetaPending)) {
+    pool = await readBrain('fillPool', { org_id, user_id, rows: pool, snippets: false }, deadlineAt ? { _timeoutMs: Math.max(100, deadlineAt - Date.now()) } : {})
+  }
   for (const r of pool) delete r.ftsRowid
   if (sparsePath) Object.defineProperty(pool, 'sparsePath', { value: sparsePath, enumerable: false })
+  return pool
+}
+
+// QORTEX-VNEXT: the /brain/search keyword leg on the read pool, quota and snippets included (the same pool
+// searchChunksWithQuota(store.searchChunks, ...) builds inline). Live 2026-12-07: `quox brain search "approval"`
+// held the main thread ~41.9 s (bm25 over every match of a common term, the scope-fallback rerun, then the
+// snippet pass), so the CLI timed out at 30 s and every other quoxbrain request waited behind it. Past the
+// deadline the read is abandoned (never re-run inline): no sparse rows and degraded 'sparse_timeout' (or
+// 'sparse_busy'); a snippet pass that overruns leaves the rows without snippets, degraded 'snippets_timeout'.
+// Live 2026-12-07 (ev_mxdferao_394554): the default was 15 s, longer than the collector's 12 s search abort and
+// level with nginx's 15 s read ceiling, so the honest partial answer landed at 15.5 s after chat had given up.
+// 8 s leaves 4 s of the collector's 12 s for the dense leg (its query embed is prefetched and capped at 4 s),
+// ranking, relevance and the response, and stays well under nginx's 15 s for a caller that sends no budget (CLI).
+export const SEARCH_SPARSE_DEADLINE_MS = 8_000
+// A caller that sends body.deadlineMs (its total remaining budget) gets a keyword deadline that ends before it:
+// the work after the keyword leg (dense fusion, ranking, response) keeps a quarter of the budget, at most 2.5 s;
+// below the 250 ms floor the read is not worth starting, so the floor bounds it and the answer degrades honestly.
+export const SEARCH_DEADLINE_TAIL_MAX_MS = 2_500
+export const SEARCH_SPARSE_DEADLINE_FLOOR_MS = 250
+let searchSparseDeadlineMs = SEARCH_SPARSE_DEADLINE_MS
+/** Test hook: the /brain/search sparse deadline (null restores the default). */
+export function _setSearchSparseDeadlineMs(ms) { searchSparseDeadlineMs = Number(ms) > 0 ? Number(ms) : SEARCH_SPARSE_DEADLINE_MS }
+/**
+ * The /brain/search keyword (and snippet) deadline for a caller budget: never past the default, never past the
+ * caller. elapsedMs is the time the request has already spent (settings, expansion) before the keyword leg starts:
+ * the caller's clock started when it sent the request, so that time comes out of the budget too.
+ */
+export function searchSparseDeadlineFor(callerDeadlineMs, elapsedMs = 0) {
+  const d = Number(callerDeadlineMs)
+  if (!Number.isFinite(d) || d <= 0) return searchSparseDeadlineMs
+  const tail = Math.min(SEARCH_DEADLINE_TAIL_MAX_MS, Math.round(d * 0.25))
+  const spent = Math.max(0, Number(elapsedMs) || 0)
+  return Math.max(SEARCH_SPARSE_DEADLINE_FLOOR_MS, Math.min(searchSparseDeadlineMs, d - tail - spent))
+}
+
+// After the keyword leg, the dense leg's query-embed wait (the interactive bound, up to 4 s, plus the weak-sparse
+// extra, 3.5 s by default, and a dropped keyword leg always reads as weak) could add 7.5 s on its own. With a caller
+// budget both come out of what is left of it, keeping 250 ms for ranking and the response. No budget: unchanged.
+export const SEARCH_RESPONSE_RESERVE_MS = 250
+export function searchDenseWaitFor(callerDeadlineMs, elapsedMs, requestedEmbedMs, orgEmbedMs) {
+  const d = Number(callerDeadlineMs)
+  if (!Number.isFinite(d) || d <= 0) return {}
+  const left = Math.max(0, d - Math.max(0, Number(elapsedMs) || 0) - SEARCH_RESPONSE_RESERVE_MS)
+  const embedMs = Math.max(1, Math.min(queryEmbedTimeoutMs(requestedEmbedMs, orgEmbedMs), left))
+  return { queryEmbedTimeoutMs: embedMs, weakExtraMs: Math.max(0, Math.min(weakExtraMsDefault(), left - embedMs)) }
+}
+
+export async function searchChunksWithQuotaOffThread(org_id, user_id, args, limit, { degradedSink = {}, timeoutMs = searchSparseDeadlineMs } = {}) {
+  const deadlineAt = Date.now() + timeoutMs
+  const search = { ...args, limit: quotaRawLimit(limit), offset: 0, maxLimit: 500, deferSnippets: true, deferNoteMeta: true }
+  let got
+  try {
+    got = await readBrain('searchChunks', { org_id, user_id, search }, { _timeoutMs: timeoutMs })
+  } catch (err) {
+    if (!(err && (err.readTimeout || err.readBusy))) throw err
+    console.warn(`[Brain] search sparse leg ${err.readTimeout ? `overran its ${timeoutMs}ms deadline` : 'refused, read pool busy'} for org=${org_id}: serving without sparse results`)
+    degradedSink.degraded = err.readTimeout ? 'sparse_timeout' : 'sparse_busy'
+    return []
+  }
+  let pool = capPerNote(got.rows, PER_NOTE_QUOTA).slice(0, limit)
+  // QORTEX-VNEXT F2: one pooled read fills the survivors' notes metadata and snippets.
+  if (pool.some((r) => r && (r.ftsRowid != null || r.noteMetaPending))) {
+    try {
+      pool = await readBrain('fillPool', { org_id, user_id, query: args.query, rows: pool, snippets: true }, { _timeoutMs: Math.max(100, deadlineAt - Date.now()) })
+    } catch (err) {
+      if (!(err && (err.readTimeout || err.readBusy))) throw err
+      // Rows still waiting for their notes metadata (no title, kind or dates) are not servable: no sparse rows.
+      if (pool.some((r) => r && r.noteMetaPending)) {
+        console.warn(`[Brain] search note metadata ${err.readTimeout ? 'overran the deadline' : 'refused, read pool busy'} for org=${org_id}: serving without sparse results`)
+        degradedSink.degraded = err.readTimeout ? 'sparse_timeout' : 'sparse_busy'
+        return []
+      }
+      console.warn(`[Brain] search snippet pass ${err.readTimeout ? 'overran the deadline' : 'refused, read pool busy'} for org=${org_id}: serving without snippets`)
+      for (const r of pool) delete r.ftsRowid
+      if (!degradedSink.degraded) degradedSink.degraded = err.readTimeout ? 'snippets_timeout' : 'snippets_busy'
+    }
+  }
+  if (got.sparsePath) Object.defineProperty(pool, 'sparsePath', { value: got.sparsePath, enumerable: false })
   return pool
 }
 

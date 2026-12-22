@@ -83,7 +83,7 @@ export function computeInboxStats({ orgId, userId, isOrgAdmin = false, personalI
     AND iia.assignee_type = 'user'
     AND iia.assignee_id = ?
     AND iia.snoozed_until IS NOT NULL
-    AND iia.snoozed_until > datetime('now')
+    AND julianday(iia.snoozed_until) > julianday('now')
   `).get(orgId, userId);
 
   // Approvals THIS user can act on (quox#827: one shared definition).

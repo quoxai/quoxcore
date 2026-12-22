@@ -53,6 +53,7 @@ ENV npm_config_fetch_retries=5 npm_config_fetch_retry_mintimeout=20000 npm_confi
 # python3 needed for Claude OAuth token exchange (bypasses Cloudflare TLS fingerprinting)
 # git, rsync, openssh-client needed for backup-quox.sh (backup/restore operations)
 # age encrypts the backup archive to the owner's public key (ENQRYPT-SEC, FND_01M6XXGZ337BJ4T0GMBJ050M1P)
+# jq: the weekly full's off-box push (HYP-WEEKLY-FULL) parses the egress marker and PBS snapshot listings
 # REL-424: package sources over https before the first update (some networks drop TCP 80 to the distro CDNs).
 # This base ships no CA bundle, so apt's https needs one first: taken from a digest-pinned alpine image.
 COPY --from=alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -68,7 +69,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
     pigz \
     age \
+    jq \
     && rm -rf /var/lib/apt/lists/*
+
+# Post-quantum backup recipients (TRUST-LAYER-PQC D3): age1pq1 hybrid ML-KEM-768+X25519 needs age 1.3.0 or later,
+# and Debian bookworm ships 1.1.1. The upstream release binary is pinned by the sha256 GitHub publishes for the
+# asset and lands in /usr/local/bin, ahead of the distro age on PATH (the distro package stays as the apt-pinned
+# fallback the image test checks). Bump: change AGE_VERSION and both digests together.
+ARG AGE_VERSION=v1.3.2
+ARG AGE_SHA256_AMD64=cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
+ARG AGE_SHA256_ARM64=6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) AGE_ARCH=amd64; AGE_SHA256="$AGE_SHA256_AMD64" ;; \
+      arm64) AGE_ARCH=arm64; AGE_SHA256="$AGE_SHA256_ARM64" ;; \
+      *) echo "no pinned age release for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    cd /tmp; \
+    node -e "fetch(process.argv[1]).then(async r=>{if(!r.ok)throw new Error('HTTP '+r.status);require('fs').writeFileSync('age.tgz',Buffer.from(await r.arrayBuffer()))}).catch(e=>{console.error(e.message);process.exit(1)})" \
+      "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-${AGE_ARCH}.tar.gz"; \
+    echo "${AGE_SHA256}  age.tgz" | sha256sum -c -; \
+    tar -xzf age.tgz; \
+    install -m 0755 age/age age/age-keygen /usr/local/bin/; \
+    if [ -f age/age-inspect ]; then install -m 0755 age/age-inspect /usr/local/bin/; fi; \
+    rm -rf age age.tgz; \
+    /usr/local/bin/age --version
 
 # Docker CLI for backup operations (docker exec, docker cp, docker inspect)
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker

@@ -140,11 +140,13 @@ export const queries = {
     },
 
     // User emails
+    // AUTH-SIGNUP-VERIFY (#2109): verified_at is persisted when given. It used
+    // to be silently dropped, so a caller that passed it got an unverified row.
     createUserEmail: (userEmail) => prepare(`
-        INSERT INTO user_emails (id, user_id, email, is_primary, verification_token, verification_expires_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO user_emails (id, user_id, email, is_primary, verified_at, verification_token, verification_expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(userEmail.id, userEmail.user_id, userEmail.email, userEmail.is_primary ? 1 : 0,
-           userEmail.verification_token, userEmail.verification_expires_at),
+           userEmail.verified_at ?? null, userEmail.verification_token, userEmail.verification_expires_at),
 
     getUserEmailByToken: (token) => prepare(`
         SELECT * FROM user_emails WHERE verification_token = ?
@@ -265,6 +267,24 @@ export const queries = {
     getOrgMembership: (orgId, userId) => prepare(`
         SELECT * FROM org_memberships WHERE org_id = ? AND user_id = ?
     `).get(orgId, userId),
+
+    // FND_01M94XX6B74972XMYQ1ZZVX2PT: the CALLER's authorization lookup. Returns the
+    // membership only when it is 'active' AND the org is not soft-deleted; null
+    // otherwise. getOrgMembership returns the row whatever its status ('removed',
+    // 'suspended', 'left', 'invited' keep their role), so it must not authorize.
+    getActiveOrgMembership: (orgId, userId) => {
+        const m = prepare(`
+        SELECT om.* FROM org_memberships om
+        JOIN orgs o ON o.id = om.org_id
+        WHERE om.org_id = ? AND om.user_id = ? AND om.status = 'active' AND o.deleted_at IS NULL
+    `).get(orgId, userId) || null;
+        // AUD-WS-1 parity with requireOrgMembership: a time-bounded membership past its expires_at authorises nothing.
+        if (m && m.expires_at) {
+            const expiresMs = Date.parse(m.expires_at);
+            if (!Number.isNaN(expiresMs) && expiresMs <= Date.now()) return null;
+        }
+        return m;
+    },
 
     createOrgMembership: (membership) => prepare(`
         INSERT INTO org_memberships (id, org_id, user_id, role, status, invited_by, invited_at)

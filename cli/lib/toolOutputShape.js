@@ -13,10 +13,10 @@
  * tool runs.
  */
 
-import { parsePath } from './quoxon/rows.js';
+import { parsePath, pickFields } from './quoxon/rows.js';
 
 const BLOCKED = new Set(['__proto__', 'constructor', 'prototype']);
-const GRAMMAR = 'use . (the whole result), a.b, a[0], list[field=value] (exact), list[field~text] (contains, any case), list[*].field (that field of every item), list[*].{a,b} (several fields of every item, one call), list[field=value].name, count(list), or several paths at once: total,count(list)';
+const GRAMMAR = 'use . (the whole result), a.b, a[0], list[field=value] (exact), list[field~text] (contains, any case), list[*].field (that field of every item), list[*].{a,b} (several fields of every item, one call), list[*].{name,eval.lift.f1} (a nested field too), list[field=value].name, count(list), or several paths at once: total,count(list)';
 export const DEFAULT_SAMPLE = 10;
 const COUNT_KEY_RE = /^(status|state|type|kind|level|severity|health|healthy|enabled|active|category|source|platform|os|role|priority|result|outcome|connected|online)$/i;
 
@@ -105,7 +105,8 @@ function walk(data, steps) {
       if (!Array.isArray(cur)) return undefined;
     } else if (st.fields) {
       // #1044: {a,b}: only these fields, of every item on a list. Blocked keys are never copied.
-      const pick = (o) => { const r = {}; for (const f of st.fields) if (own(o, f)) r[f] = o[f]; return r; };
+      // QUOX-2172: a field may be dotted ({name,eval.lift.f1}), copied nested; a missing field is omitted.
+      const pick = (o) => pickFields(o, st.fields);
       cur = Array.isArray(cur) ? cur.map((it) => (isObj(it) ? pick(it) : {})) : isObj(cur) ? pick(cur) : undefined;
     } else {
       if (!Array.isArray(cur)) return undefined;

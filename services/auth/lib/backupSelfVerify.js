@@ -39,13 +39,15 @@ let busy = false;
  * self-verify job yet gets one. Covers a backup written before self-verify shipped, or one whose
  * enqueue was lost, so the latest backup always reaches a known state. Older unverified backups are
  * left alone (they read never_verified); this never mass-verifies history. Returns the ids enqueued.
+ * HYP-WEEKLY-FULL: an off-box archive (archive_path pbs:...) has no local file; its push verified it.
  */
 export function enqueueLatestUnverified(db, { exists = existsSync, now = Date.now() } = {}) {
   const rows = db.prepare(`
     SELECT b.id, b.org_id, b.archive_path, b.created_at FROM backups b
-    WHERE b.status IN ('completed', 'degraded')
+    WHERE b.status IN ('completed', 'degraded', 'deferred')
       AND (b.verification_json IS NULL OR b.verification_json = '')
-      AND b.created_at = (SELECT MAX(x.created_at) FROM backups x WHERE x.org_id = b.org_id AND x.status IN ('completed', 'degraded', 'verified', 'failed', 'verifying'))
+      AND (b.archive_path IS NULL OR b.archive_path NOT LIKE 'pbs:%')
+      AND b.created_at = (SELECT MAX(x.created_at) FROM backups x WHERE x.org_id = b.org_id AND x.status IN ('completed', 'degraded', 'deferred', 'verified', 'failed', 'verifying'))
       AND NOT EXISTS (SELECT 1 FROM backup_self_verify s WHERE s.backup_id = b.id)
   `).all();
   const out = [];
@@ -87,7 +89,7 @@ export async function runSelfVerifyTick(db, { now = Date.now(), verifier, notify
   try {
     for (const job of due) {
       const b = db.prepare(`SELECT * FROM backups WHERE id = ?`).get(job.backup_id);
-      if (!b || !['completed', 'degraded'].includes(b.status)) {
+      if (!b || !['completed', 'degraded', 'deferred'].includes(b.status)) {
         db.prepare(`UPDATE backup_self_verify SET state = 'done', updated_at = datetime('now') WHERE backup_id = ?`).run(job.backup_id);
         continue;
       }

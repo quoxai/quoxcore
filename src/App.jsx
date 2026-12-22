@@ -121,6 +121,12 @@ const QuoxVoiceConsoleView = lazy(() => import('./pages/views/QuoxVoiceConsoleVi
 // walking into the view from the free build — enforced by
 // scripts/check-dist-clean.mjs. The quoxsignal service (:3108) + its /api/v1/signal/*
 // collector proxy are a separate BACKEND surface and stay. Do not re-add it.
+// CO P8: BrandQView (/brand) has NO lazy() import here, by design. It was born in
+// the signed brandq plugin bundle (plugins-src/brandq/) and must never be reachable
+// from the free build (scripts/check-dist-clean.mjs). Do not add one.
+// CO-P8: ContentQView has deliberately NO lazy() import here. It was born in the
+// signed contentq plugin bundle (plugins-src/contentq/); a lazy() edge would pull
+// it into the free build (scripts/check-dist-clean.mjs). Do not add one.
 // QUOXLENS-UI: dashboard-embedded QuoxLens view (?tab=/scope=/fp= query panes only)
 // LICENSE-LAUNCH LL-7 increment 3h: QuoxLensView's lazy() import is deliberately
 // GONE. It now ships only in the signed quoxlens plugin bundle
@@ -263,6 +269,7 @@ import {
     Overview as ObsOverview,
     Health as ObsHealth,
     Logs as ObsLogs,
+    Collector as ObsCollector,
     ErrorReports as ObsErrorReports,
     Feedback as ObsFeedback,
     AuditTrail as ObsAuditTrail,
@@ -920,6 +927,7 @@ function App({ onReady }) {
                                 <Route index            element={<ObsOverview />} />
                                 <Route path="health"    element={<ObsHealth />} />
                                 <Route path="logs"      element={<ObsLogs />} />
+                                <Route path="collector" element={<ObsCollector />} />
                                 <Route path="errors"    element={<ObsErrorReports />} />
                                 <Route path="feedback"  element={<ObsFeedback />} />
                                 <Route path="audit"     element={<ObsAuditTrail />} />

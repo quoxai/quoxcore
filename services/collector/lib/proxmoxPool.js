@@ -529,7 +529,7 @@ function createPool({ store = defaultStore, runTool, emit = () => {}, sleep = (m
     const used = new Set();
     let viaCluster = null;
     if (typeof listClusterVmids === 'function') {
-      try { viaCluster = await listClusterVmids(orgId, cfg); } catch { viaCluster = null; }
+      try { viaCluster = await listClusterVmids(orgId, cfg); } catch (e) { viaCluster = null; log(`[ProxmoxPool] cluster VMID list failed (${e && e.message}); falling back to lane-node qm list, which cannot see VMs on other nodes`); }
     }
     if (viaCluster instanceof Set || Array.isArray(viaCluster)) {
       for (const i of viaCluster) used.add(Number(i));
@@ -1233,12 +1233,23 @@ async function defaultRunTool({ orgId, host, command, reason }) {
   });
 }
 
+/** VMIDs are cluster-wide: read them from the PVE API so a VM on a non-lane node (hyp-05 hyp-pool-9252) is never reused. */
+async function defaultListClusterVmids(orgId) {
+  const { pveGet } = require('./proxmoxApi.js');
+  const rows = await pveGet('/cluster/resources', { type: 'vm' }, { orgId });
+  return new Set((Array.isArray(rows) ? rows : []).map((r) => Number(r.vmid)).filter(Number.isInteger));
+}
+
+function poolDefaults() {
+  return { runTool: defaultRunTool, emit: (...a) => defaultEmit(...a), probeSsh: defaultProbeSsh, listClusterVmids: defaultListClusterVmids };
+}
+
 function getPool() {
-  if (!_default) _default = createPool({ runTool: defaultRunTool, emit: (...a) => defaultEmit(...a), probeSsh: defaultProbeSsh });
+  if (!_default) _default = createPool(poolDefaults());
   return _default;
 }
 
 module.exports = {
-  createPool, getPool, setEmitter, PoolError, validatePubkey, validateConfig, assertInRange, inBackupWindow, errorText, defaultFreeFraction,
+  createPool, getPool, poolDefaults, defaultListClusterVmids, setEmitter, PoolError, validatePubkey, validateConfig, assertInRange, inBackupWindow, errorText, defaultFreeFraction,
   bootstrapScript, keyScript, lesseeTag, leaseDescription, parseHostKey, cmd, validateNetwork, rangeAddresses, parseGuestIps, defaultProbeIp, defaultProbeSsh, parseQmList, governedRun, isDenied, defaultRunTool, defaultEmit, APPROVAL_PAUSE_MS, parseGuestIp, NAME_PREFIX, ACTOR_AGENT,
 };

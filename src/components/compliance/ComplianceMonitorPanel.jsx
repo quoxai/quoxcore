@@ -57,12 +57,19 @@ export default function ComplianceMonitorPanel() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  // quox#489: posture is part of the priced AOCL Compliance Suite. A 402 is a
+  // licence state, not a monitor fault, so it gets its own honest message.
+  const [licenceRequired, setLicenceRequired] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     async function load() {
       try {
         const res = await fetch('/collector/api/v1/compliance/monitor/posture', { credentials: 'include' })
+        if (res.status === 402) {
+          if (!cancelled) { setLicenceRequired(true); setData(null); setError(null) }
+          return
+        }
         if (!res.ok) throw new Error(`Posture fetch failed: ${res.status}`)
         const json = await res.json()
         if (!cancelled) { setData(json); setError(null) }
@@ -79,6 +86,13 @@ export default function ComplianceMonitorPanel() {
   if (loading) {
     return <GlassPanel style={{ textAlign: 'center', padding: 40 }}>
       <div style={{ fontFamily: M, fontSize: 11, color: COLORS.subtleText }}>Loading posture…</div>
+    </GlassPanel>
+  }
+
+  if (licenceRequired) {
+    return <GlassPanel style={{ padding: 20 }}>
+      <div style={{ fontFamily: M, fontSize: 11, color: COLORS.white }}>Compliance monitoring needs the AOCL Compliance Suite licence.</div>
+      <div style={{ fontFamily: M, fontSize: 11, color: COLORS.white, marginTop: 6 }}>Evidence is still recorded on this instance; the posture view is part of the Compliance Suite.</div>
     </GlassPanel>
   }
 

@@ -60,7 +60,7 @@ exec 9<>"$LOCK_FILE"
 # A FULL backup must never be lost to the lock (2026-10-25 03:02 Weekly Full was
 # recorded failed after 5s because the 02:00 quick was still running, so the week
 # had no full). A full therefore WAITS for the holder, bounded: at most
-# BACKUP_FULL_LOCK_WAIT_SECS (default 2700: 45 min, so wait plus a ~70 min full stays inside the 180 min container deadline) and never past 07:30 UTC, so it
+# BACKUP_FULL_LOCK_WAIT_SECS (default 2700: 45 min; the scheduled full's container deadline is 6 h since HYP-WEEKLY-FULL, a quick's stays 180 min) and never past 07:30 UTC, so it
 # cannot collide with the Sunday 08:00 UTC PBS window. A quick stays non-blocking.
 # >>> lock-wait (extracted verbatim by the unit test)
 lock_wait_secs() {
@@ -109,6 +109,44 @@ info() { log "INFO" "$*"; }
 warn() { log "WARN" "${YELLOW}$*${NC}"; }
 error() { log "ERROR" "${RED}$*${NC}"; }
 success() { log "OK" "${GREEN}$*${NC}"; }
+
+# >>> component-timing (extracted verbatim by scripts/tests/backup-full-offbox.test.sh)
+# HYP-WEEKLY-FULL (2026-12-14): the weekly full was killed at its container deadline on 12-06 and
+# 12-13 and the failed row kept one bare line, so nobody could tell which step ate the time. Every
+# phase of run_backup now prints `COMPONENT_START: <name>` and `COMPONENT_DONE: <name> seconds=<n>`
+# (auth reads them back when it has to stop a run at the deadline) and the finished ones land in
+# manifest.json .component_timings. Phases after the manifest (compress or offbox-push, cleanup)
+# are in the log lines only, since the manifest is already written by then.
+COMPONENT_TIMES=()
+CURRENT_COMPONENT=""
+CURRENT_COMPONENT_START=0
+component_start() {
+    CURRENT_COMPONENT=$1
+    CURRENT_COMPONENT_START=$(date +%s)
+    info "COMPONENT_START: $1"
+}
+component_end() {
+    local name=${1:-$CURRENT_COMPONENT} end secs
+    end=$(date +%s)
+    secs=$(( end - CURRENT_COMPONENT_START ))
+    COMPONENT_TIMES+=("${name}|${CURRENT_COMPONENT_START}|${end}|${secs}")
+    info "COMPONENT_DONE: ${name} seconds=${secs}"
+    CURRENT_COMPONENT=""
+}
+# component_timings_json: the finished components as [{"name","start","end","seconds"}, ...]
+component_timings_json() {
+    local first=1 e name start end secs
+    printf '['
+    for e in ${COMPONENT_TIMES[@]+"${COMPONENT_TIMES[@]}"}; do
+        IFS='|' read -r name start end secs <<<"$e"
+        [ "$first" = 1 ] || printf ', '
+        first=0
+        printf '{"name": "%s", "start": "%s", "end": "%s", "seconds": %s}' "$name" \
+            "$(date -u -d "@$start" +%Y-%m-%dT%H:%M:%SZ)" "$(date -u -d "@$end" +%Y-%m-%dT%H:%M:%SZ)" "$secs"
+    done
+    printf ']\n'
+}
+# <<< component-timing
 
 # ----------------------------------------------------------------------------
 # STORE LEDGER (2026-09-17, G2d)
@@ -203,6 +241,18 @@ DEGRADED=false
 SKIPPED_REQUIRED=()
 DEGRADED_REASONS=()
 VOLT_SKIP_MSG=""
+AEE_SKIP_MSG=""
+# HYP-BACKUP-DEFERRED (owner card 01M9RE9S46BZXDKY5FJHE10AT1): when the ONLY required component not in
+# the archive is collector_aee_db, skipped by the size guard WITH a fresh verified weekly copy
+# (skip_reason size_guard_weekly, age <= AEE_WEEKLY_MAX_AGE_H), the run is DEFERRED, not plain degraded.
+# DEGRADED stays true (the archive itself is still incomplete, restore/verify treat it the same), the
+# exit code stays EXIT_DEGRADED, and a `DEFERRED: <reason>` line tells backups.js / backupScheduler.js
+# to record status 'deferred' with the weekly copy path, sha256 and ts. Stale or missing weekly copy,
+# or any other missing required component: DEFERRED=false, degraded exactly as before.
+DEFERRED=false
+DEFERRED_REQUIRED=()
+DEFERRED_REASON=""
+AEE_WEEKLY_TS=""
 # classify_degraded — scan STORE_RECORDS (name|kind|file|status|extra) and
 # COMPONENT_RECORDS (name|status|reason). Any REQUIRED name that is not "ok",
 # or never recorded at all, is skipped-required. Sets DEGRADED,
@@ -232,11 +282,47 @@ classify_degraded() {
             SKIPPED_REQUIRED+=("$req")
             if [ "$req" = "volt_db" ] && [ -n "$VOLT_SKIP_MSG" ]; then
                 DEGRADED_REASONS+=("$VOLT_SKIP_MSG")
+            elif [ "$req" = "collector_aee_db" ] && [ -n "$AEE_SKIP_MSG" ]; then
+                DEGRADED_REASONS+=("$AEE_SKIP_MSG")
             else
                 DEGRADED_REASONS+=("${req}: ${found} (${reason:-no reason recorded})")
             fi
         fi
     done
+    classify_deferred
+    return 0
+}
+# classify_deferred: set DEFERRED, DEFERRED_REQUIRED, DEFERRED_REASON from SKIPPED_REQUIRED and the
+# collector_aee_db store record (see the HYP-BACKUP-DEFERRED note above). Pure: no I/O.
+classify_deferred() {
+    DEFERRED=false
+    DEFERRED_REQUIRED=()
+    DEFERRED_REASON=""
+    [ "$DEGRADED" = true ] || return 0
+    [ "${#SKIPPED_REQUIRED[@]}" -eq 1 ] && [ "${SKIPPED_REQUIRED[0]}" = collector_aee_db ] || return 0
+    local rec name status extra wcopy wsha wage
+    for rec in ${STORE_RECORDS[@]+"${STORE_RECORDS[@]}"}; do
+        IFS='|' read -r name _ _ status extra <<< "$rec"
+        [ "$name" = collector_aee_db ] && break
+        name=""
+    done
+    [ "$name" = collector_aee_db ] && [ "$status" = skipped ] || return 0
+    # The fresh-copy reason only; size_guard_weekly_stale never defers.
+    case "$extra" in *'"skip_reason":"size_guard_weekly",'*) ;; *) return 0 ;; esac
+    wcopy=$(printf '%s' "$extra" | sed -n 's/.*"weekly_copy":"\([^"]*\)".*/\1/p')
+    wsha=$(printf '%s' "$extra" | sed -n 's/.*"weekly_sha256":"\([0-9a-f]*\)".*/\1/p')
+    wage=$(printf '%s' "$extra" | sed -n 's/.*"weekly_age_h":\([0-9]*\).*/\1/p')
+    [ -n "$wcopy" ] && [ "${#wsha}" -eq 64 ] && [ -n "$wage" ] || return 0
+    [ "$wage" -le "${AEE_WEEKLY_MAX_AGE_H:-192}" ] || return 0
+    DEFERRED=true
+    DEFERRED_REQUIRED=(collector_aee_db)
+    DEFERRED_REASON="collector_aee_db is in the verified weekly aee copy written ${AEE_WEEKLY_TS:-unknown ts} (${wcopy}, sha256 ${wsha}, ${wage}h old, limit ${AEE_WEEKLY_MAX_AGE_H:-192}h)"
+    return 0
+}
+# deferred_status_line: the machine-readable line backups.js / backupScheduler.js parse; nothing
+# when the run is not deferred.
+deferred_status_line() {
+    [ "$DEFERRED" = true ] && echo "DEFERRED: ${DEFERRED_REASON}"
     return 0
 }
 # <<< degraded-classifier
@@ -250,6 +336,14 @@ json_str_array() {
         out="${out:+${out}, }\"${a}\""
     done
     echo "[${out}]"
+}
+
+# json_str_or_null — one string as a JSON string (same escaping as json_str_array), or null when empty.
+json_str_or_null() {
+    local a=${1:-}
+    [ -n "$a" ] || { echo null; return 0; }
+    a=${a//\\/\\\\}; a=${a//\"/\\\"}
+    echo "\"${a}\""
 }
 
 # Ensure backup directory exists, restrictively — archives contain auth.db
@@ -411,6 +505,72 @@ sqlite_vacuum_verified() {
         && docker exec "$container" timeout "$(( SQLITE_BACKUP_TIMEOUT > 300 ? SQLITE_BACKUP_TIMEOUT : 300 ))" $lp sqlite3 "/tmp/${dbname}.bak" "PRAGMA quick_check" 2>/dev/null | grep -q '^ok$'
 }
 
+# sqlite_vacuum_sidecar <container> <db_path> <dest_dir> <dbname>: VACUUM INTO straight onto the backup disk.
+# A one-shot container shares the service's volumes (--volumes-from) and bind-mounts <dest_dir>, so the copy is
+# written ONCE, to BACKUP_ROOT's disk, and quick_check-verified there. The in-container path stages the whole DB in
+# the service container's /tmp (the root disk) and then writes it again with docker cp: for the 13.8G aee.db on
+# 2026-12-06 that was 13.8G staged on a root disk with 62G free, under a 2400s cap it kept missing (HYPERION).
+# Needs <dest_dir> to be the same path on the docker host (this script runs in the auth container with
+# BACKUP_ROOT bind-mounted at the same path). That is PROBED, not assumed: a marker written here must be visible in
+# the sidecar, else return 2 and the caller uses the in-container path. 0 = verified copy at <dest_dir>/<dbname>.
+sqlite_vacuum_sidecar() {
+    local container=$1 db_path=$2 dest=$3 dbname=$4 image owner t stage stage_root marker d
+    image=$(docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null) || return 2
+    [ -n "$image" ] || return 2
+    # Run as the uid:gid that OWNS the database file, never root. The image's own USER is not enough: the collector
+    # image has none and drops privileges at runtime with gosu, which --entrypoint sh skips, so an empty USER would
+    # run this as root with write access to every service volume, and a root sqlite3 could create a root-owned
+    # -wal/-shm the service then cannot open (VULCAN 2026-12-06). Unknown or root owner: refuse, use the old path.
+    owner=$(docker exec "$container" stat -c '%u:%g' "$db_path" 2>/dev/null) || owner=""
+    case "$owner" in ''|0:*|*[!0-9:]*) return 2 ;; esac
+    # Staging lives in BACKUP_ROOT, OUTSIDE the run dir: the archive only tars the run dir and the reaper only
+    # matches '20*', so a killed run's half copy is never archived; stale ones (dead pid) are removed here.
+    stage_root=$(dirname "$BACKUP_DIR")
+    for d in "$stage_root"/.sidecar-stage-*; do
+        [ -d "$d" ] || continue
+        # /proc, not kill -0: kill -0 fails with EPERM for a live process of another user, which reads as dead
+        [ -d "/proc/${d##*-}" ] || rm -rf "$d"
+    done
+    stage="$stage_root/.sidecar-stage-$$"
+    # The owner uid cannot write the 0700 backup tree; this one dir inside it can, and nothing else on the host
+    # can reach it through the 0700 parent. The copy is created 0600 (umask 077), and once verified it is handed to
+    # THIS script's group as 0640: the owner uid made it, so only it may chgrp/chmod it, and the backup user (a
+    # different uid) must still read it for the archive. Readable by the db's owner + the backup group, nobody else.
+    mkdir -p "$stage" 2>/dev/null && chmod 0777 "$stage" 2>/dev/null || { rm -rf "$stage"; return 2; }
+    marker="probe-$$"
+    if ! docker run --rm --network none --entrypoint sh --user "$owner" -v "$stage:/qbk" "$image" -c "touch /qbk/$marker" >/dev/null 2>&1 \
+       || [ ! -f "$stage/$marker" ]; then
+        rm -rf "$stage"
+        return 2
+    fi
+    rm -f "$stage/$marker" "$dest/$dbname"
+    t=$SQLITE_BACKUP_TIMEOUT
+    # Hand the copy to this script's group only when it runs as a normal user: as root the group would be gid 0 (a
+    # needless root group in the sidecar), and root reads the owner's 0600 copy anyway (VULCAN nit, 2026-12-06).
+    local hand_gid="" ; local -a grp=()
+    if [ "$(id -u)" != 0 ]; then hand_gid=$(id -g); grp=(--group-add "$hand_gid"); fi
+    # One sidecar does copy + check, so the timeout runs INSIDE it (see the orphan note in backup_sqlite). The
+    # source is opened -readonly: VACUUM INTO needs no write to it, and a missing -wal/-shm then fails the copy
+    # instead of being created.
+    # shellcheck disable=SC2016  # $LP and $1..$4 are expanded by the sidecar's sh, not here
+    docker run --rm --network none --entrypoint sh --user "$owner" ${grp[@]+"${grp[@]}"} --volumes-from "$container" -v "$stage:/qbk" "$image" -c '
+        umask 077; LP=""; command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1 && LP="ionice -c3"
+        command -v nice >/dev/null 2>&1 && LP="$LP nice -n 19"
+        timeout "$1" $LP sqlite3 -readonly "$2" "VACUUM INTO '"'"'/qbk/$3'"'"'" || { echo "vacuum failed or timed out after $1s" >&2; exit 1; }
+        r=$(timeout "$4" $LP sqlite3 -readonly "/qbk/$3" "PRAGMA quick_check") || { echo "quick_check did not finish" >&2; exit 1; }
+        [ "$r" = ok ] || { echo "quick_check: $r" | head -3 >&2; exit 1; }
+        [ -z "$5" ] || { chgrp "$5" "/qbk/$3" && chmod 640 "/qbk/$3"; } || { echo "could not hand the copy to the backup group $5" >&2; exit 1; }' \
+        sh "$t" "$db_path" "$dbname" "$(( t > 300 ? t : 300 ))" "$hand_gid" >/dev/null 2>"$dest/.sidecar-$dbname.err"
+    local rc=$?
+    if [ "$rc" -ne 0 ] || ! mv -f "$stage/$dbname" "$dest/$dbname" 2>>"$dest/.sidecar-$dbname.err"; then
+        warn "sidecar VACUUM INTO for $dbname did not verify (exit $rc): $(head -c 300 "$dest/.sidecar-$dbname.err" 2>/dev/null)"
+        rm -rf "$stage" "$dest/$dbname" "$dest/.sidecar-$dbname.err"
+        return 1
+    fi
+    rm -rf "$stage" "$dest/.sidecar-$dbname.err"
+    return 0
+}
+
 backup_sqlite() {
     local name=$1
     local container=$2
@@ -471,8 +631,18 @@ backup_sqlite() {
     # 2026-08-21 the nightly logged green while the aee.db it shipped failed
     # integrity_check (rowid disorder from a mid-write file copy): a backup
     # that is not restore-verified is a hope, not a backup.
-    local verified=false
-    if sqlite_vacuum_verified "$container" "$db_path" "$dbname"; then
+    local verified=false sidecar_rc=0
+    # `|| sidecar_rc=$?`, never `; rc=$?`: under set -e a bare non-zero return would end the whole backup run
+    sqlite_vacuum_sidecar "$container" "$db_path" "$dest" "$dbname" || sidecar_rc=$?
+    if [ "$sidecar_rc" -eq 0 ]; then
+        record_store "$name" "sqlite" "databases/$dbname" "ok" "${meta},\"verified\":true,\"method\":\"sidecar\""
+        success "Backed up $name (VACUUM INTO via sidecar onto the backup disk, quick_check ok, $(du -sh "$dest/$dbname" | cut -f1))"
+        return 0
+    fi
+    [ "$sidecar_rc" -eq 2 ] && info "$name - sidecar path not available here (backup dir not shared with the docker host); using the in-container copy"
+    if [ "$sidecar_rc" -eq 1 ]; then
+        : # the sidecar already ran VACUUM INTO for the full timeout; a second in-container try doubles the disk load
+    elif sqlite_vacuum_verified "$container" "$db_path" "$dbname"; then
         verified=true
     elif [ -n "$service" ] && ! container_still "$container" "$service"; then
         # The container was recreated under us (a rebuild mid-backup). Wait
@@ -515,6 +685,119 @@ backup_sqlite() {
     fi
 }
 # <<< sqlite-capture
+
+# >>> aee-size-guard (extracted verbatim by scripts/tests/backup-aee-weekly.test.sh)
+# AEE SIZE GUARD (VOLT-RETENTION-9, HYPERION 2026-12-07).
+#
+# aee.db reached 13.96GB. Its sidecar VACUUM INTO + quick_check cannot finish
+# inside the size-scaled cap (200s per started GiB, ~2800s): a hand run at
+# ionice -c2 -n7 with an 18000s cap took 13503s. So every nightly spent ~47
+# minutes of disk IO on a copy that was always going to time out, then fell to
+# the raw file+WAL fallback, CONSISTENCY NOT VERIFIED. Above
+# AEE_SIDECAR_MAX_BYTES the nightly does not try at all; the verified copy is
+# made by the weekly job (scripts/backup-aee-weekly.sh, Saturday 12:00 UTC)
+# into AEE_WEEKLY_ROOT, and this run only points at the newest one.
+#
+# This run cannot see AEE_WEEKLY_ROOT: it runs in the auth container, which
+# bind-mounts /opt/quoxcore but not /srv/big. So the weekly job also writes a
+# small pointer file, AEE_WEEKLY_POINTER, under /opt/quoxcore (readable here), and this
+# guard reads THAT (age from its ts), never a scan of AEE_WEEKLY_ROOT. Missing
+# pointer = no verified weekly copy; unparsable pointer = the same, plus a warn.
+#
+# Modelled on the volt.db guard: the skip is LOUD and RECORDED, the run stays
+# DEGRADED, and the raw file+WAL fallback is never used for a guarded aee.db
+# (an unverified 14GB copy is the artefact this guard exists to stop making).
+AEE_SIDECAR_MAX_BYTES=${AEE_SIDECAR_MAX_BYTES:-$((6 * 1024 * 1024 * 1024))}
+AEE_WEEKLY_ROOT=${AEE_WEEKLY_ROOT:-/srv/big/aee-weekly}
+# A weekly copy older than this is stale (VULCAN 2026-12-07: alert past 8 days).
+AEE_WEEKLY_MAX_AGE_H=${AEE_WEEKLY_MAX_AGE_H:-192}
+AEE_WEEKLY_POINTER=${AEE_WEEKLY_POINTER:-/opt/quoxcore/.quox-aee-weekly/aee-weekly-latest.json}
+AEE_SKIPPED_BYTES=0
+
+# aee_weekly_latest <root>: the HOST-side definition of a verified weekly copy,
+# used by backup-aee-weekly.sh to check the copy before it writes the pointer
+# (this nightly reads only the pointer). Print "dir|sha256|age_h" for the newest VERIFIED
+# weekly copy (aee.db, aee.db.sha256 holding 64 hex, verified.json all present),
+# age from verified.json's mtime. Nothing printed, return 1, if there is none.
+aee_weekly_latest() {
+    local root=$1 d sha now ts
+    [ -d "$root" ] || return 1
+    now=$(date +%s)
+    # Stamp dirs sort by name; newest first. Partial runs have no verified.json.
+    for d in $(ls -1d "$root"/20*/ 2>/dev/null | sort -r); do
+        d=${d%/}
+        [ -f "$d/verified.json" ] && [ -f "$d/aee.db.sha256" ] && [ -f "$d/aee.db" ] || continue
+        sha=$(cut -d' ' -f1 "$d/aee.db.sha256" 2>/dev/null)
+        case "$sha" in *[!0-9a-f]*|'') continue ;; esac
+        [ "${#sha}" -eq 64 ] || continue
+        ts=$(stat -c %Y "$d/verified.json" 2>/dev/null) || continue
+        echo "${d}|${sha}|$(( (now - ts) / 3600 ))"
+        return 0
+    done
+    return 1
+}
+
+# aee_weekly_pointer <file>: print "path|sha256|age_h" from the pointer the
+# weekly job writes after a verified copy. Return 1 with nothing printed when
+# the file is absent, 2 when it exists but path, a 64 hex sha256 or a parsable
+# ts cannot be read from it. Plain sed, no jq: the auth image has none.
+aee_weekly_pointer() {
+    local f=$1 body path sha ts epoch now
+    [ -f "$f" ] || return 1
+    body=$(tr -d '\n' < "$f" 2>/dev/null) || return 2
+    path=$(printf '%s' "$body" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    sha=$(printf '%s' "$body" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p')
+    ts=$(printf '%s' "$body" | sed -n 's/.*"ts"[[:space:]]*:[[:space:]]*"\([0-9TZ:-]*\)".*/\1/p')
+    [ -n "$path" ] && [ "${#sha}" -eq 64 ] && [ -n "$ts" ] || return 2
+    ts=${ts%Z}
+    epoch=$(date -u -d "${ts/T/ }" +%s 2>/dev/null) || return 2
+    now=$(date +%s)
+    echo "${path}|${sha}|$(( (now - epoch) / 3600 ))"
+    return 0
+}
+
+# aee_size_guard <container>: 0 when aee.db is over AEE_SIDECAR_MAX_BYTES and
+# the store has been recorded here (the caller must NOT copy it), 1 when the
+# caller should run backup_sqlite as before (under the cap, or size unknown).
+aee_size_guard() {
+    local container=$1 bytes latest wdir wsha wage meta pointer=""
+    AEE_WEEKLY_TS=""
+    bytes=$(docker exec "$container" stat -c %s /var/lib/quox/aee.db 2>/dev/null || echo 0)
+    case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+    [ "$bytes" -gt "$AEE_SIDECAR_MAX_BYTES" ] || return 1
+    AEE_SKIPPED_BYTES=$bytes
+    meta="\"service\":\"collector\",\"path\":\"/var/lib/quox/aee.db\""
+    local gb
+    gb=$(awk -v b="$bytes" 'BEGIN{printf "%.1f", b/1073741824}')
+    local prc=0
+    latest=$(aee_weekly_pointer "$AEE_WEEKLY_POINTER") || prc=$?
+    if [ "$prc" -eq 0 ]; then
+        IFS='|' read -r wdir wsha wage <<< "$latest"
+        # The pointer's own ts (already validated by aee_weekly_pointer), for the DEFERRED reason.
+        AEE_WEEKLY_TS=$(tr -d '\n' < "$AEE_WEEKLY_POINTER" 2>/dev/null | sed -n 's/.*"ts"[[:space:]]*:[[:space:]]*"\([0-9TZ:-]*\)".*/\1/p')
+    elif [ "$prc" -eq 2 ]; then
+        warn "aee weekly pointer $AEE_WEEKLY_POINTER is unparsable (needs path, a 64 hex sha256 and ts); treating it as no verified weekly copy"
+    fi
+    if [ -n "${wdir:-}" ] && [ "$wage" -le "$AEE_WEEKLY_MAX_AGE_H" ]; then
+        pointer=",\"weekly_copy\":\"${wdir}\",\"weekly_sha256\":\"${wsha}\",\"weekly_age_h\":${wage}"
+        record_store "collector_aee_db" "sqlite" "databases/aee.db" "skipped" "${meta},\"skip_reason\":\"size_guard_weekly\",\"skipped_bytes\":${bytes}${pointer}"
+        AEE_SKIP_MSG="collector_aee_db NOT IN THIS ARCHIVE (${gb}GB > AEE_SIDECAR_MAX_BYTES); newest verified weekly copy ${wdir} is ${wage}h old"
+        warn "$AEE_SKIP_MSG"
+        warn "  The rest of this backup will complete, marked DEGRADED. aee.db is only in the weekly copy."
+    else
+        record_store "collector_aee_db" "sqlite" "databases/aee.db" "skipped" "${meta},\"skip_reason\":\"size_guard_weekly_stale\",\"skipped_bytes\":${bytes}"
+        if [ -n "${wdir:-}" ]; then
+            AEE_SKIP_MSG="collector_aee_db NOT BACKED UP (${gb}GB > AEE_SIDECAR_MAX_BYTES) and the weekly aee copy is STALE (${wdir}, ${wage}h old > ${AEE_WEEKLY_MAX_AGE_H}h)"
+        else
+            AEE_SKIP_MSG="collector_aee_db NOT BACKED UP (${gb}GB > AEE_SIDECAR_MAX_BYTES) and there is NO verified weekly aee copy (no usable pointer at ${AEE_WEEKLY_POINTER})"
+        fi
+        warn "$AEE_SKIP_MSG"
+        warn "  The rest of this backup will complete, marked DEGRADED. THERE IS NO CURRENT VERIFIED COPY OF aee.db."
+        warn "  Check quox-aee-weekly.timer / scripts/backup-aee-weekly.sh, or raise AEE_SIDECAR_MAX_BYTES (QuoxPlan VOLT-RETENTION)."
+    fi
+    return 0
+}
+# <<< aee-size-guard
 
 # backup_sqlite_host — safe SQLite backup for host-accessible databases
 # Usage: backup_sqlite_host <name> <host_db_path>
@@ -705,10 +988,11 @@ backup_databases() {
         record_store "auth_db" "sqlite" "databases/auth.db" "skipped" "\"service\":\"auth\",\"path\":\"/var/lib/quox/auth.db\""
     }
 
-    # 2. Collector AEE DB (container SQLite)
+    # 2. Collector AEE DB (container SQLite). Over AEE_SIDECAR_MAX_BYTES it is
+    # not copied here at all; see aee_size_guard (VOLT-RETENTION-9).
     local collector_ctr
     collector_ctr=$(get_container "collector" || wait_for_service "collector") && \
-        backup_sqlite "collector_aee_db" "$collector_ctr" "/var/lib/quox/aee.db" "collector" || {
+        { aee_size_guard "$collector_ctr" || backup_sqlite "collector_aee_db" "$collector_ctr" "/var/lib/quox/aee.db" "collector"; } || {
         warn "Skipping collector_aee_db — container not found"
         record_store "collector_aee_db" "sqlite" "databases/aee.db" "skipped" "\"service\":\"collector\",\"path\":\"/var/lib/quox/aee.db\""
     }
@@ -1303,6 +1587,10 @@ create_json_manifest() {
   "degraded": ${DEGRADED},
   "skipped_required": $(json_str_array ${SKIPPED_REQUIRED[@]+"${SKIPPED_REQUIRED[@]}"}),
   "degraded_reasons": $(json_str_array ${DEGRADED_REASONS[@]+"${DEGRADED_REASONS[@]}"}),
+  "deferred": ${DEFERRED},
+  "deferred_required": $(json_str_array ${DEFERRED_REQUIRED[@]+"${DEFERRED_REQUIRED[@]}"}),
+  "deferred_reason": $(json_str_or_null "$DEFERRED_REASON"),
+  "component_timings": $(component_timings_json),
   "stores": [
 ${STORES_JSON}
   ],
@@ -1310,7 +1598,7 @@ ${STORES_JSON}
     "auth_db": { "file": "databases/auth.db", "users": $users, "checksum": "$auth_sha" },
     "memory_db": { "file": "databases/memory.db", "memories": $memories, "checksum": "$mem_sha" },
     "tasks_db": { "file": "databases/tasks.db", "objectives": $objectives, "tasks": $tasks, "checksum": "$tasks_sha" },
-    "aee_db": { "file": "databases/aee.db", "envelopes": $envelopes, "checksum": "$aee_sha" },
+    "aee_db": { "file": "databases/aee.db", "envelopes": $envelopes, "checksum": "$aee_sha", "skipped_bytes": ${AEE_SKIPPED_BYTES:-0} },
     "volt_db": { "file": "databases/volt.db", "entries": $volt_entries, "checksum": "$volt_sha", "skipped_bytes": ${VOLT_SKIPPED_BYTES:-0} },
     "ward_db": { "file": "databases/ward.db", "receipts": $ward_entries, "checksum": "$ward_sha" },
     "feedback_db": { "file": "databases/feedback.db", "checksum": "$fb_sha" },
@@ -1450,13 +1738,20 @@ ensure_space_for_backup() {
 # <<< retention
 
 # >>> encryption
-# Sets BACKUP_ENCRYPT (1/0), AGE_RECIPIENT_ARGS (-r age1... pairs) and
+# Sets BACKUP_ENCRYPT (1/0), AGE_RECIPIENT_ARGS (-r age1... pairs),
+# BACKUP_AGE_PQ (1 when the recipients are post-quantum) and
 # BACKUP_ENCRYPT_REASON (why not encrypted). Returns non-zero ONLY when a
 # recipients file is configured but cannot be honoured; a missing file is a
 # plaintext run with a warning, never a failed backup.
+#
+# Post-quantum (TRUST-LAYER-PQC D3): an age1pq1... line is a hybrid
+# ML-KEM-768+X25519 recipient (age 1.3.0 or later), so an archive harvested
+# today stays sealed against a future quantum computer. age refuses to mix
+# post-quantum and classic recipients in one run, so moving to post-quantum
+# REPLACES the age1... line; a mixed file is refused here, before any work.
 resolve_backup_encryption() {
-    local f="${BACKUP_AGE_RECIPIENTS:-/opt/quoxcore/.config/quox/backup-age-recipients.txt}" line n=0 other=0
-    AGE_RECIPIENT_ARGS=(); BACKUP_ENCRYPT=0; BACKUP_ENCRYPT_REASON=""; BACKUP_AGE_RECIPIENT_COUNT=0
+    local f="${BACKUP_AGE_RECIPIENTS:-/opt/quoxcore/.config/quox/backup-age-recipients.txt}" line n=0 pq=0 other=0
+    AGE_RECIPIENT_ARGS=(); BACKUP_ENCRYPT=0; BACKUP_ENCRYPT_REASON=""; BACKUP_AGE_RECIPIENT_COUNT=0; BACKUP_AGE_PQ=0
     if [ ! -e "$f" ]; then
         BACKUP_ENCRYPT_REASON="no age recipients file at $f"
         return 0
@@ -1468,7 +1763,9 @@ resolve_backup_encryption() {
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%%#*}"; line="${line//[[:space:]]/}"
         [ -n "$line" ] || continue
-        if [[ "$line" =~ ^age1[0-9a-z]{58}$ ]]; then
+        if [[ "$line" =~ ^age1pq1[0-9a-z]+$ ]] && [ "${#line}" -ge 1000 ]; then
+            AGE_RECIPIENT_ARGS+=(-r "$line"); n=$((n + 1)); pq=$((pq + 1))
+        elif [[ "$line" =~ ^age1[0-9a-z]{58}$ ]]; then
             AGE_RECIPIENT_ARGS+=(-r "$line"); n=$((n + 1))
         else
             other=$((other + 1))
@@ -1485,11 +1782,300 @@ resolve_backup_encryption() {
         error "Archive encryption is configured ($n recipient(s) in $f) but the age binary is not installed here, so this run would be plaintext. Refusing. Fix: rebuild the auth image (services/auth/Dockerfile installs age)."
         return 1
     fi
+    if [ "$pq" -gt 0 ]; then
+        if [ "$pq" -lt "$n" ]; then
+            error "$f mixes $pq post-quantum (age1pq1) and $((n - pq)) classic (age1) recipient(s). age cannot mix post-quantum and classic recipients (the file would stay open to a quantum computer through the classic one), so this run would fail. Refusing. Fix: keep only the age1pq1 line(s); keep the old private key offline until the classic archives age out."
+            return 1
+        fi
+        local ver major minor
+        ver=$(age --version 2>/dev/null | head -n 1); ver="${ver#v}"
+        major=$(sed -nE 's/^([0-9]+)\.([0-9]+).*/\1/p' <<<"$ver"); minor=$(sed -nE 's/^([0-9]+)\.([0-9]+).*/\2/p' <<<"$ver")
+        if [ -z "$major" ] || [ -z "$minor" ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 3 ]; } || [ "$major" -lt 1 ]; then
+            error "$f holds a post-quantum age1pq1 recipient, which needs age 1.3.0 or later, but the installed age reports '${ver:-nothing}'. Refusing. Fix: rebuild the auth image (services/auth/Dockerfile pins a 1.3+ age release)."
+            return 1
+        fi
+        BACKUP_AGE_PQ=1
+    fi
     BACKUP_ENCRYPT=1
     BACKUP_AGE_RECIPIENT_COUNT=$n
     return 0
 }
 # <<< encryption
+
+# >>> full-offbox (extracted verbatim by scripts/tests/backup-full-offbox.test.sh)
+# HYP-WEEKLY-FULL (owner card 01M9TD7R93WWZNB2WKPTK4KMSH, 2026-12-14): stream the weekly FULL off-box.
+#
+# Oct 25 to Nov 29 the scheduled weekly full refused to start (66G free, the precheck wanted 2x the
+# ~55G of data: the staged copy AND the local archive). This path stages once and pushes the staged
+# directory to backup-01 as full.pxar (plus meta.pxar holding only manifest.json and MANIFEST.txt), so the
+# local need is the staging alone and no local archive is written.
+#
+# When: only a --full run that the scheduler asked for (BACKUP_OFFBOX=1; manual and quick runs never),
+# and only when BACKUP_FULL_OFFBOX_ENV_FILE (~/.config/quox/pbs-full-weekly.env) exists. No env file:
+# "off-box full not configured" and the run does exactly what it did before. An env file that is
+# present but not usable (mode, owner, a key missing, client or image not pinned, egress fence not
+# confirmed, archive encryption configured but no PBS key) is a WARN naming why, and the run again
+# writes the local archive as before (so the old precheck applies). The env file is SEPARATE from the
+# aee push's (pbs-aee-weekly.env) and names its own namespace, so it never needs the aee token's rights.
+#
+# How: the same one-shot sidecar as scripts/backup-aee-offbox.sh (pinned debian image, --pull never,
+# network quox-pbs-egress, read-only rootfs, all caps dropped, no-new-privileges, the runner's uid:gid,
+# the pinned static proxmox-backup-client mounted read-only, credentials by --env-file only, never in
+# argv or the log, rate limited). Paths given to docker -v are HOST paths, so the staging and the work
+# dir both live under BACKUP_ROOT (the job container sees BACKUP_ROOT at the same path as the host),
+# and the egress marker (/run/quox on the host) is read through the sidecar when this container
+# cannot see it.
+#
+# Encryption FAILS CLOSED (VULCAN on 1b97bdc79): plaintext never goes off-box. The push needs the PBS
+# client key (BACKUP_FULL_OFFBOX_KEYFILE, ~/.config/quox/pbs-full-weekly.key, 0600, owned by the runner)
+# and always uses --crypt-mode encrypt; no key = refuse, log why, write the local archive as before.
+#
+# Pins: the client path + sha256 and the image are the pinned values below. The BACKUP_FULL_OFFBOX_CLIENT,
+# _CLIENT_SHA256 and _IMAGE overrides are honoured ONLY when FULL_OFFBOX_TEST_OVERRIDES=1 (the bash test
+# harness). That name is not a BACKUP_/QUOX_ name, so the detached job container never receives it, and
+# the scheduler's child-process fallback drops it (scheduledChildEnv).
+#
+# Window: the push never STARTS at or after 07:30 UTC (the PBS window is 08:00-11:00 UTC). Checked when
+# deciding (before staging) and again just before the push; a late push is skipped and the run writes
+# the local archive instead, if the disk can hold it (else it fails and says so).
+#
+# Verify: `snapshot list` must show a host/<id> snapshot at or after the push start carrying full.pxar
+# and meta.pxar, then meta.pxar alone is restored and manifest.json compared byte for byte. Success
+# writes full-offbox-latest.json in BACKUP_ROOT and prints
+#   Off-box archive: pbs:<ns>:<snapshot> bytes=<staged bytes> manifest_sha256=<hex> encrypted=<bool>
+# which auth records as the run's archive. A failure writes full-offbox-last-failure.json, removes the
+# staging (it holds secrets) and fails the run; the next weekly run tries again.
+FULL_OFFBOX_PBS_CLIENT_VERSION="3.4.7-1"
+FULL_OFFBOX_PBS_CLIENT_BIN_SHA256="2803afb565f1d123f3cb49f3449ed444700cb2ec404efecdc671b1e706721450"
+FULL_OFFBOX_ENV_FILE="${BACKUP_FULL_OFFBOX_ENV_FILE:-/opt/quoxcore/.config/quox/pbs-full-weekly.env}"
+FULL_OFFBOX_KEYFILE="${BACKUP_FULL_OFFBOX_KEYFILE:-/opt/quoxcore/.config/quox/pbs-full-weekly.key}"
+FULL_OFFBOX_EGRESS_MARKER="${BACKUP_FULL_OFFBOX_EGRESS_MARKER:-/run/quox/pbs-egress.marker}"
+FULL_OFFBOX_BOOT_ID_FILE="${BACKUP_FULL_OFFBOX_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+FULL_OFFBOX_MARKER_MAX_AGE_S="${BACKUP_FULL_OFFBOX_MARKER_MAX_AGE_S:-1200}"
+FULL_OFFBOX_NETWORK="${BACKUP_FULL_OFFBOX_NETWORK:-quox-pbs-egress}"
+FULL_OFFBOX_RATE="${BACKUP_FULL_OFFBOX_RATE:-31457280}"
+FULL_OFFBOX_ID="${BACKUP_FULL_OFFBOX_ID:-quox-full}"
+FULL_OFFBOX_IMAGE="debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+FULL_OFFBOX_CLIENT="/opt/quoxcore/.local/lib/pbs-client/${FULL_OFFBOX_PBS_CLIENT_VERSION}/proxmox-backup-client"
+FULL_OFFBOX_CLIENT_SHA256="$FULL_OFFBOX_PBS_CLIENT_BIN_SHA256"
+if [ "${FULL_OFFBOX_TEST_OVERRIDES:-0}" = 1 ]; then
+    FULL_OFFBOX_IMAGE="${BACKUP_FULL_OFFBOX_IMAGE:-$FULL_OFFBOX_IMAGE}"
+    FULL_OFFBOX_CLIENT="${BACKUP_FULL_OFFBOX_CLIENT:-$FULL_OFFBOX_CLIENT}"
+    FULL_OFFBOX_CLIENT_SHA256="${BACKUP_FULL_OFFBOX_CLIENT_SHA256:-$FULL_OFFBOX_CLIENT_SHA256}"
+fi
+# The latest UTC time of day (minutes after midnight) a push may START: 07:30.
+FULL_OFFBOX_CUTOFF_MIN=450
+FULL_OFFBOX=0
+FULL_OFFBOX_NS=""
+FULL_OFFBOX_CRYPT="encrypt"
+FULL_OFFBOX_WHY=""
+
+full_offbox_now() { date -u +%s; }
+
+# 0 while a push may still start (before 07:30 UTC on the current UTC day). Sets FULL_OFFBOX_WHY.
+full_offbox_window_ok() {
+    local now mins
+    now=$(full_offbox_now)
+    mins=$(( (now % 86400) / 60 ))
+    if [ "$mins" -ge "$FULL_OFFBOX_CUTOFF_MIN" ]; then
+        FULL_OFFBOX_WHY="it would start at $(date -u -d "@$now" +%H:%M) UTC, at or after the 07:30 UTC cutoff (PBS window 08:00-11:00 UTC)"
+        return 1
+    fi
+    return 0
+}
+
+# A secret-holding file: regular, not a symlink, 0600, owned by the runner. Sets FULL_OFFBOX_WHY.
+full_offbox_private_file_ok() {
+    local f=$1 what=$2 mode owner
+    [ -e "$f" ] || { FULL_OFFBOX_WHY="$what $f missing"; return 1; }
+    { [ ! -L "$f" ] && [ -f "$f" ]; } || { FULL_OFFBOX_WHY="$what $f is not a regular file"; return 1; }
+    mode=$(stat -c %a "$f"); owner=$(stat -c %u "$f")
+    [ "$mode" = 600 ] || { FULL_OFFBOX_WHY="$what $f is mode $mode, not 600"; return 1; }
+    [ "$owner" = "$(id -u)" ] || { FULL_OFFBOX_WHY="$what $f is owned by uid $owner, not the runner ($(id -u))"; return 1; }
+    return 0
+}
+
+# The egress marker lives in /run/quox on the HOST; a job container reads it through the sidecar
+# (no network, read-only). Prints the marker JSON or nothing.
+full_offbox_read_marker() {
+    if [ -r "$FULL_OFFBOX_EGRESS_MARKER" ]; then
+        cat "$FULL_OFFBOX_EGRESS_MARKER" 2>/dev/null
+        return 0
+    fi
+    docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user "$(id -u):$(id -g)" -v "$FULL_OFFBOX_EGRESS_MARKER:/marker.json:ro" \
+        "$FULL_OFFBOX_IMAGE" cat /marker.json 2>/dev/null || true
+}
+
+# Same fence check as backup-aee-offbox.sh: the network exists with the recorded subnet, and the
+# marker the root setup run writes is from this boot and re-confirmed within the max age.
+full_offbox_egress_ok() {
+    local net_subnet marker m_net m_subnet m_boot m_checked boot age
+    net_subnet=$(docker network inspect "$FULL_OFFBOX_NETWORK" --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null) \
+        || { FULL_OFFBOX_WHY="docker network $FULL_OFFBOX_NETWORK does not exist"; return 1; }
+    [ -n "$net_subnet" ] || { FULL_OFFBOX_WHY="docker network $FULL_OFFBOX_NETWORK has no subnet"; return 1; }
+    marker=$(full_offbox_read_marker)
+    [ -n "$marker" ] || { FULL_OFFBOX_WHY="egress marker $FULL_OFFBOX_EGRESS_MARKER missing (egress rules not confirmed this boot)"; return 1; }
+    IFS='|' read -r m_net m_subnet m_boot m_checked <<< "$(jq -r '[.network, .subnet, .boot_id, .checked_at] | map(. // "" | tostring) | join("|")' <<<"$marker" 2>/dev/null)"
+    boot=$(cat "$FULL_OFFBOX_BOOT_ID_FILE" 2>/dev/null)
+    [ "$m_net" = "$FULL_OFFBOX_NETWORK" ] || { FULL_OFFBOX_WHY="egress marker names network '$m_net', not $FULL_OFFBOX_NETWORK"; return 1; }
+    [ "$m_subnet" = "$net_subnet" ] || { FULL_OFFBOX_WHY="egress marker subnet '$m_subnet' != network subnet $net_subnet"; return 1; }
+    { [ -n "$boot" ] && [ "$m_boot" = "$boot" ]; } || { FULL_OFFBOX_WHY="egress marker is from another boot"; return 1; }
+    [[ "$m_checked" =~ ^[0-9]+$ ]] || { FULL_OFFBOX_WHY="egress marker has no checked_at"; return 1; }
+    age=$(( $(date +%s) - m_checked ))
+    [ "$age" -ge -60 ] || { FULL_OFFBOX_WHY="egress marker checked_at is in the future (${age}s)"; return 1; }
+    [ "$age" -le "$FULL_OFFBOX_MARKER_MAX_AGE_S" ] \
+        || { FULL_OFFBOX_WHY="egress marker checked_at is ${age}s old (> ${FULL_OFFBOX_MARKER_MAX_AGE_S}s): stale fence check"; return 1; }
+    return 0
+}
+
+# Every precondition, cheapest first. Sets FULL_OFFBOX_NS, FULL_OFFBOX_CRYPT, or FULL_OFFBOX_WHY.
+full_offbox_ready() {
+    local t key got ns
+    for t in docker jq sha256sum stat du; do
+        command -v "$t" >/dev/null 2>&1 || { FULL_OFFBOX_WHY="$t not found"; return 1; }
+    done
+    full_offbox_private_file_ok "$FULL_OFFBOX_ENV_FILE" "env file" || return 1
+    for key in PBS_REPOSITORY PBS_PASSWORD PBS_FINGERPRINT PBS_NAMESPACE; do
+        grep -q "^${key}=." "$FULL_OFFBOX_ENV_FILE" || { FULL_OFFBOX_WHY="env file $FULL_OFFBOX_ENV_FILE has no ${key}= line"; return 1; }
+    done
+    # The one key read from the file: the namespace, not a secret.
+    ns=$(sed -n 's/^PBS_NAMESPACE=//p' "$FULL_OFFBOX_ENV_FILE" | head -1)
+    [[ "$ns" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ ]] || { FULL_OFFBOX_WHY="PBS_NAMESPACE is not a plain namespace path"; return 1; }
+    # Fail closed: no PBS key, no push (never plaintext off-box).
+    full_offbox_private_file_ok "$FULL_OFFBOX_KEYFILE" "PBS key file" \
+        || { FULL_OFFBOX_WHY="the push must encrypt and refuses plaintext, but: ${FULL_OFFBOX_WHY}"; return 1; }
+    FULL_OFFBOX_CRYPT="encrypt"
+    [ -f "$FULL_OFFBOX_CLIENT" ] || { FULL_OFFBOX_WHY="client $FULL_OFFBOX_CLIENT missing (run scripts/fetch-pbs-client-static.sh)"; return 1; }
+    got=$(sha256sum "$FULL_OFFBOX_CLIENT" | cut -d' ' -f1)
+    [ "$got" = "$FULL_OFFBOX_CLIENT_SHA256" ] || { FULL_OFFBOX_WHY="client $FULL_OFFBOX_CLIENT sha256 $got != pinned $FULL_OFFBOX_CLIENT_SHA256"; return 1; }
+    [[ "$FULL_OFFBOX_IMAGE" == *@sha256:* ]] || { FULL_OFFBOX_WHY="image $FULL_OFFBOX_IMAGE is not pinned by digest"; return 1; }
+    docker image inspect "$FULL_OFFBOX_IMAGE" >/dev/null 2>&1 \
+        || { FULL_OFFBOX_WHY="image $FULL_OFFBOX_IMAGE not present locally (never pulled here; pull it once by digest)"; return 1; }
+    full_offbox_egress_ok || return 1
+    FULL_OFFBOX_NS=$ns
+    return 0
+}
+
+# Decide, before the free-space precheck, whether this run streams off-box. Never fails the run.
+resolve_full_offbox() {
+    FULL_OFFBOX=0; FULL_OFFBOX_NS=""; FULL_OFFBOX_CRYPT="encrypt"; FULL_OFFBOX_WHY=""
+    [ "${BACKUP_MODE:-full}" = full ] || return 0
+    if [ "${BACKUP_OFFBOX:-0}" != 1 ]; then
+        info "off-box full not requested for this run; writing the local archive"
+        return 0
+    fi
+    if [ ! -e "$FULL_OFFBOX_ENV_FILE" ] && [ ! -L "$FULL_OFFBOX_ENV_FILE" ]; then
+        info "off-box full not configured (no ${FULL_OFFBOX_ENV_FILE}); writing the local archive as before"
+        return 0
+    fi
+    if ! full_offbox_window_ok; then
+        warn "off-box full skipped: ${FULL_OFFBOX_WHY}; writing the local archive as before"
+        return 0
+    fi
+    if ! full_offbox_ready; then
+        warn "off-box full configured but NOT usable: ${FULL_OFFBOX_WHY}; writing the local archive as before"
+        FULL_OFFBOX_NS=""
+        return 0
+    fi
+    FULL_OFFBOX=1
+    info "off-box full: the staged backup streams to PBS namespace ${FULL_OFFBOX_NS} (crypt-mode ${FULL_OFFBOX_CRYPT}, ${FULL_OFFBOX_NETWORK}, ${FULL_OFFBOX_RATE} B/s); no local archive"
+}
+
+# pbs_full_client <extra docker args...> -- <client args...>: one sidecar run. Credentials go to
+# docker by --env-file path only; no secret is ever an argument.
+pbs_full_client() {
+    local extra=()
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do extra+=("$1"); shift; done
+    shift
+    extra+=(-v "$FULL_OFFBOX_KEYFILE:/key/pbs.key:ro")
+    docker run --rm --pull never --network "$FULL_OFFBOX_NETWORK" --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user "$(id -u):$(id -g)" --pids-limit 64 \
+        --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m -e HOME=/tmp -e XDG_RUNTIME_DIR=/tmp \
+        -v "$FULL_OFFBOX_CLIENT:/usr/local/bin/proxmox-backup-client:ro" \
+        --env-file "$FULL_OFFBOX_ENV_FILE" "${extra[@]}" \
+        "$FULL_OFFBOX_IMAGE" proxmox-backup-client "$@"
+}
+
+# Just before the push: 0 = push now; 1 = too late, FULL_OFFBOX=0 and the local archive fits, so the
+# caller compresses locally; 2 = too late AND the disk cannot hold a local archive of the staging
+# (staging removed, the caller fails the run).
+full_offbox_start_gate() {
+    local staged avail
+    full_offbox_window_ok && return 0
+    FULL_OFFBOX=0
+    staged=$(du -sb "$BACKUP_DIR" 2>/dev/null | cut -f1)
+    avail=$(( $(df -Pk "$BACKUP_ROOT" | awk 'NR==2{print $4}') * 1024 ))
+    if [ -n "$staged" ] && [ "$avail" -ge "$staged" ]; then
+        warn "off-box full push skipped: ${FULL_OFFBOX_WHY}; writing the local archive instead (${avail} bytes free >= ${staged} staged)"
+        return 1
+    fi
+    error "off-box full push skipped: ${FULL_OFFBOX_WHY}; and a local archive does not fit (${avail} bytes free < ${staged:-unknown} staged). No archive written."
+    remove_backup_path "$BACKUP_DIR" || error "Could NOT remove staging dir $BACKUP_DIR"
+    return 2
+}
+
+# The push. Returns non-zero (after recording why and removing the staging) on any failure.
+push_full_offbox() {
+    local work t0 bytes man_sha listing newest snapshot crypt_args=(--keyfile /key/pbs.key) enc=true line
+    [ "$FULL_OFFBOX_CRYPT" = encrypt ] || { error "off-box full refused: crypt-mode is not encrypt"; return 1; }
+    bytes=$(du -sb "$BACKUP_DIR" 2>/dev/null | cut -f1)
+    man_sha=$(sha256sum "$BACKUP_DIR/manifest.json" 2>/dev/null | cut -d' ' -f1)
+    work=""
+    full_offbox_fail() {
+        error "off-box full FAILED: $*"
+        jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg ns "$FULL_OFFBOX_NS" --arg reason "$*" --arg ts_dir "$TIMESTAMP" \
+            '{ts:$ts,ok:false,ns:$ns,timestamp:$ts_dir,reason:$reason}' > "${BACKUP_ROOT}/full-offbox-last-failure.json" 2>/dev/null || true
+        [ -n "$work" ] && rm -rf "$work"
+        remove_backup_path "$BACKUP_DIR" || error "Could NOT remove staging dir $BACKUP_DIR after the failed push"
+        return 1
+    }
+    [ -n "$bytes" ] && [ -n "$man_sha" ] || { full_offbox_fail "staging $BACKUP_DIR or its manifest.json is unreadable"; return 1; }
+    work=$(mktemp -d "${BACKUP_ROOT}/.full-offbox.XXXXXX") || { full_offbox_fail "mktemp under $BACKUP_ROOT failed"; return 1; }
+    mkdir -p "$work/meta" "$work/restore"
+    cp "$BACKUP_DIR/manifest.json" "$work/meta/manifest.json" || { full_offbox_fail "cannot stage manifest.json"; return 1; }
+    [ -f "$BACKUP_DIR/MANIFEST.txt" ] && cp "$BACKUP_DIR/MANIFEST.txt" "$work/meta/MANIFEST.txt"
+
+    t0=$(date +%s)
+    info "off-box full push start: $BACKUP_DIR ($bytes bytes) -> ns $FULL_OFFBOX_NS, host/${FULL_OFFBOX_ID}, crypt-mode $FULL_OFFBOX_CRYPT, rate $FULL_OFFBOX_RATE B/s"
+    if ! pbs_full_client -v "$BACKUP_DIR:/src:ro" -v "$work/meta:/meta:ro" -- \
+            backup "full.pxar:/src" "meta.pxar:/meta" --ns "$FULL_OFFBOX_NS" --backup-id "$FULL_OFFBOX_ID" \
+            --backup-type host --crypt-mode "$FULL_OFFBOX_CRYPT" ${crypt_args[@]+"${crypt_args[@]}"} --rate "$FULL_OFFBOX_RATE" >> "$LOG_FILE" 2>&1; then
+        full_offbox_fail "proxmox-backup-client backup failed (see $LOG_FILE)"; return 1
+    fi
+    listing=$(pbs_full_client -- snapshot list "host/${FULL_OFFBOX_ID}" --ns "$FULL_OFFBOX_NS" --output-format json 2>>"$LOG_FILE") \
+        || { full_offbox_fail "snapshot list failed after the upload"; return 1; }
+    newest=$(printf '%s' "$listing" | jq -c --arg id "$FULL_OFFBOX_ID" --argjson t0 "$t0" \
+        '[.[] | select(."backup-type" == "host" and ."backup-id" == $id and ."backup-time" >= $t0)
+              | select(([.files[]?.filename] | index("full.pxar.didx")) and ([.files[]?.filename] | index("meta.pxar.didx")))]
+         | max_by(."backup-time") // empty' 2>/dev/null)
+    [ -n "$newest" ] || { full_offbox_fail "snapshot list shows no host/${FULL_OFFBOX_ID} snapshot with full.pxar and meta.pxar at or after the push start ($t0)"; return 1; }
+    snapshot=$(printf '%s' "$newest" | jq -r '"\(."backup-type")/\(."backup-id")/\(."backup-time" | todate)"')
+    if ! pbs_full_client -v "$work/restore:/restore" -- \
+            restore "$snapshot" meta.pxar /restore/meta --ns "$FULL_OFFBOX_NS" --ignore-ownership true ${crypt_args[@]+"${crypt_args[@]}"} >> "$LOG_FILE" 2>&1; then
+        full_offbox_fail "restore of meta.pxar from $snapshot failed"; return 1
+    fi
+    cmp -s "$work/restore/meta/manifest.json" "$work/meta/manifest.json" \
+        || { full_offbox_fail "restored manifest.json from $snapshot differs from the one pushed"; return 1; }
+
+    jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg snapshot "$snapshot" --arg ns "$FULL_OFFBOX_NS" --argjson bytes "$bytes" \
+        --arg sha "$man_sha" --argjson enc "$enc" --arg ts_dir "$TIMESTAMP" --argjson secs "$(( $(date +%s) - t0 ))" \
+        '{ts:$ts,ok:true,snapshot:$snapshot,ns:$ns,bytes:$bytes,manifest_sha256:$sha,encrypted:$enc,timestamp:$ts_dir,push_seconds:$secs}' \
+        > "${BACKUP_ROOT}/full-offbox-latest.json.tmp.$$" \
+        && chmod 0640 "${BACKUP_ROOT}/full-offbox-latest.json.tmp.$$" \
+        && mv -f "${BACKUP_ROOT}/full-offbox-latest.json.tmp.$$" "${BACKUP_ROOT}/full-offbox-latest.json" \
+        || { rm -f "${BACKUP_ROOT}/full-offbox-latest.json.tmp.$$"; error "pushed and verified ($snapshot), but full-offbox-latest.json could not be written"; }
+    rm -rf "$work"; work=""
+    if ! remove_backup_path "$BACKUP_DIR"; then
+        error "Could NOT remove staging dir $BACKUP_DIR after the off-box push: disk will keep filling"
+    fi
+    BACKUP_DIR="pbs:${FULL_OFFBOX_NS}:${snapshot}"
+    success "off-box full verified: $snapshot in ns $FULL_OFFBOX_NS ($bytes bytes staged, meta.pxar restored and compared, $(( $(date +%s) - t0 ))s)"
+    line="Off-box archive: pbs:${FULL_OFFBOX_NS}:${snapshot} bytes=${bytes} manifest_sha256=${man_sha} encrypted=${enc}"
+    echo "$line"
+    return 0
+}
+# <<< full-offbox
 
 compress_backup() {
     info "Compressing backup..."
@@ -1516,7 +2102,9 @@ compress_backup() {
     fi
     if [ "$BACKUP_ENCRYPT" = 1 ]; then
         # Streamed straight into age: no plaintext archive ever touches disk.
-        info "Encrypting archive with age to ${BACKUP_AGE_RECIPIENT_COUNT} recipient(s)"
+        local kind="classic X25519"
+        [ "${BACKUP_AGE_PQ:-0}" = 1 ] && kind="post-quantum ML-KEM-768+X25519"
+        info "Encrypting archive with age to ${BACKUP_AGE_RECIPIENT_COUNT} ${kind} recipient(s)"
         local ok=1
         if [ "$n" -gt 0 ]; then
             tar -cf - -C "$BACKUP_ROOT" "$TIMESTAMP" | pigz -1 -p "$n" | age "${AGE_RECIPIENT_ARGS[@]}" -o "$archive" || ok=0
@@ -1618,10 +2206,25 @@ preflight_free_space() {
         need_bytes=$archive_need
         basis="2.5x last archive, data size unknown, min ${BACKUP_MIN_FREE_GB:-20}G"
     fi
+    # HYP-WEEKLY-FULL: a full streaming off-box writes no local archive, so it needs the staging
+    # only (1x data + 1G), never the 2x / 2.5x above. Unknown data size keeps the conservative floor.
+    if [ "${FULL_OFFBOX:-0}" = 1 ]; then
+        if [ -n "$data_bytes" ]; then
+            need_bytes=$(( data_bytes + 1073741824 ))
+            basis="1x $((data_bytes / 1048576))M of data staged + 1G, archive streams off-box, min ${BACKUP_MIN_FREE_GB:-2}G"
+        else
+            need_bytes=$(( ${last_bytes:-0} * 2 ))
+            basis="2x last archive staged, data size unknown, archive streams off-box, min ${BACKUP_MIN_FREE_GB:-20}G"
+        fi
+    fi
     [ "$need_bytes" -lt "$min_bytes" ] && need_bytes=$min_bytes
     avail_bytes=$(( $(df -Pk "$BACKUP_ROOT" | awk 'NR==2{print $4}') * 1024 ))
     if [ "$avail_bytes" -lt "$need_bytes" ]; then
-        echo "[FAIL] Not starting backup: $((avail_bytes / 1073741824))G free on $(df -P "$BACKUP_ROOT" | awk 'NR==2{print $6}'), need about $(( (need_bytes + 1073741823) / 1073741824 ))G (${basis}). Free space, move BACKUP_ROOT to a larger disk, or set BACKUP_MIN_FREE_GB." >&2
+        # The reason goes to the LOG too, not only stderr: from 2026-11-21 to 12-05 this refusal ended 15
+        # nightly runs with nothing in backup.log after "Cleanup complete", so nobody saw why (HYPERION 12-06).
+        local why="Not starting backup: $((avail_bytes / 1073741824))G free on $(df -P "$BACKUP_ROOT" | awk 'NR==2{print $6}'), need about $(( (need_bytes + 1073741823) / 1073741824 ))G (${basis}). Free space, move BACKUP_ROOT to a larger disk, or set BACKUP_MIN_FREE_GB."
+        echo "[FAIL] ${why}" >&2
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] ${why}" >> "$LOG_FILE" 2>/dev/null || true
         exit 3
     fi
     info "Free space OK: $((avail_bytes / 1073741824))G free, need about $(( (need_bytes + 1073741823) / 1073741824 ))G (${basis})"
@@ -1633,9 +2236,14 @@ run_backup() {
 
     info "Starting $mode backup (D.1b — 26 components)..."
 
+    component_start preflight
     # Encryption config is checked BEFORE the work: a configured recipients file
     # this run cannot honour fails now, not after hours of staging plaintext.
     resolve_backup_encryption || { error "Backup NOT started: archive encryption is configured but cannot be honoured (see above)."; exit 1; }
+
+    # HYP-WEEKLY-FULL: decide off-box BEFORE the free-space precheck, which then sizes the
+    # staging only. No env file = exactly the old path.
+    resolve_full_offbox
 
     # Reap FIRST, not last. cleanup_old_backups sits at the end of this
     # function, which is exactly the part a failing run never reaches, so
@@ -1643,11 +2251,16 @@ run_backup() {
     # before writing more of it is also the right order on a box under disk
     # pressure.
     ensure_space_for_backup
+    component_end
 
     mkdir -p "$BACKUP_DIR"
 
     # ---- Core databases ----
+    component_start databases
     backup_databases
+    component_end
+
+    component_start files
 
     # Path roots — env-overridable so /opt/quoxcore (and other non-/opt/quoxcore
     # layouts) back up their real dirs instead of silently skipping. repos_root
@@ -1798,18 +2411,38 @@ run_backup() {
     backup_component "claude-config" "${quox_home}/.claude.json"
     backup_component "claude-plans" "${quox_home}/.claude/plans"
     backup_component "claude-settings" "${quox_home}/.claude/settings.json"
+    component_end
 
     # ---- Full backup includes git repos ----
     if [ "$mode" == "full" ]; then
+        component_start git-repos
         backup_git_repos
+        component_end
     fi
 
-    # Create manifest and compress
+    # Create manifest and compress (or, for an off-box full, push the staging to PBS)
+    component_start manifest
     create_manifest
-    compress_backup
+    component_end
+    if [ "${FULL_OFFBOX:-0}" = 1 ]; then
+        local gate=0
+        full_offbox_start_gate || gate=$?
+        [ "$gate" = 2 ] && { error "Backup FAILED: too late for the off-box push and no room for a local archive."; exit 1; }
+    fi
+    if [ "${FULL_OFFBOX:-0}" = 1 ]; then
+        component_start offbox-push
+        push_full_offbox || { error "Backup FAILED: the off-box push did not complete (see above); no archive was written."; exit 1; }
+        component_end
+    else
+        component_start compress
+        compress_backup
+        component_end
+    fi
 
     # Cleanup old backups
+    component_start cleanup
     cleanup_old_backups
+    component_end
 
     echo ""
     if [ "$DEGRADED" = true ]; then
@@ -1818,6 +2451,11 @@ run_backup() {
         for r in "${DEGRADED_REASONS[@]}"; do warn "  - $r"; done
         # Machine-readable line for backups.js / backupScheduler.js.
         echo "DEGRADED: skipped_required=$(IFS=,; echo "${SKIPPED_REQUIRED[*]}")"
+        # HYP-BACKUP-DEFERRED: aee.db is covered by the fresh verified weekly copy; the run records 'deferred'.
+        if [ "$DEFERRED" = true ]; then
+            info "Backup is DEFERRED, not plain degraded: ${DEFERRED_REASON}"
+            deferred_status_line
+        fi
         echo ""
         return $EXIT_DEGRADED
     fi

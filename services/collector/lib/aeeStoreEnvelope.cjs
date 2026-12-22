@@ -56,4 +56,32 @@ function storeAndWitnessEnvelope({ insertStmt, envelope, orgId, encrypt, witness
   return { stored: false, reason: 'not_stored', status: 422 };
 }
 
-module.exports = { withDefaultCorr, insertEnvelopeRow, storeAndWitnessEnvelope };
+/**
+ * GAP-CLOSE (2026-12-13): name the missing field(s) instead of a bare 'Invalid envelope format' or a silent 422.
+ * Every NOT NULL column the caller must fill. corr is not listed: it defaults to the id (withDefaultCorr).
+ * The handler checks AEE_STORE_HEAD_FIELDS before `from` derivation (unchanged early refusal) and the full set
+ * after it, so a `from` the server derives for the caller is never reported missing.
+ */
+const AEE_STORE_HEAD_FIELDS = Object.freeze(['id', 'v', 'type']);
+const AEE_STORE_REQUIRED_FIELDS = Object.freeze(['id', 'v', 'ts', 'type', 'from', 'to', 'intent']);
+
+/** null when every field is present, else the 400 body naming the missing ones. */
+function envelopeFormatError(envelope, fields = AEE_STORE_REQUIRED_FIELDS) {
+  const e = envelope && typeof envelope === 'object' ? envelope : {};
+  const missing = fields.filter((f) => !e[f]);
+  if (missing.length === 0) return null;
+  return {
+    error: 'Invalid envelope format',
+    missing,
+    message: `Envelope is missing required field(s): ${missing.join(', ')}`,
+  };
+}
+
+module.exports = {
+  withDefaultCorr,
+  insertEnvelopeRow,
+  storeAndWitnessEnvelope,
+  AEE_STORE_HEAD_FIELDS,
+  AEE_STORE_REQUIRED_FIELDS,
+  envelopeFormatError,
+};

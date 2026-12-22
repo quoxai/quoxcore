@@ -59,12 +59,14 @@ export function registerRoleCommands(program, ctx) {
       const ep = resolveEndpoint('custom-roles.get', { orgId, roleId });
       const data = await client.get(ep.path, { service: ep.service });
 
-      formatDetail(data.role || {}, {
+      const capabilities = data.capabilities || [];
+      // JSON carries the grants too, so a script can read what the role allows
+      const detail = program.opts().output === 'json' ? { ...(data.role || {}), capabilities } : (data.role || {});
+      formatDetail(detail, {
         format: program.opts().output,
         title: `Role: ${data.role?.name || roleId}`,
         fields: ['id', 'slug', 'name', 'description', 'created_at'],
       });
-      const capabilities = data.capabilities || [];
       if (program.opts().output !== 'json') {
         formatOutput({
           columns: ['capability', 'scope_id'],

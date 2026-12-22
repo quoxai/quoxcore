@@ -60,6 +60,25 @@ function isPrivateAddress(hostname) {
 }
 
 // ---------------------------------------------------------------------------
+// PROTECTED-HOSTS step 8c (owner card 01M95XY11QS5G18V0F1V14PXCD: an owner device is WATCH ONLY)
+// ---------------------------------------------------------------------------
+
+/**
+ * The proxy ROUTES sandbox traffic, so it asks the one protected-host list (IP, or a name resolved to its addresses)
+ * before forwarding, even to an explicitly allowed domain. -> null when clear, else the refusal reason
+ * ('protected_host', or 'protected_hosts_unavailable' when the list or the name cannot be checked: fail closed).
+ */
+async function protectedRefusalFor(hostname) {
+  const h = typeof hostname === 'string' ? hostname.trim().replace(/^\[|\]$/g, '') : '';
+  try {
+    await require('./protectedHosts.js').assertNotProtectedResolved(net.isIP(h) ? { ip: h } : { hostname: h }, 'route');
+    return null;
+  } catch (e) {
+    return e && e.code === 'protected_host' ? 'protected_host' : 'protected_hosts_unavailable';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Domain allowlist check
 // ---------------------------------------------------------------------------
 
@@ -160,7 +179,7 @@ async function startEgressProxy({
     recordedRequests.push(entry);
   }
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     // ── HTTP (non-CONNECT) proxy path ────────────────────────────────────────
     const startTime = Date.now();
     let targetUrl;
@@ -223,6 +242,24 @@ async function startEgressProxy({
       return;
     }
 
+    // Protected-host check (step 8c): never route to a protected device
+    const protectedWhy = await protectedRefusalFor(targetHost);
+    if (protectedWhy) {
+      record({
+        method: req.method,
+        url: req.url,
+        headers: redactHeaders(req.headers, secretValues, secretNames),
+        body_size: 0,
+        response_status: 403,
+        duration_ms: Date.now() - startTime,
+        refused: true,
+        refused_reason: protectedWhy,
+      });
+      res.writeHead(403);
+      res.end('Forbidden: protected device');
+      return;
+    }
+
     // Forward the request
     const targetPort = targetUrl.port
       ? parseInt(targetUrl.port, 10)
@@ -275,7 +312,7 @@ async function startEgressProxy({
   });
 
   // ── HTTPS CONNECT proxy path ────────────────────────────────────────────────
-  server.on('connect', (req, clientSocket, head) => {
+  server.on('connect', async (req, clientSocket, head) => {
     const startTime = Date.now();
     // req.url for CONNECT is "hostname:port"
     const [targetHost, targetPortStr] = req.url.split(':');
@@ -310,6 +347,24 @@ async function startEgressProxy({
         duration_ms: Date.now() - startTime,
         refused: true,
         refused_reason: 'domain_not_allowed',
+      });
+      clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+
+    // Protected-host check (step 8c): never tunnel to a protected device
+    const protectedWhy = await protectedRefusalFor(targetHost);
+    if (protectedWhy) {
+      record({
+        method: 'CONNECT',
+        url: req.url,
+        headers: redactHeaders(req.headers, secretValues, secretNames),
+        body_size: 0,
+        response_status: 403,
+        duration_ms: Date.now() - startTime,
+        refused: true,
+        refused_reason: protectedWhy,
       });
       clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       clientSocket.destroy();

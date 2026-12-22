@@ -3,7 +3,8 @@
  *
  *   session open <url> | session list | session close <id>, state, click, type, fill, select, extract --kind, pdf
  *
- * Each verb is ONE governed tool call (POST /api/v1/tools/execute via lib/browser/actTool.js) answered as one
+ * Each verb is ONE governed tool call (lib/browser/actTool.js: the person-only POST /api/v1/browser/act/execute for
+ * the route's tools, POST /api/v1/tools/execute for session open and extract --kind text) answered as one
  * `quox.browser/v1` envelope. Tool, effect and engine come from lib/browser/registry.js, so a verb cannot claim a
  * different effect from what `quox browser describe` prints.
  *

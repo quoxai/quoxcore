@@ -59,6 +59,7 @@ export function registerOffloadCommands(program, ctx, { deps: injected } = {}) {
     .option('--docker', 'also give the worker Docker (user hyp in the docker group) and build the quox-sandbox images from the synced repo when they are missing or changed')
     .option('--browser', "also give the worker the Chromium system libraries and install the repo's Playwright Chromium (for captures and browser tests)")
     .option('--go', 'also give the worker the pinned Go toolchain (checksum-verified) on PATH, for Go builds and verifiers')
+    .option('--busy-wait-s <n>', 'seconds to wait while the worker is busy (load1 > 2x cores, or sshd timing out) before failing with worker busy; default 600, or set QUOX_OFFLOAD_BUSY_WAIT_S')
     .allowExcessArguments(true)
     .action(async (command, options) => {
       auth.requireAuth();
@@ -68,7 +69,7 @@ export function registerOffloadCommands(program, ctx, { deps: injected } = {}) {
         try { warn(await allLeases(base(), { live: false })); } catch { /* the warning never blocks a run */ }
         const code = await runOffload(mk(options), {
           dir, cwd, command, fresh: !!options.fresh, docker: !!options.docker, browser: !!options.browser, go: !!options.go,
-          cores: options.cores, memoryGb: options.memoryGb, diskGb: options.diskGb,
+          cores: options.cores, memoryGb: options.memoryGb, diskGb: options.diskGb, busyWaitS: options.busyWaitS,
         });
         process.exitCode = code;
       } catch (e) {

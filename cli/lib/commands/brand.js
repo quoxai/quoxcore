@@ -5,6 +5,8 @@
  *   quox brand archive <brand> [--reason r]                             (soft, undoable; not the default brand)
  *   quox brand unarchive <brand> [--reason r]
  *   quox brand default <brand>                                          (move the org default brand; prints old -> new)
+ *   quox brand rename <brand> <new name...>                             (display name only; the slug stays)
+ *   quox brand delete <brand> --hard [--yes]                            (PERMANENT; archived brands only; asks y/N then your step-up PIN)
  *   quox brand new <name> [--slug s] [--domain d ...] [--default]
  *   quox brand show <brand> [--revision N] [--json]
  *   quox brand resolve <brand> [--audience a] [--channel c] [--json]
@@ -43,12 +45,14 @@ import { announce, announceFailure, announceOnFail } from '../core/announce.js';
 import { resolveOrgId } from './helpers.js';
 import { resolveEndpoint } from '../api/endpoints.js';
 import { confirmInteractive, askTyped } from '../core/confirm.js';
-import { isPromptCancel } from '../core/promptCancel.js';
 import { QuoxUserError } from '../core/errors.js';
+import { withStepUp } from '../core/stepUpPrompt.js';
 import { decodePng, paletteFromPixels, suggestRoles, PALETTE_ROLES } from '../brand/paletteFromImage.js';
 
 export const RULE_KINDS = ['ban_word', 'ban_pattern', 'replace', 'require', 'mechanic', 'claim_tier', 'channel_limit', 'judgement'];
 export const SEVERITIES = ['hard', 'soft'];
+// Same display name limit as brand create (services/auth/routes/brandCanonStore.js MAX_NAME).
+export const MAX_BRAND_NAME = 120;
 // CONTENT-OPS P3b: definition.language.spelling turns on the default.spelling check (server: brandCanon/spelling.js).
 export const SPELLINGS = ['en-GB', 'en-US'];
 const LANGUAGE_SOURCES = ['owner', 'suggested'];
@@ -455,6 +459,21 @@ async function askStructured({ item, depth, lists, current, suggestions }) {
 /** Ask one bank question with its control; returns the value, or undefined to skip. */
 async function askControl({ control, prompt, options, maxPicks, current, suggestions }) {
   const currentStr = typeof current === 'string' ? current : undefined;
+  // A pick with nothing to pick from (no bank list, no suggestions) would leave an
+  // empty checkbox that inquirer refuses; ask in the user's own words instead.
+  if (['pick', 'archetype', 'multi-pick', 'ranked', 'value-grid'].includes(control) && !optionChoices(options).length) {
+    const multi = !['pick', 'archetype'].includes(control);
+    const cur = Array.isArray(current) ? current.filter((x) => typeof x === 'string').join(', ') : currentStr;
+    const v = String(await promptOne({
+      type: 'input', name: 'answer',
+      message: `${prompt}${multi ? ' (comma separated, blank to skip)' : ' (blank to skip)'}`,
+      ...(cur ? { default: cur } : {}),
+    }) ?? '').trim();
+    if (!multi) return v || undefined;
+    const list = [...new Set(v.split(',').map((x) => x.trim()).filter(Boolean))];
+    const limit = control === 'multi-pick' && maxPicks ? maxPicks : null;
+    return list.length ? (limit ? list.slice(0, limit) : list) : undefined;
+  }
   switch (control) {
     case 'pick':
     case 'archetype': {
@@ -540,6 +559,23 @@ export function registerBrandCommands(program, ctx) {
     return client.get(ep.path, { service: ep.service, query });
   }
 
+  // A not-found brand names the org's real slugs, so a caller (a person, or chat) retries with one instead of guessing.
+  async function unknownBrandError(orgId, ref, cause) {
+    let brands;
+    try {
+      const ep = resolveEndpoint('brand.list', { orgId });
+      const listed = await client.get(ep.path, { service: ep.service });
+      brands = Array.isArray(listed?.brands) ? listed.brands : null;
+    } catch { brands = null; }
+    if (!brands) return cause;
+    if (!brands.length) {
+      return new QuoxUserError(`No brand '${ref}' in this org, and the org has no brands yet.`, { next: 'quox brand new <name>', status: 404, exitCode: 5, code: 'brand_not_found' });
+    }
+    const slugs = brands.map((x) => x.slug).filter(Boolean);
+    const shown = slugs.slice(0, 10).join(', ') + (slugs.length > 10 ? ` (+${slugs.length - 10} more, quox brand list)` : '');
+    return new QuoxUserError(`No brand '${ref}' in this org. Its brands are: ${shown}.`, { next: `quox brand show ${slugs[0]}`, status: 404, exitCode: 5, code: 'brand_not_found' });
+  }
+
   const brand = program
     .command('brand')
     .description('BrandQ: the org brand profile (facets, rules, layers); check copy against it');
@@ -607,7 +643,13 @@ export function registerBrandCommands(program, ctx) {
       }
       const orgId = resolveOrgId(auth, program);
       const ep = resolveEndpoint('brand.get', { orgId, brand: ref });
-      const data = await client.get(ep.path, { service: ep.service, ...(rev ? { query: { revision: rev } } : {}) });
+      let data;
+      try {
+        data = await client.get(ep.path, { service: ep.service, ...(rev ? { query: { revision: rev } } : {}) });
+      } catch (err) {
+        if (err?.status !== 404 || rev) throw err;
+        throw await unknownBrandError(orgId, ref, err);
+      }
       if (isJson(options)) { printJson(data); return; }
 
       const b = data?.brand || {};
@@ -860,6 +902,68 @@ export function registerBrandCommands(program, ctx) {
       console.log(`Default brand: ${old} -> ${slug}`);
       announce('quox', `brand default ${slug}`, { result: `${old} -> ${slug}` });
     }));
+
+  // ── brand rename (display name only) ─────────────────────────────────────────
+  brand
+    .command('rename <brand> <name...>')
+    .description('Rename a brand: changes its display name only. The slug stays, so rules, drafts and history still point at it. The name must not already be used by another live brand.')
+    .action(announceOnFail('quox', (ref) => `brand rename ${ref}`, async (ref, words) => {
+      auth.requireAuth();
+      const name = (Array.isArray(words) ? words.join(' ') : String(words ?? '')).trim();
+      if (!name) throw new QuoxUserError('The new brand name is empty.', { next: 'quox brand rename <brand> <new name>' });
+      if (name.length > MAX_BRAND_NAME) throw new QuoxUserError(`A brand name can be at most ${MAX_BRAND_NAME} characters (got ${name.length}).`);
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('brand.rename', { orgId, brand: ref });
+      const data = await client.post(ep.path, { service: ep.service, body: { name } });
+      if (isJson()) { printJson(data); return; }
+      const b = data?.brand || {};
+      const slug = b.slug || ref;
+      if (data?.changed === false) {
+        console.log(`${slug} is already called ${b.name ?? name}; nothing changed.`);
+        announce('quox', `brand rename ${slug}`, { result: 'unchanged' });
+        return;
+      }
+      const old = data?.previous_name ?? '(unknown)';
+      console.log(`Renamed: ${old} -> ${b.name ?? name} (slug ${slug} unchanged)`);
+      announce('quox', `brand rename ${slug}`, { result: `${old} -> ${b.name ?? name}` });
+    }));
+
+  // ── brand delete --hard (PERMANENT) ──────────────────────────────────────────
+  brand
+    .command('delete <brand>')
+    .description('PERMANENTLY delete an archived brand with all its revisions and rules (cannot be undone). Needs --hard, a y/N (or --yes) and your step-up PIN. To retire a brand without losing it, use: quox brand archive <brand>')
+    .option('--hard', 'confirm you mean a permanent delete, not an archive')
+    .option('--yes', 'skip the y/N (the step-up PIN is still asked)')
+    .action(async (ref, options) => {
+      auth.requireAuth();
+      if (!options.hard) {
+        throw new QuoxUserError(`quox brand delete is permanent, so it needs --hard. Nothing was deleted.`, {
+          next: `to retire ${ref} and keep its history (undoable), run: quox brand archive ${ref}. To delete an archived brand for good, run: quox brand delete ${ref} --hard`,
+          exitCode: 2, code: 'hard_required',
+        });
+      }
+      if (!(options.yes || (program.opts && program.opts().yes))) {
+        const ok = await confirmInteractive(`Permanently delete brand ${ref}, every revision and every rule? This cannot be undone.`, { flag: '--yes', purpose: 'confirm' });
+        if (!ok) { console.log('Cancelled. Nothing was deleted.'); return; }
+      }
+      const orgId = resolveOrgId(auth, program);
+      const ep = resolveEndpoint('brand.delete', { orgId, brand: ref });
+      let data;
+      try {
+        data = await withStepUp(
+          (headers) => client.delete(ep.path, { service: ep.service, headers }),
+          { client, orgId, scope: 'override', io: ctx.stepUpIO, what: 'Permanently deleting a brand' },
+        );
+      } catch (err) {
+        announceFailure('quox', `brand delete ${ref}`, err);
+        throw err;
+      }
+      if (isJson()) { printJson(data); return; }
+      const b = data?.brand || {};
+      const slug = b.slug || ref;
+      console.log(`${b.name ?? slug} (${slug}) permanently deleted: ${data?.revisions_removed ?? 0} revision(s) and ${data?.rules_removed ?? 0} rule(s) removed. Recorded in the audit log.`);
+      announce('quox', `brand delete ${slug}`, { result: `deleted · ${data?.revisions_removed ?? 0} revision(s)` });
+    });
 
   // ── brand language (P3b: spelling) ───────────────────────────────────────────
   brand
@@ -1203,8 +1307,8 @@ export function registerBrandCommands(program, ctx) {
             entries.push({ facet, key, entry: makeEntry(value, { kind: 'answer', ref: item.id, confidence: 1, confirmed: true, now }) });
           }
         } catch (err) {
-          // Ctrl-C mid-round: keep what was already answered, then leave.
-          if (isPromptCancel(err) && (entries.length || remove.length)) await writeEntries(orgId, ref, entries, `discover round ${round}`, { remove });
+          // Ctrl-C or any failure mid-round: keep what was already answered, then leave.
+          if (entries.length || remove.length) await writeEntries(orgId, ref, entries, `discover round ${round}`, { remove });
           throw err;
         }
         if (entries.length || remove.length) await writeEntries(orgId, ref, entries, `discover round ${round}`, { remove });

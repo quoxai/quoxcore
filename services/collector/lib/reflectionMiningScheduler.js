@@ -474,7 +474,10 @@ async function runReflectionMining({
   // COLLECTOR-RES P0e: a TIMED yield between conversations (setImmediate gave the loop one poll, not time)
   yieldFn = createPacedYield(),
 } = {}) {
-  const results = { orgId, conversationsProcessed: 0, conversationsFailed: 0, memoriesExtracted: 0, patternsDetected: 0, alertsGenerated: 0, alertsSkippedDuplicate: 0, errors: [] }
+  const results = { orgId, conversationsProcessed: 0, conversationsFailed: 0, memoriesExtracted: 0, patternsDetected: 0, alertsGenerated: 0, alertsSkippedDuplicate: 0, envelopesUnreadable: 0, errors: [] }
+  // VULCAN note on 5f503f467: envelopes whose payload could not be decrypted/parsed (payload_unreadable, set by
+  // lib/reflectionMiningReads.js) are counted and logged, never mined as if they were empty.
+  const countUnreadable = (list) => { for (const e of list || []) if (e && e.payload_unreadable === true) results.envelopesUnreadable++ }
 
   const now = Date.now()
   const lookbackCutoff = new Date(now - lookbackMs).toISOString()
@@ -512,6 +515,7 @@ async function runReflectionMining({
       first = false
       try {
         const envelopes = await getConversationEnvelopesFn({ orgId, corr: conv.corr, limit: maxEnvelopesPerConversation })
+        countUnreadable(envelopes)
         const { memories, entities } = extractMemoriesFromEnvelopes(envelopes || [], conv.corr)
         const toWrite = [...memories, ...entities]
 
@@ -567,6 +571,7 @@ async function runReflectionMining({
   // 3. ANALYZE: detect patterns + 4. ACT: generate + persist proactive alerts
   try {
     const recentEnvelopes = await queryRecentEnvelopesFn({ orgId, after: lookbackCutoff })
+    countUnreadable(recentEnvelopes)
     const patterns = detectPatterns(recentEnvelopes || [], { startTime: lookbackCutoff })
     results.patternsDetected = patterns.repeated_failures.length + patterns.time_correlations.length + patterns.host_patterns.length + patterns.anomalies.length
 
@@ -612,9 +617,9 @@ async function runReflectionMining({
   // extraction call must never read the same as "nothing to mine" (a
   // console.debug-level no-op). Any failed conversation forces console.warn
   // regardless of what else happened this tick.
-  const isNoop = results.conversationsProcessed === 0 && results.alertsGenerated === 0 && results.conversationsFailed === 0 && results.errors.length === 0
-  const logFn = results.conversationsFailed > 0 ? console.warn : (isNoop ? console.debug : console.log)
-  const failedSuffix = results.conversationsFailed ? `, ${results.conversationsFailed} failed` : ''
+  const isNoop = results.conversationsProcessed === 0 && results.alertsGenerated === 0 && results.conversationsFailed === 0 && results.errors.length === 0 && results.envelopesUnreadable === 0
+  const logFn = (results.conversationsFailed > 0 || results.envelopesUnreadable > 0) ? console.warn : (isNoop ? console.debug : console.log)
+  const failedSuffix = (results.conversationsFailed ? `, ${results.conversationsFailed} failed` : '') + (results.envelopesUnreadable ? `, ${results.envelopesUnreadable} unreadable envelope(s)` : '')
   logFn(`[ReflectionMining] org=${orgId}: processed ${results.conversationsProcessed} conversation(s), extracted ${results.memoriesExtracted} memor(y/ies), ${results.alertsGenerated} alert(s)${failedSuffix}${results.alertsSkippedDuplicate ? ` (${results.alertsSkippedDuplicate} duplicate alert(s) suppressed)` : ''}`)
 
   return results

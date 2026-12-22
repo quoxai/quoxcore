@@ -51,6 +51,13 @@ function registerSshHostAllowlistRoutes(app, { requireAuth, getDb, resolveOperat
     const raw = req.body && req.body.host_key;
     const hostKey = typeof raw === 'string' ? validatePinnedHostKey(raw) : null;
     if (!hostKey) return res.status(400).json({ error: 'invalid_host_key', detail: 'host_key must be one OpenSSH public key line: "<type> <base64>"' });
+    // PROTECTED-HOSTS: an owner-protected device is never pinned for the web terminal, under any host id.
+    try {
+      require('./protectedHosts.js').assertNotProtected({ hostKey, hostname: hostId }, 'register');
+    } catch (e) {
+      const unavailable = e && e.code === 'protected_hosts_unavailable';
+      return res.status(unavailable ? 503 : 403).json({ error: unavailable ? 'protected_check_failed' : 'protected_host', detail: e && e.message ? e.message : 'refused by the protected-host list' });
+    }
     let exists;
     try { exists = await hostExists(hostId); } catch {
       return res.status(502).json({ error: 'bastion_unreachable', detail: 'Bastion could not be reached, so the host was not checked or pinned' });
